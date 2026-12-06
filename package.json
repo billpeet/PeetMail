@@ -43,7 +43,7 @@
     "@tiptap/extension-placeholder": "^3.32.2",
     "@tiptap/pm": "^3.32.2",
     "@tiptap/starter-kit": "^3.32.2",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.0",
     "marked": "^18.1.2"
   },
   "devDependencies": {
