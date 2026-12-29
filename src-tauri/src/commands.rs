@@ -108,7 +108,7 @@ pub async fn set_google_client(state: State<'_, AppState>, client_id: String, cl
     Ok(())
 }
 
-fn is_guid(s: &str) -> bool {
+pub(crate) fn is_guid(s: &str) -> bool {
     let groups: Vec<&str> = s.split('-').collect();
     groups.len() == 5
         && groups.iter().zip([8, 4, 4, 4, 12]).all(|(g, n)| g.len() == n && g.chars().all(|c| c.is_ascii_hexdigit()))
@@ -203,6 +203,7 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     state.db.with(|c| db::set_token_blob(c, account_id, &blob))?;
     state.remember_tokens(account_id, tokens).await;
     crate::rooms::forget(account_id);
+    crate::chat::live::wake();
 
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -231,13 +232,20 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: i64, everywhere: O
 
 /// Removes an account and everything kept for it on this PC.
 pub async fn remove_account(state: &AppState, account_id: i64) -> Result<()> {
+    // While it can still sign in.
+    crate::chat::live::leave(state, account_id).await;
     state.forget_tokens(account_id).await;
+    let email = state.db.with(|c| db::list_accounts(c))?.into_iter().find(|a| a.id == account_id && a.provider == "microsoft").map(|a| a.email);
+    if let Some(email) = email {
+        crate::chat::forget(state, &email);
+    }
     state.db.with(|c| {
         db::delete_account(c, account_id)?;
         // Account ids can be reused: a later account mustn't inherit this one's link state.
         db::delete_setting(c, &crate::sync::store::link_key(account_id))
     })?;
     crate::crash::refresh_known(&state.db);
+    crate::chat::live::wake();
     Ok(())
 }
 
@@ -674,7 +682,8 @@ fn opened(state: &AppState, target: Option<crate::notify::Target>) -> Result<(Op
         Ok(match target {
             Some(Target::Conversation(account_id, id)) => (db::conversation_row(c, account_id, &id)?, None),
             Some(Target::Event(account_id, id)) => (None, crate::calendar::event_by_remote(c, account_id, &id)?),
-            None => (None, None),
+            // handoff.rs opens the chat window itself.
+            Some(Target::Chat) | None => (None, None),
         })
     })
 }

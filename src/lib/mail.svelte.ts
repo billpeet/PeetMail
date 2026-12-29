@@ -36,6 +36,9 @@ import { visibility } from "./accounts.svelte";
 import * as selection from "./selection";
 import { folderLabel } from "./folders";
 import { MAILBOX_TITLES } from "./mailboxes";
+import { chatApi } from "./chat";
+import { isDesktop } from "./platform";
+import { formatSendAt } from "./format";
 
 const PAGE = 200;
 /** Most rows `list_threads` returns for one query. */
@@ -527,6 +530,12 @@ class MailStore {
     if (this.mailbox === "done" && action === "archive") return "moveToInbox";
     if (this.mailbox === "trash" && action !== "spam") return "moveToInbox";
     return action;
+  }
+
+  /** Teams chat needs a Microsoft account, and a desktop to give it a window. */
+  hasChat = $derived(isDesktop() && this.accounts.some((a) => a.provider === "microsoft"));
+  openChat() {
+    chatApi.open().catch((e) => this.showToast({ text: String(e), error: true }));
   }
 
   /** Opens Help (the user docs), at `page` if given. */
@@ -1556,13 +1565,3 @@ class MailStore {
 export const mail = new MailStore();
 
 const ref = (t: ThreadRow) => ({ accountId: t.accountId, conversationId: t.conversationId });
-
-/** "Tue 27 Oct, 8:00 am" (today's sends drop the date). */
-export function formatSendAt(iso: string, now = new Date()): string {
-  const d = new Date(iso);
-  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-  if (d.toDateString() === now.toDateString()) return `today, ${time}`;
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  if (d.toDateString() === tomorrow.toDateString()) return `tomorrow, ${time}`;
-  return `${d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
-}

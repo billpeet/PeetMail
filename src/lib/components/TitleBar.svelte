@@ -7,6 +7,8 @@
   import { mail } from "#lib/mail.svelte.js";
   import { platform, titleBarStyle } from "#lib/platform.js";
 
+  /** A window other than the main one: its name, in place of the mail view and the palette. */
+  let { name = null }: { name?: string | null } = $props();
   const style = titleBarStyle(platform, "__PEETMAIL_CONTROLS__" in window ? window.__PEETMAIL_CONTROLS__ : undefined);
   const win = getCurrentWindow();
   let maximized = $state(false);
@@ -47,6 +49,7 @@
   </div>
 
   <div data-tauri-drag-region class="flex flex-1 justify-center">
+    {#if name}<span data-testid="titlebar-title" data-tauri-drag-region class="text-ink-300">{name}</span>{:else}
     <button
       data-testid="titlebar-command"
       onclick={() => mail.account && (mail.overlay = "palette")}
@@ -56,6 +59,7 @@
       <Search size={13} />
       <span data-testid="titlebar-title" class="truncate">{title}</span>
     </button>
+    {/if}
   </div>
 
   <div class="controls flex w-40 justify-end self-stretch" data-style={style}>

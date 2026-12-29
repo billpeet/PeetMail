@@ -17,7 +17,7 @@ Unreleased into that version's section when cutting a stable release.
 - New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.
 - PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
 - Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
-- Clicking a new-mail notification or a reminder opens its conversation. (On Windows that works while the notification is on screen, not later from the notification centre.)
+- Clicking a new-mail notification or a reminder opens its conversation, and clicking a Teams chat one opens the chat window. (On Windows that works while the notification is on screen, not later from the notification centre.)
 - PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
 - Email links inside messages and events start a message in PeetMail instead of opening another mail app.
 
@@ -40,6 +40,7 @@ Unreleased into that version's section when cutting a stable release.
 - The calendar follows the date: a day or week view left on today moves to the new day after midnight, or when you come back to your PC on a later day.
 - Your settings can follow you between PCs: splits, snippets, signatures and preferences sync through a server you or your organisation runs, encrypted on your PC first so the server can't read them. Turn it on under **Settings → Sync**; see Help (**F1**) → Syncing settings.
 - With settings sync on, an account you add on one PC is offered on your others (**Settings → Accounts → On your other PCs**), and signing an account out asks whether it's for this PC only or everywhere.
+- Early version: read and answer your Microsoft Teams chats in a window of its own. Press **3** and connect a work or school account. Chats open straight from your PC and work like your mail: **e** moves one to Done until somebody writes in it again, **h** snoozes it, and **/** finds chats, people and messages. With settings sync on, new messages show as they arrive and PeetMail notifies you, even with the window closed (**m** mutes a chat). Whoever runs your sync server needs to update it first. Without it, they show when you open the window, come back to it or press **Ctrl+R**. See Help (**F1**) → Teams chat.
 
 ## 0.2.1 — 2026-11-05
 

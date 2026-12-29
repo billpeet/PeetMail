@@ -27,6 +27,7 @@ const SYNCED: &[&str] = &[
     "undo_send_secs",
     "notify",
     "notify_folders",
+    "notify_chat",
 ];
 
 /// One setting per entry (see `items.rs`).

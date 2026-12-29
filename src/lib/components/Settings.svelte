@@ -221,6 +221,11 @@
             if (on) checkNotifications(true);
           }} class="size-4 accent-accent" />
         </SettingRow>
+        {#if isDesktop()}
+          <SettingRow label="Teams chat notifications" hint="For new messages, if you use a sync server, and for snoozed chats that come back. Only while the chat window isn't the one you're using.">
+            <input type="checkbox" data-testid="notify-chat" checked={mail.boot?.preferences.notifyChat ?? true} onchange={(e) => mail.setPreference("notifyChat", e.currentTarget.checked)} class="size-4 accent-accent" />
+          </SettingRow>
+        {/if}
         {#if !isDesktop() && android.notifications === "denied" && (mail.boot?.preferences.notify !== "off" || mail.boot?.preferences.eventReminders)}
           <SettingRow label="Blocked by Android" hint="Android won't show PeetMail's notifications until you allow them.">
             <button data-testid="notify-allow" onclick={() => api.openNotificationSettings()} class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100">Open settings</button>

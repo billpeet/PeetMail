@@ -1,8 +1,8 @@
 <script lang="ts">
   // Fixed-height virtual list: only the visible rows (plus overscan) are in the DOM,
   // so a 50k-thread inbox costs the same to render as a 50-thread one.
-  import { formatSendAt, mail } from "#lib/mail.svelte.js";
-  import { listDate, senderName } from "#lib/format.js";
+  import { mail } from "#lib/mail.svelte.js";
+  import { formatSendAt, listDate, senderName } from "#lib/format.js";
   import type { ThreadRow } from "#lib/api.js";
   import { keyOf } from "#lib/selection.js";
 

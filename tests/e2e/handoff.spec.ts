@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { signIn } from "../harness/app.ts";
 import { test, expect, messageBody, openSettings, row, selectWithKeys, showCalendarPane, syncNow } from "./fixtures";
+import { chatPages } from "./chatWindow";
 
 // What reaches PeetMail from outside: email links and clicked notifications (handoff.rs).
 
@@ -87,6 +88,12 @@ test("clicking a notification opens its conversation, from wherever you are", as
   await expect(page.getByTestId("reader")).toHaveCount(0);
   await clickNotification(page, { accountId: 1, conversationId: "conv-thread-1" });
   await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", "conv-thread-1");
+});
+
+test("clicking a Teams chat notification opens the chat window", async ({ inbox: page, app }) => {
+  await clickNotification(page, { chat: true });
+  await expect.poll(() => chatPages(app).length, { timeout: 20_000 }).toBe(1);
+  await expect(chatPages(app)[0].getByTestId("chat")).toBeVisible({ timeout: 15_000 });
 });
 
 test("clicking a summary of several messages, or one that's gone, leaves you where you were", async ({ inbox: page }) => {

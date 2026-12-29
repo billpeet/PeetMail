@@ -663,6 +663,8 @@ mod tests {
         assert_eq!(t("https://graph.microsoft.com/v1.0/me/messages/AAMk%2Fx/$value"), "/v1.0/me/messages/{id}/$value");
         assert_eq!(t("https://gmail.googleapis.com/gmail/v1/users/me/messages/18c2f5a3b4d6e7f8?format=full"), "/gmail/v1/users/me/messages/{id}");
         assert_eq!(t("https://www.googleapis.com/calendar/v3/calendars/boris@gmail.com/events/abc123def"), "/calendar/v3/calendars/{id}/events/{id}");
+        assert_eq!(t("https://graph.microsoft.com/v1.0/chats/19:8b081ef6-4792_c2b5@unq.gbl.spaces/messages/1728088338580/setReaction"), "/v1.0/chats/{id}/messages/{id}/setReaction");
+        assert_eq!(t("https://graph.microsoft.com/v1.0/users?$filter=startswith(displayName,'priya')"), "/v1.0/users");
         assert_eq!(t("http://127.0.0.1:4010/v1.0/me/calendarView/delta"), "/v1.0/me/calendarView/delta");
     }
 

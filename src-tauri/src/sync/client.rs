@@ -14,6 +14,16 @@ pub struct Health {
     pub ok: bool,
     pub protocol: u32,
     pub version: String,
+    /// What was added since the first version, which didn't say.
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+impl Health {
+    /// It takes calls from Microsoft and passes them on (hooks, `/v1/live`).
+    pub fn has_live(&self) -> bool {
+        self.features.iter().any(|f| f == "live")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +127,34 @@ pub struct KeyRequest {
     pub kdf_params: KdfParams,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookRequest {
+    pub name: String,
+}
+
+/// An address for Microsoft to call (`/v1/hooks/<id>`), and what it has to say to be believed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hook {
+    pub id: String,
+    pub secret: String,
+}
+
+/// What the live stream says.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum LiveEvent {
+    Change { hook: String, change_type: String, resource: String },
+    /// The hook's subscription needs looking after, or another device gave the hook up.
+    Renew { hook: String },
+    /// Events may have been missed.
+    Gap,
+    /// What was missed has been said.
+    Ready,
+    /// From a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ErrorBody {
     error: String,
@@ -217,26 +255,33 @@ impl<'a> Client<'a> {
         u
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Option<&impl Serialize>) -> CallResult<T> {
-        let mut req = self.http.request(method, self.url(path)).timeout(std::time::Duration::from_secs(30)).query(query);
+    /// Signs a request and sends it. Only a success comes back.
+    async fn send(&self, mut req: reqwest::RequestBuilder) -> CallResult<reqwest::Response> {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
+        let res = req.send().await.map_err(|e| CallError::Other(AppError::Other(format!("couldn't reach the sync server: {}", describe(e)))))?;
+        let status = res.status();
+        if status.is_success() {
+            return Ok(res);
+        }
+        let text = res.text().await.map_err(|e| CallError::Other(e.into()))?;
+        Err(match serde_json::from_str::<ErrorBody>(&text) {
+            Ok(e) => CallError::Server(ServerError { status: status.as_u16(), code: e.error, message: e.message }),
+            Err(_) => CallError::Other(AppError::Other(format!("the sync server answered {status}, which isn't a PeetMail sync server's answer"))),
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Option<&impl Serialize>) -> CallResult<T> {
+        let mut req = self.http.request(method, self.url(path)).timeout(std::time::Duration::from_secs(30)).query(query);
         if let Some(b) = body {
             req = req.json(b);
         }
-        let res = req.send().await.map_err(|e| CallError::Other(AppError::Other(format!("couldn't reach the sync server: {}", describe(e)))))?;
-        let status = res.status();
-        if status == reqwest::StatusCode::NO_CONTENT {
+        let res = self.send(req).await?;
+        if res.status() == reqwest::StatusCode::NO_CONTENT {
             return serde_json::from_str("null").map_err(|e| CallError::Other(e.into()));
         }
         let text = res.text().await.map_err(|e| CallError::Other(e.into()))?;
-        if !status.is_success() {
-            return Err(match serde_json::from_str::<ErrorBody>(&text) {
-                Ok(e) => CallError::Server(ServerError { status: status.as_u16(), code: e.error, message: e.message }),
-                Err(_) => CallError::Other(AppError::Other(format!("the sync server answered {status}, which isn't a PeetMail sync server's answer"))),
-            });
-        }
         serde_json::from_str(&text).map_err(|_| CallError::Other(AppError::Other("the sync server's answer wasn't what PeetMail expected (is it a PeetMail sync server?)".into())))
     }
 
@@ -282,6 +327,26 @@ impl<'a> Client<'a> {
 
     pub async fn set_key(&self, req: &KeyRequest) -> CallResult<()> {
         self.call(reqwest::Method::PUT, "v1/key", &[], Some(req)).await
+    }
+
+    /// The hook with this name, made if there isn't one.
+    pub async fn hook(&self, name: &str) -> CallResult<Hook> {
+        self.call(reqwest::Method::POST, "v1/hooks", &[], Some(&HookRequest { name: name.into() })).await
+    }
+
+    pub async fn remove_hook(&self, id: &str) -> CallResult<()> {
+        self.call(reqwest::Method::DELETE, &format!("v1/hooks/{id}"), &[], None::<&()>).await
+    }
+
+    /// The live stream, from after the event `last_id`. It has no end, so only its start is
+    /// timed here.
+    pub async fn listen(&self, last_id: Option<&str>) -> CallResult<reqwest::Response> {
+        let mut req = self.http.get(self.url("v1/live"));
+        if let Some(id) = last_id {
+            req = req.header("last-event-id", id);
+        }
+        let late = || CallError::Other(AppError::Other("couldn't reach the sync server: it took too long to answer".into()));
+        tokio::time::timeout(std::time::Duration::from_secs(30), self.send(req)).await.map_err(|_| late())?
     }
 
     pub async fn delete_user(&self) -> CallResult<()> {
@@ -332,6 +397,11 @@ mod tests {
         round_trips::<Pull>("items.pull.response");
         round_trips::<Vec<Device>>("devices.response");
         round_trips::<KeyRequest>("key.request");
+        round_trips::<HookRequest>("hooks.request");
+        round_trips::<Hook>("hook.response");
+        round_trips::<Vec<LiveEvent>>("live.events");
+        assert!(serde_json::from_value::<Health>(examples()["health.response"].clone()).unwrap().has_live());
+        assert!(!serde_json::from_str::<Health>(r#"{"ok":true,"protocol":1,"version":"0.1.0"}"#).unwrap().has_live(), "a server from before");
         let e: ErrorBody = serde_json::from_value(examples()["error.response"].clone()).unwrap();
         assert_eq!(e.error, "no_user");
     }

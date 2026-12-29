@@ -35,6 +35,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "notify",
     "notify_folders",
     "event_reminders",
+    "notify_chat",
     "close_to_tray",
     "check_mail",
     "undo_send_secs",

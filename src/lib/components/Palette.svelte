@@ -2,7 +2,7 @@
   // Command palette over the keymap registry: every action, searchable by name.
   import { onMount } from "svelte";
   import { displayKeys, keymap, type Binding } from "#lib/keys.svelte.js";
-  import { fuzzyScore } from "#lib/fuzzy.js";
+  import { score } from "#lib/fuzzy.js";
   import { mail } from "#lib/mail.svelte.js";
 
   let query = $state("");
@@ -21,7 +21,7 @@
 
   const results = $derived(
     available
-      .map((b) => ({ b, s: fuzzyScore(`${b.label} ${b.group}`, query.trim()) }))
+      .map((b) => ({ b, s: score(`${b.label} ${b.group}`, query.trim()) }))
       .filter((r) => r.s > 0)
       .sort((a, z) => z.s - a.s)
       .map((r) => r.b),

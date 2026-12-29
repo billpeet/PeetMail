@@ -245,6 +245,7 @@ pub fn forget(state: &AppState) -> Result<()> {
     let mut m = state.settings_sync.lock().unwrap_or_else(|p| p.into_inner());
     m.pending = None;
     m.last_synced_at = None;
+    crate::chat::live::wake();
     Ok(())
 }
 

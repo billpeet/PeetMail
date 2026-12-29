@@ -34,6 +34,19 @@ describe("theme contrast", () => {
     }
   }
 
+  it("text on my own chat bubbles is readable, links included", () => {
+    expect(contrast(color("ink-100"), color("mine"))).toBeGreaterThanOrEqual(7);
+    expect(contrast(color("ink-300"), color("mine"))).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(color("accent"), color("mine"))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  for (let n = 1; n <= 8; n++) {
+    it(`people's colour ${n} works under dark initials and as a name on a bubble`, () => {
+      expect(contrast(color("chrome"), color(`tone-${n}`))).toBeGreaterThanOrEqual(7);
+      expect(contrast(color(`tone-${n}`), color("ink-900"))).toBeGreaterThanOrEqual(4.5);
+    });
+  }
+
   it("the old palette's secondary text would fail (the reported problem)", () => {
     expect(contrast("#6b6b78", "#0e0e11")).toBeLessThan(4.5);
   });

@@ -51,7 +51,7 @@ pub fn launched_again(app: &AppHandle, args: &[String]) {
 
 /// A click on a notification: the window comes back, on the conversation or event it was
 /// about (a summary of several has none). Join on a meeting's reminder goes straight to
-/// the meeting.
+/// the meeting, and a chat's notification to the chat window.
 pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
     let target = target(action);
     match action.action_id() {
@@ -71,6 +71,16 @@ pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
         }
         _ => return,
     }
+    if target == Some(Target::Chat) {
+        let app = app.clone();
+        // Off the event loop, like the tray menu's (lib.rs).
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = crate::show_chat_window(&app) {
+                log::error!("chat window: {e}");
+            }
+        });
+        return;
+    }
     if let Some(target) = target {
         with_pending(|p| p.open = Some(target));
     }
@@ -80,6 +90,9 @@ pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
 /// What `notify::show` put in the notification.
 fn target(action: &ActionPerformed) -> Option<Target> {
     let extra = action.notification()?.extra();
+    if extra.get("chat").and_then(|v| v.as_bool()) == Some(true) {
+        return Some(Target::Chat);
+    }
     let account_id = extra.get("accountId")?.as_i64()?;
     let id = |key: &str| extra.get(key).and_then(|v| v.as_str()).map(String::from);
     id("conversationId").map(|c| Target::Conversation(account_id, c)).or_else(|| id("eventId").map(|e| Target::Event(account_id, e)))
@@ -131,6 +144,7 @@ mod tests {
         })).unwrap();
         assert_eq!(target(&tap(json!({ "accountId": 2, "conversationId": "c1" }))), Some(Target::Conversation(2, "c1".into())));
         assert_eq!(target(&tap(json!({ "accountId": 2, "eventId": "e1" }))), Some(Target::Event(2, "e1".into())));
+        assert_eq!(target(&tap(json!({ "chat": true }))), Some(Target::Chat));
         assert_eq!(target(&tap(json!({}))), None, "a summary is about several");
     }
 }

@@ -115,5 +115,5 @@ export function displayKeys(keys: string): string[][] {
     Space: "Space",
   };
   if (!keys) return [];
-  return keys.split(" ").map((step) => step.split("+").map((k) => names[k] ?? k));
+  return keys.split(" ").map((step) => (step === "+" ? ["+"] : step.split("+").map((k) => names[k] ?? k)));
 }

@@ -81,11 +81,12 @@ pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode:
 }
 
 /// What a click on a notification opens: an account's conversation, or its event (by the
-/// server's id).
+/// server's id), or the chat window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
     Conversation(i64, String),
     Event(i64, String),
+    Chat,
 }
 
 /// One toast, and what it's about, if it's about one thing.
@@ -118,6 +119,11 @@ impl Toast {
     /// About mail.
     fn new(title: String, body: String, open: Option<(i64, String)>) -> Self {
         Self { title, body, open: open.map(|(a, c)| Target::Conversation(a, c)), join: false, always: false }
+    }
+
+    /// About Teams chats.
+    pub fn chat(title: String, body: String) -> Self {
+        Self { title, body, open: Some(Target::Chat), join: false, always: false }
     }
 }
 
@@ -187,9 +193,13 @@ pub fn show(app: &AppHandle, mut toasts: Vec<Toast>) {
     if app_in_front(app) {
         toasts.retain(|t| t.always);
     }
-    if toasts.is_empty() {
-        return;
+    if !toasts.is_empty() {
+        deliver(app, toasts);
     }
+}
+
+/// `show`, whatever window is in front.
+pub fn deliver(app: &AppHandle, toasts: Vec<Toast>) {
     if let Some(path) = crate::testenv::get("PEETMAIL_NOTIFY_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -210,6 +220,7 @@ pub fn show(app: &AppHandle, mut toasts: Vec<Toast>) {
         match t.open {
             Some(Target::Conversation(account_id, id)) => n = n.extra("accountId", account_id).extra("conversationId", id),
             Some(Target::Event(account_id, id)) => n = n.extra("accountId", account_id).extra("eventId", id),
+            Some(Target::Chat) => n = n.extra("chat", true),
             None => {}
         }
         // On a phone the event opens on a tap, with its Join button.

@@ -250,12 +250,15 @@ function webview2Diagnostics(profile: string): string {
   return out.join("\n");
 }
 
+export const isChat = (p: Page) => new URL(p.url()).pathname.replace(/\/$/, "") === "/chat";
+
 export async function connect(cdpPort: number): Promise<{ browser: Browser; page: Page }> {
   // The DevTools target list shows the app's URL as soon as WebView2 starts loading it;
   // Playwright shows the page once that navigation commits. Locally that's well under a
   // second; on a loaded CI runner it has taken over 15s (attaching again didn't help: the
   // page really was still on about:blank). So wait, and say when it was slow.
-  const isApp = (p: Page) => /tauri\.localhost|localhost:1420/.test(p.url());
+  // The main window, not the Teams chat one.
+  const isApp = (p: Page) => /tauri\.localhost|localhost:1420/.test(p.url()) && !isChat(p);
   const started = Date.now();
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`);
   const deadline = started + 45_000;

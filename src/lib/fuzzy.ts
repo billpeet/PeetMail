@@ -1,8 +1,8 @@
 /**
- * Subsequence match, as the command palette and the folder picker use it: 0 when `q`'s
- * letters aren't all in `label` in order; tighter and earlier matches score higher.
+ * Subsequence match: 0 when `q`'s letters aren't all in `label` in order; tighter and
+ * earlier matches score higher.
  */
-export function fuzzyScore(label: string, q: string): number {
+export function score(label: string, q: string): number {
   if (!q) return 1;
   const l = label.toLowerCase();
   let pos = -1;

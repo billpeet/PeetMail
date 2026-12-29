@@ -1,22 +1,19 @@
 <script lang="ts">
   // Snooze (h): pick a preset with ↑/↓ or type a time ("fri 2pm", "in 3 hours"); Enter
-  // snoozes. The conversation leaves the inbox and comes back on top when it's due.
-  import { onMount } from "svelte";
+  // snoozes. Shared by mail and chat, which say what's snoozed and what to do with the time.
+  import { onMount, type Snippet } from "svelte";
   import { AlarmClock } from "@lucide/svelte";
-  import { formatSendAt, mail } from "#lib/mail.svelte.js";
+  import { formatSendAt } from "#lib/format.js";
   import { parseSendTime } from "#lib/quickAdd.js";
   import { snoozePresets } from "#lib/snooze.js";
+
+  let { target, note, onchoose, onclose }: { target: string; /** After the keys at the bottom. */ note?: Snippet; onchoose: (at: Date) => void; onclose: () => void } = $props();
 
   let text = $state("");
   let active = $state(0);
   let input: HTMLInputElement | undefined = $state();
   const presets = snoozePresets();
   const typed = $derived(text.trim() ? parseSendTime(text) : null);
-  const targets = mail.snoozeTargets;
-
-  function choose(at: Date) {
-    mail.snooze(at);
-  }
 
   function onkeydown(e: KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -24,8 +21,8 @@
       active = (active + (e.key === "ArrowDown" ? 1 : presets.length - 1)) % presets.length;
     } else if (e.key === "Enter") {
       e.preventDefault();
-      if (typed?.ok) choose(typed.at);
-      else if (!typed) choose(presets[active].at);
+      if (typed?.ok) onchoose(typed.at);
+      else if (!typed) onchoose(presets[active].at);
     }
   }
 
@@ -34,7 +31,7 @@
 
 <div
   data-testid="snooze"
-  onclick={(e) => e.target === e.currentTarget && (mail.overlay = null)}
+  onclick={(e) => e.target === e.currentTarget && onclose()}
   role="presentation"
   class="dialog-backdrop fixed inset-x-0 top-(--chrome-top) bottom-0 z-30 flex justify-center bg-black/50 pt-[15vh]"
 >
@@ -52,11 +49,7 @@
         class="w-full bg-transparent py-3 text-sm text-ink-100 outline-none select-text"
       />
     </div>
-    {#if targets.length > 1}
-      <p data-testid="snooze-target" class="truncate border-b border-ink-800 px-4 py-2 text-xs text-ink-500">{targets.length} conversations</p>
-    {:else if targets.length}
-      <p data-testid="snooze-target" class="truncate border-b border-ink-800 px-4 py-2 text-xs text-ink-500">{targets[0].subject || "(no subject)"}</p>
-    {/if}
+    <p data-testid="snooze-target" class="truncate border-b border-ink-800 px-4 py-2 text-xs text-ink-500">{target}</p>
     {#if typed}
       <div class="px-4 py-3 text-sm">
         {#if typed.ok}
@@ -72,7 +65,7 @@
             <button
               data-testid="snooze-preset"
               data-id={p.id}
-              onclick={() => choose(p.at)}
+              onclick={() => onchoose(p.at)}
               onmousemove={() => (active = i)}
               class={["flex w-full justify-between px-4 py-2 text-left text-sm", i === active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
             >
@@ -84,7 +77,7 @@
       </ul>
     {/if}
     <div class="key-hints border-t border-ink-800 px-4 py-2 text-xs text-ink-500">
-      <kbd>↑</kbd> <kbd>↓</kbd> choose · <kbd>Enter</kbd> snooze · <kbd>Esc</kbd> cancel · <kbd>g</kbd> <kbd>h</kbd> shows snoozed mail
+      <kbd>↑</kbd> <kbd>↓</kbd> choose · <kbd>Enter</kbd> snooze · <kbd>Esc</kbd> cancel{@render note?.()}
     </div>
   </div>
 </div>

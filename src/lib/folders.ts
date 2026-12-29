@@ -2,7 +2,7 @@
 // custom ones; Inbox and Archive (Done) are offered as places to move to as well.
 
 import type { MailFolder } from "./api";
-import { fuzzyScore } from "./fuzzy";
+import { score as fuzzyScore } from "./fuzzy";
 
 /** What a folder is called here: Archive's view is Done. */
 export function folderLabel(f: MailFolder): string {

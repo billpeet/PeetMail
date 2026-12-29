@@ -52,6 +52,27 @@ export const devices = sqliteTable(
   (t) => [uniqueIndex("devices_token_hash").on(t.tokenHash), index("devices_user").on(t.userId)],
 );
 
+/**
+ * Public addresses Microsoft calls when something changes in a user's Teams chats. All of a
+ * user's devices share one per mail account, because Microsoft allows one subscription.
+ */
+export const hooks = sqliteTable(
+  "hooks",
+  {
+    /** Random, and the last part of the address. */
+    id: text("id").primaryKey(),
+    userId: integer("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** What it's for: an HMAC made by the devices, like an item id. */
+    name: text("name").notNull(),
+    /** Every call has to carry it (`clientState`). */
+    secret: text("secret").notNull(),
+    createdAt: text("created_at").notNull().default(now),
+  },
+  (t) => [uniqueIndex("hooks_user_name").on(t.userId, t.name)],
+);
+
 export const items = sqliteTable(
   "items",
   {

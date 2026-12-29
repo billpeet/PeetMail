@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MailFolder } from "./api";
 import { folderLabel, matchFolders } from "./folders";
-import { fuzzyScore } from "./fuzzy";
+import { score as fuzzyScore } from "./fuzzy";
 
 const folder = (id: number, name: string, parentPath = "", role: string | null = null): MailFolder => ({ id, accountId: 1, name, parentPath, role, unread: 0 });
 const names = (list: MailFolder[]) => list.map(folderLabel);

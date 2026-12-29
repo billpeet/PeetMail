@@ -50,6 +50,7 @@ pub const KEY_UNDO_SEND_SECS: &str = "undo_send_secs";
 pub const KEY_NOTIFY: &str = "notify";
 pub const KEY_EVENT_REMINDERS: &str = "event_reminders";
 pub const KEY_NOTIFY_FOLDERS: &str = "notify_folders";
+pub const KEY_NOTIFY_CHAT: &str = "notify_chat";
 pub const KEY_CLOSE_TO_TRAY: &str = "close_to_tray";
 pub const KEY_CHECK_MAIL: &str = "check_mail";
 pub const DEFAULT_UNDO_SEND_SECS: i64 = 10;
@@ -63,6 +64,8 @@ pub(crate) static OUTBOX_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 
 pub struct AppState {
     pub db: Db,
+    /// Teams chat's own database, opened when the chat window first asks for something.
+    pub chats: crate::chat::store::Store,
     pub http: reqwest::Client,
     tokens: tokio::sync::Mutex<HashMap<i64, TokenSet>>,
     /// Serializes sync runs so the timer and "sync now" never overlap. One per process, not
@@ -81,6 +84,8 @@ pub struct AppState {
     pub settings_sync: std::sync::Mutex<crate::sync::engine::Memory>,
     /// Serializes settings sync runs (timer, "sync now", turning it on).
     pub settings_sync_lock: tokio::sync::Mutex<()>,
+    /// Whether each account's chat messages arrive by themselves (chat/live.rs).
+    pub chat_live: crate::chat::live::Statuses,
     /// Held while drafts are pushed to or pulled from a server, so a pull never sees a
     /// server draft whose id a push hasn't stored yet (and takes it for a new one).
     pub drafts_lock: tokio::sync::Mutex<()>,
@@ -119,6 +124,8 @@ pub struct Preferences {
     /// Phones: how often to check for mail with PeetMail closed: "15" (minutes, the
     /// default), "60", or "open" (only while it's open). See background.rs.
     pub check_mail: String,
+    /// Notifications for Teams chats (default on).
+    pub notify_chat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +159,7 @@ impl AppState {
     pub fn new(db: Db) -> Self {
         let http = http_client(CONNECT_TIMEOUT, READ_TIMEOUT);
         Self {
+            chats: crate::chat::store::Store::beside(db.path()),
             db,
             http,
             tokens: Default::default(),
@@ -164,6 +172,7 @@ impl AppState {
             transient_drafts: Default::default(),
             settings_sync: Default::default(),
             settings_sync_lock: Default::default(),
+            chat_live: Default::default(),
         }
     }
 
@@ -264,6 +273,7 @@ impl AppState {
                     Some("open") => "open".into(),
                     _ => "15".into(),
                 },
+                notify_chat: db::get_setting(c, KEY_NOTIFY_CHAT)?.as_deref() != Some("0"),
             })
         })
     }
@@ -283,6 +293,7 @@ impl AppState {
             db::set_setting(c, KEY_NOTIFY_FOLDERS, flag(p.notify_folders))?;
             db::set_setting(c, KEY_EVENT_REMINDERS, flag(p.event_reminders))?;
             db::set_setting(c, KEY_CLOSE_TO_TRAY, flag(p.close_to_tray))?;
+            db::set_setting(c, KEY_NOTIFY_CHAT, flag(p.notify_chat))?;
             db::set_setting(c, KEY_CHECK_MAIL, match p.check_mail.as_str() { "60" => "60", "open" => "open", _ => "15" })
         })
     }
@@ -324,6 +335,16 @@ impl AppState {
             Some(s) => s,
             None => self.oauth_for_account(account_id)?.scopes().to_string(),
         })
+    }
+
+    /// What an account's saved sign-in was granted, without going to the network. None when
+    /// it has no saved sign-in, or one from before scopes were recorded.
+    pub async fn stored_scopes(&self, account_id: i64) -> Result<Option<String>> {
+        if let Some(t) = self.tokens.lock().await.get(&account_id) {
+            return Ok(t.scopes.clone());
+        }
+        let Some(blob) = self.db.with(|c| db::get_token_blob(c, account_id))? else { return Ok(None) };
+        Ok(serde_json::from_slice::<TokenSet>(&secure::unprotect(&blob)?)?.scopes)
     }
 
     /// A just-issued OpenID id_token for an account, and its provider: settings sync's proof

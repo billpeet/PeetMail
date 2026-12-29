@@ -55,6 +55,7 @@ Everything has a keyboard shortcut. The ones to start with:
 | **l** | Move to a folder |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
+| **3** | [Teams chat](chat.md), in its own window (early version) |
 | **Ctrl+K** | Every command, searchable |
 | **?** | All keyboard shortcuts |
 
