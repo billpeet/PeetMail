@@ -569,22 +569,38 @@ pub fn set_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str
     Ok(())
 }
 
-/// How often delta links have been dropped to fetch mail afresh.
-static RESYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Setting: how often delta links have been dropped to fetch mail afresh. In the database
+/// because on Android a background run has its own connection to it.
+const KEY_RESYNCS: &str = "resyncs";
 
 /// Taken before a sync reads any delta link, for `save_delta_link`.
-pub fn resyncs() -> u64 {
-    RESYNCS.load(std::sync::atomic::Ordering::SeqCst)
+pub fn resyncs(conn: &Connection) -> Result<i64> {
+    Ok(get_setting(conn, KEY_RESYNCS)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Notes that delta links are about to be dropped.
+fn count_resync(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+        [KEY_RESYNCS],
+    )?;
+    Ok(())
 }
 
 /// Keeps the delta link a sync ended with, unless links were dropped since it began
-/// (`since`): that would undo the fresh start.
-pub fn save_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str>, since: u64) -> Result<()> {
-    if resyncs() == since { set_delta_link(conn, folder_id, delta_link) } else { Ok(()) }
+/// (`since`): that would undo the fresh start. One statement, so they can't be dropped
+/// between the check and the write.
+pub fn save_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str>, since: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE folders SET delta_link = ?2, last_synced_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE id = ?1 AND COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?3), 0) = ?4",
+        params![folder_id, delta_link, KEY_RESYNCS, since],
+    )?;
+    Ok(())
 }
 
 pub fn clear_delta_links(conn: &Connection) -> Result<()> {
-    RESYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    count_resync(conn)?;
     conn.execute("UPDATE folders SET delta_link = NULL", [])?;
     Ok(())
 }
@@ -592,7 +608,7 @@ pub fn clear_delta_links(conn: &Connection) -> Result<()> {
 /// Has the next sync fetch an account's mail afresh, for when what's here may no longer be
 /// what the server has.
 pub fn resync_account(conn: &Connection, account_id: i64) -> Result<()> {
-    RESYNCS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    count_resync(conn)?;
     conn.execute("UPDATE folders SET delta_link = NULL WHERE account_id = ?1", [account_id])?;
     Ok(())
 }
@@ -688,6 +704,16 @@ pub fn note_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Resul
     Ok(())
 }
 
+/// Mail here since `cutoff` that a fresh listing of its folder didn't have (`listed`): deleted
+/// or moved since the last sync, or left out (Graph lists 5,000 at most). Not mail with
+/// changes on their way to the server.
+pub fn unlisted_messages(conn: &Connection, account_id: i64, folder_id: i64, cutoff: &str, listed: &std::collections::HashSet<String>) -> Result<Vec<String>> {
+    let busy = crate::outbox::busy_remote_ids(conn, account_id)?;
+    let mut stmt = conn.prepare("SELECT remote_id FROM messages WHERE folder_id = ?1 AND received_at >= ?2")?;
+    let ids = stmt.query_map(params![folder_id, cutoff], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids.into_iter().filter(|id| !listed.contains(id) && !busy.contains(id)).collect())
+}
+
 /// The message is in the folder after all (it came back).
 pub fn forget_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
     conn.execute("DELETE FROM removed_messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?;
@@ -724,7 +750,8 @@ pub enum Whereabouts {
 /// Settles what an account's sync found removed. A message that moved (`found`, for the
 /// `unsettled_removals`) goes to its new folder, one that's gone is dropped, and one that
 /// can't be told yet waits for the next sync. Then drops folders that are gone, with what's
-/// left in them. Returns whether anything changed.
+/// left in them: once every folder has synced, as mail may have moved from there to one
+/// that hasn't. Returns whether anything changed.
 pub fn finish_removals(
     conn: &mut Connection,
     account_id: i64,
@@ -763,7 +790,11 @@ pub fn finish_removals(
         forget_removed(&tx, folder_id, &remote_id)?;
     }
     for id in gone_folders {
-        n += tx.execute("DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL", [id, &account_id])?;
+        n += tx.execute(
+            "DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL
+               AND (?3 OR NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = folders.id))",
+            params![id, account_id, complete],
+        )?;
     }
     tx.commit()?;
     Ok(n > 0)

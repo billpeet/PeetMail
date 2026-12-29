@@ -2,6 +2,8 @@
 //! polls are one cheap request per folder (custom folders: only those with changes, see
 //! mail_folders.rs).
 
+use std::collections::HashSet;
+
 use chrono::{Duration, Utc};
 use reqwest::Method;
 use serde::Serialize;
@@ -234,7 +236,7 @@ fn folders_changed(app: &Core, account_id: i64) {
 /// could be listed.
 async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<bool> {
     use crate::telemetry::{attr, traced, Key};
-    let began = db::resyncs();
+    let began = state.db.with(|c| db::resyncs(c))?;
     for (role, name) in SYNCED_FOLDERS {
         let folder = match ensure_folder(state, account_id, role, name).await {
             Ok(f) => f,
@@ -317,7 +319,7 @@ fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) 
 }
 
 /// `began`: `db::resyncs` from before `folder` was read.
-async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: u64) -> Result<()> {
+async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: i64) -> Result<()> {
     let cutoff = mail_cutoff(state)?;
 
     let full_sync = folder.delta_link.is_none();
@@ -329,6 +331,8 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     let mut restarted = false;
     let mut first_page = true;
     let (mut pages, mut changes) = (0usize, 0usize);
+    // Every message a fresh listing has, to find the ones here that it doesn't.
+    let mut listed = HashSet::new();
 
     loop {
         let page = match graph_get(state, account_id, &url, &[PREFER_IMMUTABLE, PAGE_SIZE]).await {
@@ -348,6 +352,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             Err(AppError::Graph { status: 410, .. }) if !restarted => {
                 log::warn!("delta link expired for folder {}, resyncing", folder.id);
                 restarted = true;
+                listed.clear();
                 state.db.with(|c| db::set_delta_link(c, folder.id, None))?;
                 url = initial_delta_url(folder, Some(&cutoff), meeting_field);
                 continue;
@@ -359,6 +364,9 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         let items = page["value"].as_array().cloned().unwrap_or_default();
         pages += 1;
         changes += items.len();
+        if full_sync || restarted {
+            listed.extend(items.iter().filter_map(|i| i["id"].as_str()).map(String::from));
+        }
         if !items.is_empty() {
             state.db.with(|c| {
                 // Messages with unsent local changes keep their local state until the outbox
@@ -391,6 +399,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             url = next.to_string();
             continue;
         }
+        // A fresh listing doesn't say what has gone since the last one.
+        if full_sync || restarted {
+            note_unlisted(state, account_id, folder, &cutoff, &listed).await?;
+        }
         let delta = page["@odata.deltaLink"].as_str();
         state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
         break;
@@ -405,6 +417,27 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
     }
     Ok(())
+}
+
+/// Notes the messages here that a fresh listing of their folder left out, unless the server
+/// says they're still in it.
+async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, listed: &HashSet<String>) -> Result<()> {
+    let ids = state.db.with(|c| db::unlisted_messages(c, account_id, folder.id, cutoff, listed))?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    log::info!("folder {}: looking up {} messages a fresh listing left out", folder.id, ids.len());
+    let found = crate::mail_folders::locate(state, account_id, &ids).await?;
+    state.db.with(|c| {
+        for (id, at) in &found {
+            match at {
+                db::Whereabouts::In(at) if at == &folder.remote_id => {}
+                db::Whereabouts::Unknown => {}
+                _ => db::note_removed(c, folder.id, id)?,
+            }
+        }
+        Ok(())
+    })
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {

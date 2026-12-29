@@ -103,6 +103,19 @@ test("an expired delta link triggers a full resync", async ({ inbox: page, fake 
   await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS + 1} conversations`);
 });
 
+test("a full resync drops mail deleted meanwhile, but not mail the server just didn't list", async ({ inbox: page, fake }) => {
+  const row = (id: string) => page.locator(`[data-testid=thread-row][data-conversation-id="${fake.state.messages.get(id)!.conversationId}"]`);
+  const [deleted, unlisted] = [row("msg-plain"), row("msg-hostile")];
+  await expect(deleted).toBeVisible();
+  await expect(unlisted).toBeVisible();
+  await fake.control("remove", { id: "msg-plain" });
+  await fake.control("config", { expireDelta: true, unlisted: ["msg-hostile"] });
+  await syncNow(page, fake);
+  await expect(deleted).toHaveCount(0);
+  await expect(unlisted).toBeVisible();
+  await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS - 1} conversations`);
+});
+
 test("a revoked access token is refreshed and the request retried", async ({ inbox: page, fake }) => {
   await fake.control("expire-tokens");
   await fake.control("deliver", { subject: "Fresh token" });

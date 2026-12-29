@@ -3,7 +3,7 @@
 //! to a Graph PATCH / POST body or a Google Calendar one here, and applied to the local
 //! row at once so the calendar shows the change before the server confirms it.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -499,11 +499,20 @@ pub fn apply_locally(conn: &Connection, account_id: i64, remote_id: &str, c: &Ev
         let stored = crate::reminders::Reminders::At(r.minutes.into_iter().collect()).stored();
         set("reminders = ?3", &stored)?;
         // The whole series: Google's occurrences each have their own copy. (Outlook's have
-        // none, and use the series'.) One that was changed on its own keeps what it has.
+        // none, and use the series'.) One that was changed on its own keeps what it has:
+        // Google doesn't mark those, so that's any that isn't like most of them.
+        let usual: Option<String> = conn
+            .query_row(
+                "SELECT reminders FROM events WHERE account_id = ?1 AND series_master_id = ?2 AND reminders IS NOT NULL AND event_type <> 'exception'
+                 GROUP BY reminders ORDER BY COUNT(*) DESC LIMIT 1",
+                params![account_id, remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "UPDATE events SET reminders = ?3
-             WHERE account_id = ?1 AND series_master_id = ?2 AND reminders IS NOT NULL AND event_type <> 'exception'",
-            params![account_id, remote_id, stored],
+             WHERE account_id = ?1 AND series_master_id = ?2 AND reminders = ?4 AND event_type <> 'exception'",
+            params![account_id, remote_id, stored, usual],
         )?;
     }
     Ok(())
@@ -547,7 +556,7 @@ mod tests {
         let db = crate::db::Db::open_in_memory().unwrap();
         db.with(|c| {
             let a = crate::db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
-            for (id, kind, reminders) in [("google", "occurrence", Some("default")), ("outlook", "occurrence", None), ("changed", "exception", Some("[5]"))] {
+            for (id, kind, reminders) in [("google", "occurrence", Some("default")), ("google-2", "occurrence", Some("default")), ("own", "occurrence", Some("[10]")), ("outlook", "occurrence", None), ("changed", "exception", Some("[5]"))] {
                 c.execute(
                     "INSERT INTO events (account_id, remote_id, series_master_id, event_type, subject, start_at, end_at, reminders)
                      VALUES (?1, ?2, 'series', ?3, 'Stand-up', '2026-10-30T02:00:00Z', '2026-10-30T03:00:00Z', ?4)",
@@ -556,7 +565,8 @@ mod tests {
             }
             apply_locally(c, a, "series", &EventChanges { reminder: Some(Reminder { minutes: None }), ..Default::default() })?;
             let of = |id: &str| c.query_row("SELECT reminders FROM events WHERE remote_id = ?1", [id], |r| r.get::<_, Option<String>>(0)).unwrap();
-            assert_eq!([of("google"), of("outlook"), of("changed")], [Some("[]".to_string()), None, Some("[5]".into())]);
+            assert_eq!([of("google"), of("google-2"), of("outlook")], [Some("[]".to_string()), Some("[]".into()), None]);
+            assert_eq!([of("own"), of("changed")], [Some("[10]".to_string()), Some("[5]".into())], "changed on their own");
             Ok(())
         })
         .unwrap();

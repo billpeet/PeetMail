@@ -294,6 +294,9 @@ mod tests {
             db::forget_removed(c, inbox, "back")?;
             // Folder b is gone from the server.
             assert_eq!(db::store_custom_folders(c, a, &[folder("a", 1, 1)])?.gone, vec![fb]);
+            // A sync cut short may not have found what moved out of it: its mail stays for now.
+            db::finish_removals(c, a, &[fb], &HashMap::new(), false)?;
+            assert!(ids(c).contains(&("in-b".to_string(), fb)));
             assert!(db::finish_removals(c, a, &[fb], &HashMap::new(), true)?);
             assert_eq!(ids(c), vec![("filed".to_string(), fa), ("back".to_string(), inbox)]);
             assert_eq!(c.query_row("SELECT id FROM messages WHERE remote_id = 'filed'", [], |r| r.get::<_, i64>(0))?, row);
@@ -367,10 +370,12 @@ mod tests {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
             db::set_delta_link(c, inbox, Some("old"))?;
-            let began = db::resyncs();
+            let began = db::resyncs(c)?;
             db::resync_account(c, a)?;
             db::save_delta_link(c, inbox, Some("older than the resync"), began)?;
             assert_eq!(db::folder_by_role(c, a, "inbox")?.unwrap().delta_link, None);
+            db::save_delta_link(c, inbox, Some("new"), db::resyncs(c)?)?;
+            assert_eq!(db::folder_by_role(c, a, "inbox")?.unwrap().delta_link.as_deref(), Some("new"));
             Ok(())
         })
         .unwrap();

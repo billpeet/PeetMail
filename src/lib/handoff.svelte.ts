@@ -17,7 +17,8 @@ function ready(p: Pending): boolean {
   return !!mail.boot && mail.overlay !== "editevent" && (!p.mailto.length || !!mail.account);
 }
 
-async function handle(p: Pending) {
+/** Shows it. Returns what's left for later, if an event was opened for editing meanwhile. */
+export async function handle(p: Pending): Promise<Pending | null> {
   if (p.shared) {
     if (!mail.account) {
       if (p.shared.files.length) api.removeDraftFiles(p.shared.files.map((f) => f.id)).catch(() => {});
@@ -38,6 +39,8 @@ async function handle(p: Pending) {
     if (mail.composer && !mail.composerInline) mail.composer = null;
     mail.showMail();
     await mail.openRecent(p.open);
+    const rest = { ...p, shared: null, open: null };
+    if (!ready(rest)) return rest;
   }
   if (p.event) {
     calendar.selected = p.event;
@@ -45,6 +48,7 @@ async function handle(p: Pending) {
   }
   // Each opens over the one before, which goes to Drafts.
   for (const url of p.mailto) mail.composeMailto(url);
+  return null;
 }
 
 async function takePending() {
@@ -77,7 +81,8 @@ export function startHandoff(): () => void {
             continue;
           }
           try {
-            await handle(p);
+            const rest = await handle(p);
+            if (rest) waiting = [...waiting, rest];
           } catch (e) {
             mail.showToast({ text: String(e), error: true });
           }

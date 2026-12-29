@@ -1,6 +1,6 @@
 // Android's own parts (docs/ANDROID.md Stage 4): what "Share → PeetMail" puts in a message,
 // and the notification permission. How shares and taps arrive is in handoff.svelte.ts.
-import { api, type NotificationPermission, type Shared } from "./api.js";
+import { api, type CheckMail, type NotificationPermission, type Shared } from "./api.js";
 import { mail } from "./mail.svelte.js";
 import { platform } from "./platform.js";
 
@@ -11,6 +11,17 @@ export function composeFromShare(s: Shared): { subject: string; body: string } {
   let body = s.text?.trim() ?? "";
   if (subject && body.startsWith(subject)) body = body.slice(subject.length).trim();
   return { subject, body };
+}
+
+/** When event reminders come (Settings). Closed on Android, they come with the mail checks,
+ *  before the event rather than after: up to one check early. */
+export function reminderHint(desktop: boolean, checkMail: CheckMail): string {
+  const when = desktop
+    ? "At the time set on each event, even while you're using PeetMail."
+    : checkMail === "open"
+      ? "At the time set on each event, but only while PeetMail is open."
+      : `At the time set on each event, or up to ${checkMail === "60" ? "an hour" : "15 minutes"} early while PeetMail is closed.`;
+  return `${when} Turn off if another calendar app reminds you here.`;
 }
 
 export const android = $state({ notifications: "granted" as NotificationPermission });

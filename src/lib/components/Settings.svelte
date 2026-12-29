@@ -11,7 +11,7 @@
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { installation } from "#lib/installation.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
-  import { android, checkNotifications } from "#lib/android.svelte.js";
+  import { android, checkNotifications, reminderHint } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
@@ -214,7 +214,7 @@
             <input type="checkbox" aria-label="Include mail filed in folders" data-testid="notify-folders" checked={mail.boot?.preferences.notifyFolders ?? false} onchange={(e) => mail.setPreference("notifyFolders", e.currentTarget.checked)} class="size-4 accent-accent" />
           </SettingRow>
         {/if}
-        <SettingRow label="Event reminders" hint="At the time set on each event, even while you're using PeetMail. Turn off if another calendar app reminds you here.">
+        <SettingRow label="Event reminders" hint={reminderHint(isDesktop(), mail.boot?.preferences.checkMail ?? "15")}>
           <input type="checkbox" aria-label="Event reminders" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {
             const on = e.currentTarget.checked;
             mail.setPreference("eventReminders", on);
