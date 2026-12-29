@@ -96,7 +96,25 @@ export class FakeChats {
     const c = this.chats.get(chatId);
     const who = [this.me, ...this.people].find((p) => p.name === from);
     if (!c || !who) throw new Error(`no chat ${chatId}, or nobody called ${from}`);
-    return this.#add(c, who, html);
+    const m = this.#add(c, who, html);
+    if (who === this.me) c.readAt = m.createdDateTime;
+    return m;
+  }
+
+  /** Someone changes a message elsewhere: an edit, a reaction. */
+  change(chatId: string, messageId: string, edit: (m: Message) => void) {
+    const m = this.messages(chatId).find((x) => x.id === messageId)!;
+    edit(m);
+    this.#touch(m);
+  }
+
+  react(chatId: string, messageId: string, type: string, who: Who) {
+    this.change(chatId, messageId, (m) => m.reactions.push(this.#reaction(type, who)));
+  }
+
+  /** Edits, deletes and reactions all count as a change. */
+  #touch(m: Message) {
+    m.lastModifiedDateTime = new Date(Math.max(Date.now(), Date.parse(m.lastModifiedDateTime) + 1)).toISOString();
   }
 
   messages(chatId: string): Message[] {
@@ -189,17 +207,17 @@ export class FakeChats {
     const c = this.chats.get(chatId);
     if (!c) return error(404, "NotFound", "No such chat");
 
-    if (!own && what === "markChatReadForUser" && method === "POST") {
+    if (!own && (what === "markChatReadForUser" || what === "markChatUnreadForUser") && method === "POST") {
       if (body.user?.id !== this.me.id || body.user?.tenantId !== CHAT_TENANT) return error(400, "BadRequest", "user.id and user.tenantId are required.");
-      c.readAt = c.messages.at(-1)?.createdDateTime ?? c.readAt;
+      // Unread starts at the last message, unless told where.
+      const last = Date.parse(c.messages.at(-1)?.createdDateTime ?? c.created);
+      c.readAt = new Date(what === "markChatReadForUser" ? last : last - 1).toISOString();
       return { status: 204 };
     }
     if (what !== "messages") return error(400, "BadRequest", `Not served: ${method} ${p}`);
     if (!messageId) {
       if (method === "POST") return this.#send(c, body);
-      const order = params.get("$orderby");
-      if (order && order !== "createdDateTime desc") return error(400, "BadRequest", "Only createdDateTime desc or lastModifiedDateTime desc.");
-      return this.#page([...c.messages].reverse(), p, params, 50, this.#shapeMessage);
+      return this.#list(c, p, params);
     }
     if (messageId === "replyWithQuote" && method === "POST") {
       const quoted = c.messages.find((m) => m.id === body.messageIds?.[0]);
@@ -219,21 +237,36 @@ export class FakeChats {
       const bad = this.#checkBody(body);
       if (bad) return bad;
       m.body = { contentType: body.body.contentType ?? "text", content: body.body.content };
-      m.lastEditedDateTime = m.lastModifiedDateTime = new Date().toISOString();
+      m.lastEditedDateTime = new Date().toISOString();
+      this.#touch(m);
       return { status: 204 };
     }
     if (own && method === "POST" && (action === "softDelete" || action === "undoSoftDelete")) {
       if (!mine) return error(403, "Forbidden", "Only the sender can delete a message.");
       m.deletedDateTime = action === "softDelete" ? new Date().toISOString() : null;
+      this.#touch(m);
       return { status: 204 };
     }
     if (!own && method === "POST" && (action === "setReaction" || action === "unsetReaction")) {
       if (!body.reactionType) return error(400, "BadRequest", "reactionType is required.");
       m.reactions = m.reactions.filter((r: Json) => !(r.reactionType === body.reactionType && r.user.user.id === this.me.id));
       if (action === "setReaction") m.reactions.push(this.#reaction(body.reactionType, this.me));
+      this.#touch(m);
       return { status: 204 };
     }
     return error(400, "BadRequest", `Not served: ${method} ${p}`);
+  }
+
+  /** Newest first by one of two times, optionally only those before or after one. */
+  #list(c: Chat, p: string, params: URLSearchParams): Answer {
+    const by = (params.get("$orderby") ?? "lastModifiedDateTime desc").match(/^(createdDateTime|lastModifiedDateTime) desc$/)?.[1];
+    if (!by) return error(400, "BadRequest", "Only createdDateTime desc or lastModifiedDateTime desc.");
+    const filter = params.get("$filter");
+    const f = filter?.match(/^(createdDateTime|lastModifiedDateTime) (gt|lt) (\d{4}-\d\d-\d\dT[\d:.]+Z)$/);
+    if (filter && (!f || f[1] !== by || (by === "createdDateTime" && f[2] === "gt"))) return error(400, "BadRequest", "$filter has to be on the property in $orderby; createdDateTime takes only lt.");
+    const at = (m: Message) => Date.parse(m[by]);
+    const hit = (m: Message) => !f || (f[2] === "gt" ? at(m) > Date.parse(f[3]) : at(m) < Date.parse(f[3]));
+    return this.#page([...c.messages].reverse().filter(hit).sort((a, b) => at(b) - at(a)), p, params, 50, this.#shapeMessage);
   }
 
   #checkBody(b: Json): Answer | null {

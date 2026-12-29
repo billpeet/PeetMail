@@ -33,6 +33,21 @@ async function connected(app: App): Promise<Page> {
   return w;
 }
 
+async function closeWindow(w: Page, app: App) {
+  await w.keyboard.press("Control+w").catch(() => {});
+  await expect.poll(() => chatPages(app).length).toBe(0);
+}
+
+/** Graph stops answering until the returned function is called. */
+function hold(fake: Fake): () => void {
+  let go = () => {};
+  fake.state.config.hold = new Promise<void>((done) => (go = done));
+  return () => {
+    fake.state.config.hold = null;
+    go();
+  };
+}
+
 const chatRow = (w: Page, id: string) => w.locator(`[data-testid=chat-row][data-chat-id="${id}"]`);
 const bubble = (w: Page, text: string) => w.getByTestId("chat-message").filter({ hasText: text });
 
@@ -51,7 +66,7 @@ test("connecting asks for the chat permission once; then chats are listed, lates
   expect(chatRequests(fake, 0)).toEqual([]);
   await w.getByTestId("chat-connect-button").click();
 
-  await expect(w.getByTestId("chat-row")).toHaveCount(4, { timeout: 15_000 });
+  await expect(w.getByTestId("chat-row")).toHaveCount(3, { timeout: 15_000 });
   expect(fake.state.authorizations.at(-1)!.scope.split(" ")).toEqual(expect.arrayContaining(["Mail.ReadWrite", "Chat.ReadWrite", "User.ReadBasic.All"]));
   const rows = w.getByTestId("chat-row");
   await expect(rows.nth(0)).toContainText("Sam Carter");
@@ -60,21 +75,30 @@ test("connecting asks for the chat permission once; then chats are listed, lates
   await expect(rows.nth(1)).toContainText("Launch crew");
   await expect(rows.nth(1)).toContainText("Priya: ");
   await expect(rows.nth(1)).toHaveAttribute("data-unread", "false");
+  await expect(rows.nth(2)).toContainText("Weekly sync");
+  await expect(w.getByTestId("chat-unread-count")).toHaveText("1");
+  // Everyone has a colour. Sam alone, two of the launch crew, and the meeting.
+  const colours = await w.getByTestId("chat-avatar").locator("> span").evaluateAll((els) => els.map((el) => getComputedStyle(el).backgroundColor));
+  expect(colours).toHaveLength(4);
+  expect(colours).not.toContain("rgba(0, 0, 0, 0)");
+  await snap(w, testInfo, "chat-inbox");
+
+  // Read and answered last by me: nothing waiting there, so it starts in Done.
+  await w.keyboard.press("Tab");
+  await expect(rows).toHaveCount(1);
   // No name: called after who's in it. A hidden chat isn't shown.
   await expect(chatRow(w, TRIO_CHAT)).toContainText("Sam, Jo");
   await expect(chatRow(w, TRIO_CHAT)).toContainText("You: Lunch on Friday?");
-  await expect(rows.nth(3)).toContainText("Weekly sync");
   await expect(chatRow(w, HIDDEN_CHAT)).toHaveCount(0);
 
   // Asked for again, it's the same window, and it stays connected when reopened.
   await page.getByTestId("rail-chat").click();
   await page.waitForTimeout(500);
   expect(chatPages(app)).toHaveLength(1);
-  await w.keyboard.press("Control+w").catch(() => {});
-  await expect.poll(() => chatPages(app).length).toBe(0);
+  await closeWindow(w, app);
   expect(app.proc.exitCode).toBeNull();
   const again = await openWindow(app);
-  await expect(again.getByTestId("chat-row")).toHaveCount(4);
+  await expect(again.getByTestId("chat-row")).toHaveCount(3);
 });
 
 test("opening a chat with the keyboard shows it and marks it read; older messages load on the way up", async ({ inbox: _, app, fake }, testInfo) => {
@@ -83,6 +107,8 @@ test("opening a chat with the keyboard shows it and marks it read; older message
   await w.keyboard.press("k");
   await w.keyboard.press("Enter");
   await expect(w.getByTestId("chat-title")).toHaveText("Sam Carter");
+  await expect(w.getByTestId("chat-input")).not.toBeFocused();
+  await w.keyboard.press("Enter");
   await expect(w.getByTestId("chat-input")).toBeFocused();
   await expect(bubble(w, "Can you look before lunch?")).toBeInViewport({ ratio: 1 });
   await expect(w.getByTestId("chat-input")).toBeInViewport({ ratio: 1 });
@@ -120,6 +146,199 @@ test("nothing is fetched on a timer; Ctrl+R brings what's new", async ({ inbox: 
   await expect(w.getByTestId("chat-row").first()).toHaveAttribute("data-chat-id", TRIO_CHAT);
   await expect(chatRow(w, TRIO_CHAT)).toHaveAttribute("data-unread", "true");
   await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-unread", "false"); // it's on screen
+});
+
+test("a reopened window shows chats and messages from disk, before Teams answers", async ({ inbox: _, app, fake }) => {
+  let w = await connected(app);
+  await waitForQuiet(fake); // the inbox's messages are fetched ahead of being opened
+  await closeWindow(w, app);
+  fake.chats.receive(LAUNCH_CHAT, "<p>While you were away</p>", "Priya Nair");
+  const release = hold(fake);
+  const before = fake.state.requests.length;
+  try {
+    w = await openWindow(app);
+    await expect(w.getByTestId("chat-row")).toHaveCount(3);
+    await open(w, LAUNCH_CHAT);
+    await expect(bubble(w, "can you approve it?")).toBeInViewport();
+    await open(w, SAM_CHAT);
+    await expect(bubble(w, "Can you look before lunch?")).toBeInViewport();
+    expect(chatRequests(fake, before)).toEqual([]);
+  } finally {
+    release();
+  }
+  await expect(chatRow(w, LAUNCH_CHAT)).toContainText("While you were away");
+  await open(w, LAUNCH_CHAT);
+  await expect(bubble(w, "While you were away")).toBeInViewport();
+});
+
+test("only what changed is fetched, old messages edited or reacted to included", async ({ inbox: _, app, fake }) => {
+  const w = await connected(app);
+  await open(w, SAM_CHAT);
+  await waitForQuiet(fake);
+  const list = fake.chats.messages(SAM_CHAT);
+  const [edited, liked] = [list.at(-4)!, list.at(-2)!];
+  expect(edited.body.content).toContain("signage quote");
+  fake.chats.change(SAM_CHAT, edited.id, (m) => Object.assign(m, { body: { contentType: "html", content: "<p>Did the poster quote come back?</p>" }, lastEditedDateTime: new Date().toISOString() }));
+  fake.chats.react(SAM_CHAT, liked.id, "😆", JO);
+  fake.chats.receive(SAM_CHAT, "<p>One more</p>");
+  const before = fake.state.requests.length;
+  await w.keyboard.press("Control+r");
+  await expect(bubble(w, "One more")).toBeInViewport();
+  await expect(bubble(w, "poster quote").getByTestId("chat-edited")).toBeVisible();
+  await expect(bubble(w, "The latest plan").getByTestId("chat-reaction")).toHaveText("😆 1");
+  await waitForQuiet(fake);
+  const asked = fake.requestsSince(before).filter((r) => decodeURIComponent(r.path).endsWith(`${SAM_CHAT}/messages`));
+  expect(asked.length).toBeGreaterThan(0);
+  for (const r of asked) expect(new URLSearchParams(r.query).get("$filter")).toMatch(/^lastModifiedDateTime gt /);
+});
+
+test("e puts a chat in Done until somebody writes in it", async ({ inbox: _, app, fake }, testInfo) => {
+  let w = await connected(app);
+  await waitForQuiet(fake);
+  const readAt = () => fake.chats.chats.get(SAM_CHAT)!.readAt;
+  const unreadAt = readAt();
+  await w.keyboard.press("e");
+  await expect(chatRow(w, SAM_CHAT)).toHaveCount(0);
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveAttribute("aria-selected", "true");
+  await expect.poll(readAt).not.toBe(unreadAt);
+  await w.keyboard.press("z");
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("aria-selected", "true");
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-unread", "true");
+
+  await w.keyboard.press("e");
+  await w.keyboard.press("g");
+  await w.keyboard.press("e");
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-done", "true");
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-unread", "false");
+  await snap(w, testInfo, "chat-done");
+  await waitForQuiet(fake);
+  await closeWindow(w, app);
+
+  // It's still done next time, and answering from the phone doesn't undo that.
+  fake.chats.receive(SAM_CHAT, "<p>Answered on the phone</p>", fake.chats.me.name);
+  w = await openWindow(app);
+  await w.keyboard.press("Tab");
+  await expect(chatRow(w, SAM_CHAT)).toContainText("You: Answered on the phone");
+  await w.keyboard.press("Tab");
+  await expect(w.getByTestId("chat-row")).toHaveCount(2);
+  fake.chats.receive(SAM_CHAT, "<p>Thanks!</p>");
+  await w.keyboard.press("Control+r");
+  await expect(w.getByTestId("chat-row").first()).toHaveAttribute("data-chat-id", SAM_CHAT);
+
+  // From Done, e brings one back.
+  await w.keyboard.press("Tab");
+  await expect(chatRow(w, TRIO_CHAT)).toHaveAttribute("aria-selected", "true");
+  await w.keyboard.press("e");
+  await expect(w.getByTestId("chat-list-empty")).toBeVisible();
+  await w.keyboard.press("Tab");
+  await expect(chatRow(w, TRIO_CHAT)).toBeVisible();
+});
+
+test("working through the inbox: e opens the next, Ctrl+Enter answers and finishes, u and Esc leave one for later", async ({ inbox: _, app, fake }, testInfo) => {
+  const w = await connected(app);
+  await waitForQuiet(fake);
+  const title = w.getByTestId("chat-title");
+  await w.keyboard.press("Enter");
+  await expect(title).toHaveText("Sam Carter");
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-unread", "false");
+  await w.keyboard.press("u");
+  await expect(title).toHaveCount(0);
+  await expect(chatRow(w, SAM_CHAT)).toHaveAttribute("data-unread", "true");
+  await expect.poll(() => fake.requestsSince().some((r) => r.path.endsWith("/markChatUnreadForUser") && r.status === 204)).toBe(true);
+
+  await w.keyboard.press("Enter");
+  await w.keyboard.press("Enter");
+  await w.keyboard.type("On it");
+  await w.keyboard.press("Control+Enter");
+  await expect(title).toHaveText("Launch crew");
+  await expect(chatRow(w, SAM_CHAT)).toHaveCount(0);
+  await expect.poll(() => fake.chats.messages(SAM_CHAT).at(-1)!.body.content).toBe("<p>On it</p>");
+  await w.keyboard.press("e");
+  await expect(title).toHaveText("Weekly sync");
+  await w.keyboard.press("Escape");
+  await expect(title).toHaveCount(0);
+  await w.keyboard.press("e");
+  await expect(w.getByTestId("chat-list-empty")).toContainText("All caught up");
+  await snap(w, testInfo, "chat-caught-up");
+});
+
+test("what you're writing, and what hasn't been sent, survive closing the window", async ({ inbox: _, app, fake }) => {
+  let w = await connected(app);
+  await waitForQuiet(fake);
+  await open(w, LAUNCH_CHAT);
+  await w.getByTestId("chat-input").fill("Half a thou");
+  await closeWindow(w, app);
+
+  w = await openWindow(app);
+  await expect(chatRow(w, LAUNCH_CHAT)).toContainText("Draft");
+  await open(w, LAUNCH_CHAT);
+  await expect(w.getByTestId("chat-input")).toHaveValue("Half a thou");
+
+  // One Teams refused waits here to be tried again.
+  await waitForQuiet(fake);
+  await fake.control("config", { failWrites: 400 });
+  await w.getByTestId("chat-input").fill("Refused");
+  await w.getByTestId("chat-input").press("Enter");
+  await expect(bubble(w, "Refused")).toHaveAttribute("data-state", "failed");
+  await closeWindow(w, app);
+  await fake.control("config", { failWrites: 0 });
+  w = await openWindow(app);
+  await expect(chatRow(w, LAUNCH_CHAT)).toContainText("Not sent");
+  await open(w, LAUNCH_CHAT);
+  await expect(w.getByTestId("chat-input")).toHaveValue("");
+  await expect(bubble(w, "Refused").getByTestId("chat-send-error")).toContainText("Write failed (test)");
+  await bubble(w, "Refused").getByTestId("chat-retry").click();
+  await expect(bubble(w, "Refused")).toHaveAttribute("data-state", "sent");
+  await expect(chatRow(w, LAUNCH_CHAT)).not.toContainText("Not sent");
+
+  // One still going out goes without the window.
+  await waitForQuiet(fake);
+  const release = hold(fake);
+  try {
+    await w.getByTestId("chat-input").fill("Slow one");
+    await w.getByTestId("chat-input").press("Enter");
+    await expect(bubble(w, "Slow one")).toHaveAttribute("data-state", "sending");
+    await closeWindow(w, app);
+  } finally {
+    release();
+  }
+  await expect.poll(() => fake.chats.messages(LAUNCH_CHAT).at(-1)!.body.content).toBe("<p>Slow one</p>");
+  w = await openWindow(app);
+  await open(w, LAUNCH_CHAT);
+  await expect(bubble(w, "Slow one")).toHaveCount(1);
+  await expect(bubble(w, "Slow one")).toHaveAttribute("data-state", "sent");
+});
+
+test("Ctrl+K goes to a chat, a person or a command, from the message box too", async ({ inbox: _, app }, testInfo) => {
+  const w = await connected(app);
+  const box = w.getByTestId("chat-jump-input");
+  const items = w.getByTestId("chat-jump-item");
+  await w.keyboard.press("Control+k");
+  await expect(box).toBeFocused();
+  await expect(items.first()).toContainText("Sam Carter");
+  await w.keyboard.type("launch");
+  await w.keyboard.press("Enter");
+  await expect(w.getByTestId("chat-title")).toHaveText("Launch crew");
+  await expect(w.getByTestId("chat-input")).toBeFocused();
+
+  // Someone there's no chat with yet, below the group they're in.
+  await w.keyboard.press("Control+k");
+  await w.keyboard.type("kim");
+  await expect(items.and(w.locator("[data-kind=person]"))).toContainText("Kim Lind");
+  await snap(w, testInfo, "chat-jump");
+  await w.keyboard.press("ArrowDown");
+  await w.keyboard.press("Enter");
+  await expect(w.getByTestId("chat-title")).toHaveText("Kim Lind");
+  await expect(w.getByTestId("chat-jump")).toHaveCount(0);
+
+  await w.keyboard.press("Control+k");
+  await w.keyboard.type("go to done");
+  await expect(items).toHaveCount(1);
+  await w.keyboard.press("Enter");
+  await expect(w.getByTestId("chat-view-done")).toHaveAttribute("aria-selected", "true");
+  await w.keyboard.press("Control+k");
+  await w.keyboard.press("Escape");
+  await expect(w.getByTestId("chat-jump")).toHaveCount(0);
 });
 
 test("sending: links, lines and quick messages arrive in order", async ({ inbox: _, app, fake }) => {
@@ -213,7 +432,6 @@ test("quote, react, edit, delete and undo with keys", async ({ inbox: _, app, fa
   await expect.poll(() => fake.chats.messages(SAM_CHAT).at(-1)!.body.content).toBe("<p>Looking good</p>");
 
   await input.press("Escape");
-  await w.keyboard.press("Escape");
   await w.keyboard.press("#");
   await expect(bubble(w, "Looking good")).toHaveCount(0);
   await expect(bubble(w, "Message deleted")).toHaveCount(1);
@@ -230,8 +448,13 @@ test("group chats: events, mentions, and pictures; nothing in a message runs or 
   await open(w, LAUNCH_CHAT);
   await expect(w.getByTestId("chat-event")).toHaveText("Sam Carter added Kim Lind");
   await expect(bubble(w, "Formatted safely").locator("em")).toHaveText("safely");
-  await expect(bubble(w, "Formatted safely").locator("iframe, script, [style], [onclick]")).toHaveCount(0);
+  await expect(bubble(w, "Formatted safely").getByTestId("chat-body").locator("iframe, script, [style], [onclick]")).toHaveCount(0);
   expect(await w.evaluate(() => (window as any).pwned)).toBeUndefined();
+
+  // My name stands out from the others.
+  const me = bubble(w, "can you approve it?").locator("at[data-me]");
+  await expect(me).toHaveText(fake.chats.me.name);
+  expect(await me.evaluate((el) => getComputedStyle(el).backgroundColor)).not.toBe("rgba(0, 0, 0, 0)");
 
   // Teams' own pictures load with the account's token; one from the web waits to be asked.
   await expect(bubble(w, "New banner").locator("img")).toHaveAttribute("src", /^data:image\/png;base64,/);
@@ -250,9 +473,53 @@ test("group chats: events, mentions, and pictures; nothing in a message runs or 
   await input.pressSequentially("approved");
   await input.press("Enter");
   await expect(bubble(w, "approved")).toHaveAttribute("data-state", "sent");
+  await expect(bubble(w, "approved").locator("at")).toHaveText("Priya Nair");
+  await expect(bubble(w, "approved").locator("at[data-me]")).toHaveCount(0);
   const sent = fake.chats.messages(LAUNCH_CHAT).at(-1)!;
   expect(sent.body.content).toBe('<p>Sure <at id="0">Priya Nair</at> approved</p>');
   expect(sent.mentions[0].mentioned.user.displayName).toBe("Priya Nair");
+});
+
+test("pictures stay put: a refresh doesn't rebuild them, coming back shows them at once, and their space is kept while they load", async ({ inbox: _, app, fake }) => {
+  const shot = fake.chats.messages(LAUNCH_CHAT).find((m) => m.body.content.includes("New banner"))!;
+  shot.body.content = shot.body.content.replace('width="1" height="1"', 'width="300.5" height="200"');
+  const w = await connected(app);
+  await waitForQuiet(fake);
+  const img = bubble(w, "New banner").locator("img");
+  const release = hold(fake);
+  try {
+    await open(w, LAUNCH_CHAT);
+    await expect(img).not.toHaveAttribute("src");
+    const box = (await img.boundingBox())!;
+    expect([Math.round(box.width), Math.round(box.height)]).toEqual([301, 200]);
+  } finally {
+    release();
+  }
+  await expect(img).toHaveAttribute("src", /^data:/);
+  await waitForQuiet(fake);
+
+  // The same element, not a new one that has to load again.
+  await img.evaluate((el) => ((el as any).kept = true));
+  fake.chats.receive(LAUNCH_CHAT, "<p>Looks good</p>");
+  await w.keyboard.press("Control+r");
+  await expect(bubble(w, "Looks good")).toBeVisible();
+  await waitForQuiet(fake);
+  expect(await img.evaluate((el) => (el as any).kept)).toBe(true);
+
+  // Each picture as it's first put on the page, before anything is painted.
+  await w.evaluate(() => {
+    const seen: boolean[] = ((window as any).seen = []);
+    new MutationObserver((list) => {
+      for (const n of list.flatMap((r) => [...r.addedNodes])) if (n instanceof HTMLElement) for (const i of n.querySelectorAll("img[data-hosted]")) seen.push(i.hasAttribute("src"));
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  await open(w, SAM_CHAT);
+  await open(w, LAUNCH_CHAT);
+  await expect(img).toHaveAttribute("src", /^data:/);
+  await waitForQuiet(fake);
+  const seen = await w.evaluate(() => (window as any).seen as boolean[]);
+  expect(seen.length).toBeGreaterThan(0);
+  expect(seen).not.toContain(false);
 });
 
 test("a pasted picture is sent with the message", async ({ inbox: _, app, fake }) => {
@@ -286,7 +553,8 @@ test("new chats: an existing one-on-one opens, a group gets its name", async ({ 
   await add("sam");
   await w.keyboard.press("Enter");
   await expect(w.getByTestId("chat-title")).toHaveText("Sam Carter");
-  await expect(w.getByTestId("chat-row")).toHaveCount(4);
+  await expect(w.getByTestId("chat-input")).toBeFocused();
+  await expect(w.getByTestId("chat-row")).toHaveCount(3);
   await expect(chatRow(w, SAM_CHAT)).toContainText("Can you look before lunch?");
 
   await w.getByTestId("chat-new").click();
@@ -309,9 +577,12 @@ test("finding a chat, and loading older ones", async ({ inbox: _, app, fake }) =
   fake.chats.fill(30);
   const w = await connected(app);
   // Graph gives 25 at a time with members, and the hidden one takes a place among them.
-  await expect(w.getByTestId("chat-row")).toHaveCount(24);
+  // The old ones have nothing waiting in them.
+  await expect(w.getByTestId("chat-row")).toHaveCount(3);
+  await w.getByTestId("chat-view-done").click();
+  await expect(w.getByTestId("chat-row")).toHaveCount(21);
   await w.getByTestId("chat-more").click();
-  await expect(w.getByTestId("chat-row")).toHaveCount(34);
+  await expect(w.getByTestId("chat-row")).toHaveCount(31);
   await expect(w.getByTestId("chat-more")).toHaveCount(0);
 
   await w.keyboard.press("/");
@@ -319,6 +590,7 @@ test("finding a chat, and loading older ones", async ({ inbox: _, app, fake }) =
   await expect(w.getByTestId("chat-row")).toHaveCount(1);
   await w.keyboard.press("Enter");
   await expect(w.getByTestId("chat-title")).toHaveText("Weekly sync");
+  await expect(w.getByTestId("chat-view-inbox")).toHaveAttribute("aria-selected", "true");
 });
 
 test("a refused permission says an administrator may have to approve it", async ({ inbox: _, app, fake }) => {
@@ -331,7 +603,7 @@ test("a refused permission says an administrator may have to approve it", async 
   // Approved since: the same button connects.
   fake.state.config.denyScopes = [];
   await w.getByTestId("chat-connect-button").click();
-  await expect(w.getByTestId("chat-row")).toHaveCount(4, { timeout: 15_000 });
+  await expect(w.getByTestId("chat-row")).toHaveCount(3, { timeout: 15_000 });
 });
 
 test("a personal account is told Teams needs a work one, without a trip to the browser", async ({ inbox: _, app, fake }) => {
@@ -354,7 +626,7 @@ test("the ? overlay lists the chat keys, and a failed load can be tried again", 
   for (const k of fake.state.tokenScopes.keys()) fake.state.tokenScopes.set(k, []);
   await w.keyboard.press("Control+r");
   await expect(w.getByTestId("chat-error")).toBeVisible();
-  await expect(w.getByTestId("chat-row")).toHaveCount(4); // what was there stays
+  await expect(w.getByTestId("chat-row")).toHaveCount(3); // what was there stays
   for (const k of fake.state.tokenScopes.keys()) fake.state.tokenScopes.set(k, ["chat.readwrite", "user.readbasic.all"]);
   await w.getByTestId("chat-error-retry").click();
   await expect(w.getByTestId("chat-error")).toHaveCount(0);

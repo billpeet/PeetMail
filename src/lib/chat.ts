@@ -14,8 +14,11 @@ export type Chat = {
   preview: string;
   previewFrom: string | null;
   previewMine: boolean;
+  previewEvent: boolean;
   lastAt: string;
   unread: boolean;
+  /** Put away until somebody writes in it (Rust works this out: store.rs). */
+  done: boolean;
   webUrl: string | null;
 };
 export type Quote = { messageId: string; from: string; preview: string };
@@ -28,37 +31,53 @@ export type ChatMessage = {
   createdAt: string;
   edited: boolean;
   deleted: boolean;
-  /** Sanitized in Rust. Pictures are `<img data-hosted>` or `<img data-remote>`, without a src. */
+  /** Sanitized in Rust. Pictures are `<img data-hosted>` or `<img data-remote>`, without a src; `<at data-me>` is my name. */
   html: string;
   /** What the edit box starts with; null when editing here would lose something. */
   editText: string | null;
   /** Something that happened ("Sam added Priya") rather than something said. */
   event: string | null;
-  mentionsMe: boolean;
   quotes: Quote[];
   attachments: { name: string; url: string | null }[];
   reactions: Reaction[];
   /** Only on a message being sent from here, which has no id at Teams yet. */
-  pending?: { state: "sending" | "failed"; out: Outgoing };
+  pending?: { state: "sending" | "failed"; out: Outgoing; error: string | null };
 };
 export type Mention = { id: string; name: string };
 export type OutImage = { contentType: string; data: string };
-export type Outgoing = { text: string; mentions: Mention[]; images: OutImage[]; quote: string | null };
-export type Page<T> = { items: T[]; next: string | null };
+export type Outgoing = { text: string; mentions: Mention[]; images: OutImage[]; quote: Quote | null };
+/** What's typed in a chat, kept while you look at another, and on disk. */
+export type Draft = { text: string; mentions: Mention[]; images: OutImage[]; quote: Quote | null };
+export type Pending = { id: string; chatId: string; at: number; state: "queued" | "sending" | "failed"; error: string | null; out: Outgoing };
+/** Part of a chat, oldest first, and whether there's more before it. */
+export type Loaded = { messages: ChatMessage[]; more: boolean };
+export type Start = { chats: Chat[]; drafts: Record<string, Draft>; outbox: Pending[] };
+export type ChatListing = { chats: Chat[]; next: string | null };
+/** How a send went (Rust's `chat-sent` event). */
+export type Sent = { accountId: number; chatId: string; id: string; message?: ChatMessage; error?: string };
 
+/** `start`, `cached`, `done` and `draft` are local; the rest talk to Teams. */
 export const chatApi = {
   open: () => invoke<void>("open_chat"),
   accounts: () => invoke<ChatAccount[]>("chat_accounts"),
   connect: (accountId: number) => invoke<void>("chat_connect", { accountId }),
-  list: (accountId: number, next: string | null = null) => invoke<Page<Chat>>("chat_list", { accountId, next }),
-  messages: (accountId: number, chatId: string, next: string | null = null) => invoke<Page<ChatMessage>>("chat_messages", { accountId, chatId, next }),
-  send: (accountId: number, chatId: string, message: Outgoing) => invoke<ChatMessage>("chat_send", { accountId, chatId, message }),
+  start: (accountId: number) => invoke<Start>("chat_start", { accountId }),
+  refresh: (accountId: number) => invoke<ChatListing>("chat_refresh", { accountId }),
+  more: (accountId: number, next: string) => invoke<ChatListing>("chat_list_more", { accountId, next }),
+  cached: (accountId: number, chatId: string) => invoke<Loaded>("chat_cached", { accountId, chatId }),
+  sync: (accountId: number, chatId: string, from: string | null) => invoke<Loaded>("chat_sync", { accountId, chatId, from }),
+  older: (accountId: number, chatId: string, before: { id: string; at: string }) => invoke<Loaded>("chat_older", { accountId, chatId, before }),
+  send: (accountId: number, chatId: string, id: string, message: Outgoing) => invoke<void>("chat_send", { accountId, chatId, id, message }),
+  retry: (accountId: number, id: string) => invoke<boolean>("chat_retry", { accountId, id }),
+  discard: (accountId: number, id: string) => invoke<void>("chat_discard", { accountId, id }),
+  draft: (accountId: number, chatId: string, draft: Draft | null) => invoke<void>("chat_draft", { accountId, chatId, draft }),
   edit: (accountId: number, chatId: string, messageId: string, text: string) =>
     invoke<{ html: string; editText: string | null }>("chat_edit", { accountId, chatId, messageId, text }),
   delete: (accountId: number, chatId: string, messageId: string, undo: boolean) => invoke<void>("chat_delete", { accountId, chatId, messageId, undo }),
   react: (accountId: number, chatId: string, messageId: string, emoji: string, on: boolean) =>
     invoke<void>("chat_react", { accountId, chatId, messageId, emoji, on }),
-  markRead: (accountId: number, chatId: string, tenantId: string | null) => invoke<void>("chat_mark_read", { accountId, chatId, tenantId }),
+  mark: (accountId: number, chatId: string, unread: boolean) => invoke<void>("chat_mark", { accountId, chatId, unread }),
+  done: (accountId: number, chatId: string, done: boolean) => invoke<void>("chat_done", { accountId, chatId, done }),
   people: (accountId: number, query: string) => invoke<Person[]>("chat_people", { accountId, query }),
   create: (accountId: number, people: Person[], topic: string | null) => invoke<Chat>("chat_create", { accountId, people, topic }),
   image: (accountId: number, url: string) => invoke<string>("chat_image", { accountId, url }),
@@ -67,43 +86,40 @@ export const chatApi = {
 /** The reactions Teams puts first. */
 export const REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 
-/** Loaded chats with a fresh page laid over them, latest first. */
-export function mergeChats(have: Chat[], fresh: Chat[]): Chat[] {
-  const byId = new Map(have.map((c) => [c.id, c]));
-  for (const c of fresh) byId.set(c.id, c);
-  return [...byId.values()].sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+/** The two halves of the list. */
+export type View = "inbox" | "done";
+
+export const latestFirst = (chats: Chat[]) => [...chats].sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+
+/** A message in the outbox, as a bubble. */
+export function pendingBubble(p: Pending): ChatMessage {
+  return {
+    id: p.id,
+    fromId: null,
+    fromName: "You",
+    mine: true,
+    createdAt: new Date(p.at).toISOString(),
+    edited: false,
+    deleted: false,
+    html: "",
+    editText: null,
+    event: null,
+    quotes: p.out.quote ? [p.out.quote] : [],
+    attachments: [],
+    reactions: [],
+    pending: { state: p.state === "failed" ? "failed" : "sending", out: p.out, error: p.error },
+  };
 }
 
-/** What's loaded of one chat: oldest first, and the link to the page before it. */
-export type Loaded = { messages: ChatMessage[]; older: string | null };
+export const emptyDraft = (): Draft => ({ text: "", mentions: [], images: [], quote: null });
+export const isEmptyDraft = (d: Draft) => !d.text.trim() && !d.images.length && !d.quote;
 
-const byTime = (a: ChatMessage, b: ChatMessage) => Date.parse(a.createdAt) - Date.parse(b.createdAt);
-
-function merge(have: ChatMessage[], fresh: ChatMessage[]): ChatMessage[] {
-  const byId = new Map(have.map((m) => [m.id, m]));
-  for (const m of fresh) byId.set(m.id, m);
-  const all = [...byId.values()];
-  // What's still being sent stays last, whatever the two clocks say.
-  return [...all.filter((m) => !m.pending).sort(byTime), ...all.filter((m) => m.pending)];
-}
-
-/**
- * The newest page laid over what's loaded. When they don't meet (more than a page arrived
- * since), the old part goes: keeping it would hide the gap between them.
- */
-export function withNewest(have: Loaded | undefined, page: Page<ChatMessage>): Loaded {
-  if (!have) return { messages: merge([], page.items), older: page.next };
-  const known = new Set(have.messages.map((m) => m.id));
-  if (page.next && !page.items.some((m) => known.has(m.id))) {
-    return { messages: merge(have.messages.filter((m) => m.pending), page.items), older: page.next };
-  }
-  return { messages: merge(have.messages, page.items), older: have.older };
-}
-
-/** The page before what's loaded, put in front of it. */
-export function withOlder(have: Loaded, page: Page<ChatMessage>): Loaded {
-  // What's loaded is newer than the page only for messages in both.
-  return { messages: merge(page.items, have.messages), older: page.next };
+const TONES = 8;
+/** One of the avatar colours (`--color-tone-1`… in app.css), always the same for a person or chat. */
+export function tone(key: string): string {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  return `var(--color-tone-${(h % TONES) + 1})`;
 }
 
 /** One of my reactions put on or taken off, before Teams has said so. */

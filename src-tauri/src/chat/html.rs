@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// Marks an image PeetMail fetches with the account's token (pasted into Teams).
@@ -23,12 +23,13 @@ static CLEANER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
         "codeblock", "h1", "h2", "h3", "hr", "table", "thead", "tbody", "tr", "th", "td", "img", "at",
     ]))
     .clean_content_tags(HashSet::from(["script", "style", "title", "head"]))
-    .tag_attributes(HashMap::from([("a", HashSet::from(["href"])), ("img", HashSet::from(["src", "alt"]))]))
+    .tag_attributes(HashMap::from([("a", HashSet::from(["href"])), ("at", HashSet::from(["id"])), ("img", HashSet::from(["src", "alt", "width", "height"]))]))
     .url_schemes(HashSet::from(["http", "https", "mailto"]))
     .link_rel(Some("noopener noreferrer"))
     .attribute_filter(|tag, attr, value| match (tag, attr) {
         ("img", "src") if is_hosted(value) => Some(format!("{HOSTED}{value}").into()),
         ("img", "src") => Some(format!("{REMOTE}{value}").into()),
+        ("img", "width" | "height") => value.parse::<f64>().ok().filter(|n| (1.0..=20_000.0).contains(n)).map(|n| n.to_string().into()),
         _ => Some(value.into()),
     });
     b
@@ -43,8 +44,10 @@ pub fn is_hosted(url: &str) -> bool {
 }
 
 /// A message body as HTML that's safe in the page. Images come out as `<img data-hosted>` or
-/// `<img data-remote>` with no `src`; the page asks for them (`chat_image`).
-pub fn incoming(content: &str, is_html: bool) -> String {
+/// `<img data-remote>` with no `src`; the page asks for them (`chat_image`), and keeps room for
+/// those with a `width` and `height`. `my_mentions` are the ids of the @names that are me: those
+/// come out as `<at data-me>`.
+pub fn incoming(content: &str, is_html: bool, my_mentions: &[String]) -> String {
     if !is_html {
         return escape(content).replace("\r\n", "\n").replace('\n', "<br>");
     }
@@ -54,9 +57,9 @@ pub fn incoming(content: &str, is_html: bool) -> String {
         LazyLock::new(|| regex::Regex::new(r#"(?i)<(?:emoji\b|img\b[^>]*\bitemtype="[^"]*/Emoji")[^>]*>(?:</emoji>)?"#).expect("regex"));
     static ALT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?i)\balt="([^"]*)""#).expect("regex"));
     let text = EMOJI.replace_all(content, |c: &regex::Captures| ALT.captures(&c[0]).map(|a| a[1].to_string()).unwrap_or_default());
-    CLEANER
-        .clean(&text)
-        .to_string()
+    static AT: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"<at id="([^"]*)">"#).expect("regex"));
+    let clean = CLEANER.clean(&text).to_string();
+    AT.replace_all(&clean, |c: &regex::Captures| if my_mentions.iter().any(|id| *id == c[1]) { r#"<at data-me="">"# } else { "<at>" })
         .replace(&format!(r#" src="{HOSTED}"#), r#" data-hosted=""#)
         .replace(&format!(r#" src="{REMOTE}"#), r#" data-remote=""#)
         .trim()
@@ -97,7 +100,7 @@ pub fn editable_text(content: &str, is_html: bool) -> Option<String> {
 }
 
 /// Somebody named with @ in a message being sent.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mention {
     pub id: String,
@@ -105,7 +108,7 @@ pub struct Mention {
 }
 
 /// A pasted picture.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Image {
     pub content_type: String,
@@ -193,11 +196,12 @@ mod tests {
     #[test]
     fn incoming_html_keeps_formatting_and_nothing_that_could_run_or_load() {
         let h = incoming(
-            r#"<p style="position:fixed" class="x" onclick="x()">Hi <strong>all</strong> <at id="0">Sam</at></p><script>alert(1)</script><style>p{}</style>
+            r#"<p style="position:fixed" class="x" onclick="x()">Hi <strong>all</strong> <at id="0">Sam</at> <at id="1" data-me="">Bo</at></p><script>alert(1)</script><style>p{}</style>
                <iframe src="https://evil.example"></iframe><a href="javascript:x()">bad</a><a href="https://ok.example">ok</a><attachment id="a1"></attachment>"#,
             true,
+            &["1".into()],
         );
-        assert!(h.contains("<p>Hi <strong>all</strong> <at>Sam</at></p>"), "{h}");
+        assert!(h.contains("<p>Hi <strong>all</strong> <at>Sam</at> <at data-me=\"\">Bo</at></p>"), "{h}");
         assert!(h.contains(r#"<a href="https://ok.example" rel="noopener noreferrer">ok</a>"#), "{h}");
         for gone in ["script", "alert", "style", "class", "onclick", "iframe", "javascript:", "attachment"] {
             assert!(!h.contains(gone), "{gone} in {h}");
@@ -208,10 +212,14 @@ mod tests {
     fn images_never_load_by_themselves() {
         let base = crate::graph::base();
         let hosted = format!("{base}/chats/19:a@thread.v2/messages/1/hostedContents/aWQ9/$value");
-        let h = incoming(&format!(r#"<img src="{hosted}" alt="shot" onerror="x()"><img src="https://tracker.example/p.gif">"#), true);
+        let h = incoming(&format!(r#"<img src="{hosted}" alt="shot" onerror="x()"><img src="https://tracker.example/p.gif">"#), true, &[]);
         assert!(h.contains(&format!(r#"data-hosted="{hosted}""#)), "{h}");
         assert!(h.contains(r#"data-remote="https://tracker.example/p.gif""#), "{h}");
         assert!(!h.contains(" src=") && !h.contains("onerror"), "{h}");
+        // Their size comes along, if it is one.
+        let h = incoming(r#"<img src="https://a.example/p" width="423.5" height="250"><img src="https://a.example/q" width="100%" height="-1">"#, true, &[]);
+        assert!(h.contains(r#"width="423.5""#) && h.contains(r#"height="250""#), "{h}");
+        assert_eq!((h.matches("width=").count(), h.matches("height=").count()), (1, 1), "{h}");
     }
 
     #[test]
@@ -230,14 +238,14 @@ mod tests {
 
     #[test]
     fn emoji_become_characters_and_cannot_smuggle_markup() {
-        assert_eq!(incoming(r#"<p>Yes <emoji id="smile" alt="😀" title="Smile"></emoji></p>"#, true), "<p>Yes 😀</p>");
-        assert_eq!(incoming(r#"<p><img itemscope itemtype="http://schema.skype.com/Emoji" alt="👍" src="https://statics.example/x.png"></p>"#, true), "<p>👍</p>");
-        assert!(!incoming(r#"<emoji alt="<script>x()</script>"></emoji>"#, true).contains("script"));
+        assert_eq!(incoming(r#"<p>Yes <emoji id="smile" alt="😀" title="Smile"></emoji></p>"#, true, &[]), "<p>Yes 😀</p>");
+        assert_eq!(incoming(r#"<p><img itemscope itemtype="http://schema.skype.com/Emoji" alt="👍" src="https://statics.example/x.png"></p>"#, true, &[]), "<p>👍</p>");
+        assert!(!incoming(r#"<emoji alt="<script>x()</script>"></emoji>"#, true, &[]).contains("script"));
     }
 
     #[test]
     fn plain_text_messages_are_escaped_and_keep_their_lines() {
-        assert_eq!(incoming("a <b>\nc", false), "a &lt;b&gt;<br>c");
+        assert_eq!(incoming("a <b>\nc", false, &[]), "a &lt;b&gt;<br>c");
     }
 
     #[test]

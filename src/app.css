@@ -18,6 +18,20 @@
   --color-ink-300: #d0d0d8; /* read conversations, body text */
   --color-ink-100: #f5f5f7; /* primary: unread, headings */
   --color-accent: #9ca3ff;
+  --color-mine: #3b3a6b; /* my own chat bubbles */
+}
+
+/* People in chat: avatars with dark initials, names on bubbles. Picked by number at run time
+   (`tone`, chat.ts), so Tailwind has to keep the ones no class names. */
+@theme static {
+  --color-tone-1: #f49fb6; /* rose */
+  --color-tone-2: #f6a57f; /* coral */
+  --color-tone-3: #ecc364; /* amber */
+  --color-tone-4: #b3d673; /* lime */
+  --color-tone-5: #74d6a4; /* mint */
+  --color-tone-6: #64d0dc; /* teal */
+  --color-tone-7: #82b8fb; /* sky */
+  --color-tone-8: #cba0f6; /* orchid */
 }
 
 html {
@@ -157,8 +171,12 @@ kbd {
 .chat-body at {
   @apply font-medium text-accent;
 }
+/* My own name: what a busy group is scanned for. */
+.chat-body at[data-me] {
+  @apply rounded bg-tone-3 px-1 py-0.5 font-semibold text-chrome;
+}
 .chat-body blockquote {
-  @apply border-l-2 border-ink-700 pl-3 text-ink-300;
+  @apply rounded-md bg-ink-950/50 px-2 py-1.5 text-ink-300;
 }
 .chat-body code {
   @apply rounded bg-ink-950 px-1 py-0.5 font-mono text-[12px];
@@ -174,8 +192,15 @@ kbd {
 .chat-body img {
   @apply my-1 max-h-80 max-w-full rounded;
 }
+/* Still loading: a quiet block, in the picture's own size when that's known. */
 .chat-body img:not([src]) {
-  @apply inline-block min-h-16 min-w-32 bg-ink-950 p-2 text-xs text-ink-500;
+  @apply inline-block bg-ink-950/50 text-xs text-transparent;
+}
+.chat-body img:not([src]):not([style]) {
+  @apply min-h-16 min-w-32;
+}
+.chat-body img[data-failed] {
+  @apply p-2 text-ink-500;
 }
 .chat-body button {
   @apply my-1 rounded border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100;

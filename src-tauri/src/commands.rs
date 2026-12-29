@@ -232,6 +232,10 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: i64, everywhere: O
 /// Removes an account and everything kept for it on this PC.
 pub async fn remove_account(state: &AppState, account_id: i64) -> Result<()> {
     state.forget_tokens(account_id).await;
+    let email = state.db.with(|c| db::list_accounts(c))?.into_iter().find(|a| a.id == account_id && a.provider == "microsoft").map(|a| a.email);
+    if let Some(email) = email {
+        crate::chat::forget(state, &email);
+    }
     state.db.with(|c| {
         db::delete_account(c, account_id)?;
         // Account ids can be reused: a later account mustn't inherit this one's link state.

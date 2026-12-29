@@ -1,12 +1,14 @@
 <script lang="ts">
   // The Teams chat window (opened by `open_chat`, src-tauri/src/chat). Experimental.
   import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { REACTIONS } from "#lib/chat.js";
-  import { keymap } from "#lib/keys.svelte.js";
+  import { REACTIONS, type Sent } from "#lib/chat.js";
+  import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
+  import Jump from "#lib/components/chat/Jump.svelte";
   import ConnectChat from "#lib/components/chat/ConnectChat.svelte";
   import NewChat from "#lib/components/chat/NewChat.svelte";
   import ShortcutList from "#lib/components/ShortcutList.svelte";
@@ -16,25 +18,41 @@
 
   const base = () => !!chat.account?.connected && chat.overlay === null;
   const inChat = () => base() && !!chat.open;
+  const onChat = () => base() && !!chat.current;
   const onMessage = () => inChat() && !!chat.target;
 
-  async function openCursor() {
-    if (!chat.cursorId) return;
-    chat.openChat(chat.cursorId);
-    // The composer is there as soon as the chat is open; its messages can still be loading.
-    await Promise.resolve();
-    requestAnimationFrame(() => input?.focus());
+  const write = () => requestAnimationFrame(() => input?.focus());
+
+  let runnable = $state.raw<Binding[]>([]);
+  function jump() {
+    runnable = keymap.active();
+    chat.overlay = "jump";
+  }
+
+  /** As in mail, an opened chat leaves the keys working (e, j, q…); Enter again starts writing. */
+  function enter() {
+    if (chat.open && chat.openId === chat.cursorId) input?.focus();
+    else if (chat.cursorId) chat.openChat(chat.cursorId);
   }
 
   onMount(() => {
     document.body.dataset.view = "chat";
-    chat.init();
-    return keymap.register([
+    // Listening first: a message still going out from before may land while this loads.
+    const listening = listen<Sent>("chat-sent", (e) => chat.sent(e.payload));
+    listening.finally(() => chat.init());
+    const unregister = keymap.register([
       { id: "chat.down", keys: "j", label: "Next chat", group: "Chats", when: base, run: () => chat.moveCursor(1) },
       { id: "chat.up", keys: "k", label: "Previous chat", group: "Chats", when: base, run: () => chat.moveCursor(-1) },
       { id: "chat.down.arrow", keys: "ArrowDown", label: "Next chat", group: "Chats", when: base, run: () => chat.moveCursor(1) },
       { id: "chat.up.arrow", keys: "ArrowUp", label: "Previous chat", group: "Chats", when: base, run: () => chat.moveCursor(-1) },
-      { id: "chat.open", keys: "Enter", label: "Open chat", group: "Chats", when: base, run: openCursor },
+      { id: "chat.open", keys: "Enter", label: "Open chat; again to write", group: "Chats", when: base, run: enter },
+      { id: "chat.done", keys: "e", label: "Done (in Done: back to Inbox)", group: "Chats", when: onChat, run: () => chat.toggleDone() },
+      { id: "chat.unread", keys: "u", label: "Toggle read", group: "Chats", when: onChat, run: () => chat.toggleUnread() },
+      { id: "chat.undo", keys: "z", label: "Undo", group: "Chats", when: () => base() && !!chat.undoable, run: () => chat.undo() },
+      { id: "chat.inbox", keys: "g i", label: "Go to inbox", group: "Chats", when: base, run: () => chat.setView("inbox") },
+      { id: "chat.view.done", keys: "g e", label: "Go to Done", group: "Chats", when: base, run: () => chat.setView("done") },
+      { id: "chat.view.next", keys: "Tab", label: "Switch between Inbox and Done", group: "Chats", when: base, run: () => chat.setView(chat.view === "inbox" ? "done" : "inbox") },
+      { id: "chat.jump", keys: "ctrl+k", label: "Jump to a chat, person or command", group: "Chats", when: base, run: jump },
       { id: "chat.new", keys: "c", label: "New chat", group: "Chats", when: base, run: () => (chat.overlay = "new") },
       { id: "chat.filter", keys: "/", label: "Find a chat", group: "Chats", when: base, run: () => filterInput?.focus() },
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
@@ -55,22 +73,26 @@
           if (m) chat.react(m, emoji);
         },
       })),
-      { id: "chat.edit", keys: "e", label: "Edit your message", group: "Messages", when: () => onMessage() && chat.target!.mine, run: () => chat.startEdit(chat.target!) },
+      { id: "chat.edit", keys: "E", label: "Edit your message", group: "Messages", when: () => onMessage() && chat.target!.mine, run: () => chat.startEdit(chat.target!) },
       { id: "chat.delete", keys: "#", label: "Delete your message", group: "Messages", when: () => onMessage() && chat.target!.mine, run: () => chat.remove(chat.target!) },
-      { id: "chat.undo", keys: "z", label: "Undo a delete", group: "Messages", when: () => base() && !!chat.toast?.undo, run: () => chat.undo() },
 
       { id: "chat.help", keys: "?", label: "Keyboard shortcuts", group: "Window", run: () => (chat.overlay = chat.overlay === "help" ? null : "help") },
-      { id: "chat.close", keys: "ctrl+w", label: "Close the chat window", group: "Window", run: () => getCurrentWindow().close() },
+      { id: "chat.close", keys: "ctrl+w", label: "Close the chat window", group: "Window", run: () => (chat.flushDrafts(), getCurrentWindow().close()) },
       { id: "chat.escape.overlay", keys: "Escape", label: "Close dialog", group: "Window", when: () => chat.overlay !== null, run: () => (chat.overlay = null) },
       { id: "chat.escape.message", keys: "Escape", label: "Clear the selected message", group: "Messages", when: () => inChat() && (chat.messageId !== null || chat.reactingTo !== null), run: () => {
         if (chat.reactingTo) chat.reactingTo = null;
         else chat.messageId = null;
       } },
+      { id: "chat.escape.chat", keys: "Escape", label: "Close the chat", group: "Chats", when: () => inChat() && chat.messageId === null && chat.reactingTo === null, run: () => chat.closeChat() },
     ]);
+    return () => {
+      unregister();
+      listening.then((stop) => stop());
+    };
   });
 </script>
 
-<svelte:window onfocus={() => chat.refocus()} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} />
+<svelte:window onfocus={() => chat.refocus()} onblur={() => chat.flushDrafts()} onpagehide={() => chat.flushDrafts()} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} />
 
 <div data-testid="chat" class="flex h-full bg-ink-950 text-ink-100">
   {#if chat.accounts === null}
@@ -89,13 +111,14 @@
       {#if chat.open}
         {#key chat.open.id}<ChatThread c={chat.open} bind:input />{/key}
       {:else}
-        <div class="grid flex-1 place-items-center text-sm text-ink-500"><p><kbd>j</kbd> <kbd>k</kbd> choose a chat · <kbd>Enter</kbd> open · <kbd>c</kbd> new chat · <kbd>?</kbd> shortcuts</p></div>
+        <div class="grid flex-1 place-items-center text-sm text-ink-500"><p><kbd>Enter</kbd> open · <kbd>e</kbd> done · <kbd>Ctrl</kbd> <kbd>K</kbd> jump to anyone · <kbd>?</kbd> all keys</p></div>
       {/if}
     </main>
   {/if}
 </div>
 
-{#if chat.overlay === "new"}<NewChat />{/if}
+{#if chat.overlay === "jump"}<Jump active={runnable} onopen={write} />{/if}
+{#if chat.overlay === "new"}<NewChat onopen={write} />{/if}
 {#if chat.overlay === "help"}
   <div data-testid="chat-help" role="presentation" onclick={(e) => e.target === e.currentTarget && (chat.overlay = null)} class="fixed inset-x-0 top-(--chrome-top) bottom-0 z-20 grid place-items-center bg-black/60">
     <div class="max-h-full w-[560px] overflow-y-auto rounded-xl border border-ink-700 bg-ink-900 p-6 shadow-2xl">

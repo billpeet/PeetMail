@@ -1,9 +1,9 @@
 <script lang="ts">
   // Writes to the open chat, or edits one of its messages. Enter sends, Shift+Enter starts a
-  // line, @ names someone, pasted pictures go along.
+  // line, Ctrl+Enter sends and puts the chat in Done, @ names someone, pasted pictures go along.
   import { tick, untrack } from "svelte";
-  import { ImagePlus, SendHorizontal, X } from "@lucide/svelte";
-  import { chat, plainText } from "#lib/chat.svelte.js";
+  import { ImagePlus, Reply, SendHorizontal, X } from "@lucide/svelte";
+  import { chat } from "#lib/chat.svelte.js";
   import { matchPeople, mentionAt, mentionsIn, type Chat, type Person } from "#lib/chat.js";
 
   let { c, input = $bindable() }: { c: Chat; input?: HTMLTextAreaElement } = $props();
@@ -59,14 +59,19 @@
     input?.setSelectionRange(caret, caret);
   }
 
-  function submit() {
+  function submit(done = false) {
     if (!canSend) return;
     if (editing) {
       chat.saveEdit(text);
       return;
     }
     const { quote, images } = draft;
-    chat.send({ text: text.trim(), mentions: mentionsIn(text, draft.mentions), images, quote: quote?.id ?? null }, quote);
+    chat.send($state.snapshot({ text: text.trim(), mentions: mentionsIn(text, draft.mentions), images, quote }));
+    if (done && !c.done) {
+      // Out of the box, so the next key acts on the next chat.
+      input?.blur();
+      chat.toggleDone(c);
+    }
   }
 
   function onkeydown(e: KeyboardEvent) {
@@ -88,9 +93,9 @@
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      submit();
+      submit(e.ctrlKey);
     } else if (e.key === "Escape") {
       e.preventDefault();
       if (editing) chat.editing = null;
@@ -153,8 +158,9 @@
   {#if editing}
     <p data-testid="chat-editing" class="mb-2 text-xs text-ink-500">Editing your message · <kbd>Enter</kbd> save · <kbd>Esc</kbd> cancel</p>
   {:else if draft.quote}
-    <div data-testid="chat-quoting" class="mb-2 flex items-center gap-2 border-l-2 border-accent pl-2 text-xs text-ink-300">
-      <span class="min-w-0 flex-1 truncate"><span class="font-semibold">{draft.quote.mine ? "You" : draft.quote.fromName}</span> {plainText(draft.quote.html)}</span>
+    <div data-testid="chat-quoting" class="mb-2 flex items-center gap-2 rounded-md bg-ink-900 py-1 pr-1 pl-2.5 text-xs text-ink-300">
+      <Reply size={13} class="shrink-0 text-accent" />
+      <span class="min-w-0 flex-1 truncate"><span class="font-semibold">{draft.quote.from}</span> {draft.quote.preview}</span>
       <button data-testid="chat-quoting-cancel" title="Don't quote it (Esc)" aria-label="Don't quote it" onclick={() => chat.setDraft(c.id, { quote: null })} class="icon-btn size-6"><X size={13} /></button>
     </div>
   {/if}
@@ -174,7 +180,7 @@
       {/each}
     </div>
   {/if}
-  <div class="flex items-end gap-2 rounded-lg border border-ink-700 bg-ink-900 px-3 py-1.5 focus-within:border-ink-500">
+  <div class="flex items-end gap-2 rounded-lg border border-ink-700 bg-ink-900 px-3 py-1.5 focus-within:border-accent">
     <textarea
       data-testid="chat-input"
       bind:this={input}
@@ -191,7 +197,7 @@
       <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif" multiple hidden onchange={(e) => (addImages([...(e.currentTarget.files ?? [])]), (e.currentTarget.value = ""))} />
       <button data-testid="chat-add-picture" title="Add a picture (or paste one)" aria-label="Add a picture" onclick={() => picker?.click()} class="icon-btn"><ImagePlus size={16} /></button>
     {/if}
-    <button data-testid="chat-send" title={editing ? "Save (Enter)" : "Send (Enter)"} aria-label={editing ? "Save" : "Send"} disabled={!canSend} onclick={submit} class="icon-btn text-accent disabled:opacity-40"
+    <button data-testid="chat-send" title={editing ? "Save (Enter)" : "Send (Enter)"} aria-label={editing ? "Save" : "Send"} disabled={!canSend} onclick={() => submit()} class={["icon-btn", canSend ? "bg-accent text-chrome hover:bg-ink-100 hover:text-chrome" : "opacity-40"]}
       ><SendHorizontal size={16} /></button
     >
   </div>

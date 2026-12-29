@@ -1,8 +1,9 @@
 //! Teams chat (experimental): one-on-one, group and meeting chats of a work or school
 //! account, through Microsoft Graph, in a window of its own (`/chat`).
 //!
-//! Nothing is kept in the database: the window holds what it has loaded, for as long as
-//! it's open.
+//! The window shows what's in `chat.db` (store.rs), so it never waits for the network;
+//! Teams only brings that up to date (`chat_refresh`, `chat_sync`) and carries what the user
+//! does. Sends go through an outbox there, so closing the window doesn't lose one.
 //!
 //! **No polling.** Microsoft allows checking a Teams resource for changes once a day; more
 //! than that breaks the API's terms and can get PeetMail's app registration suspended, which
@@ -12,15 +13,16 @@
 
 mod html;
 mod parse;
+pub mod store;
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 use base64::Engine;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::auth;
 use crate::db;
@@ -30,7 +32,8 @@ use crate::mail::graph_call;
 use crate::state::AppState;
 
 use html::{Image, Mention};
-use parse::{Chat, Message, Page, Person};
+use parse::{Chat, Message, Person, Quote};
+use store::{Before, Known, Start, Window, PAGE};
 
 /// Reads, sends, edits, reacts and creates chats. Users can consent to it themselves, unless
 /// their organisation turned that off.
@@ -40,6 +43,21 @@ const SCOPE_CHAT: &str = "Chat.ReadWrite";
 const MAX_IMAGE_BYTES: usize = 3 * 1024 * 1024;
 /// The most a picture from a message may weigh.
 const MAX_FETCHED_BYTES: usize = 20 * 1024 * 1024;
+
+/// A message left the outbox, or couldn't: `{accountId, chatId, id, message?, error?}`.
+const EVENT_SENT: &str = "chat-sent";
+
+/// Inbox chats whose new messages are fetched before they're opened.
+const AHEAD: usize = 12;
+const AHEAD_AT_ONCE: usize = 3;
+/// The first look at an account's chats goes back this far; later ones to what's known.
+const FIRST_LOOK_MS: i64 = 7 * 86_400_000;
+/// Pages of chats one refresh reads at most (25 chats each).
+const LIST_PAGES: usize = 10;
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
 
 /// A URL under the Graph base, with each part encoded as one path segment.
 fn url(parts: &[&str]) -> Result<url::Url> {
@@ -66,27 +84,48 @@ async fn write(state: &AppState, account_id: i64, method: Method, parts: &[&str]
     graph_call(state, account_id, method, url(parts)?.as_str(), Some(body), &[]).await
 }
 
-/// My object id in the account's directory, asked for once.
-async fn my_id(state: &AppState, account_id: i64) -> Result<String> {
-    // By address: account ids can be reused after a sign-out.
-    static IDS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+fn account(state: &AppState, account_id: i64) -> Result<db::Account> {
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    accounts.into_iter().find(|a| a.id == account_id).ok_or_else(|| AppError::Other("no such account".into()))
+}
+
+/// How the store knows an account.
+fn acct(email: &str) -> String {
+    email.to_lowercase()
+}
+
+/// Whose chats: the store's key, and my object id in the account's directory.
+struct Me {
+    acct: String,
+    id: String,
+}
+
+/// The id is asked for once.
+async fn me(state: &AppState, account_id: i64) -> Result<Me> {
     let email = account(state, account_id)?.email;
-    if let Some(id) = IDS.lock().unwrap_or_else(|e| e.into_inner()).get(&email) {
-        return Ok(id.clone());
+    let acct = acct(&email);
+    if let Some(id) = state.chats.my_id(&acct)? {
+        return Ok(Me { acct, id });
     }
-    let me = get(state, account_id, &format!("{}/me?$select=id", graph::base())).await?;
-    let id = me["id"].as_str().unwrap_or_default().to_string();
+    let found = get(state, account_id, &format!("{}/me?$select=id", graph::base())).await?;
+    let id = found["id"].as_str().unwrap_or_default().to_string();
     if !crate::commands::is_guid(&id) {
         // Outlook.com accounts have short ids, and no Teams API.
         return Err(AppError::Other(format!("Teams chat needs a work or school account. {email} is a personal one.")));
     }
-    IDS.lock().unwrap_or_else(|e| e.into_inner()).insert(email, id.clone());
-    Ok(id)
+    state.chats.set_my_id(&acct, &id)?;
+    Ok(Me { acct, id })
 }
 
-fn account(state: &AppState, account_id: i64) -> Result<db::Account> {
-    let accounts = state.db.with(|c| db::list_accounts(c))?;
-    accounts.into_iter().find(|a| a.id == account_id).ok_or_else(|| AppError::Other("no such account".into()))
+fn acct_of(state: &AppState, account_id: i64) -> Result<String> {
+    Ok(acct(&account(state, account_id)?.email))
+}
+
+/// An account was signed out here (commands.rs).
+pub fn forget(state: &AppState, email: &str) {
+    if let Err(e) = state.chats.forget(&acct(email)) {
+        log::error!("removing a signed-out account's chats: {e}");
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -114,49 +153,158 @@ pub async fn chat_accounts(state: State<'_, AppState>) -> Result<Vec<ChatAccount
 /// Asks the user to give PeetMail access to an account's chats, in the browser.
 #[tauri::command]
 pub async fn chat_connect(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<()> {
-    my_id(&state, account_id).await?;
+    me(&state, account_id).await?;
     // The directory permission finds people to start a chat with.
     let scopes = vec![SCOPE_CHAT.to_string(), auth::SCOPE_DIRECTORY.to_string()];
     crate::commands::reconnect_account(app, state, account_id, Some(scopes)).await?;
     Ok(())
 }
 
-/// Chats, latest message first.
+/// What's here already: chats, drafts and unsent messages. No network.
 #[tauri::command]
-pub async fn chat_list(state: State<'_, AppState>, account_id: i64, next: Option<String>) -> Result<Page<Chat>> {
-    let me = my_id(&state, account_id).await?;
-    let url = match next {
-        Some(link) => next_page(&link)?,
-        None => format!("{}/me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc&$top=50", graph::base()),
-    };
-    Ok(parse::page(&get(&state, account_id, &url).await?, |v| parse::chat(v, &me)))
+pub async fn chat_start(state: State<'_, AppState>, account_id: i64) -> Result<Start> {
+    state.chats.start(&acct_of(&state, account_id)?)
 }
 
-/// A chat's messages, newest first.
-#[tauri::command]
-pub async fn chat_messages(state: State<'_, AppState>, account_id: i64, chat_id: String, next: Option<String>) -> Result<Page<Message>> {
-    let me = my_id(&state, account_id).await?;
-    let url = match next {
-        Some(link) => next_page(&link)?,
-        None => {
-            let mut u = url(&["chats", &chat_id, "messages"])?;
-            u.set_query(Some("$top=50&$orderby=createdDateTime desc"));
-            u.into()
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatList {
+    chats: Vec<Chat>,
+    /// Where older chats than those are.
+    next: Option<String>,
+}
+
+/// Pages of Teams' list of chats, latest first, until `enough` of a page.
+async fn list_pages(state: &AppState, account_id: i64, me: &Me, first: String, enough: impl Fn(&[Chat]) -> bool) -> Result<Option<String>> {
+    let (mut chats, mut hidden) = (Vec::new(), Vec::new());
+    let mut next = Some(first);
+    for _ in 0..LIST_PAGES {
+        let Some(url) = next.take() else { break };
+        let v = get(state, account_id, &url).await?;
+        let page = parse::page(&v, |c| parse::chat(c, &me.id));
+        hidden.extend(parse::hidden(&v));
+        next = page.next;
+        let stop = enough(&page.items);
+        chats.extend(page.items);
+        if stop {
+            break;
         }
-    };
-    Ok(parse::page(&get(&state, account_id, &url).await?, |v| parse::message(v, &me)))
+    }
+    // Signed out while it loaded: its chats are gone from here and stay gone.
+    account(state, account_id)?;
+    // All of it or none: saving the first pages alone would hide that the others are missing.
+    state.chats.save_list(&me.acct, &chats, &hidden, now())?;
+    Ok(next)
 }
 
-#[derive(Debug, Deserialize)]
+/// Brings the list of chats up to date, then fetches what's new in the inbox's ahead of
+/// their being opened.
+#[tauri::command]
+pub async fn chat_refresh(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<ChatList> {
+    let me = me(&state, account_id).await?;
+    let known = state.chats.newest(&me.acct)?.unwrap_or_else(|| now() - FIRST_LOOK_MS);
+    let first = format!("{}/me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc&$top=50", graph::base());
+    let next = list_pages(&state, account_id, &me, first, |page| page.last().and_then(|c| parse::millis(&c.last_at)).is_some_and(|at| at <= known)).await?;
+    let cutoff = now() - state.cache_limits()?.cache_days * 86_400_000;
+    state.chats.prune(cutoff)?;
+    let chats = state.chats.chats(&me.acct)?;
+    tauri::async_runtime::spawn(fetch_ahead(app, account_id, me));
+    Ok(ChatList { chats, next })
+}
+
+/// Chats further back, skipping pages that are all here already.
+#[tauri::command]
+pub async fn chat_list_more(state: State<'_, AppState>, account_id: i64, next: String) -> Result<ChatList> {
+    let me = me(&state, account_id).await?;
+    let have: std::collections::HashSet<String> = state.chats.chats(&me.acct)?.into_iter().map(|c| c.id).collect();
+    let next = list_pages(&state, account_id, &me, next_page(&next)?, |page| page.iter().any(|c| !have.contains(&c.id))).await?;
+    Ok(ChatList { chats: state.chats.chats(&me.acct)?, next })
+}
+
+async fn fetch_ahead(app: AppHandle, account_id: i64, me: Me) {
+    let state = app.state::<AppState>();
+    let ids = match state.chats.stale(&me.acct, AHEAD) {
+        Ok(ids) => ids,
+        Err(e) => return log::warn!("chats to fetch ahead: {e}"),
+    };
+    let (queue, me) = (Arc::new(std::sync::Mutex::new(VecDeque::from(ids))), Arc::new(me));
+    for _ in 0..AHEAD_AT_ONCE {
+        let (app, queue, me) = (app.clone(), queue.clone(), me.clone());
+        tauri::async_runtime::spawn(async move {
+            let next = || queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+            while let Some(id) = next() {
+                // Opening the chat tries again and says what's wrong.
+                if let Err(e) = fetch(&app.state::<AppState>(), account_id, &me, &id).await {
+                    log::warn!("fetching a chat ahead: {e}");
+                    queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+            }
+        });
+    }
+}
+
+fn messages_url(chat_id: &str, query: &str) -> Result<String> {
+    let mut u = url(&["chats", chat_id, "messages"])?;
+    u.set_query(Some(&format!("$top={PAGE}&{query}")));
+    Ok(u.into())
+}
+
+/// Brings a chat's cached messages up to date: what changed since last time (new, edited,
+/// deleted, reacted to), or its newest page when that isn't known or is too much.
+async fn fetch(state: &AppState, account_id: i64, me: &Me, chat_id: &str) -> Result<()> {
+    if let Known::UpTo(mark) = state.chats.known(&me.acct, chat_id)? {
+        let v = get(state, account_id, &messages_url(chat_id, &format!("$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {mark}"))?).await?;
+        // A full page may not be all of it.
+        if v["value"].as_array().map_or(0, Vec::len) < PAGE {
+            let page = parse::page(&v, |m| parse::message(m, &me.id));
+            return state.chats.save_changes(&me.acct, chat_id, &page.items, parse::last_change(&v).as_deref());
+        }
+    }
+    let v = get(state, account_id, &messages_url(chat_id, "$orderby=createdDateTime desc")?).await?;
+    let page = parse::page(&v, |m| parse::message(m, &me.id));
+    state.chats.replace(&me.acct, chat_id, &page.items, parse::last_change(&v).as_deref(), page.next.is_none())
+}
+
+/// A chat as it's cached. No network.
+#[tauri::command]
+pub async fn chat_cached(state: State<'_, AppState>, account_id: i64, chat_id: String) -> Result<Window> {
+    state.chats.window(&acct_of(&state, account_id)?, &chat_id, None)
+}
+
+/// A chat brought up to date, from the oldest message on screen (`from`) on.
+#[tauri::command]
+pub async fn chat_sync(state: State<'_, AppState>, account_id: i64, chat_id: String, from: Option<String>) -> Result<Window> {
+    let me = me(&state, account_id).await?;
+    fetch(&state, account_id, &me, &chat_id).await?;
+    let window = state.chats.window(&me.acct, &chat_id, from.as_deref())?;
+    // More than a page: the cache started over, and what was on screen may lie before it.
+    if window.messages.is_empty() { state.chats.window(&me.acct, &chat_id, None) } else { Ok(window) }
+}
+
+/// The page before a message: from the cache, else from Teams.
+#[tauri::command]
+pub async fn chat_older(state: State<'_, AppState>, account_id: i64, chat_id: String, before: Before) -> Result<Window> {
+    let me = me(&state, account_id).await?;
+    let cached = state.chats.older(&me.acct, &chat_id, &before)?;
+    if !cached.messages.is_empty() || !cached.more {
+        return Ok(cached);
+    }
+    let v = get(&state, account_id, &messages_url(&chat_id, &format!("$orderby=createdDateTime desc&$filter=createdDateTime lt {}", before.at))?).await?;
+    let page = parse::page(&v, |m| parse::message(m, &me.id));
+    state.chats.save_older(&me.acct, &chat_id, &page.items, page.next.is_none() || page.items.is_empty())?;
+    state.chats.older(&me.acct, &chat_id, &before)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Outgoing {
-    text: String,
+    pub text: String,
     #[serde(default)]
-    mentions: Vec<Mention>,
+    pub mentions: Vec<Mention>,
     #[serde(default)]
-    images: Vec<Image>,
+    pub images: Vec<Image>,
     /// The message this answers, shown quoted above it.
-    quote: Option<String>,
+    pub quote: Option<Quote>,
 }
 
 fn check_images(images: &[Image]) -> Result<()> {
@@ -169,16 +317,67 @@ fn check_images(images: &[Image]) -> Result<()> {
     Ok(())
 }
 
+/// Queues a message and returns: `chat-sent` says how it went, even to a window opened since.
 #[tauri::command]
-pub async fn chat_send(state: State<'_, AppState>, account_id: i64, chat_id: String, message: Outgoing) -> Result<Message> {
-    let me = my_id(&state, account_id).await?;
+pub async fn chat_send(app: AppHandle, state: State<'_, AppState>, account_id: i64, chat_id: String, id: String, message: Outgoing) -> Result<()> {
     check_images(&message.images)?;
+    state.chats.queue(&acct_of(&state, account_id)?, &chat_id, &id, &message, now())?;
+    tauri::async_runtime::spawn(drain(app, account_id));
+    Ok(())
+}
+
+/// Sends one that failed again. False when it isn't in the outbox (saving it there failed).
+#[tauri::command]
+pub async fn chat_retry(app: AppHandle, state: State<'_, AppState>, account_id: i64, id: String) -> Result<bool> {
+    let found = state.chats.retry(&acct_of(&state, account_id)?, &id)?;
+    tauri::async_runtime::spawn(drain(app, account_id));
+    Ok(found)
+}
+
+#[tauri::command]
+pub async fn chat_discard(state: State<'_, AppState>, account_id: i64, id: String) -> Result<()> {
+    state.chats.discard(&acct_of(&state, account_id)?, &id)
+}
+
+#[tauri::command]
+pub async fn chat_draft(state: State<'_, AppState>, account_id: i64, chat_id: String, draft: Option<Value>) -> Result<()> {
+    state.chats.set_draft(&acct_of(&state, account_id)?, &chat_id, draft.as_ref())
+}
+
+/// Sends what's queued, one at a time so messages arrive in the order they were written.
+async fn drain(app: AppHandle, account_id: i64) {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = ONE.lock().await;
+    let state = app.state::<AppState>();
+    let Ok(acct) = acct_of(&state, account_id) else { return };
+    loop {
+        let p = match state.chats.take_queued(&acct) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(e) => return log::error!("chat outbox: {e}"),
+        };
+        let mut said = json!({ "accountId": account_id, "chatId": p.chat_id, "id": p.id });
+        let sent = match post(&state, account_id, &p.chat_id, &p.out).await {
+            // It's at Teams whatever the store says next.
+            Ok(m) => state.chats.sent(&acct, &p.chat_id, &p.id, &m, &parse::sent_preview(&p.out.text)).map(|_| m),
+            Err(e) => state.chats.failed(&p.id, &e.to_string()).and(Err(e)),
+        };
+        match sent {
+            Ok(m) => said["message"] = serde_json::to_value(m).unwrap_or_default(),
+            Err(e) => said["error"] = e.to_string().into(),
+        }
+        let _ = app.emit(EVENT_SENT, said);
+    }
+}
+
+async fn post(state: &AppState, account_id: i64, chat_id: &str, message: &Outgoing) -> Result<Message> {
+    let me = me(state, account_id).await?;
     let body = html::outgoing(&message.text, &message.mentions, &message.images);
     let sent = match &message.quote {
-        Some(id) => write(&state, account_id, Method::POST, &["chats", &chat_id, "messages", "replyWithQuote"], &json!({ "messageIds": [id], "replyMessage": body })).await?,
-        None => write(&state, account_id, Method::POST, &["chats", &chat_id, "messages"], &body).await?,
+        Some(q) => write(state, account_id, Method::POST, &["chats", chat_id, "messages", "replyWithQuote"], &json!({ "messageIds": [q.message_id], "replyMessage": body })).await?,
+        None => write(state, account_id, Method::POST, &["chats", chat_id, "messages"], &body).await?,
     };
-    parse::message(&sent, &me).ok_or_else(|| AppError::Other("Teams took the message but didn't send it back. Press Ctrl+R to see it.".into()))
+    parse::message(&sent, &me.id).ok_or_else(|| AppError::Other("Teams took the message but didn't send it back. Press Ctrl+R to see it.".into()))
 }
 
 /// What an edited message shows now.
@@ -194,37 +393,59 @@ pub async fn chat_edit(state: State<'_, AppState>, account_id: i64, chat_id: Str
     let body = html::outgoing(&text, &[], &[]);
     write(&state, account_id, Method::PATCH, &["chats", &chat_id, "messages", &message_id], &body).await?;
     let content = body["body"]["content"].as_str().unwrap_or_default();
-    Ok(Edited { html: html::incoming(content, true), edit_text: html::editable_text(content, true) })
+    let now = Edited { html: html::incoming(content, true, &[]), edit_text: html::editable_text(content, true) };
+    state.chats.edit_message(&acct_of(&state, account_id)?, &chat_id, &message_id, |m| {
+        m.html = now.html.clone();
+        m.edit_text = now.edit_text.clone();
+        m.edited = true;
+    })?;
+    Ok(now)
 }
 
 /// Deletes one of my messages for everyone, or brings it back.
 #[tauri::command]
 pub async fn chat_delete(state: State<'_, AppState>, account_id: i64, chat_id: String, message_id: String, undo: bool) -> Result<()> {
-    let me = my_id(&state, account_id).await?;
+    let me = me(&state, account_id).await?;
     let action = if undo { "undoSoftDelete" } else { "softDelete" };
-    write(&state, account_id, Method::POST, &["users", &me, "chats", &chat_id, "messages", &message_id, action], &json!({})).await?;
-    Ok(())
+    write(&state, account_id, Method::POST, &["users", &me.id, "chats", &chat_id, "messages", &message_id, action], &json!({})).await?;
+    // Its content stays until Teams' own copy of the deleted message replaces it, for undo.
+    state.chats.edit_message(&me.acct, &chat_id, &message_id, |m| m.deleted = !undo)
 }
 
 #[tauri::command]
 pub async fn chat_react(state: State<'_, AppState>, account_id: i64, chat_id: String, message_id: String, emoji: String, on: bool) -> Result<()> {
     let action = if on { "setReaction" } else { "unsetReaction" };
     write(&state, account_id, Method::POST, &["chats", &chat_id, "messages", &message_id, action], &json!({ "reactionType": emoji })).await?;
+    state.chats.edit_message(&acct_of(&state, account_id)?, &chat_id, &message_id, |m| parse::react(&mut m.reactions, &emoji, on))
+}
+
+/// Marks a chat read or unread, here and in Teams.
+#[tauri::command]
+pub async fn chat_mark(state: State<'_, AppState>, account_id: i64, chat_id: String, unread: bool) -> Result<()> {
+    let me = me(&state, account_id).await?;
+    let tenant = state.chats.chat(&me.acct, &chat_id)?.and_then(|c| c.tenant_id);
+    // Here first, so a list on its way from Teams doesn't undo it.
+    state.chats.set_unread(&me.acct, &chat_id, unread)?;
+    let action = if unread { "markChatUnreadForUser" } else { "markChatReadForUser" };
+    let told = write(&state, account_id, Method::POST, &["chats", &chat_id, action], &json!({ "user": { "id": me.id, "tenantId": tenant } })).await;
+    if let Err(e) = told {
+        state.chats.set_unread(&me.acct, &chat_id, !unread)?;
+        return Err(e);
+    }
     Ok(())
 }
 
+/// Puts a chat away until somebody writes in it, or back in the inbox. Only here: Teams has
+/// no such thing.
 #[tauri::command]
-pub async fn chat_mark_read(state: State<'_, AppState>, account_id: i64, chat_id: String, tenant_id: Option<String>) -> Result<()> {
-    let me = my_id(&state, account_id).await?;
-    let body = json!({ "user": { "id": me, "tenantId": tenant_id } });
-    write(&state, account_id, Method::POST, &["chats", &chat_id, "markChatReadForUser"], &body).await?;
-    Ok(())
+pub async fn chat_done(state: State<'_, AppState>, account_id: i64, chat_id: String, done: bool) -> Result<()> {
+    state.chats.set_done(&acct_of(&state, account_id)?, &chat_id, done)
 }
 
 /// People in the organisation whose name or address starts with `query`.
 #[tauri::command]
 pub async fn chat_people(state: State<'_, AppState>, account_id: i64, query: String) -> Result<Vec<Person>> {
-    let me = my_id(&state, account_id).await?;
+    let me = me(&state, account_id).await?;
     let q = query.trim().replace('\'', "''");
     if q.is_empty() {
         return Ok(vec![]);
@@ -233,7 +454,7 @@ pub async fn chat_people(state: State<'_, AppState>, account_id: i64, query: Str
     let mut u = url(&["users"])?;
     u.query_pairs_mut().append_pair("$filter", &filter).append_pair("$select", "id,displayName,mail,userPrincipalName").append_pair("$top", "10");
     let found = parse::page(&get(&state, account_id, u.as_str()).await?, parse::user);
-    Ok(found.items.into_iter().filter(|p| p.id.as_deref() != Some(me.as_str())).collect())
+    Ok(found.items.into_iter().filter(|p| p.id.as_deref() != Some(me.id.as_str())).collect())
 }
 
 /// Graph's body for a new chat: me and everyone else, each with their role.
@@ -262,18 +483,19 @@ fn new_chat(me: &str, people: &[Person], topic: Option<&str>) -> Result<Value> {
 /// Starts a chat. With one person it's the chat you already have with them, if there is one.
 #[tauri::command]
 pub async fn chat_create(state: State<'_, AppState>, account_id: i64, people: Vec<Person>, topic: Option<String>) -> Result<Chat> {
-    let me = my_id(&state, account_id).await?;
-    let body = new_chat(&me, &people, topic.as_deref())?;
+    let me = me(&state, account_id).await?;
+    let body = new_chat(&me.id, &people, topic.as_deref())?;
     let created = write(&state, account_id, Method::POST, &["chats"], &body).await?;
     // The answer leaves the members out.
-    let mut chat = parse::chat(&created, &me).ok_or_else(|| AppError::Other("Teams made the chat but it's hidden there.".into()))?;
+    let mut chat = parse::chat(&created, &me.id).ok_or_else(|| AppError::Other("Teams made the chat but it's hidden there.".into()))?;
     if chat.members.is_empty() {
         if created["topic"].as_str().is_none_or(str::is_empty) {
             chat.title = parse::title(&people);
         }
         chat.members = people;
     }
-    Ok(chat)
+    state.chats.add_chat(&me.acct, &chat)?;
+    Ok(state.chats.chat(&me.acct, &chat.id)?.unwrap_or(chat))
 }
 
 /// The image type from its first bytes. SVG (which can carry script) isn't one of them.
@@ -291,15 +513,28 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// the account's token; anything else is fetched as any web page would.
 #[tauri::command]
 pub async fn chat_image(state: State<'_, AppState>, account_id: i64, url: String) -> Result<String> {
-    let (kind, bytes) = if html::is_hosted(&url) {
-        let bytes = crate::mail::graph_bytes(&state, account_id, &url).await?;
-        (sniff(&bytes).ok_or_else(|| AppError::Other("not a picture PeetMail can show".into()))?.to_string(), bytes)
-    } else {
-        crate::mail::fetch_image(&state.http, &url).await?
+    let hosted = html::is_hosted(&url);
+    let acct = acct_of(&state, account_id)?;
+    // Teams' pictures never change under one address.
+    let cached = if hosted { state.chats.picture(&acct, &url, now())? } else { None };
+    let (kind, bytes) = match cached {
+        Some(found) => found,
+        None => {
+            let (kind, bytes) = if hosted {
+                let bytes = crate::mail::graph_bytes(&state, account_id, &url).await?;
+                (sniff(&bytes).ok_or_else(|| AppError::Other("not a picture PeetMail can show".into()))?.to_string(), bytes)
+            } else {
+                crate::mail::fetch_image(&state.http, &url).await?
+            };
+            if bytes.len() > MAX_FETCHED_BYTES {
+                return Err(AppError::Other("that picture is too big to show".into()));
+            }
+            if hosted {
+                state.chats.save_picture(&acct, &url, &kind, &bytes, now())?;
+            }
+            (kind, bytes)
+        }
     };
-    if bytes.len() > MAX_FETCHED_BYTES {
-        return Err(AppError::Other("that picture is too big to show".into()));
-    }
     Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 

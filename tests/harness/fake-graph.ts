@@ -79,7 +79,7 @@ type Upload = { draftId: string; name: string; contentType: string; size: number
 type ChangeKind = "upsert" | "partial" | "remove";
 type Change = { seq: number; id: string; kind: ChangeKind; fields?: Json; folders: string[] };
 type Session = { items: Json[]; pageSize: number; deltaLink: string };
-type Reply = (status: number, body: Json | string, headers?: Record<string, string>) => void;
+type Reply = { (status: number, body: Json | string, headers?: Record<string, string>): void; bytes: (status: number, bytes: Buffer, contentType: string) => void };
 
 export type RequestRecord = { method: string; path: string; query: string; status: number; at: number };
 
@@ -104,6 +104,8 @@ export type FakeConfig = {
   meetingProviders: { allowedOnlineMeetingProviders: string[]; defaultOnlineMeetingProvider: string };
   /** Every write (PATCH, move, send) fails with this status; 0 = off. */
   failWrites: number;
+  /** Graph answers nothing until this settles (from tests, not over /_test/config). */
+  hold?: Promise<void> | null;
   /** The next N writes get their connection cut with no response, like a dropped socket. */
   dropWrites: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
@@ -187,7 +189,6 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   /** Teams chats (fake-chat.ts). */
   const chats = new FakeChats({ id: objectId(account.mail), name: account.displayName, mail: account.mail }, `${origin}/v1.0`);
 
-  let replyBytes: (status: number, bytes: Buffer, contentType: string) => void = () => {};
 
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
     const isHtml = typeof body === "string";
@@ -214,11 +215,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", origin);
     const p = url.pathname;
-    const reply: Reply = (status, body, headers) => {
+    const reply = ((status, body, headers) => {
       if (!p.startsWith("/_test")) record(req, url, status);
       send(res, status, body, headers);
-    };
-    replyBytes = (status, bytes, contentType) => {
+    }) as Reply;
+    reply.bytes = (status, bytes, contentType) => {
       record(req, url, status);
       res.writeHead(status, { "Content-Type": contentType });
       res.end(bytes);
@@ -234,6 +235,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     if (p.startsWith("/upload/")) return uploadChunk(req, url, reply);
     if (p.startsWith("/v1.0/") || p.startsWith("/beta/")) {
+      if (state.config.hold) await state.config.hold;
       if (state.config.latencyMs) await new Promise((r) => setTimeout(r, state.config.latencyMs));
       return graph(req, url, reply);
     }
@@ -372,7 +374,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (p === "/me") return reply(200, { id: state.config.personal ? "0f1e2d3c4b5a6978" : objectId(account.mail), ...account, userPrincipalName: account.mail });
     if (/^\/(me\/chats|chats|users)(\/|$)/.test(p)) {
       const r = chats.handle(method, p, url.searchParams, isWrite ? await readBody(req) : {}, granted);
-      if (r.bytes) return replyBytes(200, r.bytes, "image/png");
+      if (r.bytes) return reply.bytes(200, r.bytes, "image/png");
       return reply(r.status, r.body ?? "");
     }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
@@ -585,7 +587,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const msg = state.messages.get(decodeURIComponent(attachmentValue[1]));
       const att = msg?.attachments?.find((a) => a.id === decodeURIComponent(attachmentValue[2]));
       if (!att) return graphError(reply, 404, "ErrorItemNotFound", "Attachment not found");
-      return replyBytes(200, Buffer.from(att.contentBytes, "base64"), att.contentType);
+      return reply.bytes(200, Buffer.from(att.contentBytes, "base64"), att.contentType);
     }
     const attachments = p.match(/^\/me\/messages\/([^/]+)\/attachments$/);
     if (attachments) {
@@ -730,7 +732,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (bytes && method === "GET") {
       const a = d.attachments.find((x) => x.id === decodeURIComponent(bytes[1]));
       if (!a) return graphError(reply, 404, "ErrorItemNotFound", "Attachment not found");
-      return replyBytes(200, Buffer.from(a.contentBytes, "base64"), a.contentType);
+      return reply.bytes(200, Buffer.from(a.contentBytes, "base64"), a.contentType);
     }
     const one = rest.match(/^attachments\/([^/]+)$/);
     if (one && method === "DELETE") {

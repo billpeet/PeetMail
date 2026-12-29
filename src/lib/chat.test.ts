@@ -1,47 +1,39 @@
 import { describe, expect, it } from "vitest";
-import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, mergeChats, rows, toggleReaction, withNewest, withOlder, type Chat, type ChatMessage, type Person } from "./chat";
+import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, emptyDraft, isEmptyDraft, latestFirst, pendingBubble, rows, toggleReaction, tone, type Chat, type ChatMessage, type Pending, type Person } from "./chat";
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 2, min)).toISOString();
 const msg = (id: string, min: number, extra: Partial<ChatMessage> = {}): ChatMessage => ({
-  id, fromId: "sam", fromName: "Sam", mine: false, createdAt: at(min), edited: false, deleted: false, html: id, editText: null, event: null, mentionsMe: false, quotes: [], attachments: [], reactions: [], ...extra,
+  id, fromId: "sam", fromName: "Sam", mine: false, createdAt: at(min), edited: false, deleted: false, html: id, editText: null, event: null, quotes: [], attachments: [], reactions: [], ...extra,
 });
 const chat = (id: string, min: number, extra: Partial<Chat> = {}): Chat => ({
-  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
+  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
 });
 const person = (name: string, id: string | null = name): Person => ({ id, name, email: null, guest: false });
 const ids = (m: { id: string }[]) => m.map((x) => x.id);
 
-describe("mergeChats", () => {
-  it("replaces known chats, keeps older pages and sorts by the last message", () => {
-    const out = mergeChats([chat("a", 5), chat("b", 4), chat("old", 1)], [chat("b", 9, { unread: true })]);
-    expect(ids(out)).toEqual(["b", "a", "old"]);
-    expect(out[0].unread).toBe(true);
-  });
-  it("compares times, not strings (Graph's fractions vary in length)", () => {
-    const out = mergeChats([], [chat("early", 0, { lastAt: "2026-12-01T10:00:00Z" }), chat("late", 0, { lastAt: "2026-12-01T10:00:00.5Z" })]);
-    expect(ids(out)).toEqual(["late", "early"]);
-  });
+it("sorts chats by time, not by text (Graph's fractions vary in length)", () => {
+  const list = [chat("early", 0, { lastAt: "2026-12-01T10:00:00Z" }), chat("late", 0, { lastAt: "2026-12-01T10:00:00.5Z" })];
+  expect(ids(latestFirst(list))).toEqual(["late", "early"]);
 });
 
-describe("loading messages", () => {
-  it("lays the newest page over what's loaded and keeps the link to older ones", () => {
-    const have = { messages: [msg("1", 1), msg("2", 2)], older: "older-link" };
-    const out = withNewest(have, { items: [msg("3", 3), msg("2", 2, { html: "edited" })], next: "page-2" });
-    expect(ids(out.messages)).toEqual(["1", "2", "3"]);
-    expect(out.messages[1].html).toBe("edited");
-    expect(out.older).toBe("older-link");
-  });
-  it("starts over when a whole page arrived since, rather than hide the gap", () => {
-    const pending = msg("local-1", 0, { pending: { state: "sending", out: { text: "x", mentions: [], images: [], quote: null } } });
-    const out = withNewest({ messages: [msg("1", 1), pending], older: null }, { items: [msg("60", 60), msg("61", 61)], next: "page-2" });
-    expect(ids(out.messages)).toEqual(["60", "61", "local-1"]);
-    expect(out.older).toBe("page-2");
-  });
-  it("puts older messages in front", () => {
-    const out = withOlder({ messages: [msg("3", 3)], older: "l" }, { items: [msg("2", 2), msg("1", 1)], next: null });
-    expect(ids(out.messages)).toEqual(["1", "2", "3"]);
-    expect(out.older).toBeNull();
-  });
+it("shows a message in the outbox as mine, with its quote and what went wrong", () => {
+  const quote = { messageId: "1", from: "Sam", preview: "Hi" };
+  const p: Pending = { id: "local", chatId: "c", at: Date.parse(at(3)), state: "failed", error: "offline", out: { text: "x", mentions: [], images: [], quote } };
+  expect(pendingBubble(p)).toMatchObject({ id: "local", mine: true, createdAt: at(3), quotes: [quote], pending: { state: "failed", error: "offline" } });
+  expect(pendingBubble({ ...p, state: "queued", error: null }).pending!.state).toBe("sending");
+});
+
+it("a draft counts once it holds words, a picture or a quote", () => {
+  expect(isEmptyDraft({ ...emptyDraft(), text: "  \n" })).toBe(true);
+  expect(isEmptyDraft({ ...emptyDraft(), text: "a" })).toBe(false);
+  expect(isEmptyDraft({ ...emptyDraft(), quote: { messageId: "1", from: "Sam", preview: "" } })).toBe(false);
+  expect(isEmptyDraft({ ...emptyDraft(), images: [{ contentType: "image/png", data: "" }] })).toBe(false);
+});
+
+it("gives a person the same colour every time, and spreads people over all of them", () => {
+  expect(tone("sam")).toBe(tone("sam"));
+  const used = new Set(Array.from({ length: 200 }, (_, i) => tone(`5a000000-0000-4000-8000-${String(i).padStart(12, "0")}`)));
+  expect([...used].sort()).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => `var(--color-tone-${n})`));
 });
 
 describe("toggleReaction", () => {

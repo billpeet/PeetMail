@@ -2,27 +2,54 @@
   import { FileText, Pencil, Reply, SmilePlus, Trash2 } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
-  import { chatApi, REACTIONS, type ChatMessage } from "#lib/chat.js";
+  import { REACTIONS, tone, type ChatMessage } from "#lib/chat.js";
+  import { pictures } from "#lib/chatPictures.js";
   import { longDate } from "#lib/format.js";
   import { openLinksExternally } from "#lib/markdown.js";
+  import Avatar from "./Avatar.svelte";
 
-  let { m, first, onquote, onjump }: { m: ChatMessage; first: boolean; onquote: () => void; onjump: (id: string) => void } = $props();
+  let { m, first, group, onquote, onjump }: { m: ChatMessage; first: boolean; group: boolean; onquote: () => void; onjump: (id: string) => void } = $props();
 
   const selected = $derived(chat.messageId === m.id);
   const time = $derived(new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(m.createdAt)));
 
-  async function load(img: HTMLImageElement, url: string) {
-    try {
-      img.src = await chatApi.image(chat.accountId!, url);
-    } catch {
-      img.alt = "This picture couldn't be loaded";
-    }
+  // Every refresh replaces the message with an equal one. Going by the text itself leaves the
+  // body alone then; writing it again would throw its pictures away and load new ones.
+  const html = $derived(m.html);
+
+  function load(img: HTMLImageElement, url: string) {
+    // Drawn with the rest of the message, not a frame later.
+    img.decoding = "sync";
+    const id = chat.accountId!;
+    const have = pictures.now(id, url);
+    if (have) img.src = have;
+    else
+      pictures.load(id, url).then(
+        (data) => (img.src = data),
+        () => {
+          img.alt = "This picture couldn't be loaded";
+          img.dataset.failed = "";
+        },
+      );
+  }
+
+  const MAX_HEIGHT = 320;
+  /** Takes the room the picture will need, when Teams says how big it is. */
+  function reserve(img: HTMLImageElement) {
+    const [w, h] = ["width", "height"].map((a) => Number(img.getAttribute(a)));
+    // The box below replaces them: together with a height limit they'd stretch it.
+    img.removeAttribute("width");
+    img.removeAttribute("height");
+    if (!w || !h) return;
+    img.style.width = `${Math.min(w, (MAX_HEIGHT * w) / h)}px`;
+    img.style.aspectRatio = `auto ${w} / ${h}`;
   }
 
   /** Rust leaves pictures without a src: Teams' own are fetched now, others when asked. */
-  function pictures(html: string) {
+  function fill(html: string) {
     return (body: HTMLElement) => {
       body.innerHTML = html;
+      body.querySelectorAll("img").forEach(reserve);
       for (const img of body.querySelectorAll<HTMLImageElement>("img[data-hosted]")) load(img, img.dataset.hosted!);
       for (const img of body.querySelectorAll<HTMLImageElement>("img[data-remote]")) {
         const button = document.createElement("button");
@@ -47,11 +74,12 @@
     data-mine={m.mine}
     data-selected={selected}
     data-state={m.pending?.state ?? "sent"}
-    class={["group relative flex flex-col px-5", first ? "pt-3" : "pt-1", m.mine ? "items-end" : "items-start"]}
+    class={["group relative flex flex-col px-5", first ? "pt-3" : "pt-1", m.mine ? "items-end" : "items-start", !m.mine && group && "pl-14"]}
   >
+    {#if first && !m.mine && group}<span class="absolute top-3.5 left-4"><Avatar id={m.fromId} name={m.fromName} size={30} /></span>{/if}
     {#if first}
       <span class="mb-1 flex items-baseline gap-2 text-xs text-ink-500">
-        {#if !m.mine}<span class="font-semibold text-ink-300">{m.fromName}</span>{/if}
+        {#if !m.mine}<span style:color={tone(m.fromId ?? m.fromName)} class="font-semibold">{m.fromName}</span>{/if}
         <time datetime={m.createdAt} title={longDate(m.createdAt)}>{time}</time>
       </span>
     {/if}
@@ -60,27 +88,26 @@
         title={longDate(m.createdAt)}
         class={[
           "min-w-0 rounded-xl px-3 py-2",
-          m.mine ? "bg-ink-800" : "bg-ink-900",
-          m.mentionsMe && "border-l-2 border-accent",
+          m.mine ? "bg-mine" : "bg-ink-900",
           selected && "ring-1 ring-accent",
           m.pending?.state === "sending" && "opacity-60",
         ]}
       >
         {#each m.deleted ? [] : m.quotes as q (q.messageId)}
-          <button data-testid="chat-quote" onclick={() => onjump(q.messageId)} class="mb-1.5 block w-full border-l-2 border-ink-500 pl-2 text-left text-xs text-ink-300 hover:text-ink-100">
+          <button data-testid="chat-quote" onclick={() => onjump(q.messageId)} class="-mx-1 mb-1.5 block w-[calc(100%+0.5rem)] rounded-md bg-ink-950/50 px-2 py-1.5 text-left text-xs text-ink-300 hover:text-ink-100">
             <span class="font-semibold">{q.from}</span>
             <span class="line-clamp-2">{q.preview}</span>
           </button>
         {/each}
         {#if m.deleted}
-          <p class="text-sm text-ink-500 italic">Message deleted</p>
+          <p class="text-sm text-ink-300 italic">Message deleted</p>
         {:else if m.pending}
           <p class="text-sm leading-relaxed break-words whitespace-pre-wrap text-ink-100 select-text">{m.pending.out.text}</p>
           {#each m.pending.out.images as img}<img src="data:{img.contentType};base64,{img.data}" alt="" class="my-1 max-h-80 max-w-full rounded" />{/each}
-        {:else if m.html}
+        {:else if html}
           <!-- Links open in the browser; they're focusable themselves, so Enter works too. -->
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div data-testid="chat-body" class="chat-body" onclick={openLinksExternally} {@attach pictures(m.html)}></div>
+          <div data-testid="chat-body" class="chat-body" onclick={openLinksExternally} {@attach fill(html)}></div>
         {/if}
         {#each m.deleted ? [] : m.attachments as a}
           <button
@@ -93,7 +120,7 @@
             <FileText size={14} class="shrink-0" /><span class="truncate">{a.name}</span>
           </button>
         {/each}
-        {#if m.edited && !m.deleted}<span data-testid="chat-edited" class="text-xs text-ink-500">Edited</span>{/if}
+        {#if m.edited && !m.deleted}<span data-testid="chat-edited" class="text-xs text-ink-300">Edited</span>{/if}
       </div>
 
       {#if !m.pending && !m.deleted}
@@ -123,7 +150,7 @@
             data-mine={r.mine}
             title={r.names.join(", ")}
             onclick={() => chat.react(m, r.emoji)}
-            class={["rounded-full border px-2 py-0.5 text-xs", r.mine ? "border-accent text-ink-100" : "border-ink-700 text-ink-300 hover:text-ink-100"]}>{r.emoji} {r.count}</button
+            class={["rounded-full border px-2 py-0.5 text-xs", r.mine ? "border-accent bg-mine text-ink-100" : "border-ink-700 text-ink-300 hover:text-ink-100"]}>{r.emoji} {r.count}</button
           >
         {/each}
       </div>
@@ -131,10 +158,10 @@
     {#if m.pending?.state === "sending"}
       <span class="mt-0.5 text-xs text-ink-500">Sending…</span>
     {:else if m.pending}
-      <span class="mt-0.5 flex gap-3 text-xs text-red-300">
-        Not sent
-        <button data-testid="chat-retry" onclick={() => chat.retry(m)} class="text-ink-300 hover:text-ink-100">Try again</button>
-        <button data-testid="chat-discard" onclick={() => chat.discard(m)} class="text-ink-300 hover:text-ink-100">Discard</button>
+      <span class="mt-0.5 flex max-w-[75%] flex-wrap justify-end gap-x-3 text-xs text-red-300">
+        <span data-testid="chat-send-error">Not sent. {m.pending.error ?? ""}</span>
+        <button data-testid="chat-retry" onclick={() => chat.retry(m.id)} class="text-ink-300 hover:text-ink-100">Try again</button>
+        <button data-testid="chat-discard" onclick={() => chat.discard(m.id)} class="text-ink-300 hover:text-ink-100">Discard</button>
       </span>
     {/if}
   </div>

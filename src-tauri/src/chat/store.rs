@@ -1,0 +1,805 @@
+//! What the chat window shows, kept in `chat.db` next to the mail database: chats, their
+//! recent messages, what's marked done, drafts, unsent messages and pictures.
+//!
+//! A file of its own, so a schema change here never stops an older PeetMail opening the mail
+//! database, and dropping the feature is deleting a file. When it can't be opened (damaged,
+//! or written by a newer version) chat works from memory for that run and the file is left
+//! alone.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::parse::{millis, Chat, Message};
+use super::Outgoing;
+use crate::error::Result;
+
+const MIGRATIONS: &[&str] = &[include_str!("../../migrations/chat/0001_init.sql")];
+
+/// Bump when parse.rs or html.rs change what they make of a message: cached ones are
+/// fetched again rather than shown as an older version understood (or sanitized) them.
+const PARSER: i64 = 3;
+
+/// How many messages a chat opens with, and loads at a time further back.
+pub const PAGE: usize = 50;
+/// Pictures kept, least recently seen dropped first.
+const PICTURE_BYTES: i64 = 200 * 1024 * 1024;
+/// A chat seen for the first time starts out done when it's read and this old.
+const SETTLED_MS: i64 = 7 * 86_400_000;
+
+pub struct Store {
+    path: Option<PathBuf>,
+    /// Opened on first use: most runs never open the chat window.
+    conn: OnceLock<Mutex<Connection>>,
+}
+
+/// A message on its way out, or one that didn't get there.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pending {
+    pub id: String,
+    pub chat_id: String,
+    pub at: i64,
+    pub state: String,
+    pub error: Option<String>,
+    pub out: Outgoing,
+}
+
+/// Everything the window starts with.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Start {
+    pub chats: Vec<Chat>,
+    pub drafts: HashMap<String, Value>,
+    pub outbox: Vec<Pending>,
+}
+
+/// Part of a chat, oldest first.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Window {
+    pub messages: Vec<Message>,
+    /// There are older ones, here or at Teams.
+    pub more: bool,
+}
+
+/// How a chat's cached messages can be brought up to date.
+#[derive(Debug, PartialEq)]
+pub enum Known {
+    Nothing,
+    /// Complete up to this lastModifiedDateTime.
+    UpTo(String),
+}
+
+fn open(path: &Path) -> Result<Option<Connection>> {
+    let mut c = Connection::open(path)?;
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > MIGRATIONS.len() as i64 {
+        log::warn!("chat.db is from a newer version (schema {version}); chat works from memory this time");
+        return Ok(None);
+    }
+    c.pragma_update(None, "journal_mode", "WAL")?;
+    prepare(&mut c)?;
+    Ok(Some(c))
+}
+
+fn prepare(c: &mut Connection) -> Result<()> {
+    // secure_delete: signing out leaves no messages behind in the file's free pages.
+    c.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;")?;
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+        let tx = c.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    let parser: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    if parser != PARSER {
+        let tx = c.transaction()?;
+        tx.execute_batch("DELETE FROM messages; UPDATE chats SET watermark = NULL, checked_at = NULL, complete = 0;")?;
+        tx.pragma_update(None, "application_id", PARSER)?;
+        tx.commit()?;
+    }
+    // Whether these got there isn't known, and sending twice is worse than asking.
+    c.execute("UPDATE outbox SET state = 'failed', error = 'PeetMail closed before Teams confirmed it. Check it isn''t in the chat before sending it again.' WHERE state = 'sending'", [])?;
+    c.execute("UPDATE outbox SET state = 'failed', error = 'PeetMail closed before it was sent.' WHERE state = 'queued'", [])?;
+    Ok(())
+}
+
+fn in_memory() -> Connection {
+    let mut c = Connection::open_in_memory().expect("an in-memory database");
+    prepare(&mut c).expect("the chat schema");
+    c
+}
+
+const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at";
+
+/// Done holds until somebody else writes. What I write, here or elsewhere, doesn't undo it.
+fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Chat>> {
+    let (json, done_at, theirs_at, read_at, last_at): (String, Option<i64>, Option<i64>, Option<i64>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    Ok(serde_json::from_str::<Chat>(&json).ok().map(|mut c| {
+        c.done = done_at.is_some_and(|d| theirs_at.is_none_or(|t| t <= d));
+        c.unread = c.unread && read_at.is_none_or(|r| last_at > r);
+        c
+    }))
+}
+
+fn save_chat(c: &Connection, acct: &str, chat: &Chat, now: i64) -> Result<()> {
+    let Some(at) = millis(&chat.last_at) else { return Ok(()) };
+    let theirs = (!chat.preview_mine && !chat.preview_event && !chat.preview.is_empty()).then_some(at);
+    // First seen: read and answered, or read and old, isn't waiting for anything.
+    let settled = !chat.unread && (chat.preview_mine || chat.preview_event || at < now - SETTLED_MS);
+    c.execute(
+        "INSERT INTO chats (acct, id, json, last_at, theirs_at, done_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (acct, id) DO UPDATE SET json = excluded.json, last_at = excluded.last_at,
+           theirs_at = MAX(COALESCE(theirs_at, 0), COALESCE(excluded.theirs_at, 0))",
+        params![acct, chat.id, serde_json::to_string(chat)?, at, theirs, settled.then_some(at)],
+    )?;
+    Ok(())
+}
+
+fn save_messages(c: &Connection, acct: &str, chat_id: &str, messages: &[Message]) -> Result<()> {
+    let mut put = c.prepare_cached("INSERT INTO messages (acct, chat_id, id, at, json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET at = excluded.at, json = excluded.json")?;
+    for m in messages {
+        if let Some(at) = millis(&m.created_at) {
+            put.execute(params![acct, chat_id, m.id, at, serde_json::to_string(m)?])?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps messages only for a chat that's here: its account may have been signed out while
+/// they were on their way.
+fn commit_if_listed(rows: usize, tx: rusqlite::Transaction) -> Result<()> {
+    if rows > 0 {
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// The last message seen in a chat (`?1` account, `?2` chat). Opening a chat can show one
+/// the list hasn't caught up with yet.
+const LAST_SEEN: &str = "MAX(last_at, COALESCE(theirs_at, 0), COALESCE((SELECT MAX(at) FROM messages WHERE acct = ?1 AND chat_id = ?2), 0))";
+
+fn message_rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Message>> {
+    let mut q = c.prepare_cached(sql)?;
+    let rows = q.query_map(p, |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for json in rows {
+        out.extend(serde_json::from_str::<Message>(&json?).ok());
+    }
+    Ok(out)
+}
+
+impl Store {
+    /// `chat.db` beside the mail database; in memory when that is (tests).
+    pub fn beside(mail_db: Option<&Path>) -> Self {
+        Self { path: mail_db.map(|p| p.with_file_name("chat.db")), conn: OnceLock::new() }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.get_or_init(|| {
+            let opened = self.path.as_deref().map(open);
+            Mutex::new(match opened {
+                Some(Ok(Some(c))) => c,
+                Some(Err(e)) => {
+                    log::error!("opening chat.db: {e}; chat works from memory this time");
+                    in_memory()
+                }
+                _ => in_memory(),
+            })
+        });
+        // A panic rolled its transaction back on the way out; the connection is fine.
+        f(&mut conn.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn my_id(&self, acct: &str) -> Result<Option<String>> {
+        self.with(|c| Ok(c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?))
+    }
+
+    pub fn set_my_id(&self, acct: &str, id: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("INSERT OR REPLACE INTO me (acct, id) VALUES (?1, ?2)", [acct, id])?;
+            Ok(())
+        })
+    }
+
+    /// The account was signed out: nothing of its chats stays.
+    pub fn forget(&self, acct: &str) -> Result<()> {
+        // Don't create the file just to find it empty.
+        if self.conn.get().is_none() && self.path.as_deref().is_some_and(|p| !p.exists()) {
+            return Ok(());
+        }
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    // ---------- chats ----------
+
+    /// Latest message first.
+    pub fn chats(&self, acct: &str) -> Result<Vec<Chat>> {
+        self.with(|c| {
+            let mut q = c.prepare_cached(&format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 ORDER BY last_at DESC, id"))?;
+            let rows = q.query_map([acct], chat_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().flatten().collect())
+        })
+    }
+
+    pub fn chat(&self, acct: &str, id: &str) -> Result<Option<Chat>> {
+        self.with(|c| Ok(c.query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 AND id = ?2"), [acct, id], chat_row).optional()?.flatten()))
+    }
+
+    pub fn start(&self, acct: &str) -> Result<Start> {
+        let chats = self.chats(acct)?;
+        self.with(|c| {
+            let mut q = c.prepare_cached("SELECT chat_id, json FROM drafts WHERE acct = ?1")?;
+            let drafts = q.query_map([acct], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut q = c.prepare_cached("SELECT id, chat_id, at, state, error, json FROM outbox WHERE acct = ?1 ORDER BY seq")?;
+            let outbox = q.query_map([acct], pending_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Start {
+                chats,
+                drafts: drafts.into_iter().filter_map(|(id, json)| Some((id, serde_json::from_str(&json).ok()?))).collect(),
+                outbox: outbox.into_iter().flatten().collect(),
+            })
+        })
+    }
+
+    /// The latest message in any chat, as far as the list has shown.
+    pub fn newest(&self, acct: &str) -> Result<Option<i64>> {
+        self.with(|c| Ok(c.query_row("SELECT MAX(last_at) FROM chats WHERE acct = ?1", [acct], |r| r.get(0))?))
+    }
+
+    /// Chats from Teams' list. `hidden` ones were hidden there and go.
+    pub fn save_list(&self, acct: &str, chats: &[Chat], hidden: &[String], now: i64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            for chat in chats {
+                save_chat(&tx, acct, chat, now)?;
+            }
+            for id in hidden {
+                tx.execute("DELETE FROM chats WHERE acct = ?1 AND id = ?2", [acct, id])?;
+                tx.execute("DELETE FROM messages WHERE acct = ?1 AND chat_id = ?2", [acct, id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// One just started here: it belongs in the inbox. One that was known keeps its row.
+    pub fn add_chat(&self, acct: &str, chat: &Chat) -> Result<()> {
+        let Some(at) = millis(&chat.last_at) else { return Ok(()) };
+        self.with(|c| {
+            c.execute("INSERT OR IGNORE INTO chats (acct, id, json, last_at) VALUES (?1, ?2, ?3, ?4)", params![acct, chat.id, serde_json::to_string(chat)?, at])?;
+            Ok(())
+        })
+    }
+
+    /// Done through the last message shown, so one that has arrived since still brings it back.
+    pub fn set_done(&self, acct: &str, id: &str, done: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute(&format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END WHERE acct = ?1 AND id = ?2"), params![acct, id, done])?;
+            Ok(())
+        })
+    }
+
+    pub fn set_unread(&self, acct: &str, id: &str, unread: bool) -> Result<()> {
+        self.edit_chat(acct, id, |c| c.unread = unread)?;
+        self.with(|c| {
+            c.execute(&format!("UPDATE chats SET read_at = CASE WHEN ?3 THEN NULL ELSE {LAST_SEEN} END WHERE acct = ?1 AND id = ?2"), params![acct, id, unread])?;
+            Ok(())
+        })
+    }
+
+    fn edit_chat(&self, acct: &str, id: &str, change: impl FnOnce(&mut Chat)) -> Result<()> {
+        self.with(|c| {
+            let json: Option<String> = c.query_row("SELECT json FROM chats WHERE acct = ?1 AND id = ?2", [acct, id], |r| r.get(0)).optional()?;
+            let Some(mut chat) = json.and_then(|j| serde_json::from_str::<Chat>(&j).ok()) else { return Ok(()) };
+            change(&mut chat);
+            let at = millis(&chat.last_at);
+            c.execute("UPDATE chats SET json = ?3, last_at = MAX(last_at, COALESCE(?4, 0)) WHERE acct = ?1 AND id = ?2", params![acct, id, serde_json::to_string(&chat)?, at])?;
+            Ok(())
+        })
+    }
+
+    // ---------- messages ----------
+
+    /// The newest page, or everything from `from` (the oldest message on screen) on.
+    pub fn window(&self, acct: &str, chat_id: &str, from: Option<&str>) -> Result<Window> {
+        let from = from.and_then(millis);
+        let messages = self.with(|c| match from {
+            Some(from) => message_rows(c, "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND at >= ?3 ORDER BY at DESC, id DESC", params![acct, chat_id, from]),
+            None => message_rows(c, "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![acct, chat_id, PAGE as i64]),
+        })?;
+        self.finish(acct, chat_id, messages)
+    }
+
+    /// The page before a message, from what's cached.
+    pub fn older(&self, acct: &str, chat_id: &str, before: &Before) -> Result<Window> {
+        let messages = self.with(|c| {
+            message_rows(
+                c,
+                "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND (at, id) < (?3, ?4) ORDER BY at DESC, id DESC LIMIT ?5",
+                params![acct, chat_id, millis(&before.at), before.id, PAGE as i64],
+            )
+        })?;
+        self.finish(acct, chat_id, messages)
+    }
+
+    /// `messages` came newest first; whether there's more is asked from the oldest of them.
+    fn finish(&self, acct: &str, chat_id: &str, mut messages: Vec<Message>) -> Result<Window> {
+        messages.reverse();
+        let more = self.with(|c| {
+            let complete: bool = c.query_row("SELECT complete FROM chats WHERE acct = ?1 AND id = ?2", [acct, chat_id], |r| r.get(0)).optional()?.unwrap_or(false);
+            let Some(first) = messages.first() else { return Ok(!complete) };
+            let earlier: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND (at, id) < (?3, ?4))",
+                params![acct, chat_id, millis(&first.created_at), first.id],
+                |r| r.get(0),
+            )?;
+            Ok(earlier || !complete)
+        })?;
+        Ok(Window { messages, more })
+    }
+
+    pub fn known(&self, acct: &str, chat_id: &str) -> Result<Known> {
+        self.with(|c| {
+            let mark: Option<Option<String>> = c
+                .query_row(
+                    "SELECT watermark FROM chats WHERE acct = ?1 AND id = ?2 AND EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)",
+                    [acct, chat_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(mark.flatten().map_or(Known::Nothing, Known::UpTo))
+        })
+    }
+
+    /// Everything that changed since the watermark. Changes to messages further back than
+    /// what's cached are left out: a lone old message would look like the start of the chat.
+    pub fn save_changes(&self, acct: &str, chat_id: &str, messages: &[Message], watermark: Option<&str>) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let oldest: Option<i64> = tx.query_row("SELECT MIN(at) FROM messages WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id], |r| r.get(0))?;
+            let near: Vec<Message> = messages.iter().filter(|m| millis(&m.created_at) >= oldest).cloned().collect();
+            save_messages(&tx, acct, chat_id, &near)?;
+            commit_if_listed(tx.execute("UPDATE chats SET watermark = COALESCE(?3, watermark), checked_at = last_at WHERE acct = ?1 AND id = ?2", params![acct, chat_id, watermark])?, tx)
+        })
+    }
+
+    /// The newest page, in place of whatever was cached: the two may not join up.
+    pub fn replace(&self, acct: &str, chat_id: &str, messages: &[Message], watermark: Option<&str>, complete: bool) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM messages WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?;
+            save_messages(&tx, acct, chat_id, messages)?;
+            commit_if_listed(tx.execute("UPDATE chats SET watermark = ?3, checked_at = last_at, complete = ?4 WHERE acct = ?1 AND id = ?2", params![acct, chat_id, watermark, complete])?, tx)
+        })
+    }
+
+    /// The page before everything cached.
+    pub fn save_older(&self, acct: &str, chat_id: &str, messages: &[Message], complete: bool) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            save_messages(&tx, acct, chat_id, messages)?;
+            commit_if_listed(tx.execute("UPDATE chats SET complete = ?3 WHERE acct = ?1 AND id = ?2", params![acct, chat_id, complete])?, tx)
+        })
+    }
+
+    pub fn edit_message(&self, acct: &str, chat_id: &str, id: &str, change: impl FnOnce(&mut Message)) -> Result<()> {
+        self.with(|c| {
+            let json: Option<String> = c.query_row("SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat_id, id], |r| r.get(0)).optional()?;
+            let Some(mut m) = json.and_then(|j| serde_json::from_str::<Message>(&j).ok()) else { return Ok(()) };
+            change(&mut m);
+            c.execute("UPDATE messages SET json = ?4 WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", params![acct, chat_id, id, serde_json::to_string(&m)?])?;
+            Ok(())
+        })
+    }
+
+    /// Inbox chats with something new since their messages were fetched, latest first.
+    pub fn stale(&self, acct: &str, limit: usize) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut q = c.prepare_cached(
+                "SELECT id FROM chats WHERE acct = ?1 AND (done_at IS NULL OR COALESCE(theirs_at, 0) > done_at) AND (checked_at IS NULL OR checked_at < last_at)
+                 ORDER BY last_at DESC LIMIT ?2",
+            )?;
+            let ids = q.query_map(params![acct, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
+    }
+
+    /// Drops messages from before `cutoff`. The chats stay, and load them again when asked.
+    pub fn prune(&self, cutoff: i64) -> Result<usize> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("UPDATE chats SET complete = 0 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.acct = chats.acct AND m.chat_id = chats.id AND m.at < ?1)", [cutoff])?;
+            let n = tx.execute("DELETE FROM messages WHERE at < ?1", [cutoff])?;
+            tx.commit()?;
+            Ok(n)
+        })
+    }
+
+    // ---------- drafts and unsent messages ----------
+
+    pub fn set_draft(&self, acct: &str, chat_id: &str, draft: Option<&Value>) -> Result<()> {
+        self.with(|c| {
+            match draft {
+                Some(d) => c.execute("INSERT OR REPLACE INTO drafts (acct, chat_id, json) VALUES (?1, ?2, ?3)", params![acct, chat_id, d.to_string()])?,
+                None => c.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?,
+            };
+            Ok(())
+        })
+    }
+
+    /// Queues a message; the draft it was is gone in the same step.
+    pub fn queue(&self, acct: &str, chat_id: &str, id: &str, out: &Outgoing, now: i64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("INSERT INTO outbox (id, acct, chat_id, at, json, state) VALUES (?1, ?2, ?3, ?4, ?5, 'queued')", params![id, acct, chat_id, now, serde_json::to_string(out)?])?;
+            tx.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Takes the next queued message to send, oldest first.
+    pub fn take_queued(&self, acct: &str) -> Result<Option<Pending>> {
+        self.with(|c| {
+            let row = c
+                .query_row(
+                    "UPDATE outbox SET state = 'sending', error = NULL WHERE seq = (SELECT MIN(seq) FROM outbox WHERE acct = ?1 AND state = 'queued') RETURNING id, chat_id, at, state, error, json",
+                    [acct],
+                    pending_row,
+                )
+                .optional()?;
+            Ok(row.flatten())
+        })
+    }
+
+    /// Only a failed one goes again: a double click can't queue it twice. False when it never
+    /// got into the outbox.
+    pub fn retry(&self, acct: &str, id: &str) -> Result<bool> {
+        self.with(|c| {
+            c.execute("UPDATE outbox SET state = 'queued', error = NULL WHERE acct = ?1 AND id = ?2 AND state = 'failed'", [acct, id])?;
+            Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE acct = ?1 AND id = ?2)", [acct, id], |r| r.get(0))?)
+        })
+    }
+
+    pub fn discard(&self, acct: &str, id: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM outbox WHERE acct = ?1 AND id = ?2 AND state = 'failed'", [acct, id])?;
+            Ok(())
+        })
+    }
+
+    pub fn failed(&self, id: &str, error: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE outbox SET state = 'failed', error = ?2 WHERE id = ?1", [id, error])?;
+            Ok(())
+        })
+    }
+
+    /// It's in the chat now: Teams' copy takes the place of the one in the outbox.
+    pub fn sent(&self, acct: &str, chat_id: &str, id: &str, m: &Message, preview: &str) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+            // Alone it would pass for the whole chat; with nothing cached the next look fetches it.
+            let cached: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, chat_id], |r| r.get(0))?;
+            if cached {
+                save_messages(&tx, acct, chat_id, std::slice::from_ref(m))?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.edit_chat(acct, chat_id, |c| {
+            c.preview = preview.into();
+            c.preview_mine = true;
+            c.preview_event = false;
+            c.preview_from = None;
+            c.last_at = m.created_at.clone();
+            c.unread = false;
+        })
+    }
+
+    // ---------- pictures ----------
+
+    pub fn picture(&self, acct: &str, url: &str, now: i64) -> Result<Option<(String, Vec<u8>)>> {
+        self.with(|c| Ok(c.query_row("UPDATE pictures SET used = ?3 WHERE acct = ?1 AND url = ?2 RETURNING kind, data", params![acct, url, now], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))
+    }
+
+    pub fn save_picture(&self, acct: &str, url: &str, kind: &str, data: &[u8], now: i64) -> Result<()> {
+        self.save_picture_within(acct, url, kind, data, now, PICTURE_BYTES)
+    }
+
+    fn save_picture_within(&self, acct: &str, url: &str, kind: &str, data: &[u8], now: i64, limit: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("INSERT OR REPLACE INTO pictures (acct, url, kind, data, used) VALUES (?1, ?2, ?3, ?4, ?5)", params![acct, url, kind, data, now])?;
+            c.execute(
+                "DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(LENGTH(data)) OVER (ORDER BY used DESC, rowid DESC) AS total FROM pictures) WHERE total > ?1)",
+                [limit],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// A message to look back from.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Before {
+    pub id: String,
+    pub at: String,
+}
+
+fn pending_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Pending>> {
+    let json: String = r.get(5)?;
+    let (id, chat_id, at, state, error) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+    Ok(serde_json::from_str(&json).ok().map(|out| Pending { id, chat_id, at, state, error, out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ME: &str = "me@contoso.com";
+    const DAY: i64 = 86_400_000;
+    /// 2026-12-01T00:00:00Z
+    const NOW: i64 = 1_796_083_200_000;
+
+    fn at(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+    fn chat(id: &str, last: i64, mine: bool, unread: bool) -> Chat {
+        Chat {
+            id: id.into(),
+            kind: "group".into(),
+            title: id.into(),
+            members: vec![],
+            tenant_id: None,
+            preview: "hi".into(),
+            preview_from: None,
+            preview_mine: mine,
+            preview_event: false,
+            last_at: at(last),
+            unread,
+            done: false,
+            web_url: None,
+        }
+    }
+    fn msg(id: i64) -> Message {
+        Message {
+            id: id.to_string(),
+            from_id: None,
+            from_name: "Sam".into(),
+            mine: false,
+            created_at: at(NOW + id),
+            edited: false,
+            deleted: false,
+            html: format!("m{id}"),
+            edit_text: None,
+            event: None,
+            quotes: vec![],
+            attachments: vec![],
+            reactions: vec![],
+        }
+    }
+    fn msgs(ids: std::ops::Range<i64>) -> Vec<Message> {
+        ids.map(msg).collect()
+    }
+    fn out(text: &str) -> Outgoing {
+        Outgoing { text: text.into(), mentions: vec![], images: vec![], quote: None }
+    }
+    fn store() -> Store {
+        Store::beside(None)
+    }
+    fn done(s: &Store, id: &str) -> bool {
+        s.chat(ME, id).unwrap().unwrap().done
+    }
+    fn ids(w: &Window) -> Vec<i64> {
+        w.messages.iter().map(|m| m.id.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_first_look_puts_only_what_may_need_an_answer_in_the_inbox() {
+        let s = store();
+        let list = [chat("unread-old", NOW - 30 * DAY, false, true), chat("theirs", NOW - DAY, false, false), chat("mine", NOW - DAY, true, false), chat("old", NOW - 8 * DAY, false, false)];
+        s.save_list(ME, &list, &[], NOW).unwrap();
+        assert_eq!(["unread-old", "theirs", "mine", "old"].map(|c| done(&s, c)), [false, false, true, true]);
+    }
+
+    #[test]
+    fn done_lasts_until_somebody_else_writes() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, true)], &[], NOW).unwrap();
+        s.set_done(ME, "a", true).unwrap();
+        assert!(done(&s, "a"));
+        // The same list again, then something I wrote on my phone, then somebody joining.
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        s.save_list(ME, &[chat("a", NOW + 1, true, false)], &[], NOW).unwrap();
+        s.save_list(ME, &[Chat { preview_event: true, ..chat("a", NOW + 2, false, false) }], &[], NOW).unwrap();
+        assert!(done(&s, "a"));
+        s.save_list(ME, &[chat("a", NOW + 3, false, true)], &[], NOW).unwrap();
+        assert!(!done(&s, "a"));
+        // Their message stays in mind when I answer: only done puts it away.
+        s.save_list(ME, &[chat("a", NOW + 4, true, false)], &[], NOW).unwrap();
+        assert!(!done(&s, "a"));
+        s.set_done(ME, "a", true).unwrap();
+        assert!(done(&s, "a"));
+        s.set_done(ME, "a", false).unwrap();
+        assert!(!done(&s, "a"));
+        // Done covers what the open chat showed, even when the list was behind.
+        s.replace(ME, "a", &[msg(9)], Some("w"), true).unwrap();
+        s.set_done(ME, "a", true).unwrap();
+        s.save_list(ME, &[chat("a", NOW + 9, false, true)], &[], NOW).unwrap();
+        assert!(done(&s, "a"));
+    }
+
+    #[test]
+    fn reading_here_holds_until_the_next_message_whatever_teams_still_says() {
+        let s = store();
+        let unread = |s: &Store| s.chat(ME, "a").unwrap().unwrap().unread;
+        s.save_list(ME, &[chat("a", NOW, false, true)], &[], NOW).unwrap();
+        s.set_unread(ME, "a", false).unwrap();
+        s.save_list(ME, &[chat("a", NOW, false, true)], &[], NOW).unwrap();
+        assert!(!unread(&s));
+        s.save_list(ME, &[chat("a", NOW + 1, false, true)], &[], NOW).unwrap();
+        assert!(unread(&s));
+        s.set_unread(ME, "a", false).unwrap();
+        s.set_unread(ME, "a", true).unwrap();
+        assert!(unread(&s));
+    }
+
+    #[test]
+    fn a_chat_opens_with_a_page_and_goes_back_through_the_cache_then_teams() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        assert!(matches!(s.window(ME, "a", None).unwrap(), Window { more: true, messages } if messages.is_empty()));
+        s.replace(ME, "a", &msgs(100..150), Some("w"), false).unwrap();
+        s.save_older(ME, "a", &msgs(50..100), false).unwrap();
+        let w = s.window(ME, "a", None).unwrap();
+        assert_eq!((ids(&w)[0], ids(&w).len(), w.more), (100, PAGE, true));
+        let before = |w: &Window| Before { id: w.messages[0].id.clone(), at: w.messages[0].created_at.clone() };
+        let w = s.older(ME, "a", &before(&w)).unwrap();
+        assert_eq!((ids(&w)[0], ids(&w).len(), w.more), (50, PAGE, true));
+        let w = s.older(ME, "a", &before(&w)).unwrap();
+        assert!(w.messages.is_empty() && w.more, "Teams has more");
+        s.save_older(ME, "a", &msgs(40..50), true).unwrap();
+        let w = s.window(ME, "a", Some(&at(NOW + 40))).unwrap();
+        assert_eq!((ids(&w).len(), w.more), (110, false));
+    }
+
+    #[test]
+    fn changes_update_what_is_cached_and_never_leave_a_gap() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        assert_eq!(s.known(ME, "a").unwrap(), Known::Nothing);
+        s.replace(ME, "a", &msgs(10..12), Some("w1"), false).unwrap();
+        assert_eq!(s.known(ME, "a").unwrap(), Known::UpTo("w1".into()));
+        let edited = Message { html: "edited".into(), ..msg(10) };
+        s.save_changes(ME, "a", &[edited, msg(12), msg(3)], Some("w2")).unwrap();
+        let w = s.window(ME, "a", None).unwrap();
+        assert_eq!(ids(&w), vec![10, 11, 12], "3 is further back than the cache reaches");
+        assert_eq!(w.messages[0].html, "edited");
+        assert_eq!(s.known(ME, "a").unwrap(), Known::UpTo("w2".into()));
+    }
+
+    #[test]
+    fn only_inbox_chats_with_something_new_are_fetched_ahead() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, true), chat("b", NOW - 1, false, true), chat("c", NOW - 2, true, false)], &[], NOW).unwrap();
+        assert_eq!(s.stale(ME, 10).unwrap(), ["a", "b"]);
+        s.replace(ME, "a", &[msg(0)], Some("w"), true).unwrap();
+        assert_eq!(s.stale(ME, 10).unwrap(), ["b"]);
+        s.save_list(ME, &[chat("a", NOW + 5, false, true)], &[], NOW).unwrap();
+        assert_eq!(s.stale(ME, 10).unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn old_messages_go_and_can_be_loaded_again() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        s.replace(ME, "a", &msgs(1..11), Some("w"), true).unwrap();
+        assert_eq!(s.prune(NOW + 6).unwrap(), 5);
+        let w = s.window(ME, "a", None).unwrap();
+        assert_eq!((ids(&w)[0], w.more), (6, true));
+        assert_eq!(s.prune(NOW + 6).unwrap(), 0);
+    }
+
+    #[test]
+    fn unsent_messages_go_in_order_and_survive_a_restart_as_failed() {
+        let dir = std::env::temp_dir().join(format!("peetmail-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mail = dir.join("peetmail.db");
+        let s = Store::beside(Some(&mail));
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        s.replace(ME, "a", &[msg(1)], Some("w"), true).unwrap();
+        s.set_draft(ME, "a", Some(&serde_json::json!({ "text": "one" }))).unwrap();
+        s.queue(ME, "a", "l1", &out("one"), NOW).unwrap();
+        s.queue(ME, "a", "l2", &out("two"), NOW).unwrap();
+        s.queue(ME, "a", "l3", &out("three"), NOW).unwrap();
+        assert!(s.start(ME).unwrap().drafts.is_empty());
+        assert_eq!(s.take_queued(ME).unwrap().unwrap().id, "l1");
+        s.sent(ME, "a", "l1", &Message { mine: true, ..msg(2) }, "one").unwrap();
+        assert_eq!(s.take_queued(ME).unwrap().unwrap().id, "l2");
+        drop(s);
+
+        let s = Store::beside(Some(&mail));
+        let start = s.start(ME).unwrap();
+        assert_eq!(start.outbox.iter().map(|p| (p.id.as_str(), p.state.as_str(), p.out.text.as_str())).collect::<Vec<_>>(), [("l2", "failed", "two"), ("l3", "failed", "three")]);
+        assert!(start.outbox[0].error.as_deref().unwrap().contains("Check it isn't in the chat"));
+        assert_eq!((start.chats[0].preview.as_str(), start.chats[0].preview_mine), ("one", true));
+        assert_eq!(ids(&s.window(ME, "a", None).unwrap()), vec![1, 2]);
+        assert!(s.take_queued(ME).unwrap().is_none(), "nothing goes by itself");
+        assert!(s.retry(ME, "l3").unwrap() && !s.retry(ME, "never queued").unwrap());
+        assert_eq!(s.take_queued(ME).unwrap().unwrap().id, "l3");
+        s.discard(ME, "l3").unwrap();
+        s.discard(ME, "l2").unwrap();
+        assert_eq!(s.start(ME).unwrap().outbox.len(), 1, "one being sent can't be discarded");
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn signing_out_leaves_nothing_and_touches_no_other_account() {
+        let s = store();
+        for acct in [ME, "other@contoso.com"] {
+            s.set_my_id(acct, "id").unwrap();
+            s.save_list(acct, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+            s.replace(acct, "a", &[msg(1)], Some("w"), true).unwrap();
+            s.set_draft(acct, "a", Some(&serde_json::json!({}))).unwrap();
+            s.save_picture(acct, "u", "image/png", b"x", NOW).unwrap();
+        }
+        s.forget(ME).unwrap();
+        s.replace(ME, "a", &[msg(1)], Some("w"), true).unwrap(); // one that was on its way
+        assert!(s.my_id(ME).unwrap().is_none() && s.chats(ME).unwrap().is_empty() && s.picture(ME, "u", NOW).unwrap().is_none());
+        assert!(s.start(ME).unwrap().drafts.is_empty() && s.window(ME, "a", None).unwrap().messages.is_empty());
+        assert_eq!(s.chats("other@contoso.com").unwrap().len(), 1);
+        assert_eq!(s.window("other@contoso.com", "a", None).unwrap().messages.len(), 1);
+    }
+
+    #[test]
+    fn a_hidden_chat_goes_and_a_new_one_starts_in_the_inbox() {
+        let s = store();
+        s.add_chat(ME, &Chat { preview: String::new(), ..chat("new", NOW, false, false) }).unwrap();
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        assert!(!done(&s, "new"));
+        s.save_list(ME, &[], &["a".into()], NOW).unwrap();
+        assert!(s.chat(ME, "a").unwrap().is_none());
+    }
+
+    #[test]
+    fn pictures_keep_to_their_limit_dropping_the_least_recently_seen() {
+        let s = store();
+        let put = |url: &str, now| s.save_picture_within(ME, url, "image/png", &[0; 10], now, 25).unwrap();
+        put("a", 1);
+        put("b", 2);
+        assert!(s.picture(ME, "a", 3).unwrap().is_some());
+        put("c", 4);
+        assert!(s.picture(ME, "b", 5).unwrap().is_none());
+        assert!(s.picture(ME, "a", 5).unwrap().is_some() && s.picture(ME, "c", 5).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_file_from_a_newer_version_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("peetmail-chat-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("chat.db");
+        Connection::open(&file).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        let s = Store::beside(Some(&dir.join("peetmail.db")));
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        assert_eq!(s.chats(ME).unwrap().len(), 1);
+        drop(s);
+        assert_eq!(Connection::open(&file).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 99);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

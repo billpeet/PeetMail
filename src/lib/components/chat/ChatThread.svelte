@@ -1,16 +1,17 @@
 <script lang="ts">
-  import { ExternalLink } from "@lucide/svelte";
+  import { Check, ExternalLink, Undo2 } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
   import { dayLabel, rows, type Chat } from "#lib/chat.js";
   import { count } from "#lib/format.js";
+  import Avatar from "./Avatar.svelte";
   import ChatComposer from "./ChatComposer.svelte";
   import MessageBubble from "./MessageBubble.svelte";
 
   let { c, input = $bindable() }: { c: Chat; input?: HTMLTextAreaElement } = $props();
 
   let scroller: HTMLElement | undefined = $state();
-  const list = $derived(rows(chat.thread?.messages ?? []));
+  const list = $derived(rows(chat.messages));
   const people = $derived(c.members.map((m) => m.name).join(", "));
 
   const find = (id: string) => scroller?.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
@@ -34,16 +35,20 @@
 
 <section data-testid="chat-thread" data-chat-id={c.id} class="flex min-h-0 min-w-0 flex-1 flex-col">
   <header class="flex h-12 shrink-0 items-center gap-3 border-b border-ink-800 px-5">
+    <Avatar chat={c} size={28} />
     <h1 data-testid="chat-title" class="truncate text-[15px] font-semibold text-ink-100">{c.title}</h1>
     {#if c.kind !== "oneOnOne"}<span title={people} class="shrink-0 text-xs text-ink-500">{count(c.members.length + 1, "person", "people")}</span>{/if}
+    <button data-testid="chat-toggle-done" title={c.done ? "Back to the inbox (E)" : "Done (E)"} aria-label={c.done ? "Back to the inbox" : "Done"} onclick={() => chat.toggleDone(c)} class="icon-btn ml-auto">
+      {#if c.done}<Undo2 size={16} />{:else}<Check size={17} />{/if}
+    </button>
     {#if c.webUrl}
-      <button data-testid="chat-open-teams" title="Open in Teams" aria-label="Open in Teams" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn ml-auto"><ExternalLink size={15} /></button>
+      <button data-testid="chat-open-teams" title="Open in Teams" aria-label="Open in Teams" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn"><ExternalLink size={15} /></button>
     {/if}
   </header>
 
   <div data-testid="chat-messages" data-loaded={!!chat.thread} bind:this={scroller} {onscroll} class="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto">
     <div class="pb-4">
-      {#if chat.thread?.older}
+      {#if chat.thread?.more && chat.thread.messages.length}
         <button data-testid="chat-older" onclick={() => chat.loadOlder()} class="w-full py-3 text-xs text-ink-500 hover:text-ink-100">{chat.loadingOlder ? "Loading…" : "Load older messages"}</button>
       {/if}
       {#each list as row (row.key)}
@@ -53,6 +58,7 @@
           <MessageBubble
             m={row.m}
             first={row.first}
+            group={c.kind !== "oneOnOne"}
             onjump={jump}
             onquote={() => {
               chat.quote(row.m);

@@ -5,6 +5,8 @@
   import { chatApi, type Person } from "#lib/chat.js";
   import { latestOnly, STALE } from "#lib/latest.js";
 
+  let { onopen }: { onopen: () => void } = $props();
+
   let input: HTMLInputElement | undefined = $state();
   let query = $state("");
   let topic = $state("");
@@ -55,6 +57,7 @@
     error = null;
     try {
       await chat.create(people, topic);
+      onopen();
     } catch (e) {
       error = String(e);
     } finally {

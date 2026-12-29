@@ -18,7 +18,7 @@ pub struct Person {
     pub guest: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {
     pub id: String,
@@ -32,12 +32,17 @@ pub struct Chat {
     pub preview: String,
     pub preview_from: Option<String>,
     pub preview_mine: bool,
+    /// The last thing in it is an event, not something anyone wrote.
+    pub preview_event: bool,
     pub last_at: String,
     pub unread: bool,
+    /// Put away until somebody writes in it again. PeetMail's own idea (store.rs): Teams
+    /// knows nothing of it.
+    pub done: bool,
     pub web_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub id: String,
@@ -53,13 +58,12 @@ pub struct Message {
     pub edit_text: Option<String>,
     /// Something that happened rather than something said ("Sam added Priya").
     pub event: Option<String>,
-    pub mentions_me: bool,
     pub quotes: Vec<Quote>,
     pub attachments: Vec<Attachment>,
     pub reactions: Vec<Reaction>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Quote {
     pub message_id: String,
@@ -67,7 +71,7 @@ pub struct Quote {
     pub preview: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attachment {
     pub name: String,
@@ -75,7 +79,7 @@ pub struct Attachment {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Reaction {
     pub emoji: String,
@@ -85,8 +89,7 @@ pub struct Reaction {
 }
 
 /// A page of a list, and the link to the next one.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Page<T> {
     pub items: Vec<T>,
     pub next: Option<String>,
@@ -98,6 +101,28 @@ fn string(v: &Value) -> Option<String> {
 
 fn time(v: &Value) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|d| d.with_timezone(&Utc))
+}
+
+/// Milliseconds since 1970.
+pub fn millis(iso: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(iso).ok().map(|d| d.timestamp_millis())
+}
+
+/// The latest change among raw messages, as Graph wrote it.
+pub fn last_change(v: &Value) -> Option<String> {
+    let changes = v["value"].as_array().into_iter().flatten().filter_map(|m| string(&m["lastModifiedDateTime"]));
+    changes.max_by_key(|t| millis(t))
+}
+
+/// The chats of a page that are hidden in Teams.
+pub fn hidden(v: &Value) -> Vec<String> {
+    v["value"].as_array().into_iter().flatten().filter(|c| c["viewpoint"]["isHidden"].as_bool() == Some(true)).filter_map(|c| string(&c["id"])).collect()
+}
+
+/// What a message being sent will look like in the list of chats.
+pub fn sent_preview(text: &str) -> String {
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    if text.is_empty() { "Picture".into() } else { text }
 }
 
 pub fn page<T>(v: &Value, item: impl Fn(&Value) -> Option<T>) -> Page<T> {
@@ -160,6 +185,8 @@ pub fn chat(v: &Value, me: &str) -> Option<Chat> {
         preview,
         preview_from: from_name,
         preview_mine,
+        preview_event: is_event,
+        done: false,
         last_at: string(&last["createdDateTime"]).or_else(|| string(&v["lastUpdatedDateTime"])).or_else(|| string(&v["createdDateTime"]))?,
         unread,
         web_url: string(&v["webUrl"]),
@@ -185,7 +212,7 @@ pub fn title(members: &[Person]) -> String {
 fn body_preview(body: &Value) -> String {
     let content = body["content"].as_str().unwrap_or_default();
     let is_html = body["contentType"].as_str() == Some("html");
-    let clean = html::incoming(content, is_html);
+    let clean = html::incoming(content, is_html, &[]);
     let text: String = crate::sanitize::html_to_text(&clean).chars().take(200).collect();
     match text.trim() {
         "" if clean.contains("<img") => "Picture".into(),
@@ -233,14 +260,19 @@ pub fn message(v: &Value, me: &str) -> Option<Message> {
         created_at: string(&v["createdDateTime"])?,
         edited: !v["lastEditedDateTime"].is_null(),
         deleted,
-        html: if deleted || is_event { String::new() } else { html::incoming(content, is_html) },
+        html: if deleted || is_event { String::new() } else { html::incoming(content, is_html, &my_mentions(v, me)) },
         edit_text: if mine && !deleted && plain { html::editable_text(content, is_html) } else { None },
         event: is_event.then(|| event(&v["eventDetail"])),
-        mentions_me: v["mentions"].as_array().into_iter().flatten().any(|m| m["mentioned"]["user"]["id"].as_str() == Some(me)),
         quotes,
         attachments,
         reactions: reactions(&v["reactions"], me),
     })
+}
+
+/// The ids of the @names in a message that are me. Teams gives each word of a name its own.
+fn my_mentions(v: &Value, me: &str) -> Vec<String> {
+    let mine = |m: &&Value| m["mentioned"]["user"]["id"].as_str() == Some(me);
+    v["mentions"].as_array().into_iter().flatten().filter(mine).map(|m| m["id"].to_string()).collect()
 }
 
 /// Older reactions have names; newer ones are the emoji itself.
@@ -253,6 +285,21 @@ fn emoji(kind: &str) -> &str {
         "sad" => "😢",
         "angry" => "😡",
         other => other,
+    }
+}
+
+/// Puts one of my reactions on or takes it off, as the page did before Teams said so.
+pub fn react(list: &mut Vec<Reaction>, emoji: &str, on: bool) {
+    match list.iter().position(|r| r.emoji == emoji) {
+        Some(i) if list[i].mine != on => {
+            list[i].mine = on;
+            list[i].count = if on { list[i].count + 1 } else { list[i].count.saturating_sub(1) };
+            if list[i].count == 0 {
+                list.remove(i);
+            }
+        }
+        None if on => list.push(Reaction { emoji: emoji.into(), names: vec!["You".into()], count: 1, mine: true }),
+        _ => {}
     }
 }
 
@@ -383,12 +430,12 @@ mod tests {
             &json!({
                 "id": "2", "messageType": "message", "createdDateTime": "2026-12-01T10:00:00Z", "lastEditedDateTime": "2026-12-01T10:01:00Z", "deletedDateTime": null,
                 "from": { "user": { "id": ME, "displayName": "Boris" } },
-                "body": { "contentType": "html", "content": "<attachment id=\"1\"></attachment><p>Agreed</p>" },
+                "body": { "contentType": "html", "content": "<attachment id=\"1\"></attachment><p><at id=\"0\">Boris</at> and <at id=\"1\">Sam</at></p>" },
                 "attachments": [
                     { "id": "1", "contentType": "messageReference", "content": "{\"messageId\":\"1\",\"messagePreview\":\"Ship it?\",\"messageSender\":{\"user\":{\"id\":\"sam-id\",\"displayName\":\"Sam\"}}}" },
                     { "id": "f", "contentType": "reference", "name": "Plan.docx", "contentUrl": "https://contoso.sharepoint.com/Plan.docx" },
                 ],
-                "mentions": [{ "id": 0, "mentioned": { "user": { "id": ME } } }],
+                "mentions": [{ "id": 0, "mentioned": { "user": { "id": ME } } }, { "id": 1, "mentioned": { "user": { "id": "sam-id" } } }],
                 "reactions": [
                     { "reactionType": "like", "user": { "user": { "id": "sam-id", "displayName": "Sam" } } },
                     { "reactionType": "👍", "user": { "user": { "id": ME, "displayName": null } } },
@@ -398,8 +445,8 @@ mod tests {
             ME,
         )
         .unwrap();
-        assert!(m.mine && m.edited && m.mentions_me && !m.deleted);
-        assert_eq!(m.html, "<p>Agreed</p>");
+        assert!(m.mine && m.edited && !m.deleted);
+        assert_eq!(m.html, "<p><at data-me=\"\">Boris</at> and <at>Sam</at></p>");
         assert_eq!(m.edit_text, None, "editing here would drop the quote and the file");
         assert_eq!(m.quotes, vec![Quote { message_id: "1".into(), from: "Sam".into(), preview: "Ship it?".into() }]);
         assert_eq!(m.attachments[0].url.as_deref(), Some("https://contoso.sharepoint.com/Plan.docx"));
@@ -414,6 +461,26 @@ mod tests {
         assert_eq!(ev(json!({ "@odata.type": "#microsoft.graph.membersAddedEventMessageDetail", "initiator": { "user": { "displayName": "Sam" } }, "members": [{ "displayName": "Priya" }] })), "Sam added Priya");
         assert_eq!(ev(json!({ "@odata.type": "#microsoft.graph.membersAddedEventMessageDetail", "members": [{ "displayName": null }, { "displayName": null }] })), "Someone added 2 people");
         assert_eq!(ev(json!({ "@odata.type": "#microsoft.graph.somethingNewEventMessageDetail" })), "Chat updated");
+    }
+
+    #[test]
+    fn my_reaction_goes_on_and_off_once() {
+        let mut list = vec![Reaction { emoji: "👍".into(), names: vec!["Sam".into()], count: 1, mine: false }];
+        react(&mut list, "👍", true);
+        react(&mut list, "👍", true);
+        react(&mut list, "🎉", true);
+        assert_eq!(list.iter().map(|r| (r.count, r.mine)).collect::<Vec<_>>(), [(2, true), (1, true)]);
+        react(&mut list, "👍", false);
+        react(&mut list, "🎉", false);
+        react(&mut list, "🎉", false);
+        assert_eq!(list.iter().map(|r| (r.count, r.mine)).collect::<Vec<_>>(), [(1, false)]);
+    }
+
+    #[test]
+    fn the_last_change_is_by_time_not_by_text() {
+        let v = json!({ "value": [{ "lastModifiedDateTime": "2026-12-01T10:00:00Z" }, { "lastModifiedDateTime": "2026-12-01T10:00:00.5Z" }, {}] });
+        assert_eq!(last_change(&v).as_deref(), Some("2026-12-01T10:00:00.5Z"));
+        assert_eq!(last_change(&json!({ "value": [] })), None);
     }
 
     #[test]

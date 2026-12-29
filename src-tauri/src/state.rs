@@ -61,6 +61,8 @@ pub(crate) static OUTBOX_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::cons
 
 pub struct AppState {
     pub db: Db,
+    /// Teams chat's own database, opened when the chat window first asks for something.
+    pub chats: crate::chat::store::Store,
     pub http: reqwest::Client,
     tokens: tokio::sync::Mutex<HashMap<i64, TokenSet>>,
     /// Serializes sync runs so the timer and "sync now" never overlap. One per process, not
@@ -146,6 +148,7 @@ impl AppState {
     pub fn new(db: Db) -> Self {
         let http = http_client(CONNECT_TIMEOUT, READ_TIMEOUT);
         Self {
+            chats: crate::chat::store::Store::beside(db.path()),
             db,
             http,
             tokens: Default::default(),
