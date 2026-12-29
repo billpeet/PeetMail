@@ -157,7 +157,14 @@ export type DraftDoc = {
 /** A saved draft. */
 export type SavedDraft = { id: number; accountId: number; updatedAt: string; draft: DraftDoc };
 /** A file attached in the composer (its bytes wait in Rust until the message has gone). */
-export type DraftFile = { id: number; name: string; mime: string; size: number };
+export type DraftFile = {
+  id: number;
+  name: string;
+  mime: string;
+  size: number;
+  /** A picture in the text, which shows it as `cid:` this. */
+  contentId?: string;
+};
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
@@ -442,11 +449,13 @@ export const api = {
   undo: () => invoke<string | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
   sendMessage: (input: SendInput) => invoke<SendOutcome>("send_message", { input }),
-  /** Hands a file's bytes to Rust as the raw request body. */
-  addDraftFile: async (file: File) =>
+  /** Hands a file's bytes to Rust as the raw request body. `inText`: a picture for the text. */
+  addDraftFile: async (file: File, inText = false) =>
     invoke<DraftFile>("add_draft_file", new Uint8Array(await file.arrayBuffer()), {
-      headers: { "x-file-name": encodeURIComponent(file.name), "x-file-type": file.type },
+      headers: { "x-file-name": encodeURIComponent(file.name), "x-file-type": file.type, ...(inText ? { "x-file-inline": "1" } : {}) },
     }),
+  /** A picture in a draft's text, as a data URI. */
+  draftPicture: (id: number) => invoke<string>("draft_picture", { id }),
   removeDraftFiles: (ids: number[]) => invoke<void>("remove_draft_files", { ids }),
   /** Saves (or updates, with its id) a draft. Returns its id. */
   saveDraft: (id: number | null, accountId: number, draft: DraftDoc) => invoke<number>("save_draft", { id, accountId, draft }),

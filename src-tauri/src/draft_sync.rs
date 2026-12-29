@@ -10,7 +10,7 @@
 //! - Sending removes the server's copy. A draft started elsewhere is sent through its server
 //!   copy (Graph send, Gmail drafts.send), which keeps its threading.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::mail::graph_call;
 use crate::outbox::{Draft, DraftKind};
+use crate::pictures::{self, Content};
 use crate::state::AppState;
 use crate::{gmail, gmail_send, graph_send, sanitize};
 
@@ -36,9 +37,9 @@ fn addresses(s: &str) -> Vec<String> {
     s.split([',', ';']).map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect()
 }
 
-/// The HTML a draft goes up with (the same as it would be sent with, minus any quote).
-fn html_of(doc: &DraftDoc) -> String {
-    Draft { body: doc.body.clone(), html: doc.html.clone(), ..Default::default() }.html_body()
+/// What a draft goes up with (the same as it would be sent with, minus any quote).
+fn content_of(doc: &DraftDoc) -> Content {
+    pictures::content(&Draft { body: doc.body.clone(), html: doc.html.clone(), attachments: doc.attachments.clone(), ..Default::default() })
 }
 
 /// The server id of the draft a send came from.
@@ -99,9 +100,10 @@ fn reference_remote(state: &AppState, doc: &DraftDoc) -> Result<Option<String>> 
 async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<(String, String)> {
     let base = graph::base();
     let a = row.account_id;
+    let content = content_of(doc);
     let fields = json!({
         "subject": doc.subject,
-        "body": { "contentType": "HTML", "content": html_of(doc) },
+        "body": { "contentType": "HTML", "content": content.html },
         "toRecipients": recipients(&doc.to),
         "ccRecipients": recipients(&doc.cc),
         "bccRecipients": recipients(&doc.bcc),
@@ -136,38 +138,41 @@ async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
             created["id"].as_str().ok_or_else(|| AppError::Other("Graph returned a draft without an id".into()))?.to_string()
         }
     };
-    graph_sync_files(state, a, &rid, doc).await?;
+    graph_sync_files(state, a, &rid, doc, &content).await?;
     let v = graph_call(state, a, Method::GET, &format!("{base}/me/messages/{rid}?$select=lastModifiedDateTime"), None, &[PREFER_IMMUTABLE]).await?;
     Ok((rid, v["lastModifiedDateTime"].as_str().unwrap_or_default().to_string()))
 }
 
 /// Makes the server draft's attachments match the local files (by name). A forward keeps
 /// the original's attachments Graph copied in, except the ones taken out.
-async fn graph_sync_files(state: &AppState, account_id: i64, rid: &str, doc: &DraftDoc) -> Result<()> {
+async fn graph_sync_files(state: &AppState, account_id: i64, rid: &str, doc: &DraftDoc, content: &Content) -> Result<()> {
     let msg = format!("{}/me/messages/{rid}", graph::base());
     let list = graph_call(state, account_id, Method::GET, &format!("{msg}/attachments?$select=id,name,isInline"), None, &[PREFER_IMMUTABLE]).await?;
-    let on_server: Vec<(String, String)> = list["value"]
+    // (id, name, whether the text shows it)
+    let on_server: Vec<(String, String, bool)> = list["value"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|a| !a["isInline"].as_bool().unwrap_or(false))
-        .filter_map(|a| Some((a["id"].as_str()?.to_string(), a["name"].as_str().unwrap_or_default().to_string())))
+        .filter_map(|a| Some((a["id"].as_str()?.to_string(), a["name"].as_str().unwrap_or_default().to_string(), a["isInline"].as_bool().unwrap_or(false))))
         .collect();
-    let local = |name: &str| doc.attachments.iter().any(|f| f.name == name);
-    for (aid, name) in &on_server {
-        let keep = local(name) || (doc.kind == DraftKind::Forward && !doc.imported && !doc.dropped_attachments.contains(name));
+    for (aid, name, inline) in &on_server {
+        let keep = if *inline {
+            // The pictures of the message it answers aren't in the text, and aren't ours to
+            // take out; ones of yours that went from the text are.
+            content.pictures.iter().any(|p| p.name == *name) || !(doc.imported || pictures::made_here(name))
+        } else {
+            content.files.iter().any(|f| f.name == *name) || (doc.kind == DraftKind::Forward && !doc.imported && !doc.dropped_attachments.contains(name))
+        };
         if !keep {
             graph_call(state, account_id, Method::DELETE, &format!("{msg}/attachments/{aid}"), None, &[PREFER_IMMUTABLE]).await?;
         }
     }
-    for f in doc.attachments.iter().filter(|f| !on_server.iter().any(|(_, n)| *n == f.name)) {
-        let data = state.db.with(|c| draft_files::for_send(c, f))?;
-        if data.len() < crate::graph_send::INLINE_LIMIT {
-            let body = crate::graph_send::file_attachment(f, &data);
-            graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&body), &[PREFER_IMMUTABLE]).await?;
-        } else {
-            crate::graph_send::upload(state, account_id, &msg, f, &data).await?;
-        }
+    let there = |name: &str, shown: bool| on_server.iter().any(|(_, n, inline)| n == name && *inline == shown);
+    for p in content.pictures.iter().filter(|p| !there(&p.name, true)) {
+        graph_send::add_picture(state, account_id, &msg, p).await?;
+    }
+    for f in content.files.iter().filter(|f| !there(&f.name, false)) {
+        graph_send::add_file(state, account_id, &msg, f).await?;
     }
     Ok(())
 }
@@ -199,11 +204,8 @@ async fn gmail_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
         .find(|x| x.id == a)
         .ok_or_else(|| AppError::Other("unknown account".into()))?;
     let threading = gmail_threading(state, row, doc).await?;
-    let mut files = Vec::new();
-    for f in &doc.attachments {
-        let data = state.db.with(|c| draft_files::for_send(c, f))?;
-        files.push(gmail_send::Part { filename: f.name.clone(), mime: f.mime.clone(), data, content_id: None });
-    }
+    let content = content_of(doc);
+    let (inline, files) = gmail_send::draft_parts(state, &content)?;
     let (to, cc, bcc) = (addresses(&doc.to), addresses(&doc.cc), addresses(&doc.bcc));
     let raw = gmail_send::build(&gmail_send::Outgoing {
         from: gmail_send::format_address(account.display_name.as_deref(), &account.email),
@@ -212,10 +214,10 @@ async fn gmail_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
         bcc: &bcc,
         subject: &doc.subject,
         text: doc.body.clone(),
-        html: html_of(doc),
+        html: content.html,
         in_reply_to: threading.in_reply_to.clone(),
         references: threading.references.clone(),
-        inline: vec![],
+        inline,
         attachments: files,
     });
     let mut message = json!({ "raw": URL_SAFE_NO_PAD.encode(raw.as_bytes()) });
@@ -317,8 +319,28 @@ struct Pulled {
     meta: RemoteMeta,
     /// Its conversation (Graph conversationId, Gmail threadId).
     conversation: Option<String>,
-    /// (name, mime, a way to fetch its bytes)
-    files: Vec<(String, String, String)>,
+    /// Its attachments, and the pictures its text shows.
+    files: Vec<Wanted>,
+}
+
+/// A file of a server draft.
+struct Wanted {
+    name: String,
+    mime: String,
+    /// A picture's content id. Outlook says it only with the file itself: "" until then.
+    cid: Option<String>,
+    at: Source,
+}
+
+enum Source {
+    /// A URL to its bytes.
+    Graph(String),
+    /// A URL to an attachment of Graph's, with its content id and bytes.
+    GraphPicture(String),
+    /// A Gmail message and the part of it.
+    GmailPart(String, String),
+    /// A Gmail message, and what `gmail::content_bytes` takes.
+    GmailContent(String, String, bool),
 }
 
 /// Brings the account's server drafts in (see the module docs). Returns whether anything
@@ -355,17 +377,17 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
         };
         // Started here as a reply or forward: what it answers, and its files, stay as they are.
         let keep_files = local.is_some_and(|l| l.doc.kind != DraftKind::New && !l.doc.imported);
-        let files = if keep_files {
-            local.map(|l| l.doc.attachments.clone()).unwrap_or_default()
-        } else {
-            match fetch_files(state, account_id, google, local, &pulled.files).await {
-                Ok(f) => f,
-                Err(e) => {
-                    log::warn!("couldn't bring in a server draft's attachments: {e}");
-                    continue;
-                }
+        let wanted: Vec<&Wanted> = pulled.files.iter().filter(|w| !keep_files || w.cid.is_some()).collect();
+        let mut files = match fetch_files(state, account_id, local, &wanted, &pulled.html).await {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!("couldn't bring in a server draft's attachments: {e}");
+                continue;
             }
         };
+        if keep_files && let Some(l) = local {
+            files.extend(l.doc.attachments.iter().filter(|f| f.content_id.is_none()).cloned());
+        }
         let mut base = local.map(|l| l.doc.clone()).unwrap_or(DraftDoc { imported: true, ..Default::default() });
         // A reply written elsewhere to a conversation that's here shows with it.
         if base.conversation_id.is_none()
@@ -400,9 +422,10 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
 /// Files of a pulled draft: the local copy's where the name matches (no download for a
 /// text-only edit), else downloaded. All or nothing: a draft is never brought in short of
 /// a file (sending it through its server copy would then drop that file there too).
-async fn fetch_files(state: &AppState, account_id: i64, google: bool, local: Option<&DraftRow>, wanted: &[(String, String, String)]) -> Result<Vec<DraftFile>> {
+/// `html`: the draft's text; a picture it doesn't show isn't brought in.
+async fn fetch_files(state: &AppState, account_id: i64, local: Option<&DraftRow>, wanted: &[&Wanted], html: &str) -> Result<Vec<DraftFile>> {
     let mut added = Vec::new();
-    let result = fetch_files_into(state, account_id, google, local, wanted, &mut added).await;
+    let result = fetch_files_into(state, account_id, local, wanted, html, &mut added).await;
     if result.is_err() {
         state.db.with(|c| draft_files::remove(c, &added))?;
     }
@@ -412,25 +435,48 @@ async fn fetch_files(state: &AppState, account_id: i64, google: bool, local: Opt
 async fn fetch_files_into(
     state: &AppState,
     account_id: i64,
-    google: bool,
     local: Option<&DraftRow>,
-    wanted: &[(String, String, String)],
+    wanted: &[&Wanted],
+    html: &str,
     added: &mut Vec<i64>,
 ) -> Result<Vec<DraftFile>> {
-    let mut out = Vec::new();
-    for (name, mime, source) in wanted {
-        if let Some(f) = local.and_then(|l| l.doc.attachments.iter().find(|f| f.name == *name)) {
+    let shows = |cid: &str| html.contains(&format!("\"cid:{}\"", cid.replace('&', "&amp;")));
+    let mut out: Vec<DraftFile> = Vec::new();
+    for w in wanted {
+        let have = local.and_then(|l| {
+            l.doc.attachments.iter().find(|f| {
+                let same = match (&w.cid, &f.content_id) {
+                    (None, None) => true,
+                    (Some(theirs), Some(ours)) => (theirs.is_empty() || theirs == ours) && shows(ours),
+                    _ => false,
+                };
+                // Two pictures can have one name (Gmail calls every pasted one image.png).
+                same && f.name == w.name && !out.iter().any(|o| o.id == f.id)
+            })
+        });
+        if let Some(f) = have {
             out.push(f.clone());
             continue;
         }
-        let data = if google {
-            let (msg, att) = source.split_once('\n').unwrap_or_default();
-            gmail::attachment(state, account_id, msg, att).await?
-        } else {
-            let token = state.access_token(account_id).await?;
-            graph::get_bytes(&state.http, &token, source).await?
+        let mut cid = w.cid.clone();
+        let data = match &w.at {
+            Source::Graph(url) => {
+                let token = state.access_token(account_id).await?;
+                graph::get_bytes(&state.http, &token, url).await?
+            }
+            Source::GraphPicture(url) => {
+                let v = graph_call(state, account_id, Method::GET, url, None, &[PREFER_IMMUTABLE]).await?;
+                let id = v["contentId"].as_str().unwrap_or_default().trim_matches(['<', '>']).to_string();
+                if !shows(&id) {
+                    continue;
+                }
+                cid = Some(id);
+                STANDARD.decode(v["contentBytes"].as_str().unwrap_or_default()).map_err(|e| AppError::Other(format!("bad base64 in a draft's picture: {e}")))?
+            }
+            Source::GmailPart(msg, part) => gmail::attachment(state, account_id, msg, part).await?,
+            Source::GmailContent(msg, content, is_id) => gmail::content_bytes(state, account_id, msg, content, *is_id).await?,
         };
-        let f = state.db.with(|c| draft_files::add(c, name, mime, &data))?;
+        let f = state.db.with(|c| draft_files::add_with(c, &w.name, &w.mime, &data, cid.as_deref()))?;
         added.push(f.id);
         out.push(f);
     }
@@ -489,10 +535,20 @@ async fn graph_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|a| !a["isInline"].as_bool().unwrap_or(false) && a["@odata.type"].as_str().is_none_or(|t| t.ends_with("fileAttachment")))
+        .filter(|a| a["@odata.type"].as_str().is_none_or(|t| t.ends_with("fileAttachment")))
         .filter_map(|a| {
-            let id = a["id"].as_str()?;
-            Some((a["name"].as_str().unwrap_or("attachment").to_string(), a["contentType"].as_str().unwrap_or_default().to_string(), format!("{base}/me/messages/{rid}/attachments/{id}/$value")))
+            let url = format!("{base}/me/messages/{rid}/attachments/{}", a["id"].as_str()?);
+            let inline = a["isInline"].as_bool().unwrap_or(false);
+            // Pictures the text doesn't show: of a message it quotes, say.
+            if inline && !html.contains("\"cid:") {
+                return None;
+            }
+            Some(Wanted {
+                name: a["name"].as_str().unwrap_or("attachment").to_string(),
+                mime: a["contentType"].as_str().unwrap_or_default().to_string(),
+                cid: inline.then(String::new),
+                at: if inline { Source::GraphPicture(url) } else { Source::Graph(format!("{url}/$value")) },
+            })
         })
         .collect();
     Ok(Some(Pulled {
@@ -546,7 +602,25 @@ async fn gmail_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
         (None, Some((c, is_id, cs))) => sanitize::lines_to_html(&gmail::decode_charset(&gmail::content_bytes(state, account_id, &msg_id, c, *is_id).await?, cs)),
         _ => String::new(),
     };
-    let files = parts.attachments.iter().map(|a| (a.name.clone(), a.content_type.clone(), format!("{msg_id}\n{}", a.id))).collect();
+    let shows = |cid: &str| html.contains(&format!("\"cid:{}\"", cid.replace('&', "&amp;")));
+    let mut files: Vec<Wanted> = parts
+        .inline
+        .iter()
+        .filter(|(cid, _)| shows(cid))
+        .map(|(cid, (mime, content, is_id))| Wanted {
+            name: cid.split('@').next().unwrap_or_default().to_string(),
+            mime: mime.clone(),
+            cid: Some(cid.clone()),
+            at: Source::GmailContent(msg_id.clone(), content.clone(), *is_id),
+        })
+        .collect();
+    files.sort_by(|a, b| a.cid.cmp(&b.cid));
+    files.extend(parts.attachments.iter().filter(|a| !parts.shown.iter().any(|(id, cid)| *id == a.id && shows(cid))).map(|a| Wanted {
+        name: a.name.clone(),
+        mime: a.content_type.clone(),
+        cid: None,
+        at: Source::GmailPart(msg_id.clone(), a.id.clone()),
+    }));
     let header = |n: &str| gmail_send::header_of(payload, n).map(String::from);
     Ok(Some(Pulled {
         to: list("To"),
@@ -574,8 +648,8 @@ mod tests {
     #[test]
     fn a_draft_goes_up_with_the_html_it_would_be_sent_with() {
         let doc = DraftDoc { html: "<p><strong>Hi</strong></p>".into(), ..Default::default() };
-        assert!(html_of(&doc).contains("<div><strong>Hi</strong></div>"));
+        assert!(content_of(&doc).html.contains("<div><strong>Hi</strong></div>"));
         let plain = DraftDoc { body: "Hi\n\nBye".into(), ..Default::default() };
-        assert!(html_of(&plain).contains("<p>Hi</p><p>Bye</p>"));
+        assert!(content_of(&plain).html.contains("<p>Hi</p><p>Bye</p>"));
     }
 }

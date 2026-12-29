@@ -26,6 +26,7 @@ function inline(nodes: RichNode[] = []): string {
   return nodes
     .map((n) => {
       if (n.type === "hardBreak") return "\n";
+      if (n.type === "picture") return "[picture]";
       const text = n.text ?? "";
       const href = n.marks?.find((m) => m.type === "link")?.attrs?.href;
       return typeof href === "string" && href !== text && `mailto:${text}` !== href ? `${text} <${href}>` : text;
@@ -45,8 +46,9 @@ function block(n: RichNode): string {
       return inline(n.content);
     case "signature": {
       // After a blank line, "-- " on its own line: the plain-text signature separator (RFC 3676).
-      const sig = lines(n.content);
-      return sig.trim() ? `\n-- \n${sig}` : "";
+      // Without its logo.
+      const sig = lines(n.content).replaceAll("[picture]", "").trim();
+      return sig ? `\n-- \n${sig}` : "";
     }
     case "horizontalRule":
       return "---";

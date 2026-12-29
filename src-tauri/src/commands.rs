@@ -1109,7 +1109,9 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         && remind <= goes {
         return Err(AppError::Other("the reminder is set for before the message goes".into()));
     }
-    let attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
+    let mut attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
+    // Pictures taken out of the text again don't go (and don't count).
+    attachments.retain(|f| f.content_id.as_ref().is_none_or(|cid| input.html.contains(&format!("cid:{cid}"))));
     let total: i64 = attachments.iter().map(|f| f.size).sum();
     if total > draft_files::MAX_TOTAL {
         return Err(AppError::Other(format!(
@@ -1189,7 +1191,7 @@ fn keep_as_draft(c: &rusqlite::Connection, account_id: i64, conversation_id: Opt
 
 /// Takes a file the composer picked, dropped or pasted. The bytes are the raw request body
 /// (no JSON or base64 round trip); the name and type come in `x-file-name` (percent-encoded)
-/// and `x-file-type` headers.
+/// and `x-file-type` headers. `x-file-inline`: it's a picture in the text, and gets a content id.
 #[tauri::command]
 pub fn add_draft_file(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<draft_files::DraftFile> {
     let data = body_bytes(request.body()).ok_or_else(|| AppError::Other("expected the file's bytes".into()))?;
@@ -1199,7 +1201,27 @@ pub fn add_draft_file(state: State<'_, AppState>, request: tauri::ipc::Request<'
         .next()
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default();
-    state.db.with(|c| draft_files::add(c, &name, &header("x-file-type"), data))
+    let mime = header("x-file-type");
+    if header("x-file-inline").is_empty() {
+        return state.db.with(|c| draft_files::add(c, &name, &mime, data));
+    }
+    if !crate::pictures::is_picture(&mime) {
+        return Err(AppError::Other("that kind of picture can't go in the text".into()));
+    }
+    let (cid, name) = crate::pictures::new_id(&mime);
+    state.db.with(|c| draft_files::add_with(c, &name, &mime, data, Some(&cid)))
+}
+
+/// A picture in a draft's text, as the `data:` URI the composer shows it with.
+#[tauri::command]
+pub fn draft_picture(state: State<'_, AppState>, id: i64) -> Result<String> {
+    use base64::Engine;
+    let gone = || AppError::Other("the picture is no longer there".into());
+    let f = state.db.with(|c| draft_files::describe(c, &[id]))?.pop().ok_or_else(gone)?;
+    // From someone else's draft it could be anything; as an image it can only fail to show.
+    let mime = if crate::pictures::is_picture(&f.mime) { f.mime.as_str() } else { "image/png" };
+    let data = state.db.with(|c| draft_files::data(c, id))?.ok_or_else(gone)?;
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
 }
 
 /// A request's bytes. Android's WebView can't hand a raw body over, so Tauri's fallback sends
@@ -1472,6 +1494,10 @@ struct StoredSignature {
     managed: bool,
 }
 
+/// The most a signature's HTML may be, logo included. The sync server takes 256 KB for a
+/// setting once it's encrypted and in base64, and one that's over holds up all the others.
+const MAX_SIGNATURE: usize = 160_000;
+
 /// Lowercases addresses, sanitizes the HTML and drops empty signatures (unless the
 /// organisation adds one); the last entry for an address wins.
 fn clean_signatures(signatures: Vec<Signature>) -> Vec<Signature> {
@@ -1496,6 +1522,9 @@ pub fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>> {
 #[tauri::command]
 pub fn set_signatures(state: State<'_, AppState>, signatures: Vec<Signature>) -> Result<Vec<Signature>> {
     let clean = clean_signatures(signatures);
+    if clean.iter().any(|s| s.html.len() > MAX_SIGNATURE) {
+        return Err(AppError::Other("The pictures in that signature are too big. Use a smaller logo.".into()));
+    }
     let entries: Vec<(String, StoredSignature)> = clean
         .iter()
         .map(|s| (s.address.clone(), StoredSignature { html: s.html.clone(), replies: s.replies, managed: s.managed }))

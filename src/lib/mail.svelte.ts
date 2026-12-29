@@ -32,6 +32,7 @@ import type { HelpPage } from "./docs";
 import { getBody, prefetchBody } from "./bodies";
 import type { Snippet } from "./snippets";
 import { hasOwnText, startingSignature, withSignature } from "./signatures";
+import { attached, going } from "./pictures";
 import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
 import { visibility } from "./accounts.svelte";
@@ -101,7 +102,7 @@ export type ComposerState = {
 export function worthKeeping(c: ComposerState): boolean {
   const typed = (s: string) => s.trim().length > 0;
   // The signature it opened with isn't something you wrote.
-  if ((c.html ? hasOwnText(c.html) : typed(c.body)) || c.attachments.length) return true;
+  if ((c.html ? hasOwnText(c.html) : typed(c.body)) || going(c.attachments, c.html).length) return true;
   if (c.kind === "new") return typed(c.to) || typed(c.cc) || typed(c.bcc) || typed(c.subject);
   if (c.kind === "forward") return typed(c.to) || typed(c.cc) || typed(c.bcc) || c.droppedAttachments.length > 0;
   return typed(c.bcc);
@@ -121,7 +122,7 @@ function draftRow(d: SavedDraft): ThreadRow {
     messageCount: 1,
     unreadCount: 0,
     isFlagged: false,
-    hasAttachments: d.draft.attachments.length > 0,
+    hasAttachments: attached(d.draft.attachments).length > 0,
     sortAt: d.updatedAt,
     reminder: false,
     noReply: false,

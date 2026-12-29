@@ -77,11 +77,13 @@ What you write is saved as you type, so nothing is lost if you close the message
 
 Drafts are the same as in Outlook and Gmail: one you start here shows up there a few seconds later, and ones you start there show up here. If a draft is changed in both places, the last change wins.
 
-Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; paste a picture on its own to attach it).
+Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; copy and paste those on their own).
+
+To put a picture in the text, paste it (a screenshot, say) or click the picture button. It goes where the cursor is. Click it and press **Delete** to take it out again. A kind of picture that some mail apps can't show, such as HEIC, is attached instead.
 
 **Ctrl+Shift+C** and **Ctrl+Shift+B** add Cc and Bcc. People in Bcc get the message, but no one else sees their addresses.
 
-To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them, a screenshot included. A message can carry up to 25 MB of attachments. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
+To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them. (A pasted picture goes in the text: drag it on to attach it.) A message can carry up to 25 MB of attachments and pictures. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
 
 ### Several conversations at once
 

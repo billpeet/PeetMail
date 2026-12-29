@@ -6,8 +6,8 @@
   // Ctrl+Shift+H sets a reminder for if nobody replies. It's saved
   // as a draft as you type, so Esc just closes it (Drafts, g d, has it); Ctrl+Shift+D
   // throws it away. Files come from Ctrl+Shift+A (a file picker),
-  // dropping them on the composer, or pasting; a forward lists the original's attachments,
-  // each removable. The account's signature is a block at the end of the text (the
+  // dropping them on the composer, or pasting; a pasted picture goes in the text, at the
+  // cursor (pictures.ts). A forward lists the original's attachments, each removable. The account's signature is a block at the end of the text (the
   // Signature node), edited like the rest; Ctrl+Shift+S takes it off or puts it back.
   // `inline`: a reply or forward written in the reader, under the conversation it answers
   // (like Outlook). Otherwise it's a dialog over everything.
@@ -20,7 +20,7 @@
   import { api, type Attachment, type Contact } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
-  import { BellRing, Bold, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
+  import { BellRing, Bold, Image, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
   import { formatSendAt, attachmentRoom, fileSize } from "#lib/format.js";
   import { latestOnly, STALE } from "#lib/latest.js";
   import { narrow } from "#lib/contacts.js";
@@ -29,6 +29,8 @@
   import { expandSnippet, matchSnippets, snippetTrigger, type Snippet } from "#lib/snippets.js";
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
+  import { PictureNode } from "#lib/pictureNode.js";
+  import { attached, going, isPicture, PICTURE_ACCEPT, pictureSize, shownWidth } from "#lib/pictures.js";
   import { layout } from "#lib/layout.svelte.js";
   import { mentionsAttachment, ownText } from "#lib/forgotten.js";
 
@@ -81,9 +83,10 @@
     listing = api.listAttachments(c.referenceMessageId).then((a) => void (forwarded = a), () => {}).finally(() => (listing = null));
   }
 
-  async function addFiles(files: File[]) {
+  /** `inText`: pictures go in the text, at the cursor. One that can't be shown is attached. */
+  async function addFiles(files: File[], inText = false) {
     if (!files.length) return;
-    const tooMuch = attachmentRoom(c.attachments.map((f) => f.size), files.map((f) => f.size));
+    const tooMuch = attachmentRoom(going(c.attachments, html).map((f) => f.size), files.map((f) => f.size));
     if (tooMuch) {
       mail.showToast({ text: tooMuch, error: true });
       return;
@@ -91,10 +94,14 @@
     mail.pendingFiles += files.length;
     for (const file of files) {
       try {
-        const added = await api.addDraftFile(file);
+        const size = inText && isPicture(file) ? await pictureSize(file) : null;
+        const added = await api.addDraftFile(file, !!size);
         // The composer may have been closed or replaced while the bytes went over.
-        if (mail.composer === c) c.attachments.push(added);
-        else api.removeDraftFiles([added.id]).catch(() => {});
+        if (mail.composer !== c) api.removeDraftFiles([added.id]).catch(() => {});
+        else {
+          c.attachments.push(added);
+          if (size) editor?.chain().insertContent({ type: "picture", attrs: { src: `cid:${added.contentId}`, width: shownWidth(size.width, size.height) } }).run();
+        }
       } catch (e) {
         mail.showToast({ text: `Couldn't attach ${file.name}: ${e}`, error: true });
       } finally {
@@ -113,6 +120,13 @@
   function pickFiles() {
     fileInput?.click();
   }
+
+  let pictureInput: HTMLInputElement | undefined = $state();
+  function pickPicture() {
+    pictureInput?.click();
+  }
+
+  const pictureFile = (cid: string) => c.attachments.find((f) => f.contentId === cid);
 
   const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
 
@@ -135,12 +149,12 @@
     addFiles([...(e.dataTransfer?.files ?? [])]);
   }
 
-  /** Pasted files become attachments. True if it took the paste. */
+  /** Pasted pictures go in the text, other files are attached. True if it took the paste. */
   function pasteFiles(e: ClipboardEvent): boolean {
     const files = [...(e.clipboardData?.files ?? [])];
     // Text copied with a picture of itself (Word, Excel) pastes as text.
     if (!files.length || e.clipboardData?.types.includes("text/plain")) return false;
-    addFiles(files);
+    addFiles(files, true);
     return true;
   }
 
@@ -153,7 +167,7 @@
   let waiting = false;
 
   function forgotAttachment(): boolean {
-    if (c.attachments.length || attaching || keptForwarded.length || !editor) return false;
+    if (going(c.attachments, html).length || attaching || keptForwarded.length || !editor) return false;
     return mentionsAttachment(`${c.kind === "new" ? subject : ""}\n${ownText(editor.getJSON())}`);
   }
 
@@ -433,6 +447,7 @@
     { id: "bullets", label: "Bulleted list (Ctrl+Shift+8, or type - and a space)", icon: List, on: "bulletList", run: () => format((e) => e.chain().focus().toggleBulletList().run()) },
     { id: "numbers", label: "Numbered list (Ctrl+Shift+7, or type 1. and a space)", icon: ListOrdered, on: "orderedList", run: () => format((e) => e.chain().focus().toggleOrderedList().run()) },
     { id: "link", label: "Link (Ctrl+K in the text)", icon: Link2, on: "link", run: openLink },
+    { id: "picture", label: "Picture (or paste one)", icon: Image, on: "picture", run: pickPicture },
   ];
 
   function createEditor(element: HTMLElement) {
@@ -441,6 +456,13 @@
       extensions: [
         StarterKit.configure({ heading: { levels: [1, 2, 3] }, trailingNode: false, link: { openOnClick: false, autolink: true, defaultProtocol: "https" } }),
         SignatureNode,
+        PictureNode.configure({
+          has: (cid) => !!pictureFile(cid),
+          load: (cid) => {
+            const f = pictureFile(cid);
+            return f ? api.draftPicture(f.id) : Promise.reject(new Error("not in this message"));
+          },
+        }),
         Placeholder.configure({ placeholder: isReply ? "Write your reply… (;name inserts a snippet)" : "Type ;name to insert a snippet" }),
       ],
       content: html,
@@ -615,6 +637,7 @@
       { id: "compose.numbers", keys: "ctrl+shift+7", label: "Numbered list", group: "Compose", when: inText, run: tools[4].run },
       // Taken by the text itself (Ctrl+K is the command palette everywhere else).
       { id: "compose.link", keys: "ctrl+k", label: "Insert link (in the message text)", group: "Compose", when: () => false, run: openLink },
+      { id: "compose.picture", keys: "", label: "Insert picture in the text", group: "Compose", when: () => mail.composerActive, run: pickPicture },
       { id: "compose.attach", keys: "ctrl+shift+a", label: "Attach files", group: "Compose", when: () => mail.composerActive, run: pickFiles },
     ]);
   });
@@ -801,12 +824,12 @@
       {/if}
     </div>
 
-    {#if c.attachments.length || keptForwarded.length || attaching}
+    {#if attached(c.attachments).length || keptForwarded.length || attaching}
       <div data-testid="compose-attachments" class="flex flex-wrap gap-2 border-t border-ink-800 px-4 py-2.5">
         {#each keptForwarded as a (a.id)}
           {@render chip(a.name, a.size, "compose-forwarded", () => c.droppedAttachments.push(a.name))}
         {/each}
-        {#each c.attachments as f (f.id)}
+        {#each attached(c.attachments) as f (f.id)}
           {@render chip(f.name, f.size, "compose-attachment", () => removeFile(f.id))}
         {/each}
         {#if attaching}
@@ -930,6 +953,20 @@
             editor?.commands.focus();
           }}
         />
+        <input
+          data-testid="compose-picture-input"
+          bind:this={pictureInput}
+          type="file"
+          accept={PICTURE_ACCEPT}
+          multiple
+          class="hidden"
+          onchange={(e) => {
+            const input = e.currentTarget;
+            addFiles([...(input.files ?? [])], true);
+            input.value = "";
+            editor?.commands.focus();
+          }}
+        />
         <button data-testid="compose-discard" title="Discard draft (Ctrl+Shift+D)" aria-label="Discard draft" onclick={() => mail.discardComposer()} class="icon-btn size-8">
           <Trash2 size={15} />
         </button>
@@ -973,6 +1010,8 @@
   :global(.compose-rich pre) { background: var(--color-ink-800); padding: 0.5em 0.75em; border-radius: 4px; margin: 0; white-space: pre-wrap; }
   :global(.compose-rich pre code) { background: none; padding: 0; }
   :global(.compose-rich a) { color: var(--color-accent); text-decoration: underline; }
+  :global(.compose-rich img) { display: inline-block; max-width: 100%; height: auto; }
+  :global(.compose-rich img.ProseMirror-selectednode) { outline: 2px solid var(--color-accent); }
   :global(.compose-rich hr) { border-color: var(--color-ink-700); margin: 0.75em 0; }
   /* The signature, a line below the text, as it's sent. */
   :global(.compose-rich .peetmail_signature) { margin-top: 1lh; }

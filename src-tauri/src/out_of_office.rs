@@ -155,7 +155,7 @@ fn parse(v: &Value, google: bool, now: DateTime<Utc>) -> Settings {
     let on = on && end.is_none_or(|e| e > now);
     let (message, external_message, external) = if google {
         let html = text("responseBodyHtml");
-        let message = if html.is_empty() { sanitize::lines_to_html(text("responseBodyPlainText")) } else { sanitize::import_draft_html(html) };
+        let message = if html.is_empty() { sanitize::lines_to_html(text("responseBodyPlainText")) } else { imported(html) };
         let external = if v["restrictToDomain"] == true {
             Audience::None
         } else if v["restrictToContacts"] == true {
@@ -165,8 +165,8 @@ fn parse(v: &Value, google: bool, now: DateTime<Utc>) -> Settings {
         };
         (message, None, external)
     } else {
-        let message = sanitize::import_draft_html(text("internalReplyMessage"));
-        let other = sanitize::import_draft_html(text("externalReplyMessage"));
+        let message = imported(text("internalReplyMessage"));
+        let other = imported(text("externalReplyMessage"));
         let external = match text("externalAudience") {
             "none" => Audience::None,
             "contactsOnly" => Audience::Contacts,
@@ -183,6 +183,11 @@ fn parse(v: &Value, google: bool, now: DateTime<Utc>) -> Settings {
         external_message,
         external,
     }
+}
+
+/// The server's message as the editor's. There's nothing to show its pictures from.
+fn imported(html: &str) -> String {
+    sanitize::map_images(&sanitize::import_draft_html(html), |_| sanitize::Img::Drop)
 }
 
 fn blank(html: &str) -> bool {

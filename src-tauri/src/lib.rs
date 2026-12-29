@@ -36,6 +36,7 @@ mod meeting_links;
 mod notify;
 mod out_of_office;
 mod outbox;
+mod pictures;
 mod query;
 mod recurrence;
 mod reminders;
@@ -640,6 +641,7 @@ pub fn run() {
             commands::set_signatures,
             commands::cancel_send,
             commands::add_draft_file,
+            commands::draft_picture,
             commands::remove_draft_files,
             commands::save_draft,
             commands::list_drafts,

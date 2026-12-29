@@ -20,6 +20,9 @@ pub struct DraftFile {
     pub name: String,
     pub mime: String,
     pub size: i64,
+    /// A picture in the text, which shows it as `cid:` this (pictures.rs). None: attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
 }
 
 /// "12.3 MB", for messages about the limit.
@@ -67,6 +70,11 @@ fn clean_name(name: &str) -> String {
 }
 
 pub fn add(conn: &Connection, name: &str, mime: &str, data: &[u8]) -> Result<DraftFile> {
+    add_with(conn, name, mime, data, None)
+}
+
+/// `content_id`: it's a picture in the text.
+pub fn add_with(conn: &Connection, name: &str, mime: &str, data: &[u8], content_id: Option<&str>) -> Result<DraftFile> {
     let size = data.len() as i64;
     let name = clean_name(name);
     if size > MAX_TOTAL {
@@ -77,11 +85,11 @@ pub fn add(conn: &Connection, name: &str, mime: &str, data: &[u8]) -> Result<Dra
         m => m.to_string(),
     };
     let id = conn.query_row(
-        "INSERT INTO draft_files (name, mime, size, data) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-        params![name, mime, size, data],
+        "INSERT INTO draft_files (name, mime, size, data, content_id) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+        params![name, mime, size, data, content_id],
         |r| r.get(0),
     )?;
-    Ok(DraftFile { id, name, mime, size })
+    Ok(DraftFile { id, name, mime, size, content_id: content_id.map(String::from) })
 }
 
 /// A file's bytes. None if it's gone (sent, or discarded).
@@ -97,10 +105,10 @@ pub fn for_send(conn: &Connection, f: &DraftFile) -> Result<Vec<u8>> {
 
 /// What's known about these files, in the order given; an error names any that are gone.
 pub fn describe(conn: &Connection, ids: &[i64]) -> Result<Vec<DraftFile>> {
-    let mut stmt = conn.prepare_cached("SELECT name, mime, size FROM draft_files WHERE id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT name, mime, size, content_id FROM draft_files WHERE id = ?1")?;
     ids.iter()
         .map(|&id| {
-            stmt.query_row([id], |r| Ok(DraftFile { id, name: r.get(0)?, mime: r.get(1)?, size: r.get(2)? }))
+            stmt.query_row([id], |r| Ok(DraftFile { id, name: r.get(0)?, mime: r.get(1)?, size: r.get(2)?, content_id: r.get(3)? }))
                 .optional()?
                 .ok_or_else(|| AppError::Other("an attached file is no longer there; attach it again".into()))
         })

@@ -39,6 +39,7 @@
       {#if !row.managed}
         <RichText
           html={row.html}
+          pictures
           placeholder="Your name, role, phone…"
           onchange={(h) => {
             row.html = h;

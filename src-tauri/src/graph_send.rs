@@ -27,6 +27,7 @@ use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::mail::{graph_call, graph_call_once};
 use crate::outbox::{send_request, Draft, DraftKind};
+use crate::pictures::{self, Picture};
 use crate::state::AppState;
 
 /// Graph takes a file in the attachment request itself only below 3 MB.
@@ -52,14 +53,19 @@ pub fn draft_request(base: &str, reply_to: Option<&str>, d: &Draft) -> Result<(S
     })
 }
 
-/// The body that adds a small file to a draft.
-pub fn file_attachment(f: &DraftFile, data: &[u8]) -> Value {
-    json!({
+/// The body that adds a small file to a draft. `cid`: it's a picture the text shows.
+pub fn file_attachment(name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Value {
+    let mut body = json!({
         "@odata.type": "#microsoft.graph.fileAttachment",
-        "name": f.name,
-        "contentType": f.mime,
+        "name": name,
+        "contentType": mime,
         "contentBytes": STANDARD.encode(data),
-    })
+    });
+    if let Some(cid) = cid {
+        body["isInline"] = json!(true);
+        body["contentId"] = json!(cid);
+    }
+    body
 }
 
 /// Content-Range headers for uploading `total` bytes in chunks: (start, end inclusive).
@@ -319,14 +325,32 @@ async fn fill(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result
             }
         }
     }
-    for f in &d.attachments {
-        let data = state.db.with(|c| draft_files::for_send(c, f))?;
-        if data.len() < INLINE_LIMIT {
-            graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&file_attachment(f, &data)), &[PREFER_IMMUTABLE]).await?;
-        } else {
-            upload(state, account_id, msg, f, &data).await?;
-        }
+    let content = pictures::content(d);
+    for p in &content.pictures {
+        add_picture(state, account_id, msg, p).await?;
     }
+    for f in &content.files {
+        add_file(state, account_id, msg, f).await?;
+    }
+    Ok(())
+}
+
+/// Attaches one of the composer's files to the message at `msg`.
+pub async fn add_file(state: &AppState, account_id: i64, msg: &str, f: &DraftFile) -> Result<()> {
+    let data = state.db.with(|c| draft_files::for_send(c, f))?;
+    attach(state, account_id, msg, &f.name, &f.mime, None, &data).await
+}
+
+/// Adds a picture its text shows to the message at `msg`.
+pub async fn add_picture(state: &AppState, account_id: i64, msg: &str, p: &Picture) -> Result<()> {
+    attach(state, account_id, msg, &p.name, &p.mime, Some(&p.cid), &p.data(state)?).await
+}
+
+async fn attach(state: &AppState, account_id: i64, msg: &str, name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Result<()> {
+    if data.len() >= INLINE_LIMIT {
+        return upload(state, account_id, msg, name, mime, cid, data).await;
+    }
+    graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&file_attachment(name, mime, cid, data)), &[PREFER_IMMUTABLE]).await?;
     Ok(())
 }
 
@@ -337,8 +361,12 @@ fn outcome_unknown(e: &AppError) -> bool {
 
 /// A big file through an upload session. The upload URL carries its own authorization, so
 /// the chunks go without our token (Graph rejects them if it's there).
-pub async fn upload(state: &AppState, account_id: i64, msg: &str, f: &DraftFile, data: &[u8]) -> Result<()> {
-    let item = json!({ "AttachmentItem": { "attachmentType": "file", "name": f.name, "size": data.len(), "contentType": f.mime } });
+async fn upload(state: &AppState, account_id: i64, msg: &str, name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Result<()> {
+    let mut item = json!({ "AttachmentItem": { "attachmentType": "file", "name": name, "size": data.len(), "contentType": mime } });
+    if let Some(cid) = cid {
+        item["AttachmentItem"]["isInline"] = json!(true);
+        item["AttachmentItem"]["contentId"] = json!(cid);
+    }
     let session = graph_call(state, account_id, Method::POST, &format!("{msg}/attachments/createUploadSession"), Some(&item), &[]).await?;
     let url = session["uploadUrl"].as_str().ok_or_else(|| AppError::Other("Graph returned no upload URL".into()))?;
     for (start, end) in chunks(data.len()) {
@@ -387,8 +415,10 @@ mod tests {
 
     #[test]
     fn small_files_go_inline_as_base64() {
-        let f = DraftFile { id: 1, name: "a.txt".into(), mime: "text/plain".into(), size: 2 };
-        let b = file_attachment(&f, b"hi");
+        let b = file_attachment("a.txt", "text/plain", None, b"hi");
+        assert!(b.get("isInline").is_none());
+        let picture = file_attachment("a.png", "image/png", Some("a@peetmail"), b"hi");
+        assert_eq!((&picture["isInline"], &picture["contentId"]), (&json!(true), &json!("a@peetmail")));
         assert_eq!(b["@odata.type"], "#microsoft.graph.fileAttachment");
         assert_eq!(b["contentBytes"], "aGk=");
         assert_eq!(b["name"], "a.txt");

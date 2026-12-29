@@ -83,7 +83,7 @@ const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
 type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string; going?: boolean };
 /** An attachment upload session: the chunks received so far. */
-type Upload = { draftId: string; name: string; contentType: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
+type Upload = { draftId: string; name: string; contentType: string; isInline: boolean; contentId?: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
 type ChangeKind = "upsert" | "partial" | "remove";
 type Change = { seq: number; id: string; kind: ChangeKind; fields?: Json; folders: string[] };
 type Session = { items: Json[]; pageSize: number; deltaLink: string };
@@ -916,7 +916,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$select=id,name,size&$skip=${at + 1}` } : {};
         return reply(200, { value: d.attachments.slice(at, at + 1).map((a) => ({ id: a.id, name: a.name, size: a.size })), ...next });
       }
-      return reply(200, { value: d.attachments.map(({ contentBytes, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
+      return reply(200, { value: d.attachments.map(({ contentBytes, contentId, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
     }
     if (rest === "attachments" && method === "POST") {
       const b = await readBody(req);
@@ -924,7 +924,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const bytes = Buffer.from(b.contentBytes ?? "", "base64");
       // Graph refuses inline file attachments of 3 MB or more.
       if (bytes.length >= 3 * 1024 * 1024) return graphError(reply, 413, "ErrorRequestEntityTooLarge", "Use an upload session for files of 3 MB or more");
-      const a: FakeAttachment = { id: `${id}-att-${d.attachments.length}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: false, contentBytes: bytes.toString("base64") };
+      const a: FakeAttachment = { id: `${id}-att-${d.attachments.length}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: b.isInline ?? false, contentId: b.contentId, contentBytes: bytes.toString("base64") };
       if (state.config.sentMeanwhile > 0) {
         state.config.sentMeanwhile--;
         state.drafts.delete(id);
@@ -949,6 +949,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply.bytes(200, Buffer.from(a.contentBytes, "base64"), a.contentType);
     }
     const one = rest.match(/^attachments\/([^/]+)$/);
+    if (one && method === "GET") {
+      const a = d.attachments.find((x) => x.id === decodeURIComponent(one[1]));
+      return a ? reply(200, { "@odata.type": "#microsoft.graph.fileAttachment", ...a }) : graphError(reply, 404, "ErrorItemNotFound", "Attachment not found");
+    }
     if (one && method === "DELETE") {
       d.attachments = d.attachments.filter((a) => a.id !== decodeURIComponent(one[1]));
       d.modified = stamp();
@@ -957,7 +961,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (rest === "attachments/createUploadSession" && method === "POST") {
       const item = (await readBody(req)).AttachmentItem ?? {};
       const sid = `up-${++uploadCount}`;
-      state.uploads.set(sid, { draftId: id, name: item.name, contentType: item.contentType ?? "", size: Number(item.size), chunks: [], received: 0, ranges: [] });
+      state.uploads.set(sid, { draftId: id, name: item.name, contentType: item.contentType ?? "", isInline: item.isInline ?? false, contentId: item.contentId, size: Number(item.size), chunks: [], received: 0, ranges: [] });
       return reply(201, { uploadUrl: `${origin}/upload/${sid}?authtoken=secret`, expirationDateTime: new Date(Date.now() + 3600_000).toISOString(), nextExpectedRanges: ["0-"] });
     }
     if (rest === "send" && method === "POST") {
@@ -1016,7 +1020,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (u.received < u.size) return reply(200, { nextExpectedRanges: [`${u.received}-`] });
     const d = state.drafts.get(u.draftId)!;
     const data = Buffer.concat(u.chunks);
-    d.attachments.push({ id: `${u.draftId}-att-${d.attachments.length}`, name: u.name, contentType: u.contentType, size: data.length, isInline: false, contentBytes: data.toString("base64") });
+    d.attachments.push({ id: `${u.draftId}-att-${d.attachments.length}`, name: u.name, contentType: u.contentType, size: data.length, isInline: u.isInline, contentId: u.contentId, contentBytes: data.toString("base64") });
     state.uploads.delete(sid);
     state.sent.push({ kind: "upload", draftId: u.draftId, name: u.name, chunks: u.ranges.length });
     return reply(201, {});
@@ -1050,7 +1054,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     change(id, "upsert");
     state.sent.push({
       kind: s.kind, messageId: s.messageId, id, subject: s.subject, html: s.html, to: s.to, cc: s.cc, bcc: s.bcc ?? [],
-      attachments: attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size, isInline: a.isInline, content: a.contentBytes })),
+      attachments: attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size, isInline: a.isInline, contentId: a.contentId, content: a.contentBytes })),
     });
   }
 
@@ -1253,7 +1257,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
             "POST /_test/remove {id}   POST /_test/move {id, folder}",
             "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
-            "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
+            "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text} or {name, contentId}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
             "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, offline?, tidyWhileListing?: count}",
@@ -1391,9 +1395,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       case "POST /_test/draft": {
         // A draft written in Outlook.
         const id = `draft-${++draftCount}`;
-        const attachments: FakeAttachment[] = ((body.attachments ?? []) as { name: string; text: string }[]).map((a, n) => ({
-          id: `${id}-att-${n}`, name: a.name, contentType: "text/plain", size: a.text.length, isInline: false, contentBytes: Buffer.from(a.text).toString("base64"),
-        }));
+        const attachments: FakeAttachment[] = ((body.attachments ?? []) as { name: string; text?: string; contentId?: string }[]).map((a, n) => {
+          // With a content id: a picture in the text.
+          const bytes = a.contentId ? Buffer.from(PIXEL_PNG, "base64") : Buffer.from(a.text ?? "");
+          return {
+            id: `${id}-att-${n}`, name: a.name, contentType: a.contentId ? "image/png" : "text/plain", size: bytes.length,
+            isInline: !!a.contentId, contentId: a.contentId, contentBytes: bytes.toString("base64"),
+          };
+        });
         state.drafts.set(id, {
           kind: "new", subject: body.subject ?? "", html: body.html ?? "", to: (body.to ?? []).map(recipient), cc: [], bcc: (body.bcc ?? []).map(recipient),
           attachments, modified: stamp(), conversationId: body.conversationId,
