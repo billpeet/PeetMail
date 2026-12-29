@@ -68,7 +68,7 @@ type Spec = {
   /** HTML description. */
   body?: string;
   recurrence?: Record<string, any>;
-  /** Minutes before; null turns the reminder off. Default 15. */
+  /** Minutes before. None by default: whether one is due would depend on the time of day the tests run. */
   reminder?: number | null;
   sensitivity?: string;
   categories?: string[];
@@ -102,7 +102,7 @@ export function makeEvent(s: Spec): GraphEvent {
     ...(s.seriesMasterId ? { seriesMasterId: s.seriesMasterId } : {}),
     ...(s.body !== undefined ? { body: { contentType: "html", content: s.body } } : {}),
     ...(s.recurrence ? { recurrence: s.recurrence } : {}),
-    isReminderOn: s.reminder !== null,
+    isReminderOn: s.reminder != null,
     reminderMinutesBeforeStart: s.reminder ?? 15,
     sensitivity: s.sensitivity ?? "normal",
     categories: s.categories ?? [],
@@ -180,7 +180,7 @@ export function defaultCalendar(now = new Date()): GraphEvent[] {
     location: "Room 4 / Teams", organizer: { name: "Calendar", address: "calendar-noreply@contoso.com" },
     attendees: [ME, SAM, PRIYA], response: "notResponded", join: true, showAs: "tentative",
     body: '<p>Agenda:</p><ul><li>New onboarding mockups</li><li>Open questions</li></ul><p><a href="https://teams.microsoft.com/l/meetup-join/evt-invite">Join on Teams</a></p>',
-    reminder: 15, categories: ["Design"],
+    categories: ["Design"],
   }));
   // On right now, with its Teams link only in the location (an external invite, like the
   // reported "National Helpdesk Team Meeting"): the app must find the join link itself.
@@ -193,7 +193,7 @@ export function defaultCalendar(now = new Date()): GraphEvent[] {
     id: "evt-allhands", subject: "All hands", start: localAt(0, 17, 0, now), end: localAt(0, 17, 30, now), organizer: SAM,
     attendees: [ME, PRIYA, ...Array.from({ length: 10 }, (_, i) => ({ name: `Colleague ${i + 1}`, address: `colleague${i + 1}@contoso.com` }))],
   }));
-  events.push(makeEvent({ id: "evt-lunch", subject: "Lunch with Sam", start: localAt(0, 13, 0, now), end: localAt(0, 14, 0, now), location: "Café Beetroot", reminder: null, sensitivity: "private" }));
+  events.push(makeEvent({ id: "evt-lunch", subject: "Lunch with Sam", start: localAt(0, 13, 0, now), end: localAt(0, 14, 0, now), location: "Café Beetroot", sensitivity: "private" }));
   // One you created: Graph reports your response as "none" (reported: these showed as pending).
   events.push({ ...makeEvent({ id: "evt-own", subject: "Gym", start: localAt(0, 18, 0, now), end: localAt(0, 19, 0, now) }), responseStatus: { response: "none" } });
   events.push(makeEvent({

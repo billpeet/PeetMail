@@ -29,6 +29,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_settings_sync.sql"),
     include_str!("../migrations/0018_account_items.sql"),
     include_str!("../migrations/0019_invite_recurrence_id.sql"),
+    include_str!("../migrations/0020_event_reminders.sql"),
+    include_str!("../migrations/0021_custom_folders.sql"),
+    include_str!("../migrations/0022_ids_never_reused.sql"),
 ];
 
 pub struct Db {
@@ -384,6 +387,11 @@ pub fn account_provider(conn: &Connection, account_id: i64) -> Result<String> {
 
 pub fn delete_account(conn: &Connection, account_id: i64) -> Result<()> {
     conn.execute("DELETE FROM accounts WHERE id = ?1", [account_id])?;
+    // Account ids can be reused: a later account mustn't inherit this one's labels, folders
+    // or place in the history.
+    for prefix in crate::sync::LOCAL_PREFIXES {
+        delete_setting(conn, &format!("{prefix}{account_id}"))?;
+    }
     Ok(())
 }
 
@@ -419,13 +427,163 @@ pub fn folder_by_role(conn: &Connection, account_id: i64, role: &str) -> Result<
         .optional()?)
 }
 
+/// SQL for a new folder's row id: above every one so far, deleted ones included (0022).
+const NEW_FOLDER_ID: &str = "(SELECT MAX(COALESCE((SELECT MAX(id) FROM folders), 0),
+    COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'folder_id_floor'), 0)) + 1)";
+
 pub fn insert_folder(conn: &Connection, account_id: i64, remote_id: &str, role: &str, name: &str) -> Result<Folder> {
     conn.execute(
-        "INSERT INTO folders (account_id, remote_id, role, name) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (account_id, remote_id) DO UPDATE SET role = excluded.role, name = excluded.name",
+        &format!(
+            "INSERT INTO folders (id, account_id, remote_id, role, name) VALUES ({NEW_FOLDER_ID}, ?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, remote_id) DO UPDATE SET role = excluded.role, name = excluded.name"
+        ),
         params![account_id, remote_id, role, name],
     )?;
     Ok(folder_by_role(conn, account_id, role)?.expect("folder just inserted"))
+}
+
+/// A folder as the server lists it (mail_folders.rs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedFolder {
+    pub remote_id: String,
+    pub name: String,
+    pub parent_path: String,
+    pub total: i64,
+    pub unread: i64,
+}
+
+/// Adds a well-known folder that isn't synced (Drafts, Outbox...), so it's never taken for a
+/// custom one.
+pub fn note_system_folder(conn: &Connection, account_id: i64, remote_id: &str, role: &str) -> Result<()> {
+    conn.execute("DELETE FROM folders WHERE account_id = ?1 AND remote_id = ?2 AND role IS NULL", params![account_id, remote_id])?;
+    conn.execute(
+        &format!("INSERT INTO folders (id, account_id, remote_id, role, name) VALUES ({NEW_FOLDER_ID}, ?1, ?2, ?3, ?3) ON CONFLICT (account_id, remote_id) DO NOTHING"),
+        params![account_id, remote_id, role],
+    )?;
+    Ok(())
+}
+
+/// An account's custom folders.
+pub fn custom_folders(conn: &Connection, account_id: i64) -> Result<Vec<Folder>> {
+    Ok(list_folders(conn, account_id)?.into_iter().filter(|f| f.role.is_none()).collect())
+}
+
+/// What storing the server's folder list came to.
+#[derive(Debug, Default)]
+pub struct FolderChanges {
+    /// Folders whose messages need a sync, with the counts to note once it's done.
+    pub due: Vec<(Folder, i64, i64)>,
+    /// Rows of folders that are gone from the server.
+    pub gone: Vec<i64>,
+    /// Folders were added or renamed.
+    pub changed: bool,
+}
+
+/// A folder is synced this often even when its counts stay the same: a flag set elsewhere, or
+/// one message in and another out, doesn't show in them.
+const FOLDER_STALE_MINUTES: i64 = 15;
+/// Most folders synced for that reason alone in one go, longest ago first.
+const FOLDER_STALE_BATCH: usize = 10;
+
+/// Stores an account's custom folders as the server lists them (all of them) and says which
+/// need their messages synced.
+pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[ListedFolder]) -> Result<FolderChanges> {
+    let tx = conn.transaction()?;
+    let mut out = FolderChanges::default();
+    let mut stale = Vec::new();
+    let kept: std::collections::HashSet<&str> = listed.iter().map(|l| l.remote_id.as_str()).collect();
+    for f in custom_folders(&tx, account_id)? {
+        if kept.contains(f.remote_id.as_str()) {
+            tx.execute("UPDATE folders SET gone_at = NULL WHERE id = ?1 AND gone_at IS NOT NULL", [f.id])?;
+        } else {
+            tx.execute("UPDATE folders SET gone_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1 AND gone_at IS NULL", [f.id])?;
+            out.gone.push(f.id);
+        }
+    }
+    // A deleted folder's mail may have been moved out first, to any of them, without changing
+    // its counts: each is synced once more before that mail is dropped.
+    let last_gone: Option<String> = tx.query_row("SELECT MAX(gone_at) FROM folders WHERE account_id = ?1", [account_id], |r| r.get(0))?;
+    for l in listed {
+        out.changed |= tx.execute(
+            &format!(
+                "INSERT INTO folders (id, account_id, remote_id, role, name, parent_path, added_at)
+                 VALUES ({NEW_FOLDER_ID}, ?1, ?2, NULL, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                 ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, parent_path = excluded.parent_path
+                 WHERE name <> excluded.name OR parent_path <> excluded.parent_path"
+            ),
+            params![account_id, l.remote_id, l.name, l.parent_path],
+        )? > 0;
+        let (folder, seen, old, may_have_more): (Folder, (Option<i64>, Option<i64>), bool, bool) = tx.query_row(
+            &format!(
+                "SELECT {FOLDER_COLS}, seen_total, seen_unread,
+                        COALESCE(last_synced_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3), 0),
+                        COALESCE(last_synced_at <= ?4, 0)
+                 FROM folders WHERE account_id = ?1 AND remote_id = ?2"
+            ),
+            params![account_id, l.remote_id, format!("-{FOLDER_STALE_MINUTES} minutes"), last_gone],
+            |r| Ok((folder_from_row(r)?, (r.get(7)?, r.get(8)?), r.get(9)?, r.get(10)?)),
+        )?;
+        let counts_moved = seen != (Some(l.total), Some(l.unread));
+        let entry = (folder, l.total, l.unread);
+        if entry.0.last_synced_at.is_none() {
+            // Never synced: an empty one has nothing to fetch yet.
+            if l.total > 0 {
+                out.due.push(entry);
+            }
+        } else if counts_moved || entry.0.delta_link.is_none() || may_have_more {
+            out.due.push(entry);
+        } else if old {
+            stale.push(entry);
+        }
+    }
+    stale.sort_by(|a, b| a.0.last_synced_at.cmp(&b.0.last_synced_at));
+    out.due.extend(stale.into_iter().take(FOLDER_STALE_BATCH));
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Notes the server's counts a custom folder was synced at.
+pub fn set_seen_counts(conn: &Connection, folder_id: i64, total: i64, unread: i64) -> Result<()> {
+    conn.execute("UPDATE folders SET seen_total = ?2, seen_unread = ?3 WHERE id = ?1", params![folder_id, total, unread])?;
+    Ok(())
+}
+
+/// A folder mail can be moved to, or opened: the custom ones, and Inbox and Archive (Done).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailFolder {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+    /// The folders it's inside ("Inbox / Clients"), or empty.
+    pub parent_path: String,
+    /// "inbox" or "archive"; None for a custom folder.
+    pub role: Option<String>,
+    /// Conversations with unread mail in it.
+    pub unread: i64,
+}
+
+/// Every signed-in account's folders to move mail to, Inbox and Archive first, then by name.
+pub fn mail_folders(conn: &Connection) -> Result<Vec<MailFolder>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, f.account_id, f.name, f.parent_path, f.role,
+                (SELECT COUNT(DISTINCT m.conversation_id) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0)
+         FROM folders f JOIN accounts a ON a.id = f.account_id
+         WHERE a.token_blob IS NOT NULL AND (f.role IS NULL OR f.role IN ('inbox', 'archive'))
+         ORDER BY f.account_id, f.role IS NULL, f.role = 'archive',
+                  CASE f.parent_path WHEN '' THEN f.name ELSE f.parent_path || ' / ' || f.name END COLLATE NOCASE, f.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(MailFolder { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, parent_path: r.get(3)?, role: r.get(4)?, unread: r.get(5)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A folder by its row id, if it belongs to this account.
+pub fn folder_by_id(conn: &Connection, account_id: i64, id: i64) -> Result<Option<Folder>> {
+    Ok(conn
+        .query_row(&format!("SELECT {FOLDER_COLS} FROM folders WHERE account_id = ?1 AND id = ?2"), [account_id, id], folder_from_row)
+        .optional()?)
 }
 
 pub fn set_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str>) -> Result<()> {
@@ -436,18 +594,57 @@ pub fn set_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str
     Ok(())
 }
 
-pub fn clear_delta_links(conn: &Connection) -> Result<()> {
-    conn.execute("UPDATE folders SET delta_link = NULL", [])?;
+/// Setting: how often delta links have been dropped to fetch mail afresh. In the database
+/// because on Android a background run has its own connection to it.
+const KEY_RESYNCS: &str = "resyncs";
+
+/// Taken before a sync reads any delta link, for `save_delta_link`.
+pub fn resyncs(conn: &Connection) -> Result<i64> {
+    Ok(get_setting(conn, KEY_RESYNCS)?.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// Drops the delta links of an account, or of all of them, and counts it. Both at once: a sync
+/// on another connection that saw the new count with an old link could save that link again.
+/// (A savepoint, as this also runs inside transactions.)
+fn drop_delta_links(conn: &Connection, account_id: Option<i64>) -> Result<()> {
+    conn.execute_batch("SAVEPOINT drop_delta_links")?;
+    let dropped = conn
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            [KEY_RESYNCS],
+        )
+        .and_then(|_| conn.execute("UPDATE folders SET delta_link = NULL WHERE ?1 IS NULL OR account_id = ?1", [account_id]));
+    conn.execute_batch(if dropped.is_ok() { "RELEASE drop_delta_links" } else { "ROLLBACK TO drop_delta_links; RELEASE drop_delta_links" })?;
+    dropped?;
     Ok(())
+}
+
+/// Keeps the delta link a sync ended with, unless links were dropped since it began
+/// (`since`): that would undo the fresh start. One statement, so they can't be dropped
+/// between the check and the write.
+pub fn save_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str>, since: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE folders SET delta_link = ?2, last_synced_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE id = ?1 AND COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?3), 0) = ?4",
+        params![folder_id, delta_link, KEY_RESYNCS, since],
+    )?;
+    Ok(())
+}
+
+pub fn clear_delta_links(conn: &Connection) -> Result<()> {
+    drop_delta_links(conn, None)
+}
+
+/// Has the next sync fetch an account's mail afresh, for when what's here may no longer be
+/// what the server has.
+pub fn resync_account(conn: &Connection, account_id: i64) -> Result<()> {
+    drop_delta_links(conn, Some(account_id))
 }
 
 // ---------- messages ----------
 
-/// Setting: the highest message id handed out before rows were deleted from the top
-/// (`clear_search_cache`). New rows get ids above it, so an id that drafts, scheduled sends
-/// or undo still hold never comes back as a different message.
-const KEY_MESSAGE_ID_FLOOR: &str = "message_id_floor";
-
+/// A new row's id is above every one so far, deleted ones included (`message_id_floor`, 0022):
+/// an id that drafts, scheduled sends or undo still hold never comes back as another message.
 pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpsert) -> Result<()> {
     // A new row needs received_at. A partial update for a message we never cached is skipped.
     conn.execute(
@@ -486,9 +683,11 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
         ],
     )?;
     if m.received_at.is_none() {
-        // Partial update (delta often sends only changed props, e.g. isRead).
+        // Partial update (delta often sends only changed props, e.g. isRead). It says where the
+        // message is too, which may be news: its move can have been skipped while it was busy.
         conn.execute(
             "UPDATE messages SET
+               folder_id       = ?15,
                conversation_id = COALESCE(?3,  conversation_id),
                subject         = COALESCE(?4,  subject),
                from_name       = COALESCE(?5,  from_name),
@@ -504,7 +703,7 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
              WHERE account_id = ?1 AND remote_id = ?2",
             params![
                 account_id, m.remote_id, m.conversation_id, m.subject, m.from_name, m.from_address, m.to_json,
-                m.cc_json, m.preview, m.is_read, m.is_flagged, m.has_attachments, m.importance, m.inference
+                m.cc_json, m.preview, m.is_read, m.is_flagged, m.has_attachments, m.importance, m.inference, folder_id
             ],
         )?;
     }
@@ -520,21 +719,164 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
     Ok(())
 }
 
-/// Handles a delta `@removed` for one folder. Only drops the row if it is still in that
-/// folder: a message we moved locally (archive) must survive the inbox's removal notice.
-pub fn delete_message_in_folder(conn: &Connection, account_id: i64, folder_id: i64, remote_id: &str) -> Result<()> {
+/// Notes a delta `@removed` for one folder, for `finish_removals` once the others have synced.
+/// Not for a message that isn't in the folder here: that's our own move being reported back,
+/// and the message can return to the folder (a snooze ending, an undo) before the sync is done.
+pub fn note_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
     conn.execute(
-        "DELETE FROM messages WHERE account_id = ?1 AND folder_id = ?2 AND remote_id = ?3",
-        params![account_id, folder_id, remote_id],
+        "INSERT OR IGNORE INTO removed_messages (folder_id, remote_id)
+         SELECT folder_id, remote_id FROM messages
+         WHERE account_id = (SELECT account_id FROM folders WHERE id = ?1) AND remote_id = ?2 AND folder_id = ?1",
+        params![folder_id, remote_id],
     )?;
     Ok(())
 }
 
-/// Drops cached messages older than the configured window (not ones an open server search
-/// found: see `search_cache`).
+/// Mail here since `cutoff` that a fresh listing of its folder didn't have (`listed`): deleted
+/// or moved since the last sync, or left out (Graph lists 5,000 at most). Not mail with
+/// changes on their way to the server.
+pub fn unlisted_messages(conn: &Connection, account_id: i64, folder_id: i64, cutoff: &str, listed: &std::collections::HashSet<String>) -> Result<Vec<String>> {
+    let busy = crate::outbox::busy_remote_ids(conn, account_id)?;
+    let mut stmt = conn.prepare("SELECT remote_id FROM messages WHERE folder_id = ?1 AND received_at >= ?2")?;
+    let ids = stmt.query_map(params![folder_id, cutoff], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids.into_iter().filter(|id| !listed.contains(id) && !busy.contains(id)).collect())
+}
+
+/// A move out of Snoozed to the folder `destination` (a server id) that didn't happen: the
+/// message is still in the server's snooze folder, which isn't synced, so it goes back to
+/// Snoozed here, due `until`. Not if it has been moved again since.
+pub fn return_to_snoozed(conn: &Connection, account_id: i64, remote_id: &str, destination: &str, until: &str) -> Result<()> {
+    let snoozed = ensure_local_folder(conn, account_id, crate::actions::SNOOZED_ROLE, "Snoozed")?.id;
+    let back = conn.execute(
+        "UPDATE messages SET folder_id = ?3 WHERE account_id = ?1 AND remote_id = ?2
+           AND folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND remote_id = ?4)",
+        params![account_id, remote_id, snoozed, destination],
+    )?;
+    if back > 0 {
+        conn.execute(
+            "INSERT OR IGNORE INTO snoozes (account_id, conversation_id, until)
+             SELECT account_id, conversation_id, ?3 FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id, until],
+        )?;
+    }
+    Ok(())
+}
+
+/// The message turned up, in the folder it had left or another: that settles where it is, for
+/// every folder that said it was gone.
+pub fn forget_removed(conn: &Connection, account_id: i64, remote_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM removed_messages WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1) AND remote_id = ?2",
+        params![account_id, remote_id],
+    )?;
+    Ok(())
+}
+
+/// Removed messages still in the folder they were removed from, that may have moved to one
+/// this sync didn't look in: a custom folder whose counts came out the same, or (`complete`
+/// false) one it didn't get to. Not mail gone from Trash or Junk: that was emptied.
+pub fn unsettled_removals(conn: &Connection, account_id: i64, complete: bool) -> Result<Vec<String>> {
+    if complete && custom_folders(conn, account_id)?.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT r.remote_id FROM removed_messages r
+         JOIN folders f ON f.id = r.folder_id
+         JOIN messages m ON m.account_id = f.account_id AND m.remote_id = r.remote_id AND m.folder_id = r.folder_id
+         WHERE f.account_id = ?1 AND COALESCE(f.role, '') NOT IN ('deleteditems', ?2)",
+    )?;
+    let ids = stmt.query_map(params![account_id, JUNK_ROLE], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Where the server says a removed message is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Whereabouts {
+    /// In the folder with this server id.
+    In(String),
+    Gone,
+    /// It couldn't say.
+    Unknown,
+}
+
+/// Settles what an account's sync found removed. A message that moved (`found`, for the
+/// `unsettled_removals`) goes to its new folder, one that's gone is dropped, and one that
+/// can't be told yet, or was changed here meanwhile, waits for the next sync. Then drops
+/// folders that are gone, with what's left in them: once every folder has synced, as mail may
+/// have moved from there to one that hasn't, and not with mail that's waiting to be settled or
+/// was just moved there, whose move can still be undone. Returns whether anything changed.
+pub fn finish_removals(
+    conn: &mut Connection,
+    account_id: i64,
+    gone_folders: &[i64],
+    found: &std::collections::HashMap<String, Whereabouts>,
+    complete: bool,
+) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let busy = crate::outbox::busy_remote_ids(&tx, account_id)?;
+    let folders = list_folders(&tx, account_id)?;
+    let noted: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT r.folder_id, r.remote_id FROM removed_messages r JOIN folders f ON f.id = r.folder_id WHERE f.account_id = ?1")?;
+        let rows = stmt.query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut n = 0;
+    for (folder_id, remote_id) in noted {
+        if busy.contains(&remote_id) {
+            continue;
+        }
+        // Everything below only touches a message still in that folder: one moved here
+        // meanwhile stays where it was put.
+        let target = match found.get(&remote_id) {
+            Some(Whereabouts::Unknown) => continue,
+            Some(Whereabouts::In(id)) => match folders.iter().find(|f| &f.remote_id == id && !crate::mail_folders::is_system(f.role.as_deref())) {
+                Some(f) => Some(f.id),
+                // Not a folder PeetMail shows, unless it just hasn't heard of it yet.
+                None if !complete => continue,
+                None => None,
+            },
+            Some(Whereabouts::Gone) | None => None,
+        };
+        n += match target {
+            Some(to) if to == folder_id => 0,
+            Some(to) => tx.execute(
+                "UPDATE messages SET folder_id = ?4 WHERE account_id = ?1 AND remote_id = ?3 AND folder_id = ?2",
+                params![account_id, folder_id, remote_id, to],
+            )?,
+            None => tx.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?3 AND folder_id = ?2",
+                params![account_id, folder_id, remote_id],
+            )?,
+        };
+        tx.execute("DELETE FROM removed_messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?;
+    }
+    for id in gone_folders {
+        let held: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT remote_id FROM messages WHERE folder_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let unsettled: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM removed_messages WHERE folder_id = ?1)", [id], |r| r.get(0))?;
+        if unsettled || held.iter().any(|m| !complete || busy.contains(m)) {
+            continue;
+        }
+        n += tx.execute(
+            "DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL",
+            params![id, account_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n > 0)
+}
+
+/// Drops cached messages older than the configured window. Not ones an open server search
+/// found (see `search_cache`), or with something on its way to the server: if that fails, the
+/// message has to be put back.
 pub fn prune_older_than(conn: &Connection, folder_id: i64, cutoff_iso: &str) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)",
+        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)
+           AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = messages.account_id AND o.remote_id = messages.remote_id
+                             AND o.status IN ('pending', 'inflight'))",
         params![folder_id, cutoff_iso],
     )?)
 }
@@ -605,12 +947,6 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
 /// Ends a server search: what it added leaves the cache again (snoozed mail stays, its
 /// snooze needs it) and the rest goes back to normal pruning. Returns how many messages went.
 pub fn clear_search_cache(conn: &Connection) -> Result<usize> {
-    // These are usually the newest rows: keep their ids from being handed out again.
-    let top: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-    let floor: i64 = get_setting(conn, KEY_MESSAGE_ID_FLOOR)?.and_then(|v| v.parse().ok()).unwrap_or(0);
-    if top > floor {
-        set_setting(conn, KEY_MESSAGE_ID_FLOOR, &top.to_string())?;
-    }
     let n = conn.execute(
         "DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1)
            AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')",
@@ -669,7 +1005,7 @@ impl Mailbox {
     }
 
     /// The folder this view shows that other views keep out of conversations, if any.
-    fn hidden_role(self) -> Option<&'static str> {
+    pub fn hidden_role(self) -> Option<&'static str> {
         match self {
             Mailbox::Trash => Some("deleteditems"),
             Mailbox::Junk => Some(JUNK_ROLE),
@@ -865,11 +1201,20 @@ pub fn surface(conn: &Connection, message_id: i64, at: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn restore_state(conn: &Connection, s: &MessageState) -> Result<()> {
-    conn.execute(
-        "UPDATE messages SET folder_id = ?2, is_read = ?3, is_flagged = ?4 WHERE id = ?1",
-        params![s.id, s.folder_id, s.is_read, s.is_flagged],
+/// Puts a message back as it was. If its folder has gone since (deleted in Outlook, or it
+/// turned out to be the archive), it stays where it is and the account is fetched afresh:
+/// with its move cancelled, nothing else would say where the server has it. The same if the
+/// message itself has gone from here.
+pub fn restore_state(conn: &Connection, account_id: i64, s: &MessageState) -> Result<()> {
+    let folder_gone = folder_by_id(conn, account_id, s.folder_id)?.is_none();
+    let restored = conn.execute(
+        "UPDATE messages SET folder_id = COALESCE((SELECT id FROM folders WHERE id = ?3 AND account_id = ?1), folder_id), is_read = ?4, is_flagged = ?5
+         WHERE account_id = ?1 AND remote_id = ?2",
+        params![account_id, s.remote_id, s.folder_id, s.is_read, s.is_flagged],
     )?;
+    if folder_gone || restored == 0 {
+        resync_account(conn, account_id)?;
+    }
     Ok(())
 }
 
@@ -902,6 +1247,18 @@ pub fn ensure_local_folder(conn: &Connection, account_id: i64, role: &str, name:
 
 /// Gives a placeholder folder its server id once sync finds it, keeping its row (and mail).
 pub fn resolve_placeholder(conn: &Connection, folder_id: i64, remote_id: &str, name: &str) -> Result<Folder> {
+    // Known as a custom folder until now (picked as the archive in Outlook): one row, not two.
+    let twin: Option<i64> = conn
+        .query_row(
+            "SELECT f.id FROM folders f JOIN folders p ON p.account_id = f.account_id WHERE p.id = ?1 AND f.remote_id = ?2 AND f.id <> p.id",
+            params![folder_id, remote_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(twin) = twin {
+        conn.execute("UPDATE messages SET folder_id = ?1 WHERE folder_id = ?2", [folder_id, twin])?;
+        conn.execute("DELETE FROM folders WHERE id = ?1", [twin])?;
+    }
     conn.execute(
         "UPDATE folders SET remote_id = ?2, name = ?3, delta_link = NULL WHERE id = ?1",
         params![folder_id, remote_id, name],
@@ -1058,6 +1415,18 @@ pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &st
     )?)
 }
 
+/// The server id of the message a reply or forward answers. None if it's gone, or if the id
+/// means another conversation's message now (it could before 0022).
+pub fn answered_message(conn: &Connection, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2)",
+            params![message_id, conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub fn message_remote(conn: &Connection, message_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row("SELECT account_id, remote_id FROM messages WHERE id = ?1", [message_id], |r| {
@@ -1205,6 +1574,92 @@ mod tests {
         }
         migrate(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn a_draft_from_before_ids_were_kept_apart_never_answers_another_message() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO folders (id, account_id, remote_id, role, name) VALUES (1, 1, 'INBOX', 'inbox', 'Inbox');
+               INSERT INTO messages (id, account_id, folder_id, remote_id, conversation_id, received_at) VALUES (4, 1, 1, 'kept', 'c-kept', '2026-10-01T10:00:00Z');
+               INSERT INTO drafts (account_id, data) VALUES (1, '{"kind":"forward","referenceMessageId":7,"conversationId":"c-gone"}'), (1, 'unreadable'), (1, '{"kind":"new","referenceMessageId":null}');
+               INSERT INTO outbox (account_id, remote_id, op) VALUES (1, 'gone', '{"type":"send","kind":"reply","body":"","referenceMessageId":9}'), (1, 'kept', '{"type":"setRead","value":true}');"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        upsert_message(&c, 1, 1, &MessageUpsert { remote_id: "other".into(), conversation_id: Some("c-other".into()), received_at: Some("2026-10-02T10:00:00Z".into()), ..Default::default() }).unwrap();
+        let id: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'other'", [], |r| r.get(0)).unwrap();
+        assert_eq!(id, 10);
+        // And one whose id was given away before the update.
+        assert_eq!(answered_message(&c, id, Some("c-gone")).unwrap(), None);
+        assert_eq!(answered_message(&c, id, Some("c-other")).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, id, None).unwrap().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn an_occurrences_answer_on_its_way_survives_the_migration() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO events (account_id, remote_id, subject, start_at, end_at, response, event_type, has_details, series_master_id) VALUES
+                 (1, 's', 'Standup', '2026-10-01T03:00:00Z', '2026-10-01T03:15:00Z', 'accepted', 'seriesMaster', 1, NULL),
+                 (1, 'waiting', '', '2026-10-27T03:00:00Z', '2026-10-27T03:15:00Z', 'declined', 'occurrence', 0, 's'),
+                 (1, 'old', '', '2026-10-28T03:00:00Z', '2026-10-28T03:15:00Z', 'tentativelyAccepted', 'occurrence', 0, 's');
+               INSERT INTO outbox (account_id, remote_id, op) VALUES (1, 'waiting', '{"type":"respond","response":"decline"}');"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let response = |id: &str| c.query_row("SELECT response FROM event_view WHERE remote_id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!((response("waiting").as_str(), response("old").as_str()), ("declined", "accepted"));
+    }
+
+    #[test]
+    fn a_new_account_never_gets_a_removed_ones_labels_and_folders() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        let a = upsert_account(&c, "google", "a@x.com", None, b"t").unwrap().id;
+        for (k, v) in [(format!("gmail_snooze_label:{a}"), "Label_7"), ("gmail_history:99".into(), "1"), ("snooze_folder:99".into(), "F")] {
+            c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![k, v]).unwrap();
+        }
+        migrate(&mut c).unwrap();
+        let left = |c: &Connection| -> Vec<String> {
+            let mut s = c.prepare("SELECT key FROM settings WHERE key LIKE 'gmail%' OR key LIKE 'snooze%'").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(left(&c), [format!("gmail_snooze_label:{a}")]);
+        delete_account(&c, a).unwrap();
+        assert!(left(&c).is_empty());
+    }
+
+    #[test]
+    fn old_mail_with_a_change_on_its_way_isnt_pruned() {
+        let (db, a, f) = seed();
+        db.with(|c| {
+            upsert_message(c, a, f, &msg("old", "c-old", "2025-01-01T10:00:00Z", true))?;
+            crate::outbox::enqueue(c, a, Some("old"), &crate::outbox::Op::SetRead { value: true }, std::time::Duration::ZERO)?;
+            assert_eq!(prune_older_than(c, f, "2026-09-01T00:00:00Z")?, 0);
+            c.execute("DELETE FROM outbox", [])?;
+            assert_eq!(prune_older_than(c, f, "2026-09-01T00:00:00Z")?, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn events_synced_before_reminders_are_fetched_again_and_still_show_meanwhile() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 19).unwrap();
+        let a = upsert_account(&c, "microsoft", "b@x.com", None, b"t").unwrap().id;
+        c.execute("INSERT INTO events (account_id, remote_id, subject, start_at, end_at) VALUES (?1, 'e', 'Standup', '2026-10-27T03:00:00Z', '2026-10-27T03:15:00Z')", [a]).unwrap();
+        c.execute("INSERT INTO calendar_sync (account_id, delta_link, window_start, window_end) VALUES (?1, 'link', '', '')", [a]).unwrap();
+        migrate(&mut c).unwrap();
+        let link: Option<String> = c.query_row("SELECT delta_link FROM calendar_sync", [], |r| r.get(0)).unwrap();
+        assert_eq!(link, None);
+        let (subject, reminders): (String, Option<String>) = c.query_row("SELECT subject, reminders FROM event_view", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((subject.as_str(), reminders), ("Standup", None));
     }
 
     fn json_settings(c: &Connection, prefix: &str) -> Vec<(String, serde_json::Value)> {

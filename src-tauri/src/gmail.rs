@@ -996,11 +996,16 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         Op::SetFlag { value } => {
             if *value { modify(state, account_id, rid()?, &["STARRED"], &[]).await } else { modify(state, account_id, rid()?, &[], &["STARRED"]).await }
         }
-        Op::Move { destination } => {
+        Op::Move { destination, .. } => {
             let id = rid()?;
             match destination.as_str() {
-                // SPAM comes off on the way to Archive (undoing "spam" on archived mail).
-                "archive" => out_of_trash(state, account_id, id, &[], &["INBOX", "SPAM"]).await,
+                // SPAM comes off on the way to Archive (undoing "spam" on archived mail), and a
+                // snooze's label: with it, the next sync would put the message back in Snoozed.
+                "archive" => {
+                    let snoozed = state.db.with(|c| db::get_setting(c, &snooze_label_key(account_id)))?;
+                    let remove: Vec<&str> = ["INBOX", "SPAM"].into_iter().chain(snoozed.as_deref()).collect();
+                    out_of_trash(state, account_id, id, &[], &remove).await
+                }
                 // Gmail's "Report spam" is the SPAM label.
                 db::JUNK_ROLE => {
                     let snoozed = state.db.with(|c| db::get_setting(c, &snooze_label_key(account_id)))?;

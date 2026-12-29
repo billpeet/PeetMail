@@ -29,7 +29,12 @@ pub enum Op {
     SetRead { value: bool },
     SetFlag { value: bool },
     /// `destination` is a Graph well-known folder name (inbox, archive, deleteditems) or folder id.
-    Move { destination: String },
+    /// `snoozed_until`: it's leaving Snoozed, where it was due back then.
+    Move {
+        destination: String,
+        #[serde(default, rename = "snoozedUntil", skip_serializing_if = "Option::is_none")]
+        snoozed_until: Option<String>,
+    },
     Send(Draft),
     /// RSVP to a meeting; the outbox row's remote_id is the event's id.
     Respond { response: Rsvp },
@@ -241,6 +246,15 @@ const SERIES_OF_TARGET: &str =
     "CASE WHEN ?5 THEN COALESCE((SELECT series_master_id FROM events WHERE account_id = ?1 AND remote_id = ?2), ?2) END";
 
 impl Op {
+    pub fn move_to(destination: &str) -> Self {
+        Op::Move { destination: destination.into(), snoozed_until: None }
+    }
+
+    /// A move to a folder known by its id: one of the user's own, which can be deleted.
+    fn moves_to_custom_folder(&self) -> bool {
+        matches!(self, Op::Move { destination, .. } if !matches!(destination.as_str(), "inbox" | "archive" | "deleteditems" | crate::db::JUNK_ROLE | crate::actions::SNOOZE_DEST))
+    }
+
     /// Changes to an existing event, kept in order across its whole series.
     fn is_event_change(&self) -> bool {
         matches!(self, Op::Respond { .. } | Op::UpdateEvent { .. } | Op::DeleteEvent { .. })
@@ -290,10 +304,12 @@ pub fn cancel(conn: &Connection, id: i64) -> Result<bool> {
 }
 
 /// Remote ids with queued or in-flight ops. Sync leaves these alone so a stale delta
-/// can't undo a local change that hasn't reached the server yet.
+/// can't undo a local change that hasn't reached the server yet. Not a message with only a
+/// reply or forward waiting: that doesn't change it, and one can be scheduled days ahead.
 pub fn busy_remote_ids(conn: &Connection, account_id: i64) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT remote_id FROM outbox WHERE account_id = ?1 AND remote_id IS NOT NULL AND status IN ('pending', 'inflight')",
+        "SELECT remote_id FROM outbox WHERE account_id = ?1 AND remote_id IS NOT NULL AND status IN ('pending', 'inflight')
+           AND json_extract(op, '$.type') <> 'send'",
     )?;
     let ids = stmt.query_map([account_id], |r| r.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
@@ -311,6 +327,16 @@ const SETTLED_KEPT: Duration = Duration::from_secs(600);
 impl Settled {
     pub const fn new() -> Self {
         Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// A change reached the server.
+    fn change_landed(&self, conn: &Connection, account_id: i64, remote_id: &str, op: &Op) -> Result<()> {
+        self.note(account_id, remote_id);
+        // What sync noted as gone from a folder may have been put back in it.
+        if matches!(op, Op::Move { .. }) {
+            crate::db::forget_removed(conn, account_id, remote_id)?;
+        }
+        Ok(())
     }
 
     pub fn note(&self, account_id: i64, remote_id: &str) {
@@ -450,10 +476,11 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         // Either way a creation changes the calendar: the real event, or the placeholder removed.
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
+        let mut lost_move = false;
         let mut drafts_touched = false;
         state.db.with(|c| {
             if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
-                state.settled.note(row.account_id, id);
+                state.settled.change_landed(c, row.account_id, id, &row.op)?;
             }
             let finished = result.is_ok() || result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS);
             if let (Op::Send(d), true) = (&row.op, finished) {
@@ -470,6 +497,15 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                         crate::drafts::delete(c, id, true)?;
                     }
                 }
+            }
+            // The folder it was moved to is gone (deleted elsewhere meanwhile), so on the server
+            // the message is still where it was; only a fresh sync shows it there again.
+            lost_move = result.is_err() && finished && row.op.moves_to_custom_folder();
+            if lost_move {
+                if let (Op::Move { destination, snoozed_until: Some(until) }, Some(id)) = (&row.op, row.remote_id.as_deref()) {
+                    crate::db::return_to_snoozed(c, row.account_id, id, destination, until)?;
+                }
+                crate::db::resync_account(c, row.account_id)?;
             }
             match &result {
                 Ok(response) => {
@@ -511,7 +547,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
             Ok(())
         })?;
-        sent_any |= result.is_ok();
+        sent_any |= result.is_ok() || lost_move;
         if drafts_touched {
             let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
         }
@@ -623,7 +659,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             msg_url(rid()?),
             json!({ "flag": { "flagStatus": if *value { "flagged" } else { "notFlagged" } } }),
         ),
-        Op::Move { destination } => {
+        Op::Move { destination, .. } => {
             let destination = if destination == crate::actions::SNOOZE_DEST {
                 snooze_folder(state, row.account_id).await?
             } else {
@@ -656,7 +692,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
     mail::graph_call(state, row.account_id, method, &url, (!body.is_null()).then_some(&body), prefer).await
 }
 
-const SNOOZE_FOLDER_NAME: &str = "PeetMail Snoozed";
+pub const SNOOZE_FOLDER_NAME: &str = "PeetMail Snoozed";
 
 /// The server folder snoozed mail waits in: found by name, or created hidden (so other
 /// mail apps don't list it). Its id is cached in settings.
@@ -778,13 +814,46 @@ mod tests {
     }
 
     #[test]
+    fn only_moves_to_the_users_own_folders_can_lose_their_destination() {
+        let moves = |d: &str| Op::move_to(d).moves_to_custom_folder();
+        for known in ["inbox", "archive", "deleteditems", "junkemail", crate::actions::SNOOZE_DEST] {
+            assert!(!moves(known), "{known}");
+        }
+        assert!(moves("AAMkAGI2-clients"));
+        assert!(!Op::SetRead { value: true }.moves_to_custom_folder());
+    }
+
+    #[test]
+    fn a_message_put_back_on_the_server_isnt_taken_for_removed_by_the_sync_that_was_running() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+            for (op, kept) in [(Op::move_to("inbox"), 1), (Op::SetRead { value: true }, 0)] {
+                db::upsert_message(c, a, inbox, &db::MessageUpsert { remote_id: "m".into(), received_at: Some("2026-10-01T10:00:00Z".into()), ..Default::default() })?;
+                db::note_removed(c, inbox, "m")?;
+                Settled::new().change_landed(c, a, "m", &op)?;
+                db::finish_removals(c, a, &[], &Default::default(), true)?;
+                assert_eq!(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?, kept, "{op:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn queue_respects_grace_cancel_and_busy_ids() {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?;
             let now = enqueue(c, a.id, Some("m1"), &Op::SetRead { value: true }, Duration::ZERO)?;
-            let later = enqueue(c, a.id, Some("m2"), &Op::Move { destination: "archive".into() }, Duration::from_secs(60))?;
+            let later = enqueue(c, a.id, Some("m2"), &Op::move_to("archive"), Duration::from_secs(60))?;
             assert_eq!(busy_remote_ids(c, a.id)?, HashSet::from(["m1".to_string(), "m2".to_string()]));
+            // A reply, maybe days ahead, doesn't change what it answers: sync still does.
+            let reply = Draft { kind: DraftKind::Reply, to: vec!["p@x.com".into()], cc: vec![], subject: "Re".into(), body: "b".into(), send_at: None, reference_message_id: None, ..Default::default() };
+            let reply = enqueue(c, a.id, Some("m3"), &Op::Send(reply), Duration::from_secs(60))?;
+            assert!(!busy_remote_ids(c, a.id)?.contains("m3"));
+            cancel(c, reply)?;
 
             let due = take_due(c)?.expect("first op is due");
             assert_eq!(due.id, now);
@@ -827,7 +896,7 @@ mod tests {
 
             let reply = Draft { kind: DraftKind::Reply, to: vec!["p@x.com".into()], cc: vec![], subject: "Re".into(), body: "b".into(), send_at: None, reference_message_id: None, ..Default::default() };
             enqueue_at(c, a, Some("m3"), &Op::Send(reply), chrono::Utc::now() + chrono::Duration::days(1))?;
-            let archive = enqueue(c, a, Some("m3"), &Op::Move { destination: "archive".into() }, Duration::ZERO)?;
+            let archive = enqueue(c, a, Some("m3"), &Op::move_to("archive"), Duration::ZERO)?;
             assert_eq!(take_due(c)?.map(|r| r.id), Some(archive), "a reply scheduled for tomorrow doesn't hold up archiving its message");
             Ok(())
         })

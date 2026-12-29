@@ -1,6 +1,8 @@
 //! Mail sync against Microsoft Graph. Incremental via delta links, so steady-state
-//! polls are one cheap request per folder.
+//! polls are one cheap request per folder (custom folders: only those with changes, see
+//! mail_folders.rs).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use chrono::{Duration, Utc};
@@ -161,7 +163,7 @@ pub async fn prefetch_bodies(app: Core) {
     while tasks.join_next().await.is_some() {}
 }
 
-/// Folders kept in sync, inside the mail window. Sent is synced so threads show your
+/// Well-known folders kept in sync, inside the mail window (custom ones: mail_folders.rs). Sent is synced so threads show your
 /// replies; Archive, Deleted Items and Junk Email back the Done, Trash and Junk views.
 const SYNCED_FOLDERS: &[(&str, &str)] = &[
     ("inbox", "Inbox"),
@@ -198,23 +200,106 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         }
         return Ok(());
     }
-    for (role, name) in SYNCED_FOLDERS {
-        let folder = match ensure_folder(state, account.id, role, name).await {
-            Ok(f) => f,
-            Err(AppError::Graph { status: 404, .. }) if OPTIONAL_FOLDERS.contains(role) => {
-                log::info!("no {role} folder for account {}, not syncing it", account.id);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let attrs = vec![crate::telemetry::attr(crate::telemetry::Key::Folder, *role)];
-        crate::telemetry::traced("sync.folder", attrs, sync_folder(app, state, account.id, &folder)).await?;
-    }
+    sync_mail(app, state, account.id).await?;
     // Calendar problems (e.g. a tenant that blocks calendar access) mustn't stop mail.
     if let Err(e) = traced("sync.calendar", vec![attr(Key::Provider, "microsoft")], crate::calendar::sync_account(app, state, account.id)).await {
         log::warn!("calendar sync failed for {}: {e}", account.email);
     }
     Ok(())
+}
+
+/// Syncs a Microsoft account's folders, then drops the mail found gone from all of them.
+async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
+    let mut gone = Vec::new();
+    let synced = sync_folders(app, state, account_id, &mut gone).await;
+    // Even when a folder failed: what the others found still counts.
+    let complete = matches!(synced, Ok(true));
+    let unsettled = state.db.with(|c| db::unsettled_removals(c, account_id, complete))?;
+    let asked = Instant::now();
+    let mut found = match crate::mail_folders::locate(state, account_id, &unsettled).await {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("couldn't look up {} removed messages of account {account_id}: {e}", unsettled.len());
+            unsettled.into_iter().map(|id| (id, db::Whereabouts::Unknown)).collect()
+        }
+    };
+    let changed = state.db.with(|c| {
+        // Changed here since they were asked about: the next sync asks again.
+        for id in state.settled.since(account_id, asked) {
+            found.entry(id).and_modify(|at| *at = db::Whereabouts::Unknown);
+        }
+        db::finish_removals(c, account_id, &gone, &found, complete)
+    })?;
+    if changed {
+        folders_changed(app, account_id);
+    }
+    synced.map(|_| ())
+}
+
+fn folders_changed(app: &Core, account_id: i64) {
+    let _ = app.emit(EVENT_MAIL_CHANGED, json!({ "accountId": account_id, "folderId": null }));
+}
+
+/// Syncs each folder's messages: the well-known ones, then the custom ones with changes.
+/// `gone` gets the rows of folders deleted on the server. Returns whether the custom folders
+/// could be listed and synced.
+async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<bool> {
+    use crate::telemetry::{attr, traced, Key};
+    let began = state.db.with(|c| db::resyncs(c))?;
+    let mut complete = true;
+    for (role, name) in SYNCED_FOLDERS {
+        let folder = match ensure_folder(state, account_id, role, name).await {
+            Ok(f) => f,
+            Err(AppError::Graph { status: 404, .. }) if OPTIONAL_FOLDERS.contains(role) => {
+                log::info!("no {role} folder for account {account_id}, not syncing it");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        complete &= traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await?;
+    }
+
+    // Trouble listing them mustn't stop the rest; the next sync tries again.
+    let found = match crate::mail_folders::refresh(state, account_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("couldn't list the folders of account {account_id}: {e}");
+            return Ok(false);
+        }
+    };
+    gone.extend(&found.gone);
+    if found.changed {
+        folders_changed(app, account_id);
+    }
+    for (folder, total, unread) in &found.due {
+        // Never the folder's name or id: those are the user's.
+        match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder, began)).await {
+            Ok(true) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
+            // Its counts stay as they were, so the next sync asks again.
+            Ok(false) => complete = false,
+            Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
+            // One folder's trouble mustn't hold up the rest, or the calendar. Being throttled
+            // or signed out isn't one folder's.
+            Err(AppError::Graph { status, .. }) if !matches!(status, 401 | 429 | 503) => {
+                log::warn!("couldn't sync folder {}: {status}", folder.id);
+                complete = false;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // The mail window moves on in the folders that weren't synced too.
+    let cutoff = mail_cutoff(state)?;
+    let pruned = state.db.with(|c| db::custom_folders(c, account_id)?.iter().try_fold(0, |n, f| Ok(n + db::prune_older_than(c, f.id, &cutoff)?)))?;
+    if pruned > 0 {
+        folders_changed(app, account_id);
+    }
+    Ok(complete)
+}
+
+/// The oldest date kept (the mail window).
+fn mail_cutoff(state: &AppState) -> Result<String> {
+    let limits = state.cache_limits()?;
+    Ok((Utc::now() - Duration::days(limits.cache_days)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// The folder row for a well-known Graph folder, fetching its id on first use. A local
@@ -251,9 +336,10 @@ fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) 
     Url::parse_with_params(&base, &params).expect("valid url").to_string()
 }
 
-async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder) -> Result<()> {
-    let limits = state.cache_limits()?;
-    let cutoff = (Utc::now() - Duration::days(limits.cache_days)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+/// `began`: `db::resyncs` from before `folder` was read. Returns false if something has to be
+/// asked for again next time.
+async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: i64) -> Result<bool> {
+    let cutoff = mail_cutoff(state)?;
 
     let full_sync = folder.delta_link.is_none();
     // Ask for the meeting type too; if Graph rejects that (400), drop it, then the date filter.
@@ -264,7 +350,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     let mut restarted = false;
     let mut first_page = true;
     let (mut pages, mut changes) = (0usize, 0usize);
+    // Every message a fresh listing has, to find the ones here that it doesn't.
+    let mut listed = HashSet::new();
     let mut outdated = false;
+    let mut settled = false;
 
     loop {
         let asked = Instant::now();
@@ -285,6 +374,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             Err(AppError::Graph { status: 410, .. }) if !restarted => {
                 log::warn!("delta link expired for folder {}, resyncing", folder.id);
                 restarted = true;
+                listed.clear();
                 state.db.with(|c| db::set_delta_link(c, folder.id, None))?;
                 url = initial_delta_url(folder, Some(&cutoff), meeting_field);
                 continue;
@@ -296,6 +386,9 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         let items = page["value"].as_array().cloned().unwrap_or_default();
         pages += 1;
         changes += items.len();
+        if full_sync || restarted {
+            listed.extend(items.iter().filter_map(|i| i["id"].as_str()).map(String::from));
+        }
         if !items.is_empty() {
             outdated |= store_page(state, account_id, folder.id, &items, asked, filter_locally.then_some(cutoff.as_str()))?;
             let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
@@ -305,10 +398,17 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             url = next.to_string();
             continue;
         }
+        // A fresh listing doesn't say what has gone since the last one.
+        if (full_sync || restarted) && !note_unlisted(state, account_id, folder, &cutoff, &listed).await? {
+            // Without a link, the next sync lists it afresh and asks about the rest again.
+            log::warn!("folder {}: couldn't tell where some messages are", folder.id);
+            break;
+        }
         let delta = page["@odata.deltaLink"].as_str();
         // With an outdated answer in it, the same changes are asked for again next time.
-        if !outdated || full_sync || restarted {
-            state.db.with(|c| db::set_delta_link(c, folder.id, delta))?;
+        settled = !outdated || full_sync || restarted;
+        if settled {
+            state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
         }
         break;
     }
@@ -321,7 +421,37 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     if pruned > 0 {
         let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
     }
-    Ok(())
+    Ok(settled)
+}
+
+/// Notes the messages here that a fresh listing of their folder left out, unless the server
+/// says they're still in it. Returns false if it couldn't tell for some.
+async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, listed: &HashSet<String>) -> Result<bool> {
+    let ids = state.db.with(|c| db::unlisted_messages(c, account_id, folder.id, cutoff, listed))?;
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    log::info!("folder {}: looking up {} messages a fresh listing left out", folder.id, ids.len());
+    let asked = Instant::now();
+    let found = crate::mail_folders::locate(state, account_id, &ids).await?;
+    let mut sure = true;
+    state.db.with(|c| {
+        // Changed here since: that answer is out of date.
+        let settled = state.settled.since(account_id, asked);
+        for (id, at) in &found {
+            if settled.contains(id) {
+                sure = false;
+                continue;
+            }
+            match at {
+                db::Whereabouts::In(at) if at == &folder.remote_id => {}
+                db::Whereabouts::Unknown => sure = false,
+                _ => db::note_removed(c, folder.id, id)?,
+            }
+        }
+        Ok(())
+    })?;
+    Ok(sure)
 }
 
 /// Stores one page of a folder's changes, asked for at `asked`. Mail older than `cutoff` is
@@ -344,9 +474,10 @@ fn store_page(state: &AppState, account_id: i64, folder_id: i64, items: &[Value]
                 continue;
             }
             if item.get("@removed").is_some() {
-                db::delete_message_in_folder(&tx, account_id, folder_id, remote_id)?;
+                db::note_removed(&tx, folder_id, remote_id)?;
                 continue;
             }
+            db::forget_removed(&tx, account_id, remote_id)?;
             let m = parse_message(item);
             if cutoff.is_some_and(|cutoff| m.received_at.as_deref().is_some_and(|at| at < cutoff)) {
                 continue;
@@ -436,7 +567,7 @@ pub async fn fetch_conversation(state: &AppState, account_id: i64, conversation_
 }
 
 /// Stores search results in the folders they're in: mail in Deleted Items and Junk is left
-/// out (like local search) and so are drafts; mail in folders PeetMail doesn't sync counts as archived.
+/// out (like local search) and so are drafts; mail in a folder not known yet counts as archived.
 fn keep_search_results(state: &AppState, account_id: i64, page: &Value, hit: bool, generation: u64) -> Result<usize> {
     let items = page["value"].as_array().cloned().unwrap_or_default();
     state.db.with(|c| {
@@ -455,8 +586,8 @@ fn keep_search_results(state: &AppState, account_id: i64, page: &Value, hit: boo
             let folder = folders.iter().find(|f| parent == Some(f.remote_id.as_str()));
             let folder_id = match folder {
                 Some(f) if matches!(f.role.as_deref(), Some("deleteditems" | db::JUNK_ROLE)) => continue,
-                Some(f) if f.role.is_some() => f.id,
-                _ => db::ensure_local_folder(&tx, account_id, "archive", "Archive")?.id,
+                Some(f) => f.id,
+                None => db::ensure_local_folder(&tx, account_id, "archive", "Archive")?.id,
             };
             db::keep_search_result(&tx, account_id, folder_id, &parse_message(v), hit)?;
             kept += 1;
@@ -797,11 +928,13 @@ mod tests {
         let asked = Instant::now();
         state.settled.note(a, "woken");
         assert!(store_page(&state, a, inbox, &gone, asked, None).unwrap(), "the answer is out of date");
+        state.db.with(|c| db::finish_removals(c, a, &[], &Default::default(), true)).unwrap();
         assert_eq!(count(), 1);
 
         // Asked since: it really is gone.
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(!store_page(&state, a, inbox, &gone, Instant::now(), None).unwrap());
+        state.db.with(|c| db::finish_removals(c, a, &[], &Default::default(), true)).unwrap();
         assert_eq!(count(), 0);
     }
 

@@ -14,7 +14,7 @@ Your sync server hears which chats have something new, and when. It doesn't hear
 
 ## Notifications
 
-With settings sync on, PeetMail tells you about new messages even with the chat window closed, as long as PeetMail is running. It stays quiet while you're using the chat window. Messages that came while PeetMail was closed aren't announced, but they're there when you open the window.
+With settings sync on, PeetMail tells you about new messages even with the chat window closed, as long as PeetMail is running. Click a notification to open the chat window. PeetMail stays quiet while you're using that window. Messages that came while PeetMail was closed aren't announced, but they're there when you open the window.
 
 Press **m** to mute a chat. You then only hear from it when someone names you. This is separate from muting in Teams, which PeetMail can't see.
 

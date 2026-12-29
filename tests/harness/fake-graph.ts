@@ -72,6 +72,14 @@ export function signIdToken(claims: Record<string, unknown>) {
 }
 
 type Json = Record<string, any>;
+type FakeFolder = { id: string; displayName: string; isHidden: boolean; parentFolderId: string; isSearch?: boolean };
+const ROOT_FOLDER = "AAMkAGI2-root";
+/** Outlook's own folders that hold no mail to show, named as in a German mailbox: only the well-known name tells. */
+const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
+  drafts: { id: "AAMkAGI2-drafts", displayName: "Entwürfe" },
+  outbox: { id: "AAMkAGI2-outbox", displayName: "Postausgang" },
+  conversationhistory: { id: "AAMkAGI2-history", displayName: "Aufgezeichnete Unterhaltungen" },
+};
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
 type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string };
 /** An attachment upload session: the chunks received so far. */
@@ -112,6 +120,12 @@ export type FakeConfig = {
   lateAnswers?: { only: RegExp; until: Promise<void> } | null;
   /** The next N writes get their connection cut with no response, like a dropped socket. */
   dropWrites: number;
+  /** The message delta of the folder with this id returns 400 ("": none). */
+  failDelta: string;
+  /** The next N message lookups inside a `$batch` are throttled, each on its own (the batch succeeds). */
+  throttleBatched: number;
+  /** Messages a fresh message delta leaves out, though they're there (Graph lists 5,000 at most). */
+  unlisted: string[];
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
@@ -154,7 +168,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -164,8 +178,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     /** Messages being put together before sending, by id. */
     drafts: new Map<string, Draft>(),
     uploads: new Map<string, Upload>(),
-    /** Folders the app created (POST /me/mailFolders), by id. */
-    extraFolders: new Map<string, { id: string; displayName: string; isHidden: boolean }>(),
+    /** Folders beyond the well-known ones: created by the app (POST /me/mailFolders) or a test, by id. */
+    extraFolders: new Map<string, FakeFolder>(),
   };
 
   const defaults = { count, seed };
@@ -389,26 +403,24 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
 
-    if (p === "/me/mailFolders" && method === "GET") {
-      // Hidden folders only show with includeHiddenFolders=true, like Graph.
-      const hidden = url.searchParams.get("includeHiddenFolders") === "true";
-      const builtIn = Object.entries(FOLDER_IDS).map(([name, id]) => ({ id, displayName: FOLDER_NAMES[name as FolderName], isHidden: false }));
-      return reply(200, { value: [...builtIn, ...state.extraFolders.values()].filter((f) => hidden || !f.isHidden) });
+    if (p === "/$batch" && method === "POST") {
+      // GETs of folders, which is all the app batches. Answers come back in any order.
+      const b = await readBody(req);
+      if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
+      const throttled = (url: string) => url.includes("/me/messages/") && state.config.throttleBatched > 0 && state.config.throttleBatched-- && { status: 429, headers: { "Retry-After": "1" }, body: { error: { code: "TooManyRequests", message: "Too many" } } };
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(throttled(String(r.url)) || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
+      return reply(200, { responses: responses.reverse() });
+    }
+    if (method === "GET") {
+      const f = folderGet(new URL(`${origin}${p}${url.search}`));
+      if (f) return reply(f.status, f.body);
     }
     if (p === "/me/mailFolders" && method === "POST") {
       const b = await readBody(req);
-      const f = { id: `folder-${state.extraFolders.size + 1}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden };
+      const f = { id: `folder-${++folderCount}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden, parentFolderId: ROOT_FOLDER };
       state.extraFolders.set(f.id, f);
       state.sent.push({ kind: "create-folder", ...f });
       return reply(201, f);
-    }
-    const folder = p.match(/^\/me\/mailFolders\/([^/]+)$/);
-    if (folder) {
-      const id = folderId(decodeURIComponent(folder[1]));
-      if (!id) return graphError(reply, 404, "ErrorFolderNotFound", "Folder not found");
-      if (state.extraFolders.has(id)) return reply(200, state.extraFolders.get(id)!);
-      const name = Object.entries(FOLDER_IDS).find(([, v]) => v === id)![0];
-      return reply(200, { id, displayName: FOLDER_NAMES[name as FolderName] });
     }
     const deltaMatch = p.match(/^\/me\/mailFolders\/([^/]+)\/messages\/delta$/);
     if (deltaMatch) {
@@ -685,6 +697,52 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       });
   }
 
+  /** Every folder, with its place in the tree and counts. */
+  function allFolders(): (FakeFolder & Json)[] {
+    const own = Object.entries(FOLDER_IDS).map(([name, id]) => ({ id: id as string, displayName: FOLDER_NAMES[name as FolderName] as string, isHidden: false, parentFolderId: ROOT_FOLDER }));
+    const system = Object.values(SYSTEM_FOLDERS).map((f) => ({ ...f, isHidden: false, parentFolderId: ROOT_FOLDER }));
+    const all: FakeFolder[] = [...own, ...system, ...state.extraFolders.values()];
+    return all.map(({ isSearch, ...f }) => {
+      const mail = [...state.messages.values()].filter((m) => m.parentFolderId === f.id);
+      return {
+        ...(isSearch ? { "@odata.type": "#microsoft.graph.mailSearchFolder" } : {}),
+        ...f,
+        childFolderCount: all.filter((c) => c.parentFolderId === f.id).length,
+        totalItemCount: mail.length,
+        unreadItemCount: mail.filter((m) => !m.isRead).length,
+      };
+    });
+  }
+
+  /** GET /me/mailFolders, /{id or name} and /{id}/childFolders; null for anything else. */
+  function folderGet(url: URL): { status: number; body: Json } | null {
+    const m = url.pathname.match(/^\/me\/mailFolders(?:\/([^/]+))?(\/childFolders)?$/);
+    if (!m) return null;
+    const name = m[1] ? decodeURIComponent(m[1]) : null;
+    const id = name === null ? ROOT_FOLDER : (folderId(name) ?? SYSTEM_FOLDERS[name]?.id);
+    const missing = { status: 404, body: { error: { code: "ErrorFolderNotFound", message: "Folder not found" } } };
+    if (!id) return missing;
+    if (name !== null && !m[2]) return { status: 200, body: allFolders().find((f) => f.id === id)! };
+    // Hidden folders only show with includeHiddenFolders=true, like Graph.
+    const hidden = url.searchParams.get("includeHiddenFolders") === "true";
+    const inside = allFolders().filter((f) => f.parentFolderId === id && (hidden || !f.isHidden));
+    const top = Number(url.searchParams.get("$top") ?? 10);
+    const skip = Number(url.searchParams.get("$skip") ?? 0);
+    const body: Json = { value: inside.slice(skip, skip + top) };
+    if (inside.length > skip + top) {
+      const next = new URL(`${origin}/v1.0${url.pathname}${url.search}`);
+      next.searchParams.set("$skip", String(skip + top));
+      body["@odata.nextLink"] = next.toString();
+    }
+    return { status: 200, body };
+  }
+
+  /** GET /me/messages/{id}?$select=id,parentFolderId in a batch. */
+  function whereabouts(url: string): { status: number; body: Json } | null {
+    const msg = state.messages.get(decodeURIComponent(url.match(/^\/me\/messages\/([^/?]+)/)?.[1] ?? ""));
+    return msg ? { status: 200, body: { id: msg.id, parentFolderId: msg.parentFolderId } } : null;
+  }
+
   /** Accepts a well-known name or a folder id. */
   function folderId(nameOrId: string): string | undefined {
     if (nameOrId in FOLDER_IDS) return FOLDER_IDS[nameOrId as FolderName];
@@ -693,6 +751,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   }
 
   let draftCount = 0;
+  let folderCount = 0;
   let uploadCount = 0;
   let stampSeq = 0;
   /** A lastModifiedDateTime that always moves on, even within a millisecond. */
@@ -930,6 +989,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     const pageSize = Number(String(req.headers.prefer ?? "").match(/odata\.maxpagesize=(\d+)/)?.[1] ?? 10);
     const base = `${origin}/v1.0/me/mailFolders/${folder}/messages/delta`;
+    if (state.config.failDelta === folder) return graphError(reply, 400, "ErrorInternalServerError", "Delta failed (test)");
 
     // Continuing a paging session.
     if (q.has("$skiptoken")) {
@@ -956,7 +1016,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         cutoff = filter.match(/receivedDateTime ge (\S+)/)?.[1] ?? "";
       }
       items = [...state.messages.values()]
-        .filter((m) => m.parentFolderId === folder && (!cutoff || m.receivedDateTime >= cutoff))
+        .filter((m) => m.parentFolderId === folder && !state.config.unlisted.includes(m.id) && (!cutoff || m.receivedDateTime >= cutoff))
         .sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))
         .map((m) => deltaMessage(m, withMeeting));
     }
@@ -1002,7 +1062,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   /** Records a change. `folders` are the folders whose delta should see it (default: the message's current one). */
   function change(id: string, kind: ChangeKind, fields?: Json, folders?: string[]) {
     const current = state.messages.get(id)?.parentFolderId;
-    state.changes.push({ seq: ++state.seq, id, kind, fields, folders: folders ?? (current ? [current] : Object.values(FOLDER_IDS)) });
+    state.changes.push({ seq: ++state.seq, id, kind, fields, folders: folders ?? (current ? [current] : [...Object.values(FOLDER_IDS), ...state.extraFolders.keys()]) });
   }
 
   // ---------- control API ----------
@@ -1019,13 +1079,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/reset {count?, seed?}",
             "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}]}",
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
-            "POST /_test/remove {id}",
+            "POST /_test/remove {id}   POST /_test/move {id, folder}",
+            "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
-            "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]]}   POST /_test/event-remove {id}   GET /_test/event?id=",
+            "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",
             "POST /_test/chat {chatId?, text: html, from?: name}   (someone writes in a Teams chat; see fake-chat.ts)",
             "POST /_test/expire-tokens",
@@ -1051,9 +1112,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             // An ISO date, for mail from before the cache window.
             receivedAt: body.receivedAt ? Date.parse(body.receivedAt) : Date.now(),
             snippet: body.preview ?? "Just landed in your inbox.",
-            folder: body.folder,
+            folder: body.folder in FOLDER_IDS ? body.folder : undefined,
             to: body.to as Sender[] | undefined,
           });
+          // A folder made with /_test/folder: a rule filed the message as it arrived.
+          if (body.folder && !(body.folder in FOLDER_IDS)) msg.parentFolderId = folderId(body.folder) ?? msg.parentFolderId;
           if (body.cc) msg.ccRecipients = (body.cc as Sender[]).map(([name, address]) => ({ emailAddress: { name, address } }));
           if (body.inference) msg.inferenceClassification = body.inference;
           // A meeting request for an existing event (see POST /_test/event).
@@ -1092,9 +1155,26 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         change(msg.id, "upsert", undefined, [from, dest]);
         return ok();
       }
+      case "POST /_test/folder": {
+        // Create or change a folder: {id?, name, parent? (id or well-known name; deleteditems: deleted), hidden?, search?, gone? (deleted for good)}
+        if (body.gone) {
+          state.extraFolders.delete(body.id);
+          return ok();
+        }
+        const id = body.id ?? `folder-${++folderCount}`;
+        const was = state.extraFolders.get(id);
+        state.extraFolders.set(id, {
+          id,
+          displayName: body.name ?? was?.displayName ?? "Folder",
+          isHidden: body.hidden ?? was?.isHidden ?? false,
+          parentFolderId: body.parent ? folderId(body.parent)! : (was?.parentFolderId ?? ROOT_FOLDER),
+          isSearch: body.search ?? was?.isSearch,
+        });
+        return ok({ id });
+      }
       case "POST /_test/event": {
         // Create or update an event: {id, subject, start, end (ISO), allDay?, location?, response?,
-        // organizer? [name, address], recurrence? (Graph shape; makes it a series master),
+        // organizer? [name, address], reminder? (minutes before), join? (a Teams link), recurrence? (Graph shape; makes it a series master),
         // seriesMasterId? (makes it a bare occurrence of that master)}
         const existing = state.events.get(body.id);
         const e = makeEvent({
@@ -1105,6 +1185,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
           allDay: body.allDay,
           location: body.location,
           response: body.response,
+          reminder: body.reminder,
+          join: body.join,
           attendees: (body.attendees as [string, string][] | undefined)?.map(([name, address]) => ({ name, address })),
           organizer: body.organizer ? { name: body.organizer[0], address: body.organizer[1] } : undefined,
           recurrence: body.recurrence,

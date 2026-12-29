@@ -31,6 +31,7 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
   import { layout } from "#lib/layout.svelte.js";
+  import { isMailto } from "#lib/mailto.js";
   import { fitScale } from "#lib/fit.js";
   import { pageSwipe } from "#lib/gestures.js";
 
@@ -127,7 +128,8 @@
       if (!a) return;
       e.preventDefault();
       const href = a.getAttribute("href") ?? "";
-      if (/^(https?:|mailto:)/i.test(href)) api.openExternal(href);
+      if (isMailto(href)) mail.composeMailto(href);
+      else if (/^https?:/i.test(href)) api.openExternal(href);
     });
     doc.addEventListener("keydown", keymap.handle);
     // Touches in here never reach the reader (another document): a flick across the mail

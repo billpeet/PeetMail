@@ -29,6 +29,19 @@ export type Folder = {
   lastSyncedAt: string | null;
 };
 
+/** A folder mail can be opened from or moved to: custom Outlook ones, and Inbox and Archive. */
+export type MailFolder = {
+  id: number;
+  accountId: number;
+  name: string;
+  /** The folders it's inside ("Inbox / Clients"), or empty. */
+  parentPath: string;
+  /** "inbox" or "archive"; null for a custom folder. */
+  role: string | null;
+  /** Conversations with unread mail in it. */
+  unread: number;
+};
+
 export type ThreadRow = {
   /** Newest message in the conversation. */
   messageId: number;
@@ -136,7 +149,7 @@ export type DraftFile = { id: number; name: string; mime: string; size: number }
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
-export type Pending = { shared: Shared | null; open: ThreadRow | null };
+export type Pending = { shared: Shared | null; mailto: string[]; open: ThreadRow | null; event: CalendarEvent | null };
 export type NotificationPermission = "granted" | "denied" | "prompt";
 export type SendOutcome = { id: number; sendAt: string; scheduled: boolean };
 export type Draft = {
@@ -189,6 +202,10 @@ export type Preferences = {
   undoSendSecs: number;
   /** New-mail notifications. */
   notify: "off" | "focused" | "all";
+  /** New-mail notifications also for mail that arrives in a custom folder. */
+  notifyFolders: boolean;
+  /** Remind about calendar events. */
+  eventReminders: boolean;
   /** Closing the window keeps PeetMail running in the tray. */
   closeToTray: boolean;
   /** Phones: how often to check for mail with PeetMail closed (minutes), or only while open. */
@@ -291,14 +308,18 @@ export const api = {
   /** `everywhere` (settings sync): sign it out on every PC that syncs, not just this one. */
   signOut: (accountId: number, everywhere = false) => invoke<void>("sign_out", { accountId, everywhere }),
   listFolders: (accountId: number) => invoke<Folder[]>("list_folders", { accountId }),
+  /** Folders to open or move mail to, in every signed-in account. */
+  listMailFolders: () => invoke<MailFolder[]>("list_mail_folders"),
+  /** Moves conversations to one of their account's folders, as one undo step. `from`: Trash or Junk, when picked there. */
+  moveThreads: (targets: ThreadRef[], folderId: number, from: Mailbox | null = null) => invoke<ActionOutcome>("move_threads", { targets, folderId, from }),
   /**
    * Conversations in `mailbox` (null: all mail, for search). `split` picks a split-inbox tab
    * (0 = Inbox) and wins over both; `query` uses the query language (src-tauri/src/query.rs).
-   * `hidden`: accounts toggled off in the footer legend. `withServer`: a search also lists
+   * `hidden`: accounts toggled off in the footer legend. `folderId`: just that folder. `withServer`: a search also lists
    * what the server search (`searchServer`) found.
    */
-  listThreads: (mailbox: Mailbox | null, query: string, split: number | null, cursor: Cursor | null, limit: number, hidden: number[] = [], withServer = false) =>
-    invoke<ThreadRow[]>("list_threads", { mailbox, query, split, cursor, limit, hidden, withServer }),
+  listThreads: (mailbox: Mailbox | null, query: string, split: number | null, cursor: Cursor | null, limit: number, hidden: number[] = [], withServer = false, folderId: number | null = null) =>
+    invoke<ThreadRow[]>("list_threads", { mailbox, query, split, cursor, limit, hidden, withServer, folderId }),
   /** Searches the server for mail outside the cache window; results join the search's list until `clearServerSearch`. */
   searchServer: (query: string, hidden: number[] = []) => invoke<ServerSearchOutcome>("search_server", { query, hidden }),
   /** Fetches the rest of a conversation opened from server results; true when anything came. */
@@ -333,22 +354,27 @@ export const api = {
     invoke<void>("delete_calendar_event", { accountId, remoteId, cancel, comment }),
   respondToEvent: (accountId: number, eventRemoteId: string, response: Rsvp, series = false) =>
     invoke<void>("respond_to_event", { accountId, eventRemoteId, response, series }),
-  snoozeThread: (accountId: number, conversationId: string, until: string) =>
-    invoke<ActionOutcome>("snooze_thread", { accountId, conversationId, until }),
+  snoozeThread: (accountId: number, conversationId: string, until: string, folderId: number | null = null) =>
+    invoke<ActionOutcome>("snooze_thread", { accountId, conversationId, until, folderId }),
   /** Snoozes several conversations as one undo step. */
-  snoozeThreads: (targets: ThreadRef[], until: string) => invoke<ActionOutcome>("snooze_threads", { targets, until }),
+  snoozeThreads: (targets: ThreadRef[], until: string, folderId: number | null = null) => invoke<ActionOutcome>("snooze_threads", { targets, until, folderId }),
   unsnoozeThread: (accountId: number, conversationId: string) => invoke<void>("unsnooze_thread", { accountId, conversationId }),
   listSnoozed: () => invoke<SnoozedThread[]>("list_snoozed"),
   listSnippets: () => invoke<Snippet[]>("list_snippets"),
   desktopInstallation: () => invoke<"portable" | "installed" | "elsewhere" | null>("desktop_installation"),
   changeDesktopInstallation: (remove: boolean) => invoke<void>("change_desktop_installation", { remove }),
   getAutostart: () => invoke<boolean>("get_autostart"),
+  /** Whether email links open in PeetMail; null when they can't (not installed, Android). */
+  defaultMailApp: () => invoke<boolean | null>("default_mail_app"),
+  makeDefaultMailApp: () => invoke<void>("make_default_mail_app"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   quitApp: () => invoke<void>("quit_app"),
   /** Android: send PeetMail to the background, as back on an app's root screen does. */
   moveToBackground: () => invoke<void>("move_to_background"),
-  /** What another app handed PeetMail on Android (a share, a tapped notification). */
+  /** What was handed to PeetMail from outside: an email link, a clicked notification, a share (Android). */
   takePending: () => invoke<Pending>("take_pending"),
+  /** How times are written here ("2:00 pm" or "14:00"), for reminders to match. */
+  setClock: (hour12: boolean) => invoke<void>("set_clock", { hour12 }),
   /** "granted" | "denied" | "prompt"; `ask` shows Android's prompt if it hasn't been answered. */
   notificationPermission: (ask: boolean) => invoke<NotificationPermission>("notification_permission", { ask }),
   openNotificationSettings: () => invoke<void>("open_notification_settings"),
@@ -358,10 +384,10 @@ export const api = {
   setSnippets: (snippets: Snippet[]) => invoke<Snippet[]>("set_snippets", { snippets }),
   listSignatures: () => invoke<Signature[]>("list_signatures"),
   setSignatures: (signatures: Signature[]) => invoke<Signature[]>("set_signatures", { signatures }),
-  threadAction: (accountId: number, conversationId: string, action: Action, undoable = true) =>
-    invoke<ActionOutcome>("thread_action", { accountId, conversationId, action, undoable }),
+  threadAction: (accountId: number, conversationId: string, action: Action, undoable = true, folderId: number | null = null) =>
+    invoke<ActionOutcome>("thread_action", { accountId, conversationId, action, undoable, folderId }),
   /** Acts on several conversations (a selection) as one undo step. */
-  threadsAction: (targets: ThreadRef[], action: Action) => invoke<ActionOutcome>("threads_action", { targets, action }),
+  threadsAction: (targets: ThreadRef[], action: Action, folderId: number | null = null) => invoke<ActionOutcome>("threads_action", { targets, action, folderId }),
   undo: () => invoke<string | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
   sendMessage: (input: SendInput) => invoke<SendOutcome>("send_message", { input }),
@@ -434,6 +460,8 @@ export interface FeedbackOptions {
 export const onMailChanged = (cb: (p: { accountId: number; folderId: number }) => void): Promise<UnlistenFn> =>
   listen<{ accountId: number; folderId: number }>("mail-changed", (e) => cb(e.payload));
 
+/** Something was handed to PeetMail from outside: `api.takePending` has it. */
+export const onHandoff = (cb: () => void): Promise<UnlistenFn> => listen("handoff", () => cb());
 export const onOutbox = (cb: (s: OutboxStatus) => void): Promise<UnlistenFn> =>
   listen<OutboxStatus>("outbox-changed", (e) => cb(e.payload));
 

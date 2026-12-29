@@ -54,10 +54,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
     if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return
     ensureChannel(context)
     val id = (System.currentTimeMillis() and 0x7fffffff).toInt() xor t.optString("title").hashCode()
-    // A tap opens PeetMail on the conversation (PeetPlugin.onIntent).
+    // A tap opens PeetMail on the conversation or event (PeetPlugin.onIntent).
     val intent = Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     if (!t.isNull("conversationId")) {
       intent.putExtra(EXTRA_ACCOUNT, t.getLong("accountId")).putExtra(EXTRA_CONVERSATION, t.getString("conversationId"))
+    } else if (!t.isNull("eventId")) {
+      intent.putExtra(EXTRA_ACCOUNT, t.getLong("accountId")).putExtra(EXTRA_EVENT, t.getString("eventId"))
     }
     val tap = PendingIntent.getActivity(context, id, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     val body = t.optString("body")
@@ -84,6 +86,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
     private const val CHANNEL_ID = "default"
     const val EXTRA_ACCOUNT = "com.peetsoftware.peetmail.accountId"
     const val EXTRA_CONVERSATION = "com.peetsoftware.peetmail.conversationId"
+    const val EXTRA_EVENT = "com.peetsoftware.peetmail.eventId"
 
     /** Runs one check: background.rs. Returns `{"toasts": [...]}` or `{"error": "..."}`. */
     @JvmStatic

@@ -170,7 +170,18 @@ impl Shared {
 #[serde(rename_all = "camelCase")]
 pub struct OpenTarget {
     pub account_id: i64,
-    pub conversation_id: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub event_id: Option<String>,
+}
+
+impl OpenTarget {
+    pub fn target(self) -> Option<crate::notify::Target> {
+        use crate::notify::Target;
+        let account_id = self.account_id;
+        self.conversation_id.map(|c| Target::Conversation(account_id, c)).or_else(|| self.event_id.map(|e| Target::Event(account_id, e)))
+    }
 }
 
 /// What other apps handed PeetMail since the last call.

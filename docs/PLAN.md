@@ -19,7 +19,7 @@ A Superhuman-style mail and calendar client for Windows and Linux. Personal use,
 | Auth | Entra public client, auth code + PKCE, loopback redirect | No client secret in the binary. Works for both work and personal accounts via the `common` authority. |
 | Token storage | DPAPI-encrypted blob in SQLite | Credential Manager caps blobs at 2.5KB, and Microsoft refresh tokens can be bigger. |
 | Message IDs | Graph immutable IDs (`Prefer: IdType="ImmutableId"`) | IDs survive folder moves, so archive and undo don't orphan cache rows. |
-| Sync | Delta queries, polled every 60s | Graph push notifications need a public webhook. Delta polls cost one request per folder when nothing changed. |
+| Sync | Delta queries, polled every 60s | Graph push notifications need a public webhook. Delta polls cost one request per folder when nothing changed (custom folders: none, see Folders). |
 | Platform | Windows, and Linux as an AppImage (see `docs/DISTRIBUTION.md`, Stage 7) | Tauri keeps macOS open later at low cost. |
 | IPC types | Hand-written TS types in `src/lib/api.ts` | Command count is small. Revisit `tauri-specta` once it passes ~25 commands. |
 
@@ -48,7 +48,7 @@ Events from Rust to UI:
 ### Data model
 
 - `accounts` holds provider, email and the encrypted token blob.
-- `folders` holds the Graph folder id, a role (inbox, sentitems, ...) and the delta link.
+- `folders` holds the Graph folder id, a role (inbox, sentitems, ...; none for a custom folder) and the delta link.
 - `messages` holds metadata only. Threads are `conversation_id` groups.
 - `messages_fts` is the FTS5 search index, kept in step by triggers; body text is added when a body is fetched.
 - `outbox` holds queued Graph mutations (see `outbox.rs`).
@@ -168,7 +168,7 @@ Deferred from Phase 1:
 - [x] Undo send (delay window, 10s by default, set in Settings), scheduled send. Both wait in the local outbox, so a scheduled message only goes out while PeetMail is running (or as soon as it next starts). Server-side deferred delivery (`PR_DEFERRED_SEND_TIME`) would send with the PC off, but needs the draft-then-send flow; revisit if that matters.
 - [x] Snippets: made in Settings (name + text); in the composer type `;name` or press `Ctrl+;`, pick with ↑/↓, Enter inserts. Placeholders `{first_name}` `{name}` (first recipient; guessed from the address when there's no name) and `{my_first_name}` `{my_name}`. Stored in settings as JSON.
 - [x] Multiple accounts in one unified view. Settings > Accounts adds (the browser sign-in asks which account) and signs out accounts. The inbox, split tabs and counts span every signed-in account's inbox (`Scope::Inboxes`); search spans all mail. With two or more accounts each row gets an account-coloured dot, the composer a From picker (replies and forwards go from the account the mail came to), and `account:` (alias `in:`) filters by account in search and splits. Conversations never merge across accounts. Calendar already showed every account's events.
-- [x] Windows notifications, start with Windows, tray icon. Toasts for new unread inbox mail (focused only by default; all or off in Settings), only while PeetMail isn't the active window; more than three at once become one summary; snoozes coming back raise a reminder. A per-account watermark on the local row id means the first sync, a backlog and mail older than a day never notify. Tray icon (click opens; menu: Open, Sync now, Quit); closing the window hides to the tray (setting); `Ctrl+Q` quits. Start with Windows (HKCU Run key via tauri-plugin-autostart) launches hidden with `--minimized`. Single instance outside tests: a second launch shows the running window. Clicking a toast doesn't open the conversation (the notification plugin has no click callback on Windows).
+- [x] Windows notifications, start with Windows, tray icon. Toasts for new unread inbox mail (focused only by default; all or off in Settings), only while PeetMail isn't the active window; more than three at once become one summary; snoozes coming back raise a reminder. A per-account watermark on the local row id means the first sync, a backlog and mail older than a day never notify. Tray icon (click opens; menu: Open, Sync now, Quit); closing the window hides to the tray (setting); `Ctrl+Q` quits. Start with Windows (HKCU Run key via tauri-plugin-autostart) launches hidden with `--minimized`. Single instance outside tests: a second launch shows the running window. Clicking a toast opens its conversation (`handoff.rs`).
 - Gmail provider (in progress, branch `gmail`):
   - [x] Slice 1: Google sign-in (PKCE, loopback, optional client secret), Gmail sync (inbox + sent in the cache window, then the History API; a full resync when history has expired), labels mapped to folders (TRASH, our snooze label, INBOX, SENT, else archive; promotions/social/updates/forums are Other), bodies and attachments from the MIME tree (inline cid images, charsets), triage as label changes (archive, read, star, trash, snooze to a hidden `PeetMail/Snoozed` label, undo).
   - [x] Slice 2: send, reply, reply all, forward. PeetMail builds the RFC 2822 message (encoded headers, plain text + HTML, multipart/related for the quoted original's inline images, multipart/mixed for forwarded attachments); replies carry In-Reply-To/References and Gmail's threadId, forwards start a new thread; messages over 4 MB go through the upload endpoint. Undo send and scheduled send work as for Microsoft (same outbox).
@@ -181,6 +181,7 @@ Release builds sign in with PeetMail's own apps. Registering your own (for local
 ## Risks and open questions
 
 - **Delta and the date filter.** It's unverified whether Graph accepts a `receivedDateTime ge` filter on message delta for both M365 and Outlook.com accounts. If it returns 400, sync falls back to fetching everything and filtering locally, which is correct but slower on the first sync. Check the logs on first sync.
+- **More than 5,000 messages in the mail window.** Graph lists at most 5,000 in a delta query with a date filter, so the first sync of a folder with more than that in the window misses some, without saying so. A resync keeps what's already here (`note_unlisted`). To fix: page through an ordinary filtered listing when a first sync reaches 5,000.
 - **WebView2 memory.** Expect roughly 100 to 150 MB. Watch it as features land, and keep the DOM small (the virtual list, collapsed messages).
 - **Single DB mutex.** Fine while queries take microseconds. If sync writes ever cause visible UI stalls, split into a writer connection and a read pool.
 - **Calendar scope.** Outlook-style calendars get feature-heavy fast. Hold the line on minimal.
@@ -196,7 +197,7 @@ Release builds sign in with PeetMail's own apps. Registering your own (for local
 
 ## Folders (after Phase 3)
 
-Views of the well-known folders, unified across accounts like the inbox (and filtered by the footer account toggles). Custom Outlook folders and Gmail labels are out of scope for now; their mail is still in All mail and search.
+Views of the well-known folders, unified across accounts like the inbox (and filtered by the footer account toggles). Custom Outlook folders open by name (`g l`, below). Gmail labels have no view of their own yet; mail under one is in Done, All mail and search.
 
 | View | Keys | Holds |
 |---|---|---|
@@ -205,8 +206,9 @@ Views of the well-known folders, unified across accounts like the inbox (and fil
 | Sent | `g t` | Sent Items |
 | Snoozed | `g h` | Snoozed, each row with its "back at" time |
 | Scheduled | `g s` | Waiting sends (outbox rows, not cached messages); `Enter` edits in the composer, `#` cancels |
-| All mail | `g a` | Every cached folder except Trash, Done included |
+| All mail | `g a` | Every cached folder except Trash and Junk, Done and custom folders included |
 | Trash | `g #` | Deleted Items |
+| A folder | `g l` | One custom Outlook folder of one account |
 
 Slices:
 
@@ -215,6 +217,16 @@ Slices:
 3. [x] **UI.** `mail.mailbox` beside `mail.view`; the Rail gains Inbox, Done, Sent, Snoozed, Scheduled, All mail, Trash (icons, tooltips with keys, unread dot on Inbox); split tabs only in the Inbox, a folder title elsewhere; `g` bindings in the keymap registry. Triage follows the folder: in Done `e` is "not done" (back to the inbox, undoable); in Trash `#` restores to the inbox; in Sent and All mail `e`/`#` act on the conversation's inbox messages as now.
 4. [x] **Snoozed and Scheduled become list views**, replacing their dialogs (`h` change time and `u` back now keep working in Snoozed).
 5. [x] Fake Graph/Gmail serve an archive and trash; E2E for each view and its triage; help page shortcut table; changelog.
+
+### Custom Outlook folders
+
+Rows of `folders` without a role (migration 0021). `mail_folders.rs` finds them after the well-known folders have synced.
+
+- **Finding them.** Graph lists one level at a time, so the tree is walked with one `$batch` per level (`mailFolders/delta` returns the tree flat, but its docs don't say whether it reports count changes, which the next point relies on). Drafts, Outbox, Conversation History and so on are told apart by well-known name, whatever the mailbox's language, and kept as rows with a role so they're only looked up when a new top-level folder appears. Left out: hidden folders, search folders, the snooze folder, and anything under Deleted Items or Junk (a deleted folder is a subfolder of Deleted Items).
+- **Cost.** A folder's messages sync only when its total or unread count has changed since last time (`seen_total`, `seen_unread`), plus up to 10 folders a sync that haven't been for 15 minutes, for what counts don't show (a flag, one in and one out). A failed listing never counts as folders being gone.
+- **Removals wait** (`removed_messages`) until every folder has synced, for all Microsoft mail: a message moved elsewhere keeps its row, so its body, its undo and its having been announced survive. One still unaccounted for may be in a folder that wasn't synced (its counts came out the same, or the sync failed partway), so Graph is asked where it is (`mail_folders::locate`) before it's dropped.
+- **Where filed mail is.** Its folder, All mail and search; not Done. `e` and `h` take filed mail only in its own folder's view (`folderId` on the triage commands); `#` and `!` take the whole conversation. `l` (`move_threads`) moves all of it but Sent, and Trash or Junk unless picked there. Everything undoes to the folder each message came from.
+- **Notifications** are off for filed mail (`notify_folders`), as in Outlook. On, they start from when PeetMail first saw the folder (`added_at`), so a first sync stays quiet.
 
 ## Roadmap candidates
 
@@ -235,22 +247,32 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - [x] **Formatted text in the composer.** Tiptap (StarterKit, no trailing node) in place of the textarea. Each paragraph is a line (Enter starts the next, an empty one is a blank line), as in Gmail's and Outlook's composers; Rust sends them as `<div>`s (`sanitize::compose_rich`, a strict allowlist: the editor's own markup, http/https/mailto links), so spacing is the same in every mail client. The plain-text part comes from `richtext.ts` (`docToText`: lists as `- `/`1. `, quotes as `> `, links as `text <url>`), also exposed as the editor's `data-text`. Ctrl+B/I/U, Ctrl+Shift+8/7 for lists, Ctrl+K in the text for a link (the palette everywhere else), Markdown shortcuts as you type, and a toolbar in the footer. In the text, Ctrl chords go to the keymap first (so Ctrl+Enter sends rather than adding a line break, Ctrl+Shift+B shows Bcc rather than quoting), the rest to the editor. Drafts queued before this have no `html` and go out as before. Not done: pasted images go inline (they're attached instead).
 - [x] **Acting on several conversations at once.** `x` selects, `Shift+J`/`Shift+K` extend, `ctrl+a` selects everything in the view; triage keys (`e` `#` `u` `s` `h`) then act on the whole selection, and one `z` undoes all of it. This is also how people clear a whole view in one go (select all, then `e`). The selection is a set of conversation keys in the store (`selection.ts`), apart from the cursor, and only the list acts on it: opening a conversation, changing view or searching clears it. Ctrl+A loads the rest of the list first. Rust applies a batch in one transaction (`threads_action`, `snooze_threads`), and the undo stack holds steps (`UndoGroup`), each one action or a batch. `u` on a mixed selection reads it all, and `s` flags it all, as Gmail does. Ctrl+click and Shift+click select with the mouse. In the preview layout the reading pane sums up the selection instead of showing a conversation (and doesn't mark the cursor's one read). Outbox ids are `AUTOINCREMENT` (migration 15): undo cancels ops by id, and reused rowids let it cancel a newer, unrelated op.
 - [x] **Spam / junk.** A `junkemail` folder role: Graph syncs Junk Email (optional, a 404 skips it); Gmail's SPAM label maps to it (TRASH still wins), with a `labelIds=SPAM` listing at full sync and a one-time backfill (`gmail_spam:<id>`) for accounts synced before. `!` is Spam (`Action::Spam`: inbox, snoozed, archived and deleted mail to Junk; Graph moves to the well-known `junkemail`, Gmail adds SPAM and drops INBOX and the snooze label), and in the Junk view (`g !`) `!` and `e` are Not spam (back to the inbox, SPAM off); `#` there deletes, and its undo goes back to Junk. Junk, like Trash, stays out of All mail, search, Recent Opens, contact suggestions and other views' readers (`HIDDEN_ROLES`; `get_thread` takes the view it's opened from). Not done: Graph's beta `markAsJunk` (which also blocks the sender) and the Gmail-only "report phishing".
-- [x] **Searching the server.** Local search covers only the cache window (90 days by default). Under the results (once all are loaded), or with `ctrl+Enter` (`search.server`), PeetMail searches every signed-in account the query covers (`server_search.rs`). `query.rs` translates the query: Graph `$search` KQL (`from:` `recipients:` `subject:` `hasAttachments:true`, words, phrases, `AND NOT`) and Gmail `q` (adds `is:unread|read|starred`, `{to: cc:}`); terms a server can't search (`is:focused|other|invite`, `account:`) are checked locally and `account:` picks the accounts. The newest 100 matches per account. Results are stored like synced mail, in their real folders (Graph: unsynced folders count as archive, Deleted Items and drafts are skipped; Gmail: by labels, spam and trash skipped), so the reader, bodies, triage and replies work unchanged. `search_cache` (migration 0016) marks them as results (`hit`) and as `added` when they weren't cached, and keeps them out of both prunes while the search is open; `list_threads` with `withServer` ORs the hits into the local matches. Opening a result fetches the rest of its conversation (Graph `$filter=conversationId eq`, Gmail `threads.get`). Changing the search text goes back to local results; closing the search (and starting the app) drops what was added, except snoozed mail.
+- [x] **Searching the server.** Local search covers only the cache window (90 days by default). Under the results (once all are loaded), or with `ctrl+Enter` (`search.server`), PeetMail searches every signed-in account the query covers (`server_search.rs`). `query.rs` translates the query: Graph `$search` KQL (`from:` `recipients:` `subject:` `hasAttachments:true`, words, phrases, `AND NOT`) and Gmail `q` (adds `is:unread|read|starred`, `{to: cc:}`); terms a server can't search (`is:focused|other|invite`, `account:`) are checked locally and `account:` picks the accounts. The newest 100 matches per account. Results are stored like synced mail, in their real folders (Graph: a folder not known yet counts as archive, Deleted Items and drafts are skipped; Gmail: by labels, spam and trash skipped), so the reader, bodies, triage and replies work unchanged. `search_cache` (migration 0016) marks them as results (`hit`) and as `added` when they weren't cached, and keeps them out of both prunes while the search is open; `list_threads` with `withServer` ORs the hits into the local matches. Opening a result fetches the rest of its conversation (Graph `$filter=conversationId eq`, Gmail `threads.get`). Changing the search text goes back to local results; closing the search (and starting the app) drops what was added, except snoozed mail.
 
 ### Tier 2: Superhuman-style power features
 
 - **Remind me if nobody replies.** On send or from a conversation: if no reply has arrived by a time, the conversation comes back to the inbox. Reuses the snooze machinery (wake time, Reminder badge). Noted as not done under Snooze.
-- **Move to folder / label.** Custom Outlook folders and Gmail labels are out of scope today, so mail can't be filed and filed mail can only be found through All mail or search. A fuzzy folder/label picker (`l` for label; Superhuman's `v` for move is taken by the reading pane toggle) plus `g l` to open any folder.
+- **Move to folder / label.**
+  - [x] Outlook folders: synced, opened (`g l`) and moved to (`l`); see "Custom Outlook folders" above.
+  - Gmail labels: list a label's mail, and add or remove labels with `l` (a message can carry several, so it's not a move).
+  - Making a folder from the picker, and `folder:` in search and splits.
 - **Unsubscribe** with one key, from the `List-Unsubscribe` header (one-click POST per RFC 8058, else mailto or the link).
 - **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
+- **Hide quoted text.** Fold the earlier messages each reply repeats behind a "…" (Outlook's, Gmail's and our own quote markup; the text stays searchable).
 - **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.
 - **Opening links from the keyboard.** A hint mode that labels the links in the open message, or a palette list of them.
 - **Where to go after archiving:** next, previous, or back to the list (Settings > Mail). Today it always moves to the next conversation.
-- **Sender details in the right pane.** The sender's name, address and your recent conversations with them, beside or instead of Recent Opens. Later, a contacts list beyond the suggestions taken from mail history.
+- **Sender details in the right pane.** (An open message shows the sender's address since the default mail app work.) The sender's name, address and your recent conversations with them, beside or instead of Recent Opens. Later, a contacts list.
+- **Finding people you haven't written to.** Suggestions come only from cached mail. Add the organisation's directory and saved contacts (Graph `/me/people` and `/users`, which needs `User.ReadBasic.All`; Google's People API), after the local matches so typing never waits.
 - **Mark everything read** in a view or split, and "archive everything older than…".
 - **Copy a link / open in Outlook or Gmail**, to hand off to the web client for anything PeetMail doesn't do.
-- **Clicking a notification opens the conversation.** The notification plugin has no click callback on Windows; toast activation through the `windows` crate or a `peetmail://` URL scheme could provide one.
+- [x] **Clicking a notification opens the conversation.** The notification plugin (2.8) reports clicks to `on_action`; `handoff.rs` keeps the conversation from the toast's `extra` until the page asks (`take_pending`), as Android's plugin does. A summary of several messages just brings the window back. Not done: on Windows a toast that has moved to the notification centre reports nothing; that needs toast activation (a COM activator, or a `peetmail://` URL scheme as the toast's launch action).
+- [x] **Default mail app.** Email links (`mailto:`) from other apps, and in messages and events, start a message (`mailto.ts`; attachments and other headers in a link are ignored, Bcc always shows). Windows: `installer/hooks.nsh` registers PeetMail under HKCU, Settings opens Windows' own page (only the user may choose) and `AssocQueryStringW` says whether it's the default. Linux: the installed launcher has `MimeType=x-scheme-handler/mailto` and `%u`, and GIO sets the default (`mimeapps.list`). A link waits for the first sign-in, and for an event being edited. Not done: Android (an intent filter and a case in `PeetPlugin.kt`).
 - **Editable keyboard shortcuts**, stored as overrides on the keymap registry ids.
+
+- **Send later with the PC off.** Scheduled sends wait in the local outbox, so they go only while PeetMail runs. Graph can hold them (`PR_DEFERRED_SEND_TIME` on a draft, then send); Gmail's API has nothing for it, so those would need the sync server.
+- **Search by date**: `before:`, `after:` and `on:` (dates and "last week"), locally and on both servers.
+- **Pictures in the text**: pasted images inline rather than attached, and logos in signatures. The editor needs an image node, and sends need `cid:` parts.
 
 ### Tier 3: Outlook and workplace features
 
@@ -258,12 +280,19 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Categories and importance**, shown on rows and settable from the keyboard; `categories:` and `is:important` in the query language.
 - **Shared mailboxes and send-as aliases** (M365 delegates, Gmail send-as addresses) in the From picker. Their configuration syncs between devices (`docs/SYNC.md`, stage 5).
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.
+- **Read receipts**: ask for one when sending, and answer or ignore requests.
+- **"You forgot the attachment"**: ask before sending a message that mentions one and has none.
+- **Attachments**: a preview without opening another app, and "save all".
+- **Always load images from this sender**, so newsletters you trust don't need `i` each time.
 - **Print / save as PDF** for a conversation.
 - **Find in message** (`ctrl+f`) and zoom for message bodies.
 - **Composer in its own window**, to write while reading other mail.
 
 ### Calendar
 
+- [x] **Event reminders** (`reminders.rs`). `events.reminders` holds the minutes before the start (Graph's `isReminderOn`/`reminderMinutesBeforeStart`, Google's popup `reminders`, the calendar's `defaultReminders`; bare occurrences use their series master's), and `reminded_start`/`reminded_at` what has been shown, so each shows once, and again if the event moves. Checked every 5 s, and on Android in each background run, which looks one period ahead. A missed one shows until the event ends or is an hour in; more than three at once become a summary; the same meeting on two accounts (name, times and organizer) reminds once; declined and cancelled events don't. They show with PeetMail in front too. A click opens the event, Join (desktop) opens the meeting. Setting: Event reminders, on by default, per device. Not done: snoozing or dismissing a reminder, a default reminder for all-day Google events (the API doesn't give it out), Join on Android's notification, exact times with PeetMail closed on Android.
+- Events past the synced window (30 days back, 120 ahead) don't show at all: a week further out looks empty. Fetch a week outside the window when it's opened.
+- Searching events.
 - Month view, and a full-screen day view alongside the week view.
 - Google calendars beyond the primary one, and turning individual calendars on and off.
 - Free/busy when inviting people (Graph `getSchedule`, Google `freeBusy`).

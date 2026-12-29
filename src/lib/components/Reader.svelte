@@ -6,7 +6,7 @@
   import Attachments from "./Attachments.svelte";
   import InviteCard from "./InviteCard.svelte";
   import Composer from "./Composer.svelte";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
 
@@ -71,6 +71,8 @@
     expanded = next;
   }
 
+  /** Everyone's address, for the tooltip: a name can say anything. */
+  const inFull = (m: MessageRow) => [...m.to, ...m.cc].map((r) => (r.name && r.name !== r.address ? `${r.name} <${r.address}>` : r.address)).join("\n");
   const names = (list: Recipient[]) => list.map((r) => senderName(r.name, r.address)).join(", ");
 
   // Phone: flick left for the next conversation, right for the previous (j / k).
@@ -160,6 +162,7 @@
     {:else}
       {@render action("reader-spam", "Spam (!)", () => mail.act("spam"), ShieldAlert)}
     {/if}
+    {@render action("reader-move", "Move to folder (L)", () => mail.startMove(), FolderInput)}
     {@render action("reader-unread", "Mark as unread (U)", () => mail.act("markUnread"), Mail)}
     {@render action("reader-flag", flagged ? "Unflag (S)" : "Flag (S)", () => mail.toggleFlag(), Flag, flagged ? "text-amber-400" : "")}
     <span class="mx-1 h-5 w-px bg-ink-700"></span>
@@ -182,19 +185,31 @@
         {@const open = expanded.has(m.id)}
         <article data-testid="message" data-message-id={m.id} data-expanded={open} class="overflow-hidden rounded-lg border border-ink-700 bg-ink-900">
           <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => toggle(m.id)}>
-            <span class="shrink-0 font-medium text-ink-100">{senderName(m.fromName, m.fromAddress)}</span>
-            {#if meetingLabel(m)}
-              {@const label = meetingLabel(m)!}
-              <span data-testid="meeting-label" class="shrink-0 rounded px-1.5 text-[11px] font-medium {label.tone}">{label.text}</span>
-            {:else if m.folderRole === "sentitems"}
-              <span class="shrink-0 rounded bg-ink-800 px-1.5 text-[11px] text-ink-500">Sent</span>
-            {/if}
-            {#if m.isFlagged}<span class="shrink-0 text-xs text-amber-400" title="Flagged">●</span>{/if}
+            {#snippet sender()}
+              <!-- With no name, this is the address. -->
+              <span data-testid="message-from" class={["font-medium text-ink-100", !open ? "shrink-0" : m.fromName?.trim() && m.fromName.trim().toLowerCase() !== m.fromAddress?.toLowerCase() ? "max-w-full truncate" : "min-w-0 break-all"]}>{senderName(m.fromName, m.fromAddress)}</span>
+              <!-- The name is whatever the sender typed; the address says who it's really from.
+                   It wraps rather than being cut short: the end is the part that matters. -->
+              {#if open && m.fromName?.trim() && m.fromAddress && m.fromName.trim().toLowerCase() !== m.fromAddress.toLowerCase()}
+                <span data-testid="message-from-address" class="min-w-0 text-xs break-all text-ink-300">{m.fromAddress}</span>
+              {/if}
+              {#if meetingLabel(m)}
+                {@const label = meetingLabel(m)!}
+                <span data-testid="meeting-label" class="shrink-0 rounded px-1.5 text-[11px] font-medium {label.tone}">{label.text}</span>
+              {:else if m.folderRole === "sentitems"}
+                <span class="shrink-0 rounded bg-ink-800 px-1.5 text-[11px] text-ink-500">Sent</span>
+              {/if}
+              {#if m.isFlagged}<span class="shrink-0 text-xs text-amber-400" title="Flagged">●</span>{/if}
+            {/snippet}
             {#if open}
-              <span class="min-w-0 flex-1 truncate text-xs text-ink-500">
-                to {names(m.to)}{m.cc.length ? `, cc ${names(m.cc)}` : ""}
+              <span class="min-w-0 flex-1">
+                <span class="flex flex-wrap items-baseline gap-x-2">{@render sender()}</span>
+                <span data-testid="message-recipients" title={inFull(m)} class="mt-0.5 block truncate text-xs text-ink-500">
+                  to {names(m.to)}{m.cc.length ? `, cc ${names(m.cc)}` : ""}
+                </span>
               </span>
             {:else}
+              {@render sender()}
               <span class="min-w-0 flex-1 truncate text-ink-500">{m.preview}</span>
             {/if}
             <span class="shrink-0 text-xs text-ink-500">{longDate(m.receivedAt)}</span>
@@ -244,6 +259,7 @@
         <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 w-60 overflow-hidden rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-reply-all", "Reply all", () => mail.respond("replyAll"), ReplyAll)}
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
+          {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
           {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-amber-400" : "")}
           {@render menuItem("reader-unread", "Mark as unread", () => mail.act("markUnread"), Mail)}
           {#if notSpam}

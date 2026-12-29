@@ -98,3 +98,32 @@ it("restores the right account's conversation and scroll position only for an up
     vi.unstubAllGlobals();
   }
 });
+
+it("restores an open folder, unless it's been deleted since", async () => {
+  const { api } = await import("./api");
+  const { mail } = await import("./mail.svelte");
+  const session = new Map<string, string>();
+  vi.stubGlobal("document", { querySelector: () => null });
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => session.get(k),
+    setItem: (k: string, v: string) => session.set(k, v),
+    removeItem: (k: string) => session.delete(k),
+  });
+  try {
+    let seq = 20;
+    for (const still of [true, false]) {
+      const goTo = vi.fn();
+      const refreshFolders = vi.fn(() => Promise.resolve(void Object.assign(mail, { folders: still ? [{ id: 7 }] : [] })));
+      Object.assign(mail, { account: { id: 1 }, search: null, current: null, view: "list", mailbox: "folder", folderId: 7, folders: [{ id: 7 }], selected: 0, threads: [], goTo, refreshFolders, loadMore: vi.fn() });
+      updates.apply(status({ seq: ++seq, state: "ready" }));
+      await updates.install();
+      vi.mocked(api.updateStatus).mockResolvedValue(status({ seq: ++seq, restarted: true }));
+      await updates.init(Promise.resolve());
+      await vi.waitFor(() => expect(refreshFolders).toHaveBeenCalled());
+      await new Promise((r) => setTimeout(r));
+      expect(goTo.mock.calls).toEqual(still ? [["folder", 7]] : []);
+    }
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

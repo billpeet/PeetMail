@@ -46,6 +46,7 @@ export async function startFakeUpdates() {
       if (!release) return void res.writeHead(204).end();
       const url = `${origin}/${release.tampered ? "tampered" : "payload"}.bin`;
       const artifact = { url, signature: release.version === "0.1.0" ? readFileSync(join(DIR, "older.sig"), "utf8") : signature };
+      // Signed with test.key. Its schema and format are far ahead, so new migrations stay compatible.
       const compatibility = release.compatibility && {
         payload: readFileSync(join(DIR, "compatibility.json"), "utf8") + (release.compatibility === "tampered" ? " " : ""),
         signature: readFileSync(join(DIR, "compatibility.json.sig"), "utf8"),

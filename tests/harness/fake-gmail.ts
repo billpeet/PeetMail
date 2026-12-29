@@ -277,6 +277,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       failIds: {} as Record<string, number>,
       /** The primary calendar's conferenceProperties.allowedConferenceSolutionTypes. */
       conferenceTypes: ["hangoutsMeet"] as string[],
+      /** The primary calendar's own reminders, on every events list. */
+      defaultReminders: [] as { method: string; minutes: number }[],
     },
     usage: [] as { at: number; cost: number }[],
     quotaErrors: 0,
@@ -607,13 +609,13 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
           .filter(([, seq]) => seq > Number(sync))
           .map(([id]) => state.events.get(id) ?? { kind: "calendar#event", id, status: "cancelled" })
           .filter((e) => !e.recurrence);
-        return reply(200, { kind: "calendar#events", items, nextSyncToken: String(state.eventSeq) });
+        return reply(200, { kind: "calendar#events", defaultReminders: state.config.defaultReminders, items, nextSyncToken: String(state.eventSeq) });
       }
       const min = q.get("timeMin") ?? "0000", max = q.get("timeMax") ?? "9999";
       const startOf = (e: GEvent) => e.start.dateTime ?? `${e.start.date}T00:00:00Z`;
       const endOf = (e: GEvent) => e.end.dateTime ?? `${e.end.date}T00:00:00Z`;
       const items = [...state.events.values()].filter((e) => !e.recurrence && e.status !== "cancelled" && startOf(e) < max && endOf(e) > min);
-      return reply(200, { kind: "calendar#events", items, nextSyncToken: String(state.eventSeq) });
+      return reply(200, { kind: "calendar#events", defaultReminders: state.config.defaultReminders, items, nextSyncToken: String(state.eventSeq) });
     }
     // Like Google: a conference request is only acted on with conferenceDataVersion=1, else dropped.
     const conference = (b: Json): Json => {
