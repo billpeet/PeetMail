@@ -12,6 +12,10 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
+
+- On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.
+
 - On Windows, opening the installer for the first time now installs PeetMail for your account and starts it automatically.
 - On Linux, add PeetMail to your applications menu or keep using the portable AppImage. Manage the installation under Settings → Updates.
 

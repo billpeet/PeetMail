@@ -3498,6 +3498,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.4.3",
+ "glib",
  "jni 0.21.1",
  "libc",
  "log",

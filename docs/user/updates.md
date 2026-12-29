@@ -31,6 +31,8 @@ Open the downloaded setup file. On a new installation, PeetMail installs for you
 
 Allow the downloaded AppImage to run as a program in its file properties, then open it. Choose **Install and reopen** to add PeetMail to the applications menu. It copies the app to `~/.local/opt/peetmail/PeetMail.AppImage` and moves any existing login shortcut to that copy. Once it reopens, you can delete the download. Open PeetMail from the applications menu to update the installed copy.
 
+Pin PeetMail from the applications menu after installation. If an old pin shows a blank or generic icon, unpin it and pin the installed copy instead.
+
 Choose **Keep portable** to run directly from the downloaded file. You can install later in **Settings → Updates**. Portable and installed copies share your mail and settings.
 
 To uninstall, open the installed copy and choose **Settings → Updates → Remove**. Confirm **Remove and quit**. Your data and saved sign-ins stay on the computer. Sign out first if you want to disconnect your accounts.
