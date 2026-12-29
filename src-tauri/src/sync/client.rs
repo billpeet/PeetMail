@@ -14,6 +14,9 @@ pub struct Health {
     pub ok: bool,
     pub protocol: u32,
     pub version: String,
+    /// What was added since the first version, which didn't say.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +335,7 @@ mod tests {
         round_trips::<Pull>("items.pull.response");
         round_trips::<Vec<Device>>("devices.response");
         round_trips::<KeyRequest>("key.request");
+        serde_json::from_str::<Health>(r#"{"ok":true,"protocol":1,"version":"0.1.0"}"#).expect("a server from before");
         let e: ErrorBody = serde_json::from_value(examples()["error.response"].clone()).unwrap();
         assert_eq!(e.error, "no_user");
     }
