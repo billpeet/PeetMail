@@ -125,6 +125,7 @@ describe("folding quoted text", () => {
     ["an answer under Gmail's introduction, in the same element", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote:<br>Yes, Friday</div><blockquote>Friday?</blockquote></div>`],
     ["an answer above it", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">Yes, Friday<br>On 2 Nov, Sam wrote:</div><blockquote>Friday?</blockquote></div>`],
     ["an answer before it, on its line", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">Yes, Friday. On 2 Nov, Sam wrote:</div><blockquote>Friday?</blockquote></div>`],
+    ["an answer before an introduction without a name", `<p>Hi</p><div class="gmail_quote"><div>Yes, Friday. On 2 Nov, Sam wrote:</div><blockquote>Friday?</blockquote></div>`],
     ["a picture under it", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote:<br><img src="data:,"></div><blockquote>Friday?</blockquote></div>`],
     ["a picture under an introduction without a name", `<p>Hi</p><div class="gmail_quote"><div>On 2 Nov, Sam wrote:</div><img src="data:,"><blockquote>Friday?</blockquote></div>`],
     ["an answer after it, on its line", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote: Yes, Friday</div><blockquote>Friday?</blockquote></div>`],

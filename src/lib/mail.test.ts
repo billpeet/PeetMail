@@ -246,11 +246,13 @@ it("back from the calendar, the reading pane shows the list's conversation, not 
   mail.boot = { ...(boot as object), preferences: { layout: "preview" } } as never;
   mail.threads = [row("listed")];
   mail.selected = 0;
-  await mail.openRecent(row("elsewhere"));
-  expect(mail.threadFor).toBe("elsewhere");
-  mail.view = "calendar";
-  mail.showMail();
-  await vi.waitFor(() => expect(mail.threadFor).toBe("listed"));
+  for (const back of [() => mail.showMail(), () => mail.back()]) {
+    await mail.openRecent(row("elsewhere"));
+    expect(mail.threadFor).toBe("elsewhere");
+    mail.view = "calendar";
+    back();
+    await vi.waitFor(() => expect(mail.threadFor).toBe("listed"));
+  }
   mail.boot = boot;
   mail.view = "list";
   mail.threadFor = null;

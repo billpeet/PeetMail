@@ -106,15 +106,16 @@ impl Handoff {
         self.asked_at.is_some() || self.asked_with.is_some()
     }
 
-    /// Whether PeetMail may delete it: its own, and neither on its way nor holding edits.
-    pub fn is_leftover(&self) -> bool {
+    /// Whether PeetMail may delete it when it takes the message back: its own, and neither on
+    /// its way nor known to hold edits.
+    pub fn is_ours(&self) -> bool {
         self.own && self.asked_at.is_none() && !self.changed
     }
 
-    /// Whether what's on the server must be left as it is: it may be on its way, or it holds
-    /// someone's edits.
+    /// Whether what's on the server must be left as it is when giving up: it may be on its way,
+    /// or hold someone's edits, made while it waited to be sent.
     pub fn hands_off(&self) -> bool {
-        self.asked_at.is_some() || self.changed
+        self.finished() || self.changed
     }
 
     /// What a send answers: the conversation it's in, and when it went.
@@ -150,7 +151,9 @@ pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<
     if let Err(e) = fill(state, account_id, &message_url(&h.draft), d).await {
         // Don't leave a half-built copy in Drafts. If that fails too, the next attempt does it.
         match draft_sync::delete_remote(state, account_id, &h.draft).await {
-            Ok(_) => state.db.with(|c| set_handoff(c, row, None))?,
+            // You sent it from Outlook while its files went up.
+            Ok(Deleted::WasSent) => return Ok(h.sent()),
+            Ok(Deleted::Gone) => state.db.with(|c| set_handoff(c, row, None))?,
             Err(e) => log::warn!("couldn't delete an unsent draft yet: {e}"),
         }
         return Err(e);
@@ -184,8 +187,12 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
             _ => Err(AppError::Other(format!("no answer on whether it was sent ({e})"))),
         },
         Err(e) => {
-            // Turned down, so this time it hasn't gone.
+            // Turned down, so this time it hasn't gone. For good, unless it's only for now or an
+            // earlier time isn't settled.
             h.asked_at = asked_before;
+            if h.asked_at.is_none() && !matches!(e, AppError::Graph { status: 429, .. }) {
+                h.asked_with = None;
+            }
             state.db.with(|c| set_handoff(c, row, Some(&h)))?;
             Err(e)
         }
@@ -216,7 +223,6 @@ async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<Stri
         Err(AppError::Graph { status: 404, .. }) => Err(AppError::Other("the draft is no longer there".into())),
         other => other,
     };
-    let message = get(format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients")).await?;
     let mut files = Vec::new();
     let mut next = Some(format!("{msg}/attachments?$select=id,name,size"));
     while let Some(url) = next {
@@ -224,6 +230,8 @@ async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<Stri
         files.append(page["value"].as_array_mut().unwrap_or(&mut Vec::new()));
         next = page["@odata.nextLink"].as_str().map(String::from);
     }
+    // Last: the files can take a while (a busy server), and who it goes to matters most.
+    let message = get(format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients")).await?;
     Ok(fingerprint(&message, &files))
 }
 
@@ -389,15 +397,15 @@ mod tests {
     #[test]
     fn a_draft_thats_on_its_way_or_was_changed_is_left_alone() {
         let made = Handoff { draft: "D".into(), own: true, ..Default::default() };
-        assert!(made.is_leftover() && !made.finished() && !made.hands_off());
+        assert!(made.is_ours() && !made.finished() && !made.hands_off());
         let asked = Handoff { asked_at: Some("2026-11-20T10:00:00Z".into()), asked_with: Some("x".into()), ..made.clone() };
-        assert!(!asked.is_leftover() && asked.finished() && asked.hands_off());
-        // Turned down: it hasn't gone, and the same one is sent later.
+        assert!(!asked.is_ours() && asked.finished() && asked.hands_off());
+        // Turned down for now: it hasn't gone, and the same one is sent later, unless you take it back.
         let refused = Handoff { asked_at: None, ..asked.clone() };
-        assert!(refused.is_leftover() && refused.finished() && !refused.hands_off());
+        assert!(refused.is_ours() && refused.finished() && refused.hands_off());
         let changed = Handoff { changed: true, ..refused.clone() };
-        assert!(!changed.is_leftover() && changed.hands_off());
-        assert!(!Handoff { own: false, ..made }.is_leftover(), "a draft of yours");
+        assert!(!changed.is_ours() && changed.hands_off());
+        assert!(!Handoff { own: false, ..made }.is_ours(), "a draft of yours");
     }
 
     #[test]

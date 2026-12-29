@@ -295,6 +295,19 @@ for (const [how, config] of [
   else expect(left.flatMap((d) => d.attachments.map((a) => a.id))).toContain("replaced");
 });
 
+test("a message you send from Outlook while its files go up isn't sent again", async ({ inbox: page, fake }) => {
+  await fake.control("config", { sentMeanwhile: 1 });
+  await startNew(page, "priya@fabrikam.io", "Only once");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  await page.waitForTimeout(4000);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+});
+
 test("told to slow down, a send waits with its message instead of making another", async ({ inbox: page, fake }) => {
   await fake.control("config", { throttleSend: 1 });
   await startNew(page, "priya@fabrikam.io", "Plan");

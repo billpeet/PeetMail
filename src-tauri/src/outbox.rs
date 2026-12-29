@@ -316,7 +316,7 @@ pub fn take_send(conn: &Connection, id: i64) -> Result<Option<QueuedSend>> {
 /// Queues the removal of the draft a send had made on the server. Not once Graph was asked to
 /// send it, or someone changed it.
 fn delete_leftover(conn: &Connection, account_id: i64, handoff: Option<&Handoff>) -> Result<()> {
-    if let Some(h) = handoff.filter(|h| h.is_leftover()) {
+    if let Some(h) = handoff.filter(|h| h.is_ours()) {
         enqueue(conn, account_id, Some(&h.draft), &Op::DeleteDraft, Duration::ZERO)?;
     }
     Ok(())
@@ -518,7 +518,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             let given_up = result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= if uncertain { MAX_LOOKS } else { MAX_ATTEMPTS });
             let finished = result.is_ok() || given_up;
             if given_up {
-                delete_leftover(c, row.account_id, handoff.as_ref())?;
+                delete_leftover(c, row.account_id, handoff.as_ref().filter(|h| !h.hands_off()))?;
             }
             if let (Op::Send(d), true) = (&row.op, finished) {
                 // Failed for good: back in Drafts, files and all, to fix and send again.

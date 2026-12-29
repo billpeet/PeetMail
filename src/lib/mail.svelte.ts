@@ -915,9 +915,14 @@ class MailStore {
   showMail() {
     if (this.view !== "calendar") return;
     this.view = "list";
+    this.#unpin();
+  }
+
+  /** Lets go of a conversation from Recent Opens: the reading pane is the list's again. */
+  #unpin() {
     if (!this.pinned) return;
     this.pinned = null;
-    if (this.previewing) this.preview(); // the list's conversation, not the one that was open
+    if (this.previewing && this.view === "list") this.preview();
   }
 
   /** q: shows the earlier messages that replies in the open conversation repeat, or folds them away. */
@@ -928,7 +933,7 @@ class MailStore {
   back() {
     this.#navSeq++;
     this.view = "list";
-    this.pinned = null;
+    this.#unpin();
     // In the list layout the invite is no longer on screen. An invite lookup still in
     // flight (e.g. from the refresh after an RSVP) mustn't bring it back afterwards.
     if (!this.previewing) {

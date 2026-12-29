@@ -122,10 +122,13 @@ function isWholeQuote(holder: HTMLElement): boolean {
   const pictures = above.querySelector("img");
   named?.remove();
   if ((named && !isBlank(above)) || pictures) return false;
-  if (lines.length > 1 || !named) {
+  if (lines.length === 1) {
+    if (named ? !/[:：]$/.test(lines[0]) : !isIntro(lines[0])) return false;
+    if (!OPENS.test(lines[0]) && OPENS_LATER.test(lines[0])) return false;
+  } else if (lines.length) {
     // It may have wrapped, but nothing comes before it.
-    if (lines.length && (!isIntro(lines.join(" ")) || (lines.length > 1 && (!OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l)))))) return false;
-  } else if (lines.length && (!/[:：]$/.test(lines[0]) || (!OPENS.test(lines[0]) && OPENS_LATER.test(lines[0])))) return false;
+    if (!isIntro(lines.join(" ")) || !OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l))) return false;
+  }
   const rest = holder.ownerDocument.createRange();
   rest.setStartAfter(quote);
   rest.setEnd(holder, holder.childNodes.length);
