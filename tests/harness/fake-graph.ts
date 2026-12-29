@@ -255,6 +255,15 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       res.writeHead(200, { "Content-Type": "image/png" });
       return res.end(Buffer.from(PIXEL_PNG, "base64"));
     }
+    if (p.startsWith("/list/")) {
+      // Stand-in for a mailing list's one-click unsubscribe (RFC 8058); /list/broken turns it down.
+      let text = "";
+      for await (const chunk of req) text += chunk;
+      state.sent.push({ kind: "list", method: req.method, path: p, body: text, type: req.headers["content-type"], cookie: req.headers.cookie, authorization: req.headers.authorization });
+      record(req, url, 200);
+      res.writeHead(p === "/list/broken" ? 302 : 200, p === "/list/broken" ? { Location: `${origin}/list/elsewhere` } : {});
+      return res.end();
+    }
     if (p.startsWith("/upload/")) return uploadChunk(req, url, reply);
     if (p.startsWith("/v1.0/") || p.startsWith("/beta/")) {
       if (state.config.hold && (!state.config.holdOnly || state.config.holdOnly.test(req.url ?? ""))) await state.config.hold;
@@ -688,7 +697,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         });
       }
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
-      return reply(200, { id: msg.id, body: msg.body });
+      const fields = (url.searchParams.get("$select") ?? "body").split(",");
+      return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });
     }
     graphError(reply, 404, "NotFound", `No fake route for ${method} ${p}`);
   }
@@ -1098,7 +1108,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return ok({
           routes: [
             "POST /_test/reset {count?, seed?}",
-            "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}]}",
+            "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}], headers?: {name: value}}",
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
             "POST /_test/remove {id}   POST /_test/move {id, folder}",
             "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
@@ -1146,6 +1156,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             msg.eventId = body.eventId;
             msg.meetingMessageType = "meetingRequest";
           }
+          if (body.headers) msg.internetMessageHeaders = Object.entries(body.headers as Record<string, string>).map(([name, value]) => ({ name, value }));
           if (body.body) msg.body = { contentType: "html", content: body.body };
           if (body.attachments) {
             msg.attachments = (body.attachments as { name: string; contentType?: string; text: string }[]).map((a, n) => {

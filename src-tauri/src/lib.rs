@@ -47,6 +47,7 @@ mod support;
 mod sync;
 mod telemetry;
 mod testenv;
+mod unsubscribe;
 mod update;
 
 use std::time::Duration;
@@ -605,6 +606,8 @@ pub fn run() {
             commands::list_mail_folders,
             commands::unsnooze_thread,
             commands::list_snoozed,
+            commands::unsubscribe_way,
+            commands::unsubscribe_one_click,
             commands::list_snippets,
             commands::list_signatures,
             commands::set_google_client,

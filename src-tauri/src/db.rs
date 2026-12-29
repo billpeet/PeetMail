@@ -33,6 +33,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0021_custom_folders.sql"),
     include_str!("../migrations/0022_ids_never_reused.sql"),
     include_str!("../migrations/0023_folders_cut_off.sql"),
+    include_str!("../migrations/0024_mailing_lists.sql"),
 ];
 
 pub struct Db {

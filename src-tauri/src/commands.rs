@@ -509,6 +509,20 @@ pub fn unsnooze_thread(app: AppHandle, state: State<'_, AppState>, account_id: i
     Ok(())
 }
 
+// ---------- mailing lists ----------
+
+/// How to leave the mailing list a message came from (None: it isn't from one).
+#[tauri::command]
+pub async fn unsubscribe_way(state: State<'_, AppState>, message_id: i64) -> Result<Option<crate::unsubscribe::Way>> {
+    crate::unsubscribe::find(&state, message_id).await
+}
+
+/// Leaves it with a one-click request. False: the list turned it down.
+#[tauri::command]
+pub async fn unsubscribe_one_click(state: State<'_, AppState>, message_id: i64) -> Result<bool> {
+    crate::unsubscribe::one_click(&state, message_id).await
+}
+
 // ---------- desktop: start with Windows, quit ----------
 
 #[tauri::command]

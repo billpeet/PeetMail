@@ -66,6 +66,9 @@ export type ThreadRow = {
   draftTo?: string;
 };
 
+/** How a mailing list can be left: one request, an email (`url` is a mailto: link), or a page of its own. */
+export type UnsubscribeWay = { kind: "oneClick" | "mail" | "page"; url: string };
+
 /** A snoozed conversation and when it comes back (UTC). */
 export type SnoozedThread = ThreadRow & { until: string };
 
@@ -360,6 +363,10 @@ export const api = {
   snoozeThreads: (targets: ThreadRef[], until: string, folderId: number | null = null) => invoke<ActionOutcome>("snooze_threads", { targets, until, folderId }),
   unsnoozeThread: (accountId: number, conversationId: string) => invoke<void>("unsnooze_thread", { accountId, conversationId }),
   listSnoozed: () => invoke<SnoozedThread[]>("list_snoozed"),
+  /** How to leave the mailing list a message came from; null if it isn't from one. */
+  unsubscribeWay: (messageId: number) => invoke<UnsubscribeWay | null>("unsubscribe_way", { messageId }),
+  /** Leaves it with its one-click request. False: the list turned it down. */
+  unsubscribeOneClick: (messageId: number) => invoke<boolean>("unsubscribe_one_click", { messageId }),
   listSnippets: () => invoke<Snippet[]>("list_snippets"),
   desktopInstallation: () => invoke<"portable" | "installed" | "elsewhere" | null>("desktop_installation"),
   changeDesktopInstallation: (remove: boolean) => invoke<void>("change_desktop_installation", { remove }),

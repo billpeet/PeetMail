@@ -53,6 +53,7 @@ Everything has a keyboard shortcut. The ones to start with:
 | **/** | Search |
 | **h** | Snooze until later |
 | **l** | Move to a folder |
+| **U** | Unsubscribe from a mailing list |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
 | **3** | [Teams chat](chat.md), in its own window (early version) |
@@ -90,6 +91,8 @@ While conversations are selected, **e**, **#**, **u**, **s**, **h** and **l** ac
 ## Reading
 
 A reply usually repeats the messages before it. PeetMail folds those away, since they're already in the conversation above: press **q** to show them in every message, or click **•••** in one. Forwarded messages, and answers written between quoted lines, always show in full. So does the oldest message you have in a conversation, as what it repeats isn't on your PC.
+
+Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
 ## Your mail on this PC
 

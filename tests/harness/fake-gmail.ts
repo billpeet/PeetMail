@@ -33,6 +33,8 @@ export type FakeGmailMessage = {
   /** Drafts keep their Bcc header. */
   bcc?: string;
   inReplyTo?: string;
+  /** Any other headers. */
+  headers?: Record<string, string>;
   subject: string;
   snippet: string;
   html?: string;
@@ -166,6 +168,7 @@ function payloadOf(m: FakeGmailMessage, format: string): Json {
     ...(m.cc ? [{ name: "Cc", value: m.cc }] : []),
     ...(m.bcc ? [{ name: "Bcc", value: m.bcc }] : []),
     ...(m.inReplyTo ? [{ name: "In-Reply-To", value: m.inReplyTo }] : []),
+    ...Object.entries(m.headers ?? {}).map(([name, value]) => ({ name, value })),
     { name: "Subject", value: m.subject },
     { name: "Date", value: new Date(m.internalDate).toUTCString().replace("GMT", "+0000") },
     { name: "Message-ID", value: `<${m.id}@mail.example>` },
@@ -669,7 +672,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
         const id = b.id ?? `g-new-${++delivered}`;
         const msg: FakeGmailMessage = {
           id, threadId: b.threadId ?? `g-thread-new-${delivered}`, labelIds: b.labelIds ?? ["INBOX", "UNREAD", "CATEGORY_PERSONAL"], internalDate: b.internalDate ?? Date.now(),
-          from: b.from ?? "Kim Park <kim@friends.example>", to: GMAIL_ACCOUNT.email, subject: b.subject ?? `New ${delivered}`, snippet: b.snippet ?? "Just arrived", text: b.text ?? "Just arrived",
+          from: b.from ?? "Kim Park <kim@friends.example>", to: GMAIL_ACCOUNT.email, subject: b.subject ?? `New ${delivered}`, snippet: b.snippet ?? "Just arrived", text: b.text ?? "Just arrived", headers: b.headers,
           ...(b.attachmentBytes ? { attachments: [{ filename: "big.bin", mimeType: "application/octet-stream", data: Buffer.alloc(b.attachmentBytes, 7) }] } : {}),
         };
         state.messages.set(id, msg);

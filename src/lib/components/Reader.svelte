@@ -217,6 +217,13 @@
             <span class="shrink-0 text-xs text-ink-500">{longDate(m.receivedAt)}</span>
           </button>
           {#if open}
+            {#if mail.list?.messageId === m.id}
+              <p data-testid="mailing-list" class="px-4 pb-1.5 text-xs text-ink-500">
+                From a mailing list.
+                <button data-testid="mailing-list-unsubscribe" onclick={() => mail.startUnsubscribe()} class="text-accent hover:underline">Unsubscribe</button>{#if !layout.compact}
+                or press <kbd>U</kbd>{/if}.
+              </p>
+            {/if}
             <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} {images} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
             {#if m.hasAttachments}<Attachments messageId={m.id} />{/if}
           {/if}

@@ -31,6 +31,7 @@
   import ScheduledList from "#lib/components/ScheduledList.svelte";
   import DraftsList from "#lib/components/DraftsList.svelte";
   import SnoozePicker from "#lib/components/SnoozePicker.svelte";
+  import Unsubscribe from "#lib/components/Unsubscribe.svelte";
   import FolderPicker from "#lib/components/FolderPicker.svelte";
   import { isDesktop, platform } from "#lib/platform.js";
   import { layout } from "#lib/layout.svelte.js";
@@ -234,6 +235,7 @@
       { id: "triage.flag", keys: "s", label: "Toggle flag", group: "Triage", when: hasThread, run: () => mail.toggleFlag() },
       { id: "triage.snooze", keys: "h", label: "Snooze", group: "Triage", when: hasThread, run: () => mail.startSnooze() },
       { id: "triage.move", keys: "l", label: "Move to folder", group: "Triage", when: hasThread, run: () => mail.startMove() },
+      { id: "triage.unsubscribe", keys: "U", label: "Unsubscribe from mailing list", group: "Triage", when: hasOne, run: () => mail.startUnsubscribe() },
       { id: "triage.undo", keys: "z", label: "Undo", group: "Triage", when: ready, run: () => mail.undo() },
 
       { id: "compose.new", keys: "c", label: "Compose", group: "Write", when: base, run: () => mail.compose() },
@@ -551,6 +553,9 @@
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}
 {#if mail.overlay === "editevent" && calendar.editing}<EventEditor />{/if}
+{#if mail.overlay === "unsubscribe" && mail.leaving}
+  <Unsubscribe list={mail.leaving.name} way={mail.leaving.way} address={mail.accountOf(mail.leaving.accountId)?.email ?? "you"} onclose={() => (mail.overlay = null)} />
+{/if}
 {#if mail.overlay === "snooze"}
   {@const targets = mail.snoozeTargets}
   <SnoozePicker target={targets.length > 1 ? `${targets.length} conversations` : targets[0]?.subject || "(no subject)"} onchoose={(at) => mail.snooze(at)} onclose={() => (mail.overlay = null)}>

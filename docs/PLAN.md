@@ -111,6 +111,7 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `g s` | Scheduled, a list view (`Enter` edit, `#` cancel) | ✓ |
 | `i` | Load remote images in the open conversation | ✓ |
 | `q` | Show / hide quoted text in the open conversation | ✓ |
+| `U` | Unsubscribe from the mailing list the conversation is from | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
 | `g c` | Calendar (week view, first day set in Settings; ←/→ change week, `t` this week, Esc back) | ✓ |
@@ -257,7 +258,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
   - [x] Outlook folders: synced, opened (`g l`) and moved to (`l`); see "Custom Outlook folders" above.
   - Gmail labels: list a label's mail, and add or remove labels with `l` (a message can carry several, so it's not a move).
   - Making a folder from the picker, and `folder:` in search and splits.
-- **Unsubscribe** with one key, from the `List-Unsubscribe` header (one-click POST per RFC 8058, else mailto or the link).
+- [x] **Unsubscribe** with one key (`U`, `triage.unsubscribe`), from the `List-Unsubscribe` header, which comes with the body (`$select=body,internetMessageHeaders`; Gmail's `format=full` has it) and is kept in `mailing_lists` (migration 0024); bodies cached before that are asked for theirs once. A dialog says what will happen. Best first (`unsubscribe.rs`): the one-click POST (RFC 8058; public https hosts only, no redirects, no cookies), an email to the `mailto:` address through the outbox (so it can be undone), or the list's page in the browser, which is also where a refused POST ends. Not done: checking that a DKIM signature covers the header, as RFC 8058 asks.
 - **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
 - [x] **Hide quoted text.** `quotes.ts` finds the earlier messages a reply repeats, in the reader's frame, and folds them behind a "•••" button; `q` shows them in the whole conversation (`reader.quotes`). It knows Gmail's, Apple Mail's, Thunderbird's and our own quote elements, Outlook's header block (by id, which `sanitize.rs` keeps, or by its line's style, for bodies cached before and for desktop Outlook), and plain-text `>` lines. When unsure it folds nothing: answers between quoted parts, a message with nothing of its own, forwards, and the oldest message here (what it repeats isn't in the conversation). The body in the cache is unchanged, so search still finds the text.
 - **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.

@@ -663,18 +663,22 @@ async fn fetch_body(state: &AppState, message_id: i64) -> Result<String> {
         .with(|c| db::message_remote(c, message_id))?
         .ok_or_else(|| AppError::Other("message not found".into()))?;
     if is_google(state, account_id)? {
-        let (html, ics) = crate::gmail::fetch_body(state, account_id, &remote_id).await?;
+        let (html, ics, headers) = crate::gmail::fetch_body(state, account_id, &remote_id).await?;
         let invite = ics.as_deref().and_then(crate::gcal::parse_ics);
-        state.db.with(|c| crate::gcal::record_invite(c, message_id, invite.as_ref()))?;
+        state.db.with(|c| {
+            crate::gcal::record_invite(c, message_id, invite.as_ref())?;
+            crate::unsubscribe::record(c, message_id, &headers)
+        })?;
         return cache_body(state, message_id, html);
     }
     let v = graph_get(
         state,
         account_id,
-        &format!("{}/me/messages/{remote_id}?$select=body", graph::base()),
+        &format!("{}/me/messages/{remote_id}?$select=body,internetMessageHeaders", graph::base()),
         &[PREFER_IMMUTABLE, r#"outlook.body-content-type="html""#],
     )
     .await?;
+    state.db.with(|c| crate::unsubscribe::record(c, message_id, &v["internetMessageHeaders"]))?;
     let content = v.pointer("/body/content").and_then(Value::as_str).unwrap_or_default();
     let started = std::time::Instant::now();
     let mut html = match v.pointer("/body/contentType").and_then(Value::as_str) {
