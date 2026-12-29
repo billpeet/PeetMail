@@ -100,6 +100,11 @@ jobs:
           $process = Start-Process -FilePath $setup -PassThru
           if (!$process.WaitForExit(90000) -or $process.ExitCode -ne 0) { throw "First install did not complete unattended" }
           if (!(Test-Path $exe) -or !(Test-Path $link)) { throw "Missing app or Start menu shortcut" }
+          # Listed as a mail app (installer/hooks.nsh), with a command that passes the link on.
+          $capabilities = (Get-ItemProperty 'HKCU:/Software/RegisteredApplications').PeetMail
+          $progId = (Get-ItemProperty "HKCU:/$capabilities/URLAssociations").mailto
+          $command = (Get-Item "HKCU:/Software/Classes/$progId/shell/open/command").GetValue('')
+          if ($command -ne "`"$exe`" `"%1`"") { throw "Email links aren't registered: $command" }
           for ($i = 0; $i -lt 30; $i++) {
             $app = Get-Process -Name peetmail -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
             if ($app) { break }

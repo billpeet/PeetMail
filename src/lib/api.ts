@@ -136,7 +136,7 @@ export type DraftFile = { id: number; name: string; mime: string; size: number }
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
-export type Pending = { shared: Shared | null; open: ThreadRow | null };
+export type Pending = { shared: Shared | null; mailto: string | null; open: ThreadRow | null };
 export type NotificationPermission = "granted" | "denied" | "prompt";
 export type SendOutcome = { id: number; sendAt: string; scheduled: boolean };
 export type Draft = {
@@ -341,11 +341,14 @@ export const api = {
   desktopInstallation: () => invoke<"portable" | "installed" | "elsewhere" | null>("desktop_installation"),
   changeDesktopInstallation: (remove: boolean) => invoke<void>("change_desktop_installation", { remove }),
   getAutostart: () => invoke<boolean>("get_autostart"),
+  /** Whether email links open in PeetMail; null when they can't (not installed, Android). */
+  defaultMailApp: () => invoke<boolean | null>("default_mail_app"),
+  makeDefaultMailApp: () => invoke<void>("make_default_mail_app"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   quitApp: () => invoke<void>("quit_app"),
   /** Android: send PeetMail to the background, as back on an app's root screen does. */
   moveToBackground: () => invoke<void>("move_to_background"),
-  /** What another app handed PeetMail on Android (a share, a tapped notification). */
+  /** What was handed to PeetMail from outside: an email link, a clicked notification, a share (Android). */
   takePending: () => invoke<Pending>("take_pending"),
   /** "granted" | "denied" | "prompt"; `ask` shows Android's prompt if it hasn't been answered. */
   notificationPermission: (ask: boolean) => invoke<NotificationPermission>("notification_permission", { ask }),
@@ -432,6 +435,8 @@ export interface FeedbackOptions {
 export const onMailChanged = (cb: (p: { accountId: number; folderId: number }) => void): Promise<UnlistenFn> =>
   listen<{ accountId: number; folderId: number }>("mail-changed", (e) => cb(e.payload));
 
+/** Something was handed to PeetMail from outside: `api.takePending` has it. */
+export const onHandoff = (cb: () => void): Promise<UnlistenFn> => listen("handoff", () => cb());
 export const onOutbox = (cb: (s: OutboxStatus) => void): Promise<UnlistenFn> =>
   listen<OutboxStatus>("outbox-changed", (e) => cb(e.payload));
 

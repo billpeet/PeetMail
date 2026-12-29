@@ -9,6 +9,7 @@ mod context;
 mod crash;
 mod datadir;
 mod db;
+mod default_mail;
 mod draft_files;
 mod draft_sync;
 mod drafts;
@@ -19,6 +20,8 @@ mod gmail;
 mod gmail_send;
 mod graph;
 mod graph_send;
+#[cfg(desktop)]
+mod handoff;
 mod health;
 #[cfg(target_os = "linux")]
 mod integration;
@@ -138,9 +141,13 @@ fn show_error_box(caption: &str, message: &str) {
     log::error!("{caption}: {message}");
 }
 
-/// Brings the main window back (tray click, second launch, tray menu).
+/// Brings the main window back (tray click, second launch, tray menu, a clicked notification).
 #[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
+    // A headless test's window stays hidden.
+    if testenv::flag("PEETMAIL_HEADLESS") {
+        return;
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -328,7 +335,7 @@ pub fn run() {
     #[cfg(desktop)]
     {
         if data_dir_override.is_none() {
-            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)));
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| handoff::launched_again(app, &args)));
         }
         builder = builder
             .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
@@ -448,6 +455,16 @@ pub fn run() {
             let cache = if is_test || dev_data { dir.clone() } else { app.path().app_cache_dir().unwrap_or_else(|_| dir.clone()) };
             update::init(app.handle(), cache.join("updates"));
             health::start(app.handle());
+            #[cfg(desktop)]
+            {
+                // A restart to update keeps the old arguments (Linux): that link was dealt with.
+                if !update::after_update(app.handle()) {
+                    handoff::started_with(&std::env::args().collect::<Vec<_>>());
+                }
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                app.notification().on_action(move |a| handoff::notification_action(&handle, a))?;
+            }
             create_main_window(app, dev_data)?;
             telemetry::record_ms("app.startup", started.elapsed().as_secs_f64() * 1000.0, &[]);
             telemetry::start_sampling(app.handle().clone());
@@ -551,6 +568,10 @@ pub fn run() {
             commands::open_battery_settings,
             commands::open_external,
             commands::debug_panic,
+            commands::debug_launch,
+            commands::debug_notification_action,
+            default_mail::default_mail_app,
+            default_mail::make_default_mail_app,
             commands::set_snippets,
             commands::set_signatures,
             commands::cancel_send,

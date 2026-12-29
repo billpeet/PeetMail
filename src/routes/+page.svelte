@@ -36,6 +36,8 @@
   import CompactShell from "#lib/components/CompactShell.svelte";
   import { onBackButtonPress } from "@tauri-apps/api/app";
   import { startAndroid } from "#lib/android.svelte.js";
+  import { startHandoff } from "#lib/handoff.svelte.js";
+  import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { MAILBOX_TITLES } from "#lib/mailboxes.js";
 
   // `base`: signed in, nothing modal open (global keys). `ready`: base, in the mail views
@@ -151,6 +153,8 @@
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
     const stopAndroid = startAndroid();
+    const stopHandoff = startHandoff();
+    defaultMail.refresh();
     const mailReady = mail.init();
     api.outboxStatus().then((s) => mail.setOutbox(s));
     mail.refreshScheduled();
@@ -248,6 +252,7 @@
       { id: "app.health.dismiss", keys: "", label: "Dismiss warnings", group: "App", when: () => health.visible.length > 0, run: () => health.dismiss() },
       { id: "app.feedback", keys: "", label: "Report a problem", group: "App", when: () => !mail.composerActive, run: () => mail.openHelp("report") },
       { id: "app.whatsnew", keys: "", label: "What's new", group: "App", when: () => !!mail.account, run: () => (mail.overlay = "changelog") },
+      { id: "app.defaultMail", keys: "", label: "Make PeetMail the default mail app", group: "App", when: () => base() && defaultMail.is === false, run: () => defaultMail.choose() },
       { id: "app.updates", keys: "", label: "Update settings", group: "App", when: base, run: () => mail.openSettings("updates") },
       ...(["stable", "canary"] as const).map(channel => ({
         id: "app.update." + channel, keys: "", label: channel === "stable" ? "Switch to Stable" : "Switch to Canary", group: "App",
@@ -279,6 +284,7 @@
       unlisten.forEach((p) => p.then((f) => f()));
       back?.then((l) => l.unregister());
       stopAndroid();
+      stopHandoff();
     };
   });
 
@@ -300,7 +306,7 @@
 </script>
 
 <!-- Files dropped outside the composer are ignored; without this WebView2 would open them in place of the app. -->
-<svelte:window {onmouseup} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} bind:innerWidth={viewport} />
+<svelte:window {onmouseup} onfocus={() => defaultMail.refresh()} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} bind:innerWidth={viewport} />
 
 <div class="flex h-full flex-col bg-ink-950 text-ink-100">
   {#if !mail.boot}

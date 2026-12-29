@@ -12,6 +12,11 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
+- Clicking a new-mail notification or a reminder opens its conversation. (On Windows that works while the notification is on screen, not later from the notification centre.)
+- PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
+- Email links inside messages and events start a message in PeetMail instead of opening another mail app.
+
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 
 - On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.

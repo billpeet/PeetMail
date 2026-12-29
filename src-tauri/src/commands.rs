@@ -557,6 +557,34 @@ pub fn debug_panic() -> Result<()> {
     Ok(())
 }
 
+/// Test hook (debug builds only): PeetMail launched again with these arguments. Test runs
+/// aren't single-instance, so a real second launch would start another copy.
+#[tauri::command]
+pub fn debug_launch(app: AppHandle, args: Vec<String>) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Other("not available".into()));
+    }
+    #[cfg(desktop)]
+    crate::handoff::launched_again(&app, &args);
+    #[cfg(mobile)]
+    let _ = (app, args);
+    Ok(())
+}
+
+/// Test hook (debug builds only): something done to a notification, as the notification
+/// plugin reports it (tests log notifications instead of showing them).
+#[tauri::command]
+pub fn debug_notification_action(app: AppHandle, action: tauri_plugin_notification::ActionPerformed) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Other("not available".into()));
+    }
+    #[cfg(desktop)]
+    crate::handoff::notification_action(&app, &action);
+    #[cfg(mobile)]
+    let _ = (app, action);
+    Ok(())
+}
+
 /// Opens a link (http, https, mailto) in the default browser or mail app. Every link the
 /// UI opens comes through here, so tests (PEETMAIL_OPEN_LOG, debug builds only) record it
 /// in a file instead of popping windows open on the test machine.
@@ -604,11 +632,13 @@ pub fn move_to_background(app: AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// What another app handed PeetMail (Android), ready for the page: shared files already
-/// added as draft attachments, and a tapped notification's conversation.
+/// What was handed to PeetMail from outside, ready for the page: a share (Android; its files
+/// already added as draft attachments), an email link, and a clicked notification's conversation.
 #[derive(Serialize, Default)]
 pub struct Pending {
     shared: Option<Shared>,
+    /// A `mailto:` URL (desktop).
+    mailto: Option<String>,
     open: Option<db::ThreadRow>,
 }
 
@@ -622,7 +652,7 @@ pub struct Shared {
 }
 
 /// Collects what arrived since the last call. The page calls it at startup and on each
-/// `peetmail-pending` event (PeetPlugin.kt). A sign-in redirect goes to the sign-in waiting
+/// `peetmail-pending` (PeetPlugin.kt) or `handoff` (handoff.rs) event. A sign-in redirect goes to the sign-in waiting
 /// for it instead.
 #[tauri::command]
 pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
@@ -656,12 +686,16 @@ pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
             Some(o) => state.db.with(|c| db::conversation_row(c, o.account_id, &o.conversation_id))?,
             None => None,
         };
-        Ok(Pending { shared, open })
+        Ok(Pending { shared, mailto: None, open })
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = state;
-        Ok(Pending::default())
+        let got = crate::handoff::take();
+        let open = match got.open {
+            Some((account_id, conversation_id)) => state.db.with(|c| db::conversation_row(c, account_id, &conversation_id))?,
+            None => None,
+        };
+        Ok(Pending { shared: None, mailto: got.mailto, open })
     }
 }
 

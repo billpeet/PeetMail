@@ -6,8 +6,9 @@
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
-  import { autostartLabel, isDesktop } from "#lib/platform.js";
+  import { autostartLabel, isDesktop, platform } from "#lib/platform.js";
   import { mail, type SettingsPage } from "#lib/mail.svelte.js";
+  import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { installation } from "#lib/installation.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
   import { android, checkNotifications } from "#lib/android.svelte.js";
@@ -44,6 +45,7 @@
 
   // Android: the permission may have changed in its settings since the last look.
   onMount(() => void checkNotifications(false));
+  onMount(() => void defaultMail.refresh());
   onMount(() =>
     keymap.register([
       {
@@ -221,6 +223,15 @@
         <SettingRow label={autostartLabel().label} hint={autostartLabel().hint}>
           <input type="checkbox" data-testid="autostart" checked={autostart} onchange={(e) => setAutostart(e.currentTarget.checked)} class="size-4 accent-accent" />
         </SettingRow>
+        {#if defaultMail.is !== null}
+          <SettingRow label="Default mail app" hint="Email links on web pages and in other apps start a message in PeetMail.">
+            {#if defaultMail.is}
+              <span data-testid="default-mail-on" class="text-sm text-ink-300">PeetMail is the default</span>
+            {:else}
+              <button data-testid="default-mail" onclick={() => defaultMail.choose()} class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100">{platform === "windows" ? "Choose in Windows settings" : "Make default"}</button>
+            {/if}
+          </SettingRow>
+        {/if}
       </SettingsCard>
       {:else}
       <SettingsCard>

@@ -23,6 +23,7 @@ import {
   type QueuedSend,
   type SnoozedThread,
 } from "./api";
+import { parseMailto } from "./mailto";
 import { textToHtml } from "./richtext";
 import type { HelpPage } from "./docs";
 import { prefetchBody } from "./bodies";
@@ -1282,9 +1283,16 @@ class MailStore {
 
   // ---------- compose ----------
 
-  compose(prefill: { to?: string; subject?: string; body?: string; attachments?: DraftFile[] } = {}) {
+  compose(prefill: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; attachments?: DraftFile[] } = {}) {
     if (!this.account) return;
-    this.composer = { accountId: this.account.id, kind: "new", referenceMessageId: null, conversationId: null, to: prefill.to ?? "", cc: "", bcc: "", subject: prefill.subject ?? "", body: prefill.body ?? "", html: withSignature(textToHtml(prefill.body ?? ""), this.startingSignature(this.account.id, "new")), attachments: prefill.attachments ?? [], droppedAttachments: [], draftId: null };
+    this.composer = { accountId: this.account.id, kind: "new", referenceMessageId: null, conversationId: null, to: prefill.to ?? "", cc: prefill.cc ?? "", bcc: prefill.bcc ?? "", subject: prefill.subject ?? "", body: prefill.body ?? "", html: withSignature(textToHtml(prefill.body ?? ""), this.startingSignature(this.account.id, "new")), attachments: prefill.attachments ?? [], droppedAttachments: [], draftId: null };
+  }
+
+  /** An email link: a new message with what the link fills in, over whatever's open. */
+  composeMailto(url: string) {
+    this.overlay = null;
+    calendar.selected = null;
+    this.compose(parseMailto(url));
   }
 
   /** Reply, reply all or forward the newest message of the current conversation. */

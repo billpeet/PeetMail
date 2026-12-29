@@ -167,7 +167,7 @@ Deferred from Phase 1:
 - [x] Undo send (delay window, 10s by default, set in Settings), scheduled send. Both wait in the local outbox, so a scheduled message only goes out while PeetMail is running (or as soon as it next starts). Server-side deferred delivery (`PR_DEFERRED_SEND_TIME`) would send with the PC off, but needs the draft-then-send flow; revisit if that matters.
 - [x] Snippets: made in Settings (name + text); in the composer type `;name` or press `Ctrl+;`, pick with ↑/↓, Enter inserts. Placeholders `{first_name}` `{name}` (first recipient; guessed from the address when there's no name) and `{my_first_name}` `{my_name}`. Stored in settings as JSON.
 - [x] Multiple accounts in one unified view. Settings > Accounts adds (the browser sign-in asks which account) and signs out accounts. The inbox, split tabs and counts span every signed-in account's inbox (`Scope::Inboxes`); search spans all mail. With two or more accounts each row gets an account-coloured dot, the composer a From picker (replies and forwards go from the account the mail came to), and `account:` (alias `in:`) filters by account in search and splits. Conversations never merge across accounts. Calendar already showed every account's events.
-- [x] Windows notifications, start with Windows, tray icon. Toasts for new unread inbox mail (focused only by default; all or off in Settings), only while PeetMail isn't the active window; more than three at once become one summary; snoozes coming back raise a reminder. A per-account watermark on the local row id means the first sync, a backlog and mail older than a day never notify. Tray icon (click opens; menu: Open, Sync now, Quit); closing the window hides to the tray (setting); `Ctrl+Q` quits. Start with Windows (HKCU Run key via tauri-plugin-autostart) launches hidden with `--minimized`. Single instance outside tests: a second launch shows the running window. Clicking a toast doesn't open the conversation (the notification plugin has no click callback on Windows).
+- [x] Windows notifications, start with Windows, tray icon. Toasts for new unread inbox mail (focused only by default; all or off in Settings), only while PeetMail isn't the active window; more than three at once become one summary; snoozes coming back raise a reminder. A per-account watermark on the local row id means the first sync, a backlog and mail older than a day never notify. Tray icon (click opens; menu: Open, Sync now, Quit); closing the window hides to the tray (setting); `Ctrl+Q` quits. Start with Windows (HKCU Run key via tauri-plugin-autostart) launches hidden with `--minimized`. Single instance outside tests: a second launch shows the running window. Clicking a toast opens its conversation (`handoff.rs`).
 - Gmail provider (in progress, branch `gmail`):
   - [x] Slice 1: Google sign-in (PKCE, loopback, optional client secret), Gmail sync (inbox + sent in the cache window, then the History API; a full resync when history has expired), labels mapped to folders (TRASH, our snooze label, INBOX, SENT, else archive; promotions/social/updates/forums are Other), bodies and attachments from the MIME tree (inline cid images, charsets), triage as label changes (archive, read, star, trash, snooze to a hidden `PeetMail/Snoozed` label, undo).
   - [x] Slice 2: send, reply, reply all, forward. PeetMail builds the RFC 2822 message (encoded headers, plain text + HTML, multipart/related for the quoted original's inline images, multipart/mixed for forwarded attachments); replies carry In-Reply-To/References and Gmail's threadId, forwards start a new thread; messages over 4 MB go through the upload endpoint. Undo send and scheduled send work as for Microsoft (same outbox).
@@ -195,7 +195,7 @@ Release builds sign in with PeetMail's own apps. Registering your own (for local
 
 ## Folders (after Phase 3)
 
-Views of the well-known folders, unified across accounts like the inbox (and filtered by the footer account toggles). Custom Outlook folders and Gmail labels are out of scope for now; their mail is still in All mail and search.
+Views of the well-known folders, unified across accounts like the inbox (and filtered by the footer account toggles). Custom Outlook folders and Gmail labels have no view of their own yet. Gmail mail under a label is still in Done, All mail and search. **Mail in custom Outlook folders isn't**: only the folders in `SYNCED_FOLDERS` (`mail.rs`) sync, so mail that a rule files as it arrives never shows or notifies, and mail filed elsewhere leaves the cache. Only a server search finds it (see "Move to folder / label" in the roadmap).
 
 | View | Keys | Holds |
 |---|---|---|
@@ -204,7 +204,7 @@ Views of the well-known folders, unified across accounts like the inbox (and fil
 | Sent | `g t` | Sent Items |
 | Snoozed | `g h` | Snoozed, each row with its "back at" time |
 | Scheduled | `g s` | Waiting sends (outbox rows, not cached messages); `Enter` edits in the composer, `#` cancels |
-| All mail | `g a` | Every cached folder except Trash, Done included |
+| All mail | `g a` | Every cached folder except Trash and Junk, Done included (Microsoft: not custom folders, which aren't cached) |
 | Trash | `g #` | Deleted Items |
 
 Slices:
@@ -239,17 +239,24 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 ### Tier 2: Superhuman-style power features
 
 - **Remind me if nobody replies.** On send or from a conversation: if no reply has arrived by a time, the conversation comes back to the inbox. Reuses the snooze machinery (wake time, Reminder badge). Noted as not done under Snooze.
-- **Move to folder / label.** Custom Outlook folders and Gmail labels are out of scope today, so mail can't be filed and filed mail can only be found through All mail or search. A fuzzy folder/label picker (`l` for label; Superhuman's `v` for move is taken by the reading pane toggle) plus `g l` to open any folder.
+- **Move to folder / label.** Mail can't be filed, and there's no way to open a folder. On Microsoft accounts filed mail is missing altogether, since custom folders don't sync (see Folders above), so that comes first: sync them (one delta request each, so perhaps only those with recent mail, or fetched when opened), with their unread mail able to notify. A fuzzy folder/label picker (`l` for label; Superhuman's `v` for move is taken by the reading pane toggle) plus `g l` to open any folder.
 - **Unsubscribe** with one key, from the `List-Unsubscribe` header (one-click POST per RFC 8058, else mailto or the link).
 - **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
+- **Hide quoted text.** Fold the earlier messages each reply repeats behind a "…" (Outlook's, Gmail's and our own quote markup; the text stays searchable).
 - **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.
 - **Opening links from the keyboard.** A hint mode that labels the links in the open message, or a palette list of them.
 - **Where to go after archiving:** next, previous, or back to the list (Settings > Mail). Today it always moves to the next conversation.
-- **Sender details in the right pane.** The sender's name, address and your recent conversations with them, beside or instead of Recent Opens. Later, a contacts list beyond the suggestions taken from mail history.
+- **Sender details in the right pane.** (An open message shows the sender's address since the default mail app work.) The sender's name, address and your recent conversations with them, beside or instead of Recent Opens. Later, a contacts list.
+- **Finding people you haven't written to.** Suggestions come only from cached mail. Add the organisation's directory and saved contacts (Graph `/me/people` and `/users`, which needs `User.ReadBasic.All`; Google's People API), after the local matches so typing never waits.
 - **Mark everything read** in a view or split, and "archive everything older than…".
 - **Copy a link / open in Outlook or Gmail**, to hand off to the web client for anything PeetMail doesn't do.
-- **Clicking a notification opens the conversation.** The notification plugin has no click callback on Windows; toast activation through the `windows` crate or a `peetmail://` URL scheme could provide one.
+- [x] **Clicking a notification opens the conversation.** The notification plugin (2.8) reports clicks to `on_action`; `handoff.rs` keeps the conversation from the toast's `extra` until the page asks (`take_pending`), as Android's plugin does. A summary of several messages just brings the window back. Not done: on Windows a toast that has moved to the notification centre reports nothing; that needs toast activation (a COM activator, or a `peetmail://` URL scheme as the toast's launch action).
+- [x] **Default mail app.** Email links (`mailto:`) from other apps, and in messages and events, start a message (`mailto.ts`; attachments and other headers in a link are ignored, Bcc always shows). Windows: `installer/hooks.nsh` registers PeetMail under HKCU, Settings opens Windows' own page (only the user may choose) and `AssocQueryStringW` says whether it's the default. Linux: the installed launcher has `MimeType=x-scheme-handler/mailto` and `%u`, and GIO sets the default (`mimeapps.list`). A link waits for the first sign-in, and for an event being edited. Not done: Android (an intent filter and a case in `PeetPlugin.kt`).
 - **Editable keyboard shortcuts**, stored as overrides on the keymap registry ids.
+
+- **Send later with the PC off.** Scheduled sends wait in the local outbox, so they go only while PeetMail runs. Graph can hold them (`PR_DEFERRED_SEND_TIME` on a draft, then send); Gmail's API has nothing for it, so those would need the sync server.
+- **Search by date**: `before:`, `after:` and `on:` (dates and "last week"), locally and on both servers.
+- **Pictures in the text**: pasted images inline rather than attached, and logos in signatures. The editor needs an image node, and sends need `cid:` parts.
 
 ### Tier 3: Outlook and workplace features
 
@@ -257,12 +264,19 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Categories and importance**, shown on rows and settable from the keyboard; `categories:` and `is:important` in the query language.
 - **Shared mailboxes and send-as aliases** (M365 delegates, Gmail send-as addresses) in the From picker. Their configuration syncs between devices (`docs/SYNC.md`, stage 5).
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.
+- **Read receipts**: ask for one when sending, and answer or ignore requests.
+- **"You forgot the attachment"**: ask before sending a message that mentions one and has none.
+- **Attachments**: a preview without opening another app, and "save all".
+- **Always load images from this sender**, so newsletters you trust don't need `i` each time.
 - **Print / save as PDF** for a conversation.
 - **Find in message** (`ctrl+f`) and zoom for message bodies.
 - **Composer in its own window**, to write while reading other mail.
 
 ### Calendar
 
+- **Meeting reminders.** A reminder can be set on an event, but PeetMail never shows it: the only toasts are new mail and snoozes. The cached rows need the reminder time (`isReminderOn`, `reminderMinutesBeforeStart`, Google's `reminders`), and the toast a Join action. The gap most likely to cost someone something, so first in line.
+- Events past the synced window (30 days back, 120 ahead) don't show at all: a week further out looks empty. Fetch a week outside the window when it's opened.
+- Searching events.
 - Month view, and a full-screen day view alongside the week view.
 - Google calendars beyond the primary one, and turning individual calendars on and off.
 - Free/busy when inviting people (Graph `getSchedule`, Google `freeBusy`).

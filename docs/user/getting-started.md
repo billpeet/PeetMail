@@ -84,10 +84,12 @@ While conversations are selected, **e**, **#**, **u**, **s** and **h** act on al
 
 ## Your mail on this PC
 
-PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
+PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
 
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 
-Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
+Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. Click a notification to open its conversation. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
+
+To write in PeetMail when you click an email address on a web page or in another app, make it your **Default mail app** under **Settings → Notifications & startup**. Windows has you choose it in its own settings: find **MAILTO** in the list there and pick PeetMail. On Linux, PeetMail has to be installed first (**Settings → Updates**); a portable AppImage can't be the default. The link only fills in a new message: nothing is sent until you send it.
 
 On Linux the tray icon needs a desktop that shows tray icons: KDE, Cinnamon, Xfce and Ubuntu's GNOME do; plain GNOME (Fedora, Debian) needs the *AppIndicator and KStatusNotifierItem Support* extension. Without a tray, open PeetMail again from wherever you started it and the running window comes back.

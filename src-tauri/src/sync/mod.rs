@@ -52,6 +52,7 @@ const LOCAL: &[&str] = &[
     "update_metered",
     "restarted_to_update",
     "fake_autostart",
+    "fake_default_mail",
     // Message ids are this database's own (db::clear_search_cache).
     "message_id_floor",
     // Changing the user's own OAuth app signs out the accounts that use it, so a change made

@@ -13,6 +13,8 @@
 - **"Sync error"** in the bottom bar: hover over it for the reason. **Ctrl+R** syncs again. A lost connection fixes itself once you're back online; anything you did offline goes out then.
 - **Older mail is missing**: PeetMail keeps a set number of days on your PC (90 to start with). Search covers that; press **Ctrl+Enter** in a search to look on the server as well, or widen the window under **Settings → Storage**.
 - **No notifications**: PeetMail only notifies while it isn't the window you're using, and Do not disturb (Windows' or your Linux desktop's) hides them. Check **Settings → Notifications & startup**.
+- **Clicking a notification doesn't open the message**: on Windows this works while the notification is on screen; from the notification centre it doesn't. On Linux it depends on your desktop's notifications; GNOME's and KDE's support it.
+- **Email links open in another app**: make PeetMail the **Default mail app** under **Settings → Notifications & startup**. If that isn't offered, PeetMail isn't installed (a portable AppImage) or its launcher was edited.
 - **Pictures in a message don't show**: they're blocked until you press **i**.
 
 ## PeetMail itself

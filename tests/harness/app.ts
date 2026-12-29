@@ -22,6 +22,8 @@ export type LaunchOptions = {
   syncIntervalSecs?: number;
   /** Undo-send delay. 0 (the default here) sends at once, so tests don't wait out the app's 10s. */
   undoSendSecs?: number;
+  /** Arguments to start it with (an email link, say). */
+  args?: string[];
   /** More environment for the app (e.g. the fake Gmail's URLs). */
   extraEnv?: Record<string, string>;
   headed?: boolean;
@@ -158,6 +160,7 @@ export function testEnv({
     // Toasts go to a file the tests read; "start with Windows" never touches the registry.
     PEETMAIL_NOTIFY_LOG: join(dataDir, "notifications.jsonl"),
     PEETMAIL_FAKE_AUTOSTART: "1",
+    PEETMAIL_FAKE_DEFAULT_MAIL: "1",
     // Links the app opens are written here instead of opening a browser on this machine.
     PEETMAIL_OPEN_LOG: join(dataDir, "opened.txt"),
     PEETMAIL_DOWNLOAD_DIR: join(dataDir, "downloads"),
@@ -318,7 +321,7 @@ export async function sweepStaleDataDirs(olderThanMs = 15 * 60_000) {
   return stale.length;
 }
 
-export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, extraEnv, headed, dev = false, detached = false, viewport }: LaunchOptions): Promise<LaunchedApp> {
+export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, args = [], extraEnv, headed, dev = false, detached = false, viewport }: LaunchOptions): Promise<LaunchedApp> {
   if (viewport) extraEnv = { ...extraEnv, PEETMAIL_WINDOW_SIZE: `${viewport.width}x${viewport.height}` };
   // A temp dir we create is ours to delete; one passed in (the drive CLI's) is kept.
   const ownsDataDir = !dataDir && !detached;
@@ -331,7 +334,7 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
   const out = detached ? "ignore" : createWriteStream(logPath);
   const proc = dev
     ? spawn(`pnpm tauri dev --config ${HARNESS_CONFIG}`, { cwd: ROOT, env, shell: true, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] })
-    : spawn(EXE, [], { cwd: ROOT, env, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] });
+    : spawn(EXE, args, { cwd: ROOT, env, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] });
   if (!detached && typeof out !== "string") {
     proc.stdout?.pipe(out);
     proc.stderr?.pipe(out);
