@@ -401,6 +401,8 @@ class MailStore {
       return;
     }
     if (!showing || this.#dismissed === here) return;
+    // Being thrown away: the list may have it still.
+    if ([...this.#discarding].some((x) => x.accountId === t!.accountId && x.conversationId === t!.conversationId)) return;
     const d = this.draftFor(t!.accountId, t!.conversationId);
     if (!d) return;
     const shown: ComposerState = { ...d.draft, accountId: d.accountId, draftId: d.id, focus: false };
@@ -902,8 +904,7 @@ class MailStore {
 
   /** Opens a Recent Opens entry: selects it in the list if it's there, else pins it. */
   async openRecent(r: RecentOpen | ThreadRow) {
-    this.search = null;
-    this.#closeServerSearch();
+    await this.endSearch(); // its results aren't the mailbox's list
     const index = this.threads.findIndex((t) => t.conversationId === r.conversationId && t.accountId === r.accountId);
     if (index >= 0) return this.openAt(index);
     this.pinned = r;
@@ -914,7 +915,9 @@ class MailStore {
   showMail() {
     if (this.view !== "calendar") return;
     this.view = "list";
+    if (!this.pinned) return;
     this.pinned = null;
+    if (this.previewing) this.preview(); // the list's conversation, not the one that was open
   }
 
   /** q: shows the earlier messages that replies in the open conversation repeat, or folds them away. */
@@ -1501,6 +1504,7 @@ class MailStore {
       if (c.attachments.length) await api.removeDraftFiles(c.attachments.map((f) => f.id));
     }).catch(() => {});
     this.#discarding.delete(c);
+    this.#forgetDraft(c.draftId); // its first save may have been on its way until now
     this.refreshDrafts();
     this.showToast({ text: "Draft discarded" });
   }
@@ -1529,8 +1533,8 @@ class MailStore {
   }
 
   #draftsAsked = 0;
-  /** Composers being thrown away. A save on its way may still give one its draft, which the
-   * list has until it's deleted. */
+  /** Composers being thrown away. One's first save may be on its way: the list can have its
+   * draft before the composer knows it, until it's deleted. */
   #discarding = new Set<ComposerState>();
 
   async refreshDrafts() {
@@ -1538,8 +1542,7 @@ class MailStore {
     try {
       const drafts = await api.listDrafts();
       if (asked !== this.#draftsAsked) return; // a newer list is on its way, or here
-      const going = new Set([...this.#discarding].map((c) => c.draftId));
-      this.drafts = drafts.filter((d) => !going.has(d.id));
+      this.drafts = drafts.filter((d) => ![...this.#discarding].some((c) => c.draftId === d.id));
     } catch {
       return;
     }

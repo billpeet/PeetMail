@@ -13,6 +13,10 @@ vi.mock("./api", () => ({
   api: {
     listSplits: () => Promise.resolve([]),
     listThreads: () => new Promise((r) => (resolveRows = r)),
+    listSnoozed: () => Promise.resolve([]),
+    getThread: (_account: number, id: string) => Promise.resolve([{ id: 1, subject: id }]),
+    recordOpen: () => Promise.resolve(),
+    fetchConversation: () => Promise.resolve(null),
     recentOpens: () => Promise.resolve([]),
     removeDraftFiles: (ids: number[]) => (removed.push(...ids), Promise.resolve()),
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
@@ -23,7 +27,7 @@ vi.mock("./api", () => ({
   },
 }));
 vi.mock("./bodies", () => ({ prefetchBody: () => Promise.resolve() }));
-vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve() } }));
+vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve(), clearContext: () => {} } }));
 vi.mock("./accounts.svelte", () => ({ visibility: { among: () => [] } }));
 
 const { mail, worthKeeping, withDraftRows } = await import("./mail.svelte");
@@ -144,6 +148,10 @@ describe("drafts", () => {
     mail.autosave(mail.composer!);
     await settle();
     const gone = mail.discardComposer();
+    // Saved, but the composer doesn't know its draft yet.
+    await mail.refreshDrafts();
+    mail.followScreen();
+    expect(mail.composer).toBeNull();
     answerSave();
     for (let i = 0; i < 10; i++) {
       await Promise.resolve();
@@ -220,6 +228,32 @@ it("a conversation from Recent Opens isn't in the mailbox behind it, so e and # 
   }
   mail.pinned = null;
   mail.mailbox = mailbox;
+});
+
+it("opened from Recent Opens during a search in Snoozed, a conversation found by it isn't taken for a snoozed one", async () => {
+  mail.mailbox = "snoozed";
+  mail.search = "plans";
+  mail.threads = [row("found")];
+  await mail.openRecent(row("found"));
+  expect(mail.pinned).not.toBeNull();
+  expect(mail.triageFor("archive")).toBe("archive");
+  mail.back();
+  mail.mailbox = "inbox";
+});
+
+it("back from the calendar, the reading pane shows the list's conversation, not one opened from Recent Opens", async () => {
+  const { boot } = mail;
+  mail.boot = { ...(boot as object), preferences: { layout: "preview" } } as never;
+  mail.threads = [row("listed")];
+  mail.selected = 0;
+  await mail.openRecent(row("elsewhere"));
+  expect(mail.threadFor).toBe("elsewhere");
+  mail.view = "calendar";
+  mail.showMail();
+  await vi.waitFor(() => expect(mail.threadFor).toBe("listed"));
+  mail.boot = boot;
+  mail.view = "list";
+  mail.threadFor = null;
 });
 
 describe("sending", () => {

@@ -275,18 +275,24 @@ test("a send that goes a while after Outlook reported a failure isn't repeated",
   expect(sentOfKind(fake, "draft-create")).toHaveLength(1);
 });
 
-test("a send whose copy was changed in Outlook before it had gone isn't sent, and leaves that copy", async ({ inbox: page, fake }) => {
-  await fake.control("config", { refuseSend: 1, editRefused: true });
+for (const [how, config] of [
+  ["when Outlook was busy", { refuseSend: 1, editRefused: "text" }],
+  ["while waiting to try again", { throttleSend: 1, editRefused: "text" }],
+  ["to another file of the same name", { refuseSend: 1, editRefused: "file" }],
+] as const) test(`a send whose copy was changed in Outlook before it had gone, ${how}, isn't sent, and leaves that copy`, async ({ inbox: page, fake }) => {
+  await fake.control("config", config);
   await startNew(page, "priya@fabrikam.io", "Plan");
-  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
-  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a"), file("b.txt", "b")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(2);
   await page.getByTestId("compose-body").focus();
   await page.keyboard.press("Control+Enter");
   await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
   await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /changed in Outlook/);
   await page.waitForTimeout(2000);
   expect(sentOfKind(fake, "new")).toHaveLength(0);
-  expect([...fake.state.drafts.values()].map((d) => d.html)).toContain("<p>Changed in Outlook</p>");
+  const left = [...fake.state.drafts.values()];
+  if (config.editRefused === "text") expect(left.map((d) => d.html)).toContain("<p>Changed in Outlook</p>");
+  else expect(left.flatMap((d) => d.attachments.map((a) => a.id))).toContain("replaced");
 });
 
 test("told to slow down, a send waits with its message instead of making another", async ({ inbox: page, fake }) => {

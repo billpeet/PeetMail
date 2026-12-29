@@ -54,8 +54,8 @@ pub async fn request(
 }
 
 /// `request`, asking only once. For what mustn't happen twice: a busy server (503) may have
-/// done it all the same, and only the first answer says so. "Too many requests" (429) is a
-/// clear no, and is waited out as usual.
+/// done it all the same, and only the first answer says so. Nor is a 429
+/// waited out here: the draft may have been changed by the time it's asked again.
 pub async fn request_once(http: &reqwest::Client, token: &str, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
     body_of(send(http, token, method, url, body, prefer, false).await?).await
 }
@@ -144,7 +144,7 @@ async fn send_with_retries(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let throttled = status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE;
-        if throttled && (again || status == StatusCode::TOO_MANY_REQUESTS) && attempt < MAX_RETRIES {
+        if again && throttled && attempt < MAX_RETRIES {
             let wait = retry_after.unwrap_or(2u64.pow(attempt));
             telemetry::count("peetmail.http.throttled", 1, &[attr(Key::Provider, api_of(url)), attr(Key::Status, status.as_u16())]);
             log::warn!("throttled ({status}), retrying in {wait}s");

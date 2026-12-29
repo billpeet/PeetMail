@@ -144,8 +144,9 @@ export type FakeConfig = {
   busySend: number;
   /** The next N draft sends answer 503 without going out. */
   refuseSend: number;
-  /** ...and someone changes the draft in Outlook just then. */
-  editRefused: boolean;
+  /** ...and someone changes the draft in Outlook just then (also with throttleSend): its text
+   * and recipient, or its last file, for another of the same name. */
+  editRefused: "" | "text" | "file";
   /** The next N draft sends answer 500 and go out a little later: it's still a draft until the
    * next write to it, which finds it gone. */
   slowSend: number;
@@ -192,7 +193,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: false, slowSend: 0, throttleSend: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -418,7 +419,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       req.socket.destroy();
       return;
     }
-    if (method === "GET" && state.config.failDraftLookup > 0 && /^\/me\/messages\/[^/]+$/.test(p) && url.searchParams.get("$select") === "isDraft") {
+    if (method === "GET" && state.config.failDraftLookup > 0 && /^\/me\/messages\/[^/]+$/.test(p) && url.searchParams.get("$select")?.startsWith("isDraft")) {
       state.config.failDraftLookup--;
       return graphError(reply, 500, "ErrorInternalServerError", "Lookup failed (test)");
     }
@@ -744,7 +745,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         state.sent.push({ kind: "delete-message", messageId: msg.id });
         return reply(204, "");
       }
-      if (url.searchParams.get("$select") === "isDraft") return reply(200, { id: msg.id, isDraft: false });
+      if (url.searchParams.get("$select")?.startsWith("isDraft")) return reply(200, { id: msg.id, isDraft: false, sentDateTime: msg.receivedDateTime });
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
       const fields = (url.searchParams.get("$select") ?? "body").split(",");
       return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });
@@ -838,6 +839,12 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   const recipient = (a: string) => ({ emailAddress: { address: a } });
 
   /** /me/messages/{draft-id}/...: attachments, upload sessions, send, delete. */
+  function editInOutlook(d: Draft) {
+    if (state.config.editRefused === "text") Object.assign(d, { to: [recipient("someone.else@contoso.com")], html: "<p>Changed in Outlook</p>" });
+    if (state.config.editRefused === "file") d.attachments.push({ ...d.attachments.pop()!, id: "replaced", contentBytes: "bmV3" });
+    d.modified = stamp();
+  }
+
   async function draftRequest(req: IncomingMessage, method: string, id: string, rest: string, reply: Reply) {
     const d = state.drafts.get(id);
     if (!d) return graphError(reply, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
@@ -868,6 +875,13 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(204, "");
     }
     if (rest === "attachments" && method === "GET") {
+      // Graph pages long lists. Here one a page, for the caller that asks for sizes.
+      const q = new URL(req.url!, origin).searchParams;
+      if (q.get("$select") === "id,name,size") {
+        const at = Number(q.get("$skip") ?? 0);
+        const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$select=id,name,size&$skip=${at + 1}` } : {};
+        return reply(200, { value: d.attachments.slice(at, at + 1).map((a) => ({ id: a.id, name: a.name, size: a.size })), ...next });
+      }
       return reply(200, { value: d.attachments.map(({ contentBytes, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
     }
     if (rest === "attachments" && method === "POST") {
@@ -908,6 +922,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (rest === "send" && method === "POST") {
       if (state.config.throttleSend > 0) {
         state.config.throttleSend--;
+        editInOutlook(d);
         return graphError(reply, 429, "TooManyRequests", "Too many requests (test)");
       }
       if (state.config.slowSend > 0) {
@@ -917,7 +932,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       }
       if (state.config.refuseSend > 0) {
         state.config.refuseSend--;
-        if (state.config.editRefused) Object.assign(d, { to: [recipient("someone.else@contoso.com")], html: "<p>Changed in Outlook</p>", modified: stamp() });
+        editInOutlook(d);
         return graphError(reply, 503, "ServiceUnavailable", "Busy (test)");
       }
       state.drafts.delete(id);

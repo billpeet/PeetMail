@@ -206,12 +206,16 @@ test("a draft from Outlook that was changed there before it had gone is back in 
   await expect(draftRows(page)).toHaveCount(1);
   await page.keyboard.press("Enter");
   await page.getByTestId("compose-body").click();
-  await fake.control("config", { refuseSend: 1, editRefused: true });
+  await fake.control("config", { refuseSend: 1, editRefused: "text" });
   await page.keyboard.press("Control+Enter");
   await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
   await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /changed in Outlook/);
   expect(sentOfKind(fake, "new")).toHaveLength(0);
   await expect(draftRows(page)).toHaveCount(1);
+  // Yours is saved as a draft of its own; what was written in Outlook is still there, and comes in.
+  await expect.poll(() => serverDrafts(fake).map((d) => d.html.replace(/<[^>]+>/g, "")).sort(), { timeout: 10_000 }).toEqual(["Changed in Outlook", "Hi Priya"]);
+  await syncNow(page, fake);
+  await expect(draftRows(page)).toHaveCount(2);
 });
 
 test.describe("undo send", () => {

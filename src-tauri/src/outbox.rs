@@ -313,9 +313,10 @@ pub fn take_send(conn: &Connection, id: i64) -> Result<Option<QueuedSend>> {
     Ok(Some(q))
 }
 
-/// Queues the removal of the draft a send had made on the server.
+/// Queues the removal of the draft a send had made on the server. Not once Graph was asked to
+/// send it, or someone changed it.
 fn delete_leftover(conn: &Connection, account_id: i64, handoff: Option<&Handoff>) -> Result<()> {
-    if let Some(h) = handoff.filter(|h| h.own) {
+    if let Some(h) = handoff.filter(|h| h.is_leftover()) {
         enqueue(conn, account_id, Some(&h.draft), &Op::DeleteDraft, Duration::ZERO)?;
     }
     Ok(())
@@ -523,6 +524,10 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                 // Failed for good: back in Drafts, files and all, to fix and send again.
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
                 if back_to_drafts {
+                    // Outlook's copy stays as it is: saving this one mustn't go over it.
+                    if let Some(h) = handoff.as_ref().filter(|h| h.hands_off()) {
+                        crate::drafts::detach(c, d.draft_id.unwrap_or_default(), &h.draft)?;
+                    }
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
                     drafts_touched = true;
                 } else {
@@ -684,7 +689,7 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
             return crate::draft_sync::delete_remote(state, row.account_id, rid).await.map(|_| Value::Null);
         }
         // An earlier attempt may have sent it: that comes first.
-        Op::Send(_) if row.handoff.as_ref().is_some_and(|h| h.asked_at.is_some() && !h.own) => {
+        Op::Send(_) if row.handoff.as_ref().is_some_and(|h| h.finished() && !h.own) => {
             let _lock = state.drafts_lock.lock().await;
             return crate::graph_send::resume(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await;
         }

@@ -80,8 +80,11 @@ pub struct Handoff {
     /// When Graph was first asked to send it (UTC RFC 3339). From then on it may have gone,
     /// whatever the answer: it's neither changed, deleted nor made again.
     pub asked_at: Option<String>,
-    /// What it held at that time (`contents`).
+    /// What it held at that time (`contents`). Stays when Graph turned it down for now (too
+    /// many requests), so the next attempt sends that draft and not one changed since.
     asked_with: Option<String>,
+    /// It was changed in Outlook since, so it wasn't sent.
+    changed: bool,
     /// How often it was neither in Drafts nor among the sent mail.
     missing: u32,
 }
@@ -96,6 +99,22 @@ impl Handoff {
             own,
             ..Default::default()
         })
+    }
+
+    /// Finished, and Graph was asked to send it: only this very draft may still go.
+    pub fn finished(&self) -> bool {
+        self.asked_at.is_some() || self.asked_with.is_some()
+    }
+
+    /// Whether PeetMail may delete it: its own, and neither on its way nor holding edits.
+    pub fn is_leftover(&self) -> bool {
+        self.own && self.asked_at.is_none() && !self.changed
+    }
+
+    /// Whether what's on the server must be left as it is: it may be on its way, or it holds
+    /// someone's edits.
+    pub fn hands_off(&self) -> bool {
+        self.asked_at.is_some() || self.changed
     }
 
     /// What a send answers: the conversation it's in, and when it went.
@@ -115,7 +134,7 @@ const MISSING_LIMIT: u32 = 3;
 /// conversation it went to and when, `{"conversationId": …, "sentAt": …}`.
 pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<&str>, d: &Draft, left: Option<Handoff>) -> Result<Value> {
     if let Some(h) = left {
-        if h.asked_at.is_some() {
+        if h.finished() {
             return resume(state, row, account_id, h).await;
         }
         // Half-built when the connection went or PeetMail quit: start over without it.
@@ -145,10 +164,12 @@ fn message_url(id: &str) -> String {
 
 /// Asks Graph to send a finished draft, having noted that it was asked and what it held.
 pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
-    let before = h.clone();
+    let asked_before = h.asked_at.clone();
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     if h.asked_at.is_none() {
-        h.asked_with = Some(contents(state, account_id, &h.draft).await?);
+        if h.asked_with.is_none() {
+            h.asked_with = Some(contents(state, account_id, &h.draft).await?);
+        }
         h.asked_at = Some(now.clone());
     }
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;
@@ -158,13 +179,14 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
         Ok(_) => Ok(h.sent_at(Some(&now))),
         // No answer (or a server error, or no such draft any more): Graph may have sent it.
         Err(e) if outcome_unknown(&e) => match whereabouts(state, account_id, &h).await {
-            Ok(Whereabouts::Sent) => Ok(h.sent()),
+            Ok(Whereabouts::Sent(at)) => Ok(h.sent_at(at.as_deref().or(h.asked_at.as_deref()))),
             // Asked about again before the next attempt.
             _ => Err(AppError::Other(format!("no answer on whether it was sent ({e})"))),
         },
         Err(e) => {
             // Turned down, so this time it hasn't gone.
-            state.db.with(|c| set_handoff(c, row, Some(&before)))?;
+            h.asked_at = asked_before;
+            state.db.with(|c| set_handoff(c, row, Some(&h)))?;
             Err(e)
         }
     }
@@ -178,8 +200,8 @@ pub async fn resume(state: &AppState, row: i64, account_id: i64, mut h: Handoff)
     }
     let now = contents(state, account_id, &h.draft).await?;
     if h.asked_with.as_ref().is_some_and(|then| *then != now) {
-        // Someone's edits: not what you asked to send, and not PeetMail's to delete.
-        h.own = false;
+        // Someone's edits: not what you asked to send.
+        h.changed = true;
         state.db.with(|c| set_handoff(c, row, Some(&h)))?;
         return Err(AppError::Graph { status: 409, message: "its draft was changed in Outlook before it had gone".into() });
     }
@@ -195,15 +217,21 @@ async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<Stri
         other => other,
     };
     let message = get(format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients")).await?;
-    let files = get(format!("{msg}/attachments?$select=id,name,size")).await?;
+    let mut files = Vec::new();
+    let mut next = Some(format!("{msg}/attachments?$select=id,name,size"));
+    while let Some(url) = next {
+        let mut page = get(url).await?;
+        files.append(page["value"].as_array_mut().unwrap_or(&mut Vec::new()));
+        next = page["@odata.nextLink"].as_str().map(String::from);
+    }
     Ok(fingerprint(&message, &files))
 }
 
-fn fingerprint(message: &Value, files: &Value) -> String {
+fn fingerprint(message: &Value, files: &[Value]) -> String {
     let people = |k: &str| -> Vec<String> {
         message[k].as_array().into_iter().flatten().map(|r| r["emailAddress"]["address"].as_str().unwrap_or_default().to_lowercase()).collect()
     };
-    let mut files: Vec<String> = files["value"].as_array().into_iter().flatten().map(|f| json!([f["id"], f["name"], f["size"]]).to_string()).collect();
+    let mut files: Vec<String> = files.iter().map(|f| json!([f["id"], f["name"], f["size"]]).to_string()).collect();
     files.sort();
     let all = json!([message["subject"], message["body"]["content"], people("toRecipients"), people("ccRecipients"), people("bccRecipients"), files]);
     STANDARD.encode(Sha256::digest(all.to_string().as_bytes()))
@@ -213,7 +241,7 @@ fn fingerprint(message: &Value, files: &Value) -> String {
 /// draft.
 async fn settled(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Option<Value>> {
     match whereabouts(state, account_id, &h).await? {
-        Whereabouts::Sent => Ok(Some(h.sent())),
+        Whereabouts::Sent(at) => Ok(Some(h.sent_at(at.as_deref().or(h.asked_at.as_deref())))),
         Whereabouts::Draft => Ok(None),
         Whereabouts::Missing => {
             h.missing += 1;
@@ -226,14 +254,15 @@ async fn settled(state: &AppState, row: i64, account_id: i64, mut h: Handoff) ->
 
 enum Whereabouts {
     Draft,
-    Sent,
+    /// And when, if the server says.
+    Sent(Option<String>),
     /// No such message. That alone doesn't say it went: it may have been deleted unsent.
     Missing,
 }
 
 async fn whereabouts(state: &AppState, account_id: i64, h: &Handoff) -> Result<Whereabouts> {
-    match graph_call(state, account_id, Method::GET, &format!("{}?$select=isDraft", message_url(&h.draft)), None, &[PREFER_IMMUTABLE]).await {
-        Ok(v) if v["isDraft"] == json!(false) => return Ok(Whereabouts::Sent),
+    match graph_call(state, account_id, Method::GET, &format!("{}?$select=isDraft,sentDateTime", message_url(&h.draft)), None, &[PREFER_IMMUTABLE]).await {
+        Ok(v) if v["isDraft"] == json!(false) => return Ok(Whereabouts::Sent(v["sentDateTime"].as_str().map(String::from))),
         Ok(_) => return Ok(Whereabouts::Draft),
         Err(AppError::Graph { status: 404, .. }) => {}
         Err(e) => return Err(e),
@@ -241,10 +270,10 @@ async fn whereabouts(state: &AppState, account_id: i64, h: &Handoff) -> Result<W
     // In case its id did change: the sent copy has the draft's Message-ID.
     let Some(id) = &h.internet_message_id else { return Ok(Whereabouts::Missing) };
     let filter: String = url::form_urlencoded::byte_serialize(format!("internetMessageId eq '{}'", id.replace('\'', "''")).as_bytes()).collect();
-    let url = format!("{}/me/messages?$filter={}&$select=id,isDraft&$top=5", graph::base(), filter.replace('+', "%20"));
+    let url = format!("{}/me/messages?$filter={}&$select=id,isDraft,sentDateTime&$top=5", graph::base(), filter.replace('+', "%20"));
     let found = graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
-    let sent = found["value"].as_array().into_iter().flatten().any(|m| m["isDraft"] == json!(false));
-    Ok(if sent { Whereabouts::Sent } else { Whereabouts::Missing })
+    let sent = found["value"].as_array().into_iter().flatten().find(|m| m["isDraft"] == json!(false));
+    Ok(sent.map_or(Whereabouts::Missing, |m| Whereabouts::Sent(m["sentDateTime"].as_str().map(String::from))))
 }
 
 /// Notes what a send has on the server (None: nothing any more).
@@ -358,9 +387,23 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_thats_on_its_way_or_was_changed_is_left_alone() {
+        let made = Handoff { draft: "D".into(), own: true, ..Default::default() };
+        assert!(made.is_leftover() && !made.finished() && !made.hands_off());
+        let asked = Handoff { asked_at: Some("2026-11-20T10:00:00Z".into()), asked_with: Some("x".into()), ..made.clone() };
+        assert!(!asked.is_leftover() && asked.finished() && asked.hands_off());
+        // Turned down: it hasn't gone, and the same one is sent later.
+        let refused = Handoff { asked_at: None, ..asked.clone() };
+        assert!(refused.is_leftover() && refused.finished() && !refused.hands_off());
+        let changed = Handoff { changed: true, ..refused.clone() };
+        assert!(!changed.is_leftover() && changed.hands_off());
+        assert!(!Handoff { own: false, ..made }.is_leftover(), "a draft of yours");
+    }
+
+    #[test]
     fn a_drafts_fingerprint_follows_what_would_be_sent() {
         let message = |subject: &str, to: &str| json!({ "@odata.etag": subject.len(), "subject": subject, "body": { "content": "<p>Hi</p>" }, "toRecipients": [{ "emailAddress": { "name": to, "address": to } }] });
-        let files = |list: &[(&str, i64)]| json!({ "value": list.iter().map(|(id, size)| json!({ "id": id, "name": "plan.pdf", "size": size })).collect::<Vec<_>>() });
+        let files = |list: &[(&str, i64)]| list.iter().map(|(id, size)| json!({ "id": id, "name": "plan.pdf", "size": size })).collect::<Vec<_>>();
         let was = fingerprint(&message("Plan", "sam@x.com"), &files(&[("a", 1), ("b", 2)]));
         assert_eq!(was, fingerprint(&message("Plan", "Sam@x.com"), &files(&[("b", 2), ("a", 1)])), "the same, told differently");
         for (m, f) in [

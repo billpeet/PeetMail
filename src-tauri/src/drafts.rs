@@ -203,6 +203,16 @@ pub fn mark_pushed(conn: &Connection, id: i64, seq: i64, remote_id: &str, versio
     Ok(())
 }
 
+/// Makes a draft one of its own, no longer the server's `remote_id` (if it was): that one
+/// comes in as another draft.
+pub fn detach(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET remote_id = NULL, remote_version = NULL, remote_meta = NULL, dirty = 1 WHERE id = ?1 AND remote_id = ?2",
+        params![id, remote_id],
+    )?;
+    Ok(())
+}
+
 /// Drafts changed here that haven't reached the server, as (account, id): left by a push
 /// that failed for good, or saved before drafts synced. Pushed again at startup.
 pub fn unpushed(conn: &Connection) -> Result<Vec<(i64, i64)>> {
@@ -335,6 +345,25 @@ mod tests {
             save(c, Some(id), a, &doc("x, typed while pushing"))?;
             mark_pushed(c, id, pushing.seq, "R1", "v2")?;
             assert!(get(c, id)?.unwrap().dirty, "the newer edit still has to go up");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_draft_let_go_of_leaves_the_servers_to_come_in_by_itself() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let meta = RemoteMeta::default();
+            let id = apply_remote(c, a, "R1", "v1", &meta, &DraftDoc { imported: true, ..doc("from Outlook") })?.unwrap();
+            detach(c, id, "R2")?;
+            assert_eq!(get(c, id)?.unwrap().remote_id.as_deref(), Some("R1"), "another one's");
+            detach(c, id, "R1")?;
+            let row = get(c, id)?.unwrap();
+            assert_eq!((row.remote_id, row.dirty), (None, true));
+            assert_ne!(apply_remote(c, a, "R1", "v2", &meta, &doc("edited in Outlook"))?, Some(id));
+            assert_eq!(list(c)?.len(), 2);
             Ok(())
         })
         .unwrap();

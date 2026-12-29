@@ -19,6 +19,8 @@ const ORIGINAL_MESSAGE = /^-{3,}\s*Original Message\s*-{3,}$/i;
 const WROTE = /(wrote|writes|schrieb|écrit|escribió|escribio|scritto|escreveu|schreef|geschreven|skrev|napisał|napisał\(a\)|kirjoitti)[^:]{0,80}:$/i;
 /** How such a line starts. */
 const OPENS = /^\s*(On|Am|Le|El|Il|Em|Op|Den|Dnia|W dniu)\s/;
+/** The sender's own words in front of one, on its line. */
+const OPENS_LATER = /\S\s+(On|Am|Le|El|Il|Em|Op|Den|Dnia|W dniu)\s/;
 const isIntro = (text: string) => /[\d@]/.test(text) && text.length < 400 && WROTE.test(text.replace(/\s+/g, " ").trim());
 /** The sender's words for answers they typed into the quote. */
 const ANSWERS_INSIDE = /\b(below|in-?line|interspersed|highlighted|in (red|blue|green|purple|orange|pink|bold|caps|capitals|colou?r)|(my|our) (answers?|comments?|replies|responses|notes))\b/i;
@@ -117,12 +119,13 @@ function isWholeQuote(holder: HTMLElement): boolean {
   // Gmail names its introduction, so that's known in any language; it ends in a colon in all.
   const named = above.querySelector(".gmail_attr");
   const lines = linesIn(named ?? above);
+  const pictures = above.querySelector("img");
   named?.remove();
-  if (named && !isBlank(above)) return false;
+  if ((named && !isBlank(above)) || pictures) return false;
   if (lines.length > 1 || !named) {
     // It may have wrapped, but nothing comes before it.
     if (lines.length && (!isIntro(lines.join(" ")) || (lines.length > 1 && (!OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l)))))) return false;
-  } else if (lines.length && !/[:：]$/.test(lines[0])) return false;
+  } else if (lines.length && (!/[:：]$/.test(lines[0]) || (!OPENS.test(lines[0]) && OPENS_LATER.test(lines[0])))) return false;
   const rest = holder.ownerDocument.createRange();
   rest.setStartAfter(quote);
   rest.setEnd(holder, holder.childNodes.length);
