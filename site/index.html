@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Download PeetMail for Windows and Linux</title>
+<link rel="icon" href="./icon.svg">
+<style>
+*{box-sizing:border-box}body{margin:0;background:#19191e;color:#f6f6fc;font:16px/1.55 system-ui,sans-serif;color-scheme:dark}
+main{max-width:960px;margin:auto;padding:32px 28px 64px}header,footer,article a,article p[data-os]{display:flex;align-items:center;gap:12px}
+header{font-weight:650;font-size:20px}header a,footer a{margin-left:auto;font-size:14px;font-weight:500}a{color:#b9beff;text-underline-offset:4px}
+h1{font-size:clamp(38px,6vw,64px);line-height:1.05;letter-spacing:-.045em;margin:72px 0 16px;font-weight:650}
+p,small,footer{color:#b8b8c7}p{margin:0 0 16px}.intro{font-size:18px;max-width:600px}
+section{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin:40px 0 30px}
+article{padding:26px;border:1px solid #44444e;border-radius:18px;background:#25252c;display:flex;flex-direction:column}
+h2{font-size:23px;margin:0 0 8px;letter-spacing:-.02em}h2 small{font:13px system-ui;letter-spacing:0;float:right;margin-top:10px}
+article p:first-of-type{flex:1}article:first-child{border-color:#686fa7}
+article a,article p[data-os]{min-height:58px;border-radius:9px;padding:13px 16px;background:#33333d;color:white;text-decoration:none;margin:8px 0 0;font-weight:600}
+article a:hover{outline:2px solid #acb0ff}article a small,article p small{font-weight:400}
+article a b{font-size:20px;margin-left:auto}article p[data-os]{opacity:.65}
+article:first-child a.preferred{background:#adb3ff;color:#17172a}a.preferred small{color:inherit}
+details{border-top:1px solid #393942;padding:16px 0}summary{cursor:pointer;font-weight:550}details p{margin:10px 0 0}footer{font-size:14px;margin-top:32px}
+@media(max-width:730px){main{padding:20px 16px}section{grid-template-columns:1fr;gap:14px;margin:28px 0}article{padding:18px}h1{margin-top:48px}}
+</style>
+<main>
+<header><img width="42" height="42" src="./icon.svg" alt="">PeetMail<a data-testid="source" href="https://github.com/billpeet/PeetMail">GitHub ↗</a></header>
+<h1>Download PeetMail</h1>
+<p class="intro">Keyboard-first mail and calendar for Microsoft 365, Outlook.com and Gmail.</p>
+<section aria-label="Downloads">
+<article><h2>Stable <small>0.2.0</small></h2><p>Recommended for everyday use. Releases are tested on Canary first.</p>
+<a data-os="windows" data-testid="download-stable-windows" href="./download/windows/"><span>Windows</span> <small>Installer · x64</small><b aria-hidden="true">↓</b></a>
+<p data-os="linux">Linux <small>Unavailable in this release</small></p>
+</article>
+<article><h2>Canary <small>0.2.2-canary.41</small></h2><p>Try new features and fixes early. Expect frequent updates and occasional bugs.</p>
+<a data-os="windows" data-testid="download-canary-windows" href="./download/canary/windows/"><span>Windows</span> <small>Installer · x64</small><b aria-hidden="true">↓</b></a>
+<a data-os="linux" data-testid="download-canary-linux" href="./download/canary/linux/"><span>Linux</span> <small>AppImage · x64</small><b aria-hidden="true">↓</b></a>
+</article>
+</section>
+<details data-testid="install-help"><summary>How do I install PeetMail?</summary>
+<p><strong>Windows</strong> · Run the downloaded installer. Follow any prompts, then open PeetMail from the Start menu.</p>
+<p><strong>Linux</strong> · Allow the AppImage to run as a program in its file properties, then open it. You can keep using the portable file.</p></details>
+<details data-testid="channels-help"><summary>Can I change channels later?</summary><p>Yes. In Settings → Updates, choose a channel. On older versions, you may need to wait for the next release on your chosen channel.</p></details>
+<footer>Peet Software<a data-testid="releases" href="https://github.com/billpeet/PeetMail/releases">All releases and checksums ↗</a></footer>
+</main>
+<script>
+const ua = navigator.userAgent;
+const os = /Android|CrOS|iPhone|iPad/.test(ua) ? null : /Windows/.test(ua) ? "windows" : /Linux/.test(ua) ? "linux" : null;
+for (const card of document.querySelectorAll("article")) {
+  const row = card.querySelector('[data-os="' + os + '"]');
+  if (row) {
+    row.classList.add("preferred");
+    card.insertBefore(row, card.querySelector("[data-os]"));
+  }
+}
+</script>
+</html>
