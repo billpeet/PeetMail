@@ -4,7 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, statSync, readdirSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -306,6 +306,36 @@ export async function removeDataDir(dir: string, timeoutMs = 10_000) {
   }
 }
 
+/**
+ * Waits until a killed app's WebView2 has let go of its profile. Its processes outlive the
+ * kill by a moment, and an app started on the profile before then can fail to make its
+ * window ("The requested resource is in use"). Windows won't rename a folder with a file
+ * open in it, so renaming the profile (and back) tells.
+ */
+export async function waitForFreeProfile(dataDir: string, timeoutMs = 10_000) {
+  const profile = join(dataDir, "webview2");
+  if (!existsSync(profile)) return;
+  const moved = `${profile}-free`;
+  const deadline = Date.now() + timeoutMs;
+  const tryRename = async (from: string, to: string) => {
+    for (;;) {
+      try {
+        return await rename(from, to);
+      } catch (e) {
+        if (Date.now() > deadline) throw e;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  };
+  try {
+    await tryRename(profile, moved);
+  } catch (e) {
+    console.warn(`[harness] ${profile} is still in use after ${timeoutMs / 1000}s: ${e}`);
+    return;
+  }
+  await tryRename(moved, profile);
+}
+
 /** Removes temp data dirs left by earlier runs (crashed or killed before cleaning up). */
 export async function sweepStaleDataDirs(olderThanMs = 15 * 60_000) {
   const now = Date.now();
@@ -327,6 +357,7 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
   const ownsDataDir = !dataDir && !detached;
   dataDir ??= await mkdtemp(join(tmpdir(), TEMP_PREFIX));
   mkdirSync(dataDir, { recursive: true });
+  await waitForFreeProfile(dataDir);
   cdpPort ??= await freePort();
   const logPath = join(dataDir, "app-stdout.log");
   const env = { ...process.env, ...testEnv({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, headed }), ...extraEnv };
