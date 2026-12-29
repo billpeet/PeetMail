@@ -1377,9 +1377,14 @@ class MailStore {
     this.showToast({ text: "Draft discarded" });
   }
 
+  #draftsAsked = 0;
+
   async refreshDrafts() {
+    const asked = ++this.#draftsAsked;
     try {
-      this.drafts = await api.listDrafts();
+      const drafts = await api.listDrafts();
+      if (asked !== this.#draftsAsked) return; // a newer list is on its way, or here
+      this.drafts = drafts;
     } catch {
       return;
     }

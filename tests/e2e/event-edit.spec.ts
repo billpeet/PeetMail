@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { test, expect, showCalendarPane, snap } from "./fixtures";
+import { closed, test, expect, showCalendarPane, snap } from "./fixtures";
 
 type Fake = { state: { sent: Record<string, any>[] } };
 const event = (page: Page, remoteId: string) => page.locator(`[data-testid=cal-event][data-remote-id="${remoteId}"]`);
@@ -539,6 +539,7 @@ test("a new meeting gets a Teams link: Ctrl+M ticks it, and the event comes back
   await expect(page.getByTestId("editor-online-note")).toBeVisible();
   await snap(page, testInfo, "editor-teams");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "event-editor");
   await expect.poll(() => sentOf(fake, "create-event").length, { timeout: 10_000 }).toBe(1);
   const b = sentOf(fake, "create-event")[0].body;
   expect([b.isOnlineMeeting, b.onlineMeetingProvider]).toEqual([true, "teamsForBusiness"]);

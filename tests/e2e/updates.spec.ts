@@ -5,7 +5,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { SIGNED_VERSION } from "../harness/fake-update.ts";
 import type { Page } from "@playwright/test";
 
-/** What the app "installed" (PEETMAIL_FAKE_UPDATE_INSTALL), or null (also while it's still being written). */
+/** What the app "installed" (PEETMAIL_FAKE_UPDATE_INSTALL), or null (not yet, or still being written). */
 const installed = (path: string) =>
   readFile(path, "utf8").then((t) => JSON.parse(t) as { version: string; bytes: number }).catch(() => null);
 

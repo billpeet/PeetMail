@@ -1,8 +1,8 @@
 // Teams messages as they arrive (docs/CHAT.md → Live messages): the fake Teams calls the real
 // sync server (server/), which tells the app, which fetches what changed.
 import type { Page } from "@playwright/test";
-import { test, expect, openSettings, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
-import { bubble, chatRequests, chatRow, closeWindow, connected, open, openWindow, toasts } from "./chatWindow";
+import { test, expect, openSettings, snap, waitForQuiet, waitForSyncIdle, toasts } from "./fixtures";
+import { bubble, chatRequests, chatRow, closeWindow, connected, open, openWindow } from "./chatWindow";
 import { launchApp, signIn } from "../harness/app.ts";
 import { LAUNCH_CHAT, SAM, SAM_CHAT, TRIO_CHAT } from "../harness/fake-chat.ts";
 import { flakyRoute, startSyncServer, type SyncServer } from "../harness/sync-server.ts";

@@ -3,6 +3,7 @@
 //! mail_folders.rs).
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use chrono::{Duration, Utc};
 use reqwest::Method;
@@ -214,14 +215,22 @@ async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> 
     // Even when a folder failed: what the others found still counts.
     let complete = matches!(synced, Ok(true));
     let unsettled = state.db.with(|c| db::unsettled_removals(c, account_id, complete))?;
-    let found = match crate::mail_folders::locate(state, account_id, &unsettled).await {
+    let asked = Instant::now();
+    let mut found = match crate::mail_folders::locate(state, account_id, &unsettled).await {
         Ok(found) => found,
         Err(e) => {
             log::warn!("couldn't look up {} removed messages of account {account_id}: {e}", unsettled.len());
             unsettled.into_iter().map(|id| (id, db::Whereabouts::Unknown)).collect()
         }
     };
-    if state.db.with(|c| db::finish_removals(c, account_id, &gone, &found, complete))? {
+    let changed = state.db.with(|c| {
+        // Changed here since they were asked about: the next sync asks again.
+        for id in state.settled.since(account_id, asked) {
+            found.entry(id).and_modify(|at| *at = db::Whereabouts::Unknown);
+        }
+        db::finish_removals(c, account_id, &gone, &found, complete)
+    })?;
+    if changed {
         folders_changed(app, account_id);
     }
     synced.map(|_| ())
@@ -265,7 +274,9 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     for (folder, total, unread) in &found.due {
         // Never the folder's name or id: those are the user's.
         match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder, began)).await {
-            Ok(()) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
+            Ok(true) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
+            // Its counts stay as they were, so the next sync asks again.
+            Ok(false) => {}
             Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
             // One folder's trouble mustn't hold up the rest, or the calendar. Being throttled
             // or signed out isn't one folder's.
@@ -325,8 +336,9 @@ fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) 
     Url::parse_with_params(&base, &params).expect("valid url").to_string()
 }
 
-/// `began`: `db::resyncs` from before `folder` was read.
-async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: i64) -> Result<()> {
+/// `began`: `db::resyncs` from before `folder` was read. Returns false if something has to be
+/// asked for again next time.
+async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: i64) -> Result<bool> {
     let cutoff = mail_cutoff(state)?;
 
     let full_sync = folder.delta_link.is_none();
@@ -340,8 +352,11 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     let (mut pages, mut changes) = (0usize, 0usize);
     // Every message a fresh listing has, to find the ones here that it doesn't.
     let mut listed = HashSet::new();
+    let mut outdated = false;
+    let mut settled = false;
 
     loop {
+        let asked = Instant::now();
         let page = match graph_get(state, account_id, &url, &[PREFER_IMMUTABLE, PAGE_SIZE]).await {
             Ok(p) => p,
             Err(AppError::Graph { status: 400, message }) if first_page && full_sync && meeting_field => {
@@ -375,30 +390,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             listed.extend(items.iter().filter_map(|i| i["id"].as_str()).map(String::from));
         }
         if !items.is_empty() {
-            state.db.with(|c| {
-                // Messages with unsent local changes keep their local state until the outbox
-                // catches up; the next delta after that reflects the server's truth.
-                let busy = outbox::busy_remote_ids(c, account_id)?;
-                let tx = c.transaction()?;
-                for item in &items {
-                    let Some(remote_id) = item["id"].as_str() else { continue };
-                    if busy.contains(remote_id) {
-                        continue;
-                    }
-                    if item.get("@removed").is_some() {
-                        db::note_removed(&tx, folder.id, remote_id)?;
-                        continue;
-                    }
-                    db::forget_removed(&tx, account_id, remote_id)?;
-                    let m = parse_message(item);
-                    if filter_locally && m.received_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
-                        continue;
-                    }
-                    db::upsert_message(&tx, account_id, folder.id, &m)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })?;
+            outdated |= store_page(state, account_id, folder.id, &items, asked, filter_locally.then_some(cutoff.as_str()))?;
             let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
         }
 
@@ -413,7 +405,11 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             break;
         }
         let delta = page["@odata.deltaLink"].as_str();
-        state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
+        // With an outdated answer in it, the same changes are asked for again next time.
+        settled = !outdated || full_sync || restarted;
+        if settled {
+            state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
+        }
         break;
     }
 
@@ -425,7 +421,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     if pruned > 0 {
         let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
     }
-    Ok(())
+    Ok(settled)
 }
 
 /// Notes the messages here that a fresh listing of their folder left out, unless the server
@@ -436,10 +432,17 @@ async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutof
         return Ok(true);
     }
     log::info!("folder {}: looking up {} messages a fresh listing left out", folder.id, ids.len());
+    let asked = Instant::now();
     let found = crate::mail_folders::locate(state, account_id, &ids).await?;
     let mut sure = true;
     state.db.with(|c| {
+        // Changed here since: that answer is out of date.
+        let settled = state.settled.since(account_id, asked);
         for (id, at) in &found {
+            if settled.contains(id) {
+                sure = false;
+                continue;
+            }
             match at {
                 db::Whereabouts::In(at) if at == &folder.remote_id => {}
                 db::Whereabouts::Unknown => sure = false,
@@ -449,6 +452,41 @@ async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutof
         Ok(())
     })?;
     Ok(sure)
+}
+
+/// Stores one page of a folder's changes, asked for at `asked`. Mail older than `cutoff` is
+/// left out. Returns whether the page was out of date about a message changed here meanwhile.
+fn store_page(state: &AppState, account_id: i64, folder_id: i64, items: &[Value], asked: Instant, cutoff: Option<&str>) -> Result<bool> {
+    state.db.with(|c| {
+        // Messages with unsent local changes keep their local state until the outbox
+        // catches up; the next delta after that reflects the server's truth.
+        let busy = outbox::busy_remote_ids(c, account_id)?;
+        let settled = state.settled.since(account_id, asked);
+        let mut outdated = false;
+        let tx = c.transaction()?;
+        for item in items {
+            let Some(remote_id) = item["id"].as_str() else { continue };
+            if busy.contains(remote_id) {
+                continue;
+            }
+            if settled.contains(remote_id) {
+                outdated = true;
+                continue;
+            }
+            if item.get("@removed").is_some() {
+                db::note_removed(&tx, folder_id, remote_id)?;
+                continue;
+            }
+            db::forget_removed(&tx, account_id, remote_id)?;
+            let m = parse_message(item);
+            if cutoff.is_some_and(|cutoff| m.received_at.as_deref().is_some_and(|at| at < cutoff)) {
+                continue;
+            }
+            db::upsert_message(&tx, account_id, folder_id, &m)?;
+        }
+        tx.commit()?;
+        Ok(outdated)
+    })
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -869,6 +907,35 @@ mod tests {
         assert_eq!(risky_extension("Q4 plan.pdf"), None);
         assert_eq!(risky_extension("Budget.xlsx"), None);
         assert_eq!(risky_extension("README"), None);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_message_came_back_doesnt_take_it_away() {
+        let db = db::Db::open_in_memory().unwrap();
+        let (a, inbox) = db
+            .with(|c| {
+                let a = db::upsert_account(c, "microsoft", "boris@x.com", None, b"t")?.id;
+                Ok((a, db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id))
+            })
+            .unwrap();
+        let state = AppState::new(db);
+        let count = || state.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let message = [json!({ "id": "woken", "conversationId": "c", "receivedDateTime": "2026-10-20T08:00:00Z" })];
+        let gone = [json!({ "id": "woken", "@removed": { "reason": "deleted" } })];
+        assert!(!store_page(&state, a, inbox, &message, Instant::now(), None).unwrap());
+
+        // Asked while it was snoozed; it came back here and on the server before the answer.
+        let asked = Instant::now();
+        state.settled.note(a, "woken");
+        assert!(store_page(&state, a, inbox, &gone, asked, None).unwrap(), "the answer is out of date");
+        state.db.with(|c| db::finish_removals(c, a, &[], &Default::default(), true)).unwrap();
+        assert_eq!(count(), 1);
+
+        // Asked since: it really is gone.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!store_page(&state, a, inbox, &gone, Instant::now(), None).unwrap());
+        state.db.with(|c| db::finish_removals(c, a, &[], &Default::default(), true)).unwrap();
+        assert_eq!(count(), 0);
     }
 
     #[test]

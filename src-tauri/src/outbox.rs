@@ -315,6 +315,43 @@ pub fn busy_remote_ids(conn: &Connection, account_id: i64) -> Result<HashSet<Str
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Messages whose change reached the server lately. An answer the server gave before a
+/// change can arrive after it: by then the change is no longer busy (`busy_remote_ids`), but
+/// what the answer says about the message is out of date. Read and written with the database
+/// lock held, so a change is always in one of the two.
+pub struct Settled(std::sync::Mutex<Vec<(std::time::Instant, i64, String)>>);
+
+/// Longer than any request takes.
+const SETTLED_KEPT: Duration = Duration::from_secs(600);
+
+impl Settled {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    /// A change reached the server.
+    fn change_landed(&self, conn: &Connection, account_id: i64, remote_id: &str, op: &Op) -> Result<()> {
+        self.note(account_id, remote_id);
+        // What sync noted as gone from a folder may have been put back in it.
+        if matches!(op, Op::Move { .. }) {
+            crate::db::forget_removed(conn, account_id, remote_id)?;
+        }
+        Ok(())
+    }
+
+    pub fn note(&self, account_id: i64, remote_id: &str) {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(at, ..)| at.elapsed() < SETTLED_KEPT);
+        list.push((std::time::Instant::now(), account_id, remote_id.to_string()));
+    }
+
+    /// The ones that settled after a request went out at `asked`.
+    pub fn since(&self, account_id: i64, asked: std::time::Instant) -> HashSet<String> {
+        let list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().filter(|(at, a, _)| *a == account_id && *at >= asked).map(|(.., id)| id.clone()).collect()
+    }
+}
+
 /// Sends inside their undo window or going out right now. Scheduled sends don't count:
 /// they wait for their time whether or not PeetMail restarts.
 #[cfg(any(desktop, test))]
@@ -440,13 +477,18 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
         let mut lost_move = false;
+        let mut drafts_touched = false;
         state.db.with(|c| {
+            if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
+                state.settled.change_landed(c, row.account_id, id, &row.op)?;
+            }
             let finished = result.is_ok() || result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS);
             if let (Op::Send(d), true) = (&row.op, finished) {
                 // Failed for good: back in Drafts, files and all, to fix and send again.
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
                 if back_to_drafts {
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
+                    drafts_touched = true;
                 } else {
                     // A send's files are done with once it has gone.
                     let ids: Vec<i64> = d.attachments.iter().map(|f| f.id).collect();
@@ -506,6 +548,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             Ok(())
         })?;
         sent_any |= result.is_ok() || lost_move;
+        if drafts_touched {
+            let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+        }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
         }
@@ -776,6 +821,24 @@ mod tests {
         }
         assert!(moves("AAMkAGI2-clients"));
         assert!(!Op::SetRead { value: true }.moves_to_custom_folder());
+    }
+
+    #[test]
+    fn a_message_put_back_on_the_server_isnt_taken_for_removed_by_the_sync_that_was_running() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+            for (op, kept) in [(Op::move_to("inbox"), 1), (Op::SetRead { value: true }, 0)] {
+                db::upsert_message(c, a, inbox, &db::MessageUpsert { remote_id: "m".into(), received_at: Some("2026-10-01T10:00:00Z".into()), ..Default::default() })?;
+                db::note_removed(c, inbox, "m")?;
+                Settled::new().change_landed(c, a, "m", &op)?;
+                db::finish_removals(c, a, &[], &Default::default(), true)?;
+                assert_eq!(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?, kept, "{op:?}");
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

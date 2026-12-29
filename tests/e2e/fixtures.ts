@@ -210,6 +210,21 @@ export async function waitForSyncIdle(page: Page) {
   await expect(page.getByTestId("sync-status")).toHaveAttribute("data-state", "idle", { timeout: 15_000 });
 }
 
+/** Notifications the app would have shown (PEETMAIL_NOTIFY_LOG). */
+export async function toasts(app: Pick<App, "dataDir">): Promise<{ title: string; body: string }[]> {
+  const raw = await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "");
+  // What follows the last newline is a line the app is still writing.
+  return raw.split("\n").slice(0, -1).map((l) => JSON.parse(l));
+}
+
+/**
+ * Waits for a window in the page to have closed after sending or saving. The fake server has
+ * the request a moment before the app closes it, and a key pressed in between goes into it.
+ */
+export async function closed(page: Page, testId: "composer" | "event-editor") {
+  await expect(page.getByTestId(testId)).toHaveCount(0, { timeout: 15_000 });
+}
+
 /** Waits until the fake has received no requests for `quietMs`. */
 export async function waitForQuiet(fake: Fake, quietMs = 400, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;

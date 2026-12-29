@@ -23,6 +23,8 @@ Unreleased into that version's section when cutting a stable release.
 - A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
 - Scheduling a reply no longer stops PeetMail noticing when you move or delete the original in Outlook or Gmail.
 - Declining one meeting of a recurring series shows as declined straight away.
+- A message the mail server refuses shows up in Drafts straight away, even with Drafts already open.
+- A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
 
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 

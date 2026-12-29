@@ -1,7 +1,7 @@
 // Teams chat (experimental), in its own window: docs/CHAT.md. The fake Teams is
 // tests/harness/fake-chat.ts.
-import { test, expect, openSettings, snap, waitForQuiet } from "./fixtures";
-import { bubble, chatPages, chatRequests, chatRow, closeWindow, connected, hold, open, openWindow, toasts } from "./chatWindow";
+import { test, expect, openSettings, snap, waitForQuiet, toasts } from "./fixtures";
+import { bubble, chatPages, chatRequests, chatRow, closeWindow, connected, hold, open, openWindow } from "./chatWindow";
 import { JO, LAUNCH_CHAT, SAM_CHAT, TRIO_CHAT, HIDDEN_CHAT } from "../harness/fake-chat.ts";
 import { PIXEL_PNG } from "../harness/fixtures.ts";
 import { readFile } from "node:fs/promises";

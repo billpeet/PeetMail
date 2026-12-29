@@ -1,6 +1,4 @@
 // Driving the Teams chat window (chat.spec.ts, chat-live.spec.ts).
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import { isChat, waitForKeyboard } from "../harness/app.ts";
@@ -56,9 +54,3 @@ export async function open(w: Page, id: string) {
 }
 
 export const chatRequests = (fake: Fake, since: number) => fake.requestsSince(since).filter((r) => /\/chats|\/users/.test(r.path));
-
-/** Notifications the app would have shown (PEETMAIL_NOTIFY_LOG). */
-export async function toasts(app: Pick<App, "dataDir">): Promise<{ title: string; body: string }[]> {
-  const raw = await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "");
-  return raw.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-}

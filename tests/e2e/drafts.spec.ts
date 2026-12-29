@@ -1,4 +1,4 @@
-import { test, expect, row, waitForSyncIdle } from "./fixtures";
+import { closed, test, expect, row, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { killTree, launchApp } from "../harness/app.ts";
 
@@ -177,4 +177,21 @@ test("a send that fails for good comes back to Drafts, even one never saved as a
   await fake.control("config", { failWrites: 0 });
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", "Typed and sent at once");
+});
+
+test.describe("rejected while Drafts is open", () => {
+  test.use({ undoSendSecs: 3 });
+
+  test("a send that fails shows up there by itself", async ({ inbox: page, fake }) => {
+    await fake.control("config", { failWrites: 400 });
+    await page.keyboard.press("c");
+    await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+    await page.getByTestId("compose-subject").fill("Refused later");
+    await page.getByTestId("compose-body").click();
+    await page.keyboard.press("Control+Enter");
+    await closed(page, "composer");
+    await goToDrafts(page);
+    await expect(draftRows(page)).toHaveCount(0); // still inside the undo window
+    await expect(draftRows(page)).toContainText("Refused later", { timeout: 15_000 });
+  });
 });
