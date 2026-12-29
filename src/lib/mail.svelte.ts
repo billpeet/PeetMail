@@ -1072,7 +1072,8 @@ class MailStore {
   /** Where the picked conversations can go: their account's folders, but not where they are. */
   get moveChoices(): MailFolder[] {
     const account = this.moveTargets[0]?.accountId;
-    const here = this.search === null ? this.mailbox : null;
+    // A pinned conversation (from Recent Opens) isn't in the list behind it.
+    const here = this.search === null && !this.pinned ? this.mailbox : null;
     return this.folders.filter(
       (f) =>
         f.accountId === account &&

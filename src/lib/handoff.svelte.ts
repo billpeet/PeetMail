@@ -14,7 +14,7 @@ let waiting = $state.raw<Pending[]>([]);
 /** Now's a good moment: started up, and no event being edited (its changes would be lost).
  *  An email link also waits for the first sign-in, since there's nothing to send from before. */
 function ready(p: Pending): boolean {
-  return !!mail.boot && mail.overlay !== "editevent" && (!p.mailto || !!mail.account);
+  return !!mail.boot && mail.overlay !== "editevent" && (!p.mailto.length || !!mail.account);
 }
 
 async function handle(p: Pending) {
@@ -43,13 +43,14 @@ async function handle(p: Pending) {
     calendar.selected = p.event;
     mail.overlay = "event";
   }
-  if (p.mailto) mail.composeMailto(p.mailto);
+  // Each opens over the one before, which goes to Drafts.
+  for (const url of p.mailto) mail.composeMailto(url);
 }
 
 async function takePending() {
   try {
     const p = await api.takePending();
-    if (!p.shared && !p.open && !p.event && !p.mailto) return;
+    if (!p.shared && !p.open && !p.event && !p.mailto.length) return;
     waiting = [...waiting, p];
     if (mail.overlay === "editevent") mail.showToast({ text: "Save or close the event, and what you opened will show." });
   } catch (e) {
@@ -70,6 +71,11 @@ export function startHandoff(): () => void {
       untrack(async () => {
         waiting = waiting.filter((p) => !now.includes(p));
         for (const p of now) {
+          // An event can have been opened for editing while the last one loaded: wait again.
+          if (!ready(p)) {
+            waiting = [...waiting, p];
+            continue;
+          }
           try {
             await handle(p);
           } catch (e) {

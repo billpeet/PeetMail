@@ -587,6 +587,30 @@ mod tests {
         .unwrap();
     }
 
+    /// Snoozing is a move, so the inbox reports the mail removed. A sync that hears that can
+    /// still be running when the snooze ends (or is undone).
+    #[test]
+    fn mail_that_wakes_while_a_sync_runs_keeps_its_rows() {
+        let (db, a, inbox) = seed();
+        let rows = |c: &Connection| -> Vec<i64> {
+            let mut s = c.prepare("SELECT id FROM messages WHERE folder_id = ?1 ORDER BY id").unwrap();
+            s.query_map([inbox], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        db.with(|c| {
+            let before = rows(c);
+            snooze(c, a, "c1", chrono::Utc::now() + chrono::Duration::hours(3), None)?;
+            assert!(rows(c).len() < before.len());
+            for id in ["m1", "m2", "m3"] {
+                db::note_removed(c, inbox, id)?;
+            }
+            wake(c, Some((a, "c1")))?;
+            db::finish_removals(c, a, &[], &Default::default(), true)?;
+            assert_eq!(rows(c), before);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn snooze_moves_out_wakes_on_top_unread_and_undo_restores() {
         let (db, a, inbox) = seed();

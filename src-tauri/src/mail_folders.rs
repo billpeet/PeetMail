@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::db::{self, FolderChanges, ListedFolder, JUNK_ROLE};
+use crate::db::{self, FolderChanges, ListedFolder, Whereabouts, JUNK_ROLE};
 use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::state::AppState;
@@ -25,6 +25,11 @@ const SYSTEM_FOLDERS: &[&str] = &["drafts", "outbox", "conversationhistory", "sy
 /// Folders whose subfolders aren't listed: a deleted folder is a subfolder of Deleted Items.
 fn is_closed(role: &str) -> bool {
     matches!(role, "deleteditems" | JUNK_ROLE) || SYSTEM_FOLDERS.contains(&role)
+}
+
+/// A folder of Outlook's own that isn't synced as mail.
+pub fn is_system(role: Option<&str>) -> bool {
+    role.is_some_and(|r| SYSTEM_FOLDERS.contains(&r))
 }
 
 /// Finds an account's custom folders and stores them. Returns what's to sync and what's gone.
@@ -94,11 +99,35 @@ async fn note_system_folders(state: &AppState, account_id: i64) -> Result<()> {
         for (role, (status, body)) in SYSTEM_FOLDERS.iter().zip(&answers) {
             match body["id"].as_str() {
                 Some(id) if *status == 200 => db::note_system_folder(c, account_id, id, role)?,
+                // It may well have one: unknown, it would be taken for a custom folder for good.
+                _ if is_transient(*status) => return Err(AppError::Graph { status: *status, message: "couldn't look up the system folders".into() }),
                 _ => {}
             }
         }
         Ok(())
     })
+}
+
+/// A request in a batch that would likely work next time (the batch itself succeeds even so).
+fn is_transient(status: u16) -> bool {
+    matches!(status, 429 | 503 | 504)
+}
+
+/// Asks where messages are now, by their ids (which a move doesn't change).
+pub async fn locate(state: &AppState, account_id: i64, ids: &[String]) -> Result<HashMap<String, Whereabouts>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(BATCH_MAX) {
+        let urls: Vec<String> = chunk.iter().map(|id| format!("/me/messages/{id}?$select=id,parentFolderId")).collect();
+        for (id, (status, body)) in chunk.iter().zip(batch(state, account_id, &urls).await?) {
+            let at = match (status, body["parentFolderId"].as_str()) {
+                (200, Some(folder)) => Whereabouts::In(folder.into()),
+                (404, _) => Whereabouts::Gone,
+                _ => Whereabouts::Unknown,
+            };
+            out.insert(id.clone(), at);
+        }
+    }
+    Ok(out)
 }
 
 /// The folders inside `parents` (id, path), each with the path it's in.
@@ -152,7 +181,7 @@ async fn batch(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec
             let id = i.to_string();
             match answers.iter().find(|a| a["id"].as_str() == Some(&id)) {
                 Some(a) => (a["status"].as_u64().unwrap_or(500) as u16, a["body"].clone()),
-                None => (500, Value::Null),
+                None => (504, Value::Null),
             }
         })
         .collect())
@@ -265,10 +294,83 @@ mod tests {
             db::forget_removed(c, inbox, "back")?;
             // Folder b is gone from the server.
             assert_eq!(db::store_custom_folders(c, a, &[folder("a", 1, 1)])?.gone, vec![fb]);
-            assert!(db::finish_removals(c, a, &[fb])?);
+            assert!(db::finish_removals(c, a, &[fb], &HashMap::new(), true)?);
             assert_eq!(ids(c), vec![("filed".to_string(), fa), ("back".to_string(), inbox)]);
             assert_eq!(c.query_row("SELECT id FROM messages WHERE remote_id = 'filed'", [], |r| r.get::<_, i64>(0))?, row);
-            assert!(!db::finish_removals(c, a, &[inbox])?, "a well-known folder is never dropped");
+            assert!(!db::finish_removals(c, a, &[inbox], &HashMap::new(), true)?, "a well-known folder is never dropped");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_removed_message_is_looked_up_when_it_may_be_in_a_folder_that_wasnt_synced() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+            let trash = db::insert_folder(c, a, "TRASH", "deleteditems", "Deleted Items")?.id;
+            db::insert_folder(c, a, "DRAFTS", "drafts", "Drafts")?;
+            let put = |c: &Connection, f: i64, id: &str| {
+                db::upsert_message(c, a, f, &MessageUpsert { remote_id: id.into(), received_at: Some("2026-10-01T10:00:00Z".into()), ..Default::default() }).unwrap()
+            };
+            let place = |c: &Connection, id: &str| c.query_row("SELECT folder_id FROM messages WHERE remote_id = ?1", [id], |r| r.get::<_, i64>(0)).ok();
+            let all = ["moved", "deleted", "still", "hidden", "unsure", "new-folder"];
+            for m in all {
+                put(c, inbox, m);
+                db::note_removed(c, inbox, m)?;
+            }
+            put(c, trash, "emptied");
+            db::note_removed(c, trash, "emptied")?;
+            assert!(db::unsettled_removals(c, a, true)?.is_empty(), "every folder there is was synced");
+            assert_eq!(db::unsettled_removals(c, a, false)?.len(), all.len());
+
+            let clients = db::store_custom_folders(c, a, &[folder("clients", 1, 0)])?.due[0].0.id;
+            let mut ids = db::unsettled_removals(c, a, true)?;
+            ids.sort();
+            let mut want = all.map(String::from).to_vec();
+            want.sort();
+            assert_eq!(ids, want);
+            let at = |s: &str| Whereabouts::In(s.into());
+            let found = HashMap::from([
+                ("moved".to_string(), at("clients")),
+                ("deleted".to_string(), Whereabouts::Gone),
+                ("still".to_string(), at("INBOX")),
+                ("hidden".to_string(), at("DRAFTS")),
+                ("unsure".to_string(), Whereabouts::Unknown),
+                ("new-folder".to_string(), at("not listed yet")),
+            ]);
+            // The sync didn't get through the folders.
+            assert!(db::finish_removals(c, a, &[], &found, false)?);
+            assert_eq!(place(c, "moved"), Some(clients));
+            assert_eq!(place(c, "still"), Some(inbox));
+            assert_eq!((place(c, "deleted"), place(c, "emptied")), (None, None));
+            assert_eq!([place(c, "hidden"), place(c, "unsure"), place(c, "new-folder")], [Some(inbox); 3], "kept for the next sync");
+            // The next one does.
+            let mut left = db::unsettled_removals(c, a, true)?;
+            left.sort();
+            assert_eq!(left, ["hidden", "new-folder", "unsure"]);
+            let gone = |id: &str| (id.to_string(), Whereabouts::Gone);
+            let found = HashMap::from([("hidden".to_string(), at("DRAFTS")), gone("unsure"), ("new-folder".to_string(), at("not one we show"))]);
+            assert!(db::finish_removals(c, a, &[], &found, true)?);
+            assert_eq!([place(c, "hidden"), place(c, "unsure"), place(c, "new-folder")], [None; 3]);
+            assert!(db::unsettled_removals(c, a, true)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_sync_that_began_before_a_resync_keeps_its_delta_link_to_itself() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+            db::set_delta_link(c, inbox, Some("old"))?;
+            let began = db::resyncs();
+            db::resync_account(c, a)?;
+            db::save_delta_link(c, inbox, Some("older than the resync"), began)?;
+            assert_eq!(db::folder_by_role(c, a, "inbox")?.unwrap().delta_link, None);
             Ok(())
         })
         .unwrap();

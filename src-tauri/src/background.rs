@@ -46,12 +46,12 @@ pub fn wake_snoozes(core: &Core) {
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
     wake_snoozes(core);
-    // Now, in case the network is slow and Android ends the job; and again for what syncs.
-    reminders::remind(core);
     outbox::drain_now(core).await;
     if let Err(e) = mail::sync_all(core).await {
         log::error!("background sync: {e}");
     }
+    // Last: this marks them as shown, and they only show once this returns. If Android ends the
+    // job before that, the next one finds them again.
     reminders::remind(core);
     core.take_toasts()
 }

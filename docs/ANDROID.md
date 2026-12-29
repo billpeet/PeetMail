@@ -155,7 +155,7 @@ A WorkManager job, `SyncWorker.kt`, runs every 15 minutes (or hourly, or never: 
 1. brings back due snoozes, with their reminders;
 2. drains the outbox, scheduled sends included, but stops waiting for anything more than 15 s away instead of watching the queue;
 3. syncs every account (no body prefetch);
-4. collects the event reminders due before the next run (`reminders.rs`; also done first, in case the job is cut short);
+4. collects the event reminders due before the next run (`reminders.rs`; last, because it marks them as shown and a job that's cut short shows nothing);
 5. returns the notifications, which Kotlin shows. They go on tauri-plugin-notification's channel, and a tap opens the conversation or event through `PeetPlugin.onIntent`.
 
 **The core context.** Sync, the outbox and notifications used to take an `AppHandle`. They now take a `context::Core`: either the running app, or a *headless* state that the job builds when Android started the process just for it, with no activity and no Tauri app. A headless run opens the database itself, and its events go nowhere. Kotlin unwraps the key for saved sign-ins (`SignInKey.kt`), because there's no plugin to ask. When the app is already running in the background, the run uses its state, and the app hears its events, so the list is current when you come back. When the app is in front the job does nothing, because the app syncs on its own timer.

@@ -149,7 +149,7 @@ export type DraftFile = { id: number; name: string; mime: string; size: number }
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
-export type Pending = { shared: Shared | null; mailto: string | null; open: ThreadRow | null; event: CalendarEvent | null };
+export type Pending = { shared: Shared | null; mailto: string[]; open: ThreadRow | null; event: CalendarEvent | null };
 export type NotificationPermission = "granted" | "denied" | "prompt";
 export type SendOutcome = { id: number; sendAt: string; scheduled: boolean };
 export type Draft = {

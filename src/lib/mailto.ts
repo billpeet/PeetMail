@@ -33,7 +33,7 @@ export function parseMailto(url: string): Mailto {
     const eq = field.indexOf("=");
     if (eq < 0) continue;
     const value = field.slice(eq + 1);
-    switch (field.slice(0, eq).toLowerCase()) {
+    switch (decode(field.slice(0, eq)).toLowerCase()) {
       case "to": to.push(...addresses(value)); break;
       case "cc": cc.push(...addresses(value)); break;
       case "bcc": bcc.push(...addresses(value)); break;

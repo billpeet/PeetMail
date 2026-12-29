@@ -378,7 +378,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       // GETs of folders, which is all the app batches. Answers come back in any order.
       const b = await readBody(req);
       if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
-      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(folderGet(new URL(`${origin}${r.url}`)) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } }) }));
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } }) }));
       return reply(200, { responses: responses.reverse() });
     }
     if (method === "GET") {
@@ -387,7 +387,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     if (p === "/me/mailFolders" && method === "POST") {
       const b = await readBody(req);
-      const f = { id: `folder-${state.extraFolders.size + 1}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden, parentFolderId: ROOT_FOLDER };
+      const f = { id: `folder-${++folderCount}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden, parentFolderId: ROOT_FOLDER };
       state.extraFolders.set(f.id, f);
       state.sent.push({ kind: "create-folder", ...f });
       return reply(201, f);
@@ -707,6 +707,12 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     return { status: 200, body };
   }
 
+  /** GET /me/messages/{id}?$select=id,parentFolderId in a batch. */
+  function whereabouts(url: string): { status: number; body: Json } | null {
+    const msg = state.messages.get(decodeURIComponent(url.match(/^\/me\/messages\/([^/?]+)/)?.[1] ?? ""));
+    return msg ? { status: 200, body: { id: msg.id, parentFolderId: msg.parentFolderId } } : null;
+  }
+
   /** Accepts a well-known name or a folder id. */
   function folderId(nameOrId: string): string | undefined {
     if (nameOrId in FOLDER_IDS) return FOLDER_IDS[nameOrId as FolderName];
@@ -715,6 +721,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   }
 
   let draftCount = 0;
+  let folderCount = 0;
   let uploadCount = 0;
   let stampSeq = 0;
   /** A lastModifiedDateTime that always moves on, even within a millisecond. */
@@ -1121,7 +1128,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
           state.extraFolders.delete(body.id);
           return ok();
         }
-        const id = body.id ?? `folder-${state.extraFolders.size + 1}`;
+        const id = body.id ?? `folder-${++folderCount}`;
         const was = state.extraFolders.get(id);
         state.extraFolders.set(id, {
           id,

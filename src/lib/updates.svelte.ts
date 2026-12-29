@@ -56,7 +56,12 @@ async function restoreSession(restarted: boolean) {
     return;
   }
   if (saved.mailbox === "inbox" && saved.split < mail.splits.length) await mail.switchSplit(saved.split);
-  else if (saved.mailbox === "folder") await mail.goTo("folder", saved.folder);
+  else if (saved.mailbox === "folder") {
+    // It may have been deleted meanwhile: the inbox is already showing then.
+    await mail.refreshFolders();
+    if (!mail.folders.some((f) => f.id === saved.folder)) return;
+    await mail.goTo("folder", saved.folder);
+  }
   else await mail.goTo(saved.mailbox);
   while (mail.threads.length <= saved.index) {
     const count = mail.threads.length;

@@ -211,11 +211,11 @@
         </SettingRow>
         {#if (mail.boot?.preferences.notify ?? "focused") !== "off"}
           <SettingRow label="Include mail filed in folders" hint="Also for new mail that a rule puts straight into one of your Outlook folders.">
-            <input type="checkbox" data-testid="notify-folders" checked={mail.boot?.preferences.notifyFolders ?? false} onchange={(e) => mail.setPreference("notifyFolders", e.currentTarget.checked)} class="size-4 accent-accent" />
+            <input type="checkbox" aria-label="Include mail filed in folders" data-testid="notify-folders" checked={mail.boot?.preferences.notifyFolders ?? false} onchange={(e) => mail.setPreference("notifyFolders", e.currentTarget.checked)} class="size-4 accent-accent" />
           </SettingRow>
         {/if}
         <SettingRow label="Event reminders" hint="At the time set on each event, even while you're using PeetMail. Turn off if another calendar app reminds you here.">
-          <input type="checkbox" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {
+          <input type="checkbox" aria-label="Event reminders" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {
             const on = e.currentTarget.checked;
             mail.setPreference("eventReminders", on);
             if (on) checkNotifications(true);

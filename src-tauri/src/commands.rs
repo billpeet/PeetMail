@@ -661,8 +661,8 @@ pub fn move_to_background(app: AppHandle) -> Result<()> {
 #[derive(Serialize, Default)]
 pub struct Pending {
     shared: Option<Shared>,
-    /// A `mailto:` URL (desktop).
-    mailto: Option<String>,
+    /// `mailto:` URLs, oldest first (desktop).
+    mailto: Vec<String>,
     open: Option<db::ThreadRow>,
     event: Option<crate::calendar::Event>,
 }
@@ -720,7 +720,7 @@ pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
             out
         });
         let (open, event) = opened(&state, got.open.and_then(|o| o.target()))?;
-        Ok(Pending { shared, mailto: None, open, event })
+        Ok(Pending { shared, mailto: vec![], open, event })
     }
     #[cfg(not(target_os = "android"))]
     {

@@ -210,10 +210,19 @@ async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> 
     let mut gone = Vec::new();
     let synced = sync_folders(app, state, account_id, &mut gone).await;
     // Even when a folder failed: what the others found still counts.
-    if state.db.with(|c| db::finish_removals(c, account_id, &gone))? {
+    let complete = matches!(synced, Ok(true));
+    let unsettled = state.db.with(|c| db::unsettled_removals(c, account_id, complete))?;
+    let found = match crate::mail_folders::locate(state, account_id, &unsettled).await {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("couldn't look up {} removed messages of account {account_id}: {e}", unsettled.len());
+            unsettled.into_iter().map(|id| (id, db::Whereabouts::Unknown)).collect()
+        }
+    };
+    if state.db.with(|c| db::finish_removals(c, account_id, &gone, &found, complete))? {
         folders_changed(app, account_id);
     }
-    synced
+    synced.map(|_| ())
 }
 
 fn folders_changed(app: &Core, account_id: i64) {
@@ -221,9 +230,11 @@ fn folders_changed(app: &Core, account_id: i64) {
 }
 
 /// Syncs each folder's messages: the well-known ones, then the custom ones with changes.
-/// `gone` gets the rows of folders deleted on the server.
-async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<()> {
+/// `gone` gets the rows of folders deleted on the server. Returns whether the custom folders
+/// could be listed.
+async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<bool> {
     use crate::telemetry::{attr, traced, Key};
+    let began = db::resyncs();
     for (role, name) in SYNCED_FOLDERS {
         let folder = match ensure_folder(state, account_id, role, name).await {
             Ok(f) => f,
@@ -233,7 +244,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
             }
             Err(e) => return Err(e),
         };
-        traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder)).await?;
+        traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await?;
     }
 
     // Trouble listing them mustn't stop the rest; the next sync tries again.
@@ -241,7 +252,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
         Ok(found) => found,
         Err(e) => {
             log::warn!("couldn't list the folders of account {account_id}: {e}");
-            return Ok(());
+            return Ok(false);
         }
     };
     gone.extend(&found.gone);
@@ -250,7 +261,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     }
     for (folder, total, unread) in &found.due {
         // Never the folder's name or id: those are the user's.
-        match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder)).await {
+        match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder, began)).await {
             Ok(()) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
             Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
             Err(e) => return Err(e),
@@ -262,7 +273,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     if pruned > 0 {
         folders_changed(app, account_id);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The oldest date kept (the mail window).
@@ -305,7 +316,8 @@ fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) 
     Url::parse_with_params(&base, &params).expect("valid url").to_string()
 }
 
-async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder) -> Result<()> {
+/// `began`: `db::resyncs` from before `folder` was read.
+async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder, began: u64) -> Result<()> {
     let cutoff = mail_cutoff(state)?;
 
     let full_sync = folder.delta_link.is_none();
@@ -380,7 +392,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             continue;
         }
         let delta = page["@odata.deltaLink"].as_str();
-        state.db.with(|c| db::set_delta_link(c, folder.id, delta))?;
+        state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
         break;
     }
 

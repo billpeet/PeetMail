@@ -14,13 +14,13 @@ const EVENT: &str = "handoff";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Handoff {
-    /// The whole `mailto:` URL. Whoever made the link chose what's in it: never logged.
-    pub mailto: Option<String>,
+    /// Whole `mailto:` URLs, oldest first. Whoever made a link chose what's in it: never logged.
+    pub mailto: Vec<String>,
     /// What a notification was about.
     pub open: Option<Target>,
 }
 
-static PENDING: Mutex<Handoff> = Mutex::new(Handoff { mailto: None, open: None });
+static PENDING: Mutex<Handoff> = Mutex::new(Handoff { mailto: Vec::new(), open: None });
 
 fn with_pending<T>(f: impl FnOnce(&mut Handoff) -> T) -> T {
     f(&mut PENDING.lock().unwrap_or_else(PoisonError::into_inner))
@@ -39,7 +39,7 @@ fn mailto_arg(args: &[String]) -> Option<String> {
 /// PeetMail's own launch: the page asks for the link once it's up.
 pub fn started_with(args: &[String]) {
     if let Some(url) = mailto_arg(args) {
-        with_pending(|p| p.mailto = Some(url));
+        with_pending(|p| p.mailto.push(url));
     }
 }
 
@@ -59,12 +59,11 @@ pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
         ACTION_JOIN => {
             let Some(Target::Event(account_id, id)) = &target else { return };
             match join_url(app, *account_id, id) {
-                Ok(Some(url)) => {
-                    if let Err(e) = crate::commands::open_external(app.clone(), url) {
-                        log::warn!("joining a meeting: {e}");
-                    }
-                    return;
-                }
+                Ok(Some(url)) => match crate::commands::open_external(app.clone(), url) {
+                    Ok(()) => return,
+                    // The event has the link too, and shows what went wrong if it's tried again.
+                    Err(e) => log::warn!("joining a meeting: {e}"),
+                },
                 // Changed since the reminder: show the event instead.
                 Ok(None) => {}
                 Err(e) => log::warn!("looking up a meeting to join: {e}"),
@@ -114,6 +113,15 @@ mod tests {
         assert_eq!(mailto_arg(&args(&["peetmail", "--minimized"])), None);
         assert_eq!(mailto_arg(&args(&["peetmail", "https://x.com/mailto:a", "é"])), None);
         assert_eq!(mailto_arg(&args(&["mailto:exe-name"])), None, "the first argument is the program");
+    }
+
+    #[test]
+    fn keeps_every_email_link_until_the_page_asks() {
+        started_with(&args(&["peetmail", "mailto:a@x.com"]));
+        started_with(&args(&["peetmail"]));
+        started_with(&args(&["peetmail", "mailto:b@x.com"]));
+        assert_eq!(take().mailto, ["mailto:a@x.com", "mailto:b@x.com"]);
+        assert_eq!(take(), Handoff::default());
     }
 
     #[test]

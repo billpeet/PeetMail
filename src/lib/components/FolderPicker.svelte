@@ -36,7 +36,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "ArrowDown") active = Math.min(active + 1, results.length - 1);
+    if (e.key === "ArrowDown") active = Math.max(0, Math.min(active + 1, results.length - 1));
     else if (e.key === "ArrowUp") active = Math.max(active - 1, 0);
     else if (e.key === "Enter") enter();
     else return;

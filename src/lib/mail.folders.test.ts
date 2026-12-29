@@ -50,6 +50,12 @@ describe("moving to a folder", () => {
     expect(names(mail.moveChoices)).toEqual(["Inbox", "Clients", "Old"]);
   });
 
+  it("offers the list behind a conversation from Recent Opens, which isn't in it", async () => {
+    mail.pinned = thread(9, 1);
+    mail.startMove();
+    expect(names(mail.moveChoices)).toEqual(["Inbox", "Archive", "Clients", "Old"]);
+  });
+
   it("won't move a selection from two accounts at once", () => {
     mail.checkRangeTo(2);
     mail.startMove();

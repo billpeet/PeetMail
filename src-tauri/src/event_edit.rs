@@ -496,7 +496,15 @@ pub fn apply_locally(conn: &Connection, account_id: i64, remote_id: &str, c: &Ev
         set("show_as = ?3", s)?;
     }
     if let Some(r) = &c.reminder {
-        set("reminders = ?3", &crate::reminders::Reminders::At(r.minutes.into_iter().collect()).stored())?;
+        let stored = crate::reminders::Reminders::At(r.minutes.into_iter().collect()).stored();
+        set("reminders = ?3", &stored)?;
+        // The whole series: Google's occurrences each have their own copy. (Outlook's have
+        // none, and use the series'.) One that was changed on its own keeps what it has.
+        conn.execute(
+            "UPDATE events SET reminders = ?3
+             WHERE account_id = ?1 AND series_master_id = ?2 AND reminders IS NOT NULL AND event_type <> 'exception'",
+            params![account_id, remote_id, stored],
+        )?;
     }
     Ok(())
 }
@@ -532,6 +540,26 @@ mod tests {
             online_meeting: None,
             meeting_request_id: None,
         }
+    }
+
+    #[test]
+    fn a_series_reminder_changes_its_occurrences_that_have_their_own() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
+            for (id, kind, reminders) in [("google", "occurrence", Some("default")), ("outlook", "occurrence", None), ("changed", "exception", Some("[5]"))] {
+                c.execute(
+                    "INSERT INTO events (account_id, remote_id, series_master_id, event_type, subject, start_at, end_at, reminders)
+                     VALUES (?1, ?2, 'series', ?3, 'Stand-up', '2026-10-30T02:00:00Z', '2026-10-30T03:00:00Z', ?4)",
+                    params![a, id, kind, reminders],
+                )?;
+            }
+            apply_locally(c, a, "series", &EventChanges { reminder: Some(Reminder { minutes: None }), ..Default::default() })?;
+            let of = |id: &str| c.query_row("SELECT reminders FROM events WHERE remote_id = ?1", [id], |r| r.get::<_, Option<String>>(0)).unwrap();
+            assert_eq!([of("google"), of("outlook"), of("changed")], [Some("[]".to_string()), None, Some("[5]".into())]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -89,7 +89,10 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         let mut stmt = tx.prepare_cached(
             "SELECT id, account_id, remote_id, start_at, end_at, is_all_day, reminders,
                     (SELECT default_reminders FROM calendar_sync s WHERE s.account_id = event_view.account_id),
-                    reminded_start, reminded_at
+                    -- A series made here was one event until the server had it, and may have
+                    -- reminded by then: that's on its master, and was about this start.
+                    COALESCE(reminded_start, (SELECT m.reminded_start FROM events m WHERE m.account_id = event_view.account_id AND m.remote_id = event_view.series_master_id)),
+                    COALESCE(reminded_at, (SELECT m.reminded_at FROM events m WHERE m.account_id = event_view.account_id AND m.remote_id = event_view.series_master_id))
              FROM event_view
              WHERE account_id IN (SELECT id FROM accounts WHERE token_blob IS NOT NULL)
                AND start_at >= ?1 AND start_at < ?2
@@ -126,7 +129,12 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         let minutes: Vec<i64> = serde_json::from_str(&minutes).unwrap_or_default();
         let (Some(start), Some(end)) = (instant(&clock.zone, &r.start_at, r.all_day), instant(&clock.zone, &r.end_at, r.all_day)) else { continue };
         // Over, or too far in to be news. An all-day event counts through its first day.
-        let late = if r.all_day { Duration::days(1) } else { (end - start).clamp(Duration::minutes(5), Duration::minutes(LATE_MINUTES)) };
+        let late = match end - start {
+            _ if r.all_day => Duration::days(1),
+            // One with no length (a deadline) is worth a mention just after too.
+            none if none <= Duration::zero() => Duration::minutes(5),
+            length => length.min(Duration::minutes(LATE_MINUTES)),
+        };
         if clock.now >= start + late {
             continue;
         }
@@ -137,8 +145,8 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         }
         tx.execute("UPDATE events SET reminded_start = ?2, reminded_at = ?3 WHERE id = ?1", params![r.id, r.start_at, stamp(through)])?;
         let Some(event) = calendar::event_by_remote(&tx, r.account_id, &r.remote_id)? else { continue };
-        // The same meeting on two of your calendars is one meeting.
-        if !out.iter().any(|e| e.start_at == event.start_at && e.subject == event.subject) {
+        // The same meeting in two of your accounts is one meeting.
+        if !out.iter().any(|e| e.account_id != event.account_id && e.start_at == event.start_at && e.subject == event.subject) {
             out.push(event);
         }
     }
@@ -341,6 +349,8 @@ mod tests {
             assert!(due(c, "2026-10-27T04:00:00Z").is_empty(), "an hour in");
             assert_eq!(due(c, "2026-10-27T03:30:00Z"), ["long"], "the short one has just ended");
             assert_eq!(due(c, "2026-10-27T03:04:00Z"), ["short", "instant"], "an event with no length still shows");
+            upsert_event(c, a, &event("brief", START, "2026-10-27T03:02:00Z", at(&[15]))).unwrap();
+            assert!(due(c, "2026-10-27T03:03:00Z").is_empty(), "over, however short");
         });
     }
 
@@ -401,6 +411,26 @@ mod tests {
             upsert_event(c, b, &event("e", START, END, at(&[15]))).unwrap();
             assert_eq!(due(c, "2026-10-27T02:45:00Z").len(), 1);
             assert!(due(c, "2026-10-27T02:45:05Z").is_empty());
+            // Two of the same name in one calendar are two events.
+            for id in ["x", "y"] {
+                upsert_event(c, a, &EventUpsert { subject: "Interview".into(), ..event(id, START, END, at(&[15])) }).unwrap();
+            }
+            assert_eq!(due(c, "2026-10-27T02:46:00Z"), ["x", "y"]);
+        });
+    }
+
+    #[test]
+    fn a_series_that_reminded_before_the_server_had_it_doesnt_again() {
+        with_account(|c, a| {
+            let series = EventUpsert { event_type: "seriesMaster".into(), ..event("series", START, END, at(&[15])) };
+            upsert_event(c, a, &series).unwrap();
+            // What finish_create carries over from the placeholder.
+            c.execute("UPDATE events SET reminded_start = ?1, reminded_at = '2026-10-27T02:45:00Z' WHERE remote_id = 'series'", [START]).unwrap();
+            let occurrence = |id: &str, start: &str, end: &str| EventUpsert { series_master_id: Some("series".into()), event_type: "occurrence".into(), ..event(id, start, end, at(&[15])) };
+            upsert_event(c, a, &occurrence("first", START, END)).unwrap();
+            upsert_event(c, a, &occurrence("second", "2026-10-28T03:00:00Z", "2026-10-28T03:30:00Z")).unwrap();
+            assert!(due(c, "2026-10-27T02:46:00Z").is_empty());
+            assert_eq!(due(c, "2026-10-28T02:45:00Z"), ["second"]);
         });
     }
 

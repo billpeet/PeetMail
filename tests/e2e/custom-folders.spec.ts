@@ -89,7 +89,7 @@ test("l files a conversation, z takes it back, and the server follows", async ({
   await expect(page.getByTestId("reader-move")).toHaveAttribute("title", "Move to folder (L)");
   await page.keyboard.press("l");
   await expect(page.getByTestId("folder-target")).toHaveText("Weekend plans");
-  expect(await names(page)).toEqual(["Done", "Clients", "Acme", "Travel"]); // not Inbox: it's there already
+  await expect(page.getByTestId("folder-name")).toHaveText(["Done", "Clients", "Acme", "Travel"]); // not Inbox: it's there already
   await snap(page, testInfo, "move-picker");
   await page.keyboard.type("acme");
   await page.keyboard.press("Enter");
@@ -129,6 +129,7 @@ test("Enter in the picker waits for a folder that's only just synced", async ({ 
   await page.keyboard.press("l");
   await expect(page.getByTestId("folder-input")).toBeFocused();
   await page.keyboard.type("clients");
+  await page.keyboard.press("ArrowDown"); // nothing to go down to yet
   expect(await page.getByTestId("folder-none").textContent()).toContain("No matching folder"); // the list is still the old one
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("toast")).toContainText("Moved to Clients");
@@ -232,6 +233,29 @@ test("changes made in Outlook arrive, and folders with none aren't asked about",
   await page.keyboard.press("l");
   await expect(page.getByTestId("folder-item")).toHaveCount(2);
   expect(await names(page)).toEqual(["Clients", "Travel"]);
+});
+
+test("a message filed in a folder whose counts come out the same isn't lost", async ({ inbox: page, fake }) => {
+  const { clients } = await makeFolders(page, fake);
+  const { ids } = await fake.control("deliver", { subject: "Old contract", folder: clients, conversationId: "conv-old", receivedAt: daysAgo(2) });
+  for (const id of [ids[0], "msg-plain"]) await fake.control("update", { id, fields: { isRead: true } });
+  await syncNow(page, fake);
+  await waitForSyncIdle(page);
+  const idOf = () => page.evaluate(async () => (await (window as any).__TAURI_INTERNALS__.invoke("get_thread", { accountId: 1, conversationId: "conv-plain" })).map((m: any) => m.id));
+  const before = await idOf();
+  expect(before).toHaveLength(1);
+
+  // One read message out and another in: still one message, none unread.
+  await fake.control("move", { id: ids[0], folder: "archive" });
+  await fake.control("move", { id: "msg-plain", folder: clients });
+  const since = fake.state.requests.length;
+  await syncNow(page, fake);
+  await expect(row(page, "conv-plain")).toHaveCount(0);
+  await waitForSyncIdle(page);
+  expect(deltasOf(fake, since, clients)).toBe(0);
+  expect(await idOf()).toEqual(before);
+  await openFolder(page, "clients", "Clients");
+  await expect(row(page, "conv-plain")).toBeVisible();
 });
 
 async function toasts(app: App): Promise<{ title: string }[]> {

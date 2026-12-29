@@ -32,6 +32,10 @@ describe("parseMailto", () => {
     });
   });
 
+  it("knows a field by its encoded name", () => {
+    expect(parseMailto("mailto:sam@x.com?%73ubject=Hi&%62ody=Hello")).toEqual({ ...empty, to: "sam@x.com", subject: "Hi", body: "Hello" });
+  });
+
   it("copes with bad encoding and &amp;", () => {
     expect(parseMailto("mailto:sam@x.com?subject=100%&amp;body=ok")).toEqual({ ...empty, to: "sam@x.com", subject: "100%", body: "ok" });
   });
