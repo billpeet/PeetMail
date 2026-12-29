@@ -382,6 +382,32 @@ mod tests {
     }
 
     #[test]
+    fn a_resync_drops_the_links_and_counts_it_together_or_not_at_all() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, b) = (db::upsert_account(c, "microsoft", "a@x.com", None, b"t")?.id, db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id);
+            for id in [a, b] {
+                let inbox = db::insert_folder(c, id, &format!("INBOX{id}"), "inbox", "Inbox")?.id;
+                db::set_delta_link(c, inbox, Some("link"))?;
+            }
+            let links = |c: &Connection| [a, b].map(|id| db::folder_by_role(c, id, "inbox").unwrap().unwrap().delta_link.is_some());
+            c.execute_batch("CREATE TRIGGER stuck BEFORE UPDATE ON folders BEGIN SELECT RAISE(ABORT, 'stuck'); END")?;
+            assert!(db::resync_account(c, a).is_err());
+            assert_eq!((db::resyncs(c)?, links(c)), (0, [true, true]));
+            c.execute_batch("DROP TRIGGER stuck")?;
+
+            let tx = c.transaction()?;
+            db::resync_account(&tx, a)?;
+            tx.commit()?;
+            assert_eq!((db::resyncs(c)?, links(c)), (1, [false, true]), "only that account's");
+            db::clear_delta_links(c)?;
+            assert_eq!((db::resyncs(c)?, links(c)), (2, [false, false]));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn a_folder_picked_as_the_archive_becomes_it_with_its_mail() {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| {

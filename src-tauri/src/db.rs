@@ -578,12 +578,19 @@ pub fn resyncs(conn: &Connection) -> Result<i64> {
     Ok(get_setting(conn, KEY_RESYNCS)?.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// Notes that delta links are about to be dropped.
-fn count_resync(conn: &Connection) -> Result<()> {
-    conn.execute(
-        "INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
-        [KEY_RESYNCS],
-    )?;
+/// Drops the delta links of an account, or of all of them, and counts it. Both at once: a sync
+/// on another connection that saw the new count with an old link could save that link again.
+/// (A savepoint, as this also runs inside transactions.)
+fn drop_delta_links(conn: &Connection, account_id: Option<i64>) -> Result<()> {
+    conn.execute_batch("SAVEPOINT drop_delta_links")?;
+    let dropped = conn
+        .execute(
+            "INSERT INTO settings (key, value) VALUES (?1, '1') ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+            [KEY_RESYNCS],
+        )
+        .and_then(|_| conn.execute("UPDATE folders SET delta_link = NULL WHERE ?1 IS NULL OR account_id = ?1", [account_id]));
+    conn.execute_batch(if dropped.is_ok() { "RELEASE drop_delta_links" } else { "ROLLBACK TO drop_delta_links; RELEASE drop_delta_links" })?;
+    dropped?;
     Ok(())
 }
 
@@ -600,17 +607,13 @@ pub fn save_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&st
 }
 
 pub fn clear_delta_links(conn: &Connection) -> Result<()> {
-    count_resync(conn)?;
-    conn.execute("UPDATE folders SET delta_link = NULL", [])?;
-    Ok(())
+    drop_delta_links(conn, None)
 }
 
 /// Has the next sync fetch an account's mail afresh, for when what's here may no longer be
 /// what the server has.
 pub fn resync_account(conn: &Connection, account_id: i64) -> Result<()> {
-    count_resync(conn)?;
-    conn.execute("UPDATE folders SET delta_link = NULL WHERE account_id = ?1", [account_id])?;
-    Ok(())
+    drop_delta_links(conn, Some(account_id))
 }
 
 // ---------- messages ----------
