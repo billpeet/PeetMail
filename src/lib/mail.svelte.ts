@@ -26,7 +26,7 @@ import {
   type SnoozedThread,
   type UnsubscribeWay,
 } from "./api";
-import { parseMailto } from "./mailto";
+import { parseMailto, unsubscribeMail } from "./mailto";
 import { textToHtml } from "./richtext";
 import type { HelpPage } from "./docs";
 import { getBody, prefetchBody } from "./bodies";
@@ -1173,7 +1173,7 @@ class MailStore {
   async #findList(accountId: number, thread: MessageRow[]): Promise<MailingList | null> {
     const m = thread.findLast(this.#received);
     if (!m) return null;
-    const way = await api.unsubscribeWay(m.id);
+    const way = await api.unsubscribeWay(accountId, m.id);
     return way && { messageId: m.id, accountId, name: senderName(m.fromName, m.fromAddress), way };
   }
 
@@ -1200,10 +1200,10 @@ class MailStore {
     const t = this.current;
     if (!t || t.draftId !== undefined) return;
     try {
-      const thread = this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+      const thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
       const list = await this.#findList(t.accountId, thread);
       // Moved on, or opened something else, while it was looked up.
-      if (this.current?.conversationId !== t.conversationId || this.overlay !== null) return;
+      if (this.current?.conversationId !== t.conversationId || this.current.accountId !== t.accountId || this.overlay !== null) return;
       if (!list) return this.showToast({ text: "This isn't from a mailing list you can unsubscribe from" });
       this.leaving = list;
       this.overlay = "unsubscribe";
@@ -1221,13 +1221,12 @@ class MailStore {
     try {
       if (list.way.kind === "page") return await api.openExternal(list.way.url);
       if (list.way.kind === "mail") {
-        const { to, subject, body } = parseMailto(list.way.url);
-        const text = body || "unsubscribe";
-        const out = await api.sendMessage({ accountId: list.accountId, kind: "new", referenceMessageId: null, to: to.split(",").map((a) => a.trim()), cc: [], bcc: [], subject: subject || "unsubscribe", body: text, html: textToHtml(text), attachments: [], droppedAttachments: [], draftId: null, conversationId: null });
+        const { to, subject, body } = unsubscribeMail(list.way.url);
+        const out = await api.sendMessage({ accountId: list.accountId, kind: "new", referenceMessageId: null, to: [to], cc: [], bcc: [], subject, body, html: textToHtml(body), attachments: [], droppedAttachments: [], draftId: null, conversationId: null });
         return this.#sendQueued(out, `Asking ${list.name} to take you off the list…`);
       }
       this.showToast({ text: `Unsubscribing from ${list.name}…` });
-      if (await api.unsubscribeOneClick(list.messageId)) return this.showToast({ text: `Unsubscribed from ${list.name}. It can take a few days to stop.` });
+      if (await api.unsubscribeOneClick(list.accountId, list.messageId)) return this.showToast({ text: `Unsubscribed from ${list.name}. It can take a few days to stop.` });
       await api.openExternal(list.way.url);
       this.showToast({ text: `${list.name} didn't accept that, so its page is open in your browser`, error: true });
     } catch (e) {
@@ -1256,9 +1255,10 @@ class MailStore {
     this.snoozeTargets = [];
     try {
       const batch = targets.length > 1;
+      const inSnoozed = this.#special === "snoozed";
       const out = batch
-        ? await api.snoozeThreads(targets.map(ref), until.toISOString(), this.#viewedFolder)
-        : await api.snoozeThread(targets[0].accountId, targets[0].conversationId, until.toISOString(), this.#viewedFolder);
+        ? await api.snoozeThreads(targets.map(ref), until.toISOString(), this.#viewedFolder, inSnoozed)
+        : await api.snoozeThread(targets[0].accountId, targets[0].conversationId, until.toISOString(), this.#viewedFolder, inSnoozed);
       if (batch) this.clearChecked();
       const what = out.changed > 1 ? ` ${out.changed} conversations` : "";
       if (out.label) this.showToast({ text: `Snoozed${what} until ${formatSendAt(until.toISOString())}`, undo: true });
@@ -1604,7 +1604,7 @@ class MailStore {
   /** Sends the composer's message after the undo delay, or at `sendAt` when scheduling. */
   async send(sendAt?: Date) {
     const c = this.composer;
-    if (!c) return;
+    if (!c || this.#sending === c) return; // on its way already
     // Sent now, it would go without the file still on its way.
     if (this.pendingFiles > 0) return this.showToast({ text: "Still attaching: send again in a moment", error: true });
     if (c.remindAt && new Date(c.remindAt) <= (sendAt ?? new Date())) {

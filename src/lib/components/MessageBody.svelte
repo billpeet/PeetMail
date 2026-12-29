@@ -128,7 +128,12 @@
       button.style.cssText = "all:unset;display:block;margin:8px 0;padding:0 8px;border-radius:4px;background:#e8e8ee;color:#555;font:10px/16px sans-serif;letter-spacing:1px;cursor:pointer";
       // The keyboard stays where it was.
       button.addEventListener("mousedown", (e) => e.preventDefault());
-      button.addEventListener("click", () => showQuote?.(!quoteShown));
+      // It may have ended up inside one of the sender's links: the click is only ours.
+      button.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showQuote?.(!quoteShown);
+      });
       showQuote = (on) => {
         quoteShown = on;
         show(on);

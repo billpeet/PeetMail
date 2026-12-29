@@ -17,10 +17,34 @@ use crate::outbox::{Draft, DraftKind};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Followup {
     pub until: String,
-    /// The conversation's newest message when it was set; anything later is a reply.
+    /// The conversation's newest message when it was set, or when the message it was set on
+    /// went out; anything later is a reply.
     pub since: String,
     /// When it came up. None: still waiting.
     pub fired_at: Option<String>,
+}
+
+/// What an action did to a conversation's reminder, for undo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Change {
+    pub conversation_id: String,
+    pub before: Option<Followup>,
+    pub after: Option<Followup>,
+}
+
+/// Puts a reminder back as it was before `change`, unless it has been changed again since
+/// (by a message you sent, say). That it came up meanwhile doesn't count.
+pub fn undo(conn: &Connection, account_id: i64, change: &Change) -> Result<()> {
+    let same = |a: &Followup, b: &Followup| a.until == b.until && a.since == b.since;
+    let ours = match (get(conn, account_id, &change.conversation_id)?, &change.after) {
+        (Some(now), Some(after)) => same(&now, after),
+        (None, None) => true,
+        _ => false,
+    };
+    if ours {
+        replace(conn, account_id, &change.conversation_id, change.before.as_ref())?;
+    }
+    Ok(())
 }
 
 pub const REMOVED: &str = "Reminder removed";
@@ -92,7 +116,7 @@ pub fn set_many(conn: &mut Connection, targets: &[(i64, String)], until: Option<
         let before = replace(&tx, *account_id, conversation_id, f.as_ref())?;
         if f.is_some() || before.is_some() {
             let label = if f.is_some() { "Reminder set" } else { REMOVED };
-            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some((conversation_id.clone(), before)) });
+            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some(Change { conversation_id: conversation_id.clone(), before, after: f }) });
         }
     }
     tx.commit()?;
@@ -100,15 +124,16 @@ pub fn set_many(conn: &mut Connection, targets: &[(i64, String)], until: Option<
 }
 
 /// Gives a conversation's reminder another time, still waiting for the same reply.
-pub fn put_off(conn: &Connection, account_id: i64, conversation_id: &str, f: &Followup, until: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    replace(conn, account_id, conversation_id, Some(&Followup { until: stamp(until), since: f.since.clone(), fired_at: None }))?;
-    Ok(())
+pub fn put_off(conn: &Connection, account_id: i64, conversation_id: &str, f: Followup, until: chrono::DateTime<chrono::Utc>) -> Result<Change> {
+    let after = Followup { until: stamp(until), since: f.since.clone(), fired_at: None };
+    replace(conn, account_id, conversation_id, Some(&after))?;
+    Ok(Change { conversation_id: conversation_id.into(), before: Some(f), after: Some(after) })
 }
 
 /// A message went out. `response`: what the server said, which for a message with a reminder
-/// has its conversation. Answering a conversation that had come up settles it. Returns
-/// whether any reminder changed.
-pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value) -> Result<bool> {
+/// has its conversation. `times`: when it was meant to go, and when it did. Answering a
+/// conversation that had come up settles it. Returns whether any reminder changed.
+pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value, times: Times) -> Result<bool> {
     let answers: Option<String> = match d.reference_message_id.filter(|_| d.kind != DraftKind::New) {
         Some(id) => conn.query_row("SELECT conversation_id FROM messages WHERE id = ?1 AND account_id = ?2", params![id, account_id], |r| r.get(0)).optional()?,
         None => None,
@@ -125,9 +150,25 @@ pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value) -> 
         log::warn!("sent, but its conversation isn't known, so there's no reminder");
         return Ok(changed);
     };
-    let f = waiting(conn, account_id, &conversation_id, at.with_timezone(&chrono::Utc))?;
-    replace(conn, account_id, &conversation_id, Some(&f))?;
+    // Only what comes after it is an answer to it, not what had come in before it went.
+    let until = times.remind_at(at.with_timezone(&chrono::Utc));
+    replace(conn, account_id, &conversation_id, Some(&Followup { until: stamp(until), since: stamp(times.went), fired_at: None }))?;
     Ok(true)
+}
+
+/// When a message was meant to go out, and when it did.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    pub planned: chrono::DateTime<chrono::Utc>,
+    pub went: chrono::DateTime<chrono::Utc>,
+}
+
+impl Times {
+    /// When to bring it up. One held up (offline, the PC off) past the time picked gives
+    /// people as long to answer as it would have.
+    fn remind_at(self, picked: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+        if picked > self.went { picked } else { self.went + (picked - self.planned).max(chrono::Duration::hours(1)) }
+    }
 }
 
 /// What `check` did: (account, conversation) pairs.
@@ -189,14 +230,23 @@ pub fn check(conn: &mut Connection) -> Result<Checked> {
     Ok(Checked { fired, settled })
 }
 
-/// Brings a waiting conversation up now. False if it isn't waiting, or is gone (then so is
-/// its reminder).
+/// How long a reminder waits for its conversation to be here.
+const GONE_AFTER: chrono::Duration = chrono::Duration::days(7);
+
+/// Brings a waiting conversation up now. False if it isn't waiting, or isn't here: a message
+/// just sent may not have come back from the server yet, but one gone for days is gone, and
+/// so is its reminder.
 pub fn fire(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<bool> {
     let Some(f) = get(conn, account_id, conversation_id)?.filter(|f| f.fired_at.is_none()) else { return Ok(false) };
-    let here = newest(conn, account_id, conversation_id)?.is_some();
-    let up = Followup { fired_at: Some(stamp(chrono::Utc::now())), ..f };
-    replace(conn, account_id, conversation_id, here.then_some(&up))?;
-    Ok(here)
+    let now = chrono::Utc::now();
+    if newest(conn, account_id, conversation_id)?.is_none() {
+        if f.until < stamp(now - GONE_AFTER) {
+            replace(conn, account_id, conversation_id, None)?;
+        }
+        return Ok(false);
+    }
+    replace(conn, account_id, conversation_id, Some(&Followup { fired_at: Some(stamp(now)), ..f }))?;
+    Ok(true)
 }
 
 /// Conversations waiting for a reply, soonest due first: (account, conversation, until). Not
@@ -273,6 +323,12 @@ mod tests {
 
     fn remind(c: &mut Connection, a: i64, conv: &str) -> Vec<UndoEntry> {
         set_many(c, &[(a, conv.into())], Some(chrono::Utc::now() + chrono::Duration::hours(1))).unwrap()
+    }
+
+    /// Went when it was meant to.
+    fn on_time(at: &str) -> Times {
+        let at = at.parse().unwrap();
+        Times { planned: at, went: at }
     }
 
     fn make_due(c: &Connection) {
@@ -376,10 +432,10 @@ mod tests {
     }
 
     #[test]
-    fn deleting_or_archiving_in_snoozed_drops_one_still_waiting() {
+    fn deleting_drops_one_still_waiting() {
         let (db, a) = seed();
         db.with(|c| {
-            for action in [Action::Trash, Action::Spam, Action::ArchiveSnoozed] {
+            for action in [Action::Trash, Action::Spam] {
                 remind(c, a, "chat");
                 let entries = actions::apply_many(c, &[(a, "chat".into())], action, None)?;
                 assert_eq!(get(c, a, "chat")?, None, "{action:?}");
@@ -463,28 +519,29 @@ mod tests {
         let (db, a) = seed();
         db.with(|c| {
             let at = "2026-12-01T08:00:00.000Z";
+            let went = on_time("2026-11-20T08:00:00Z");
             let new = Draft { remind_at: Some(at.into()), ..Default::default() };
-            assert!(sent(c, a, &new, &json!({ "conversationId": "graph" }))?);
-            assert!(sent(c, a, &new, &json!({ "id": "1", "threadId": "gmail" }))?);
+            assert!(sent(c, a, &new, &json!({ "conversationId": "graph" }), went)?);
+            assert!(sent(c, a, &new, &json!({ "id": "1", "threadId": "gmail" }), went)?);
             for conv in ["graph", "gmail"] {
-                assert_eq!(get(c, a, conv)?, Some(Followup { until: at.into(), since: String::new(), fired_at: None }));
+                assert_eq!(get(c, a, conv)?, Some(Followup { until: at.into(), since: "2026-11-20T08:00:00.000Z".into(), fired_at: None }));
             }
             // It hasn't been synced yet: nothing to say about it, and it isn't dropped.
             assert_eq!(actions::list_snoozed(c)?.len(), 0);
             assert_eq!(check(c)?.settled, []);
-            assert!(!sent(c, a, &Draft::default(), &Value::Null)?);
+            assert!(!sent(c, a, &Draft::default(), &Value::Null, went)?);
 
             // Writing again in one that has come up settles it, unless that sets another.
             let id = db::conversation_row(c, a, "q")?.unwrap().message_id;
             let nudge = Draft { kind: DraftKind::ReplyAll, reference_message_id: Some(id), ..Default::default() };
             remind(c, a, "q");
-            assert!(!sent(c, a, &nudge, &Value::Null)?, "still waiting: keeps waiting");
+            assert!(!sent(c, a, &nudge, &Value::Null, went)?, "still waiting: keeps waiting");
             make_due(c);
             check(c)?;
-            assert!(sent(c, a, &nudge, &Value::Null)?);
+            assert!(sent(c, a, &nudge, &Value::Null, went)?);
             assert_eq!(get(c, a, "q")?, None);
-            assert!(sent(c, a, &Draft { remind_at: Some(at.into()), ..nudge }, &json!({ "conversationId": "q" }))?);
-            assert_eq!(get(c, a, "q")?.unwrap().since, "2026-10-01T10:00:00Z");
+            assert!(sent(c, a, &Draft { remind_at: Some(at.into()), ..nudge }, &json!({ "conversationId": "q" }), went)?);
+            assert_eq!(get(c, a, "q")?.unwrap().since, "2026-11-20T08:00:00.000Z");
             Ok(())
         })
         .unwrap();
@@ -514,6 +571,169 @@ mod tests {
             assert_eq!(db::prune_older_than(c, sent, "2026-12-01T00:00:00Z")?, 0);
             set_many(c, &[(a, "q".into())], None)?;
             assert_eq!(db::prune_older_than(c, sent, "2026-12-01T00:00:00Z")?, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn in_the_snoozed_view_only_the_reminder_changes() {
+        let (db, a) = seed();
+        db.with(|c| {
+            // Waiting for a reply, and in the inbox as well.
+            remind(c, a, "chat");
+            let until = get(c, a, "chat")?.unwrap().until;
+            let later = chrono::Utc::now() + chrono::Duration::hours(5);
+            let entries = actions::snooze_again(c, &[(a, "chat".into())], later)?;
+            assert_eq!(get(c, a, "chat")?.unwrap().until, stamp(later));
+            assert_eq!(list(c, Mailbox::Inbox), ["chat"], "not hidden");
+            undo(c, entries);
+            assert_eq!(get(c, a, "chat")?.unwrap().until, until);
+
+            let entries = actions::apply_many(c, &[(a, "chat".into())], Action::ArchiveSnoozed, None)?;
+            assert_eq!((entries[0].label.as_str(), get(c, a, "chat")?), (REMOVED, None));
+            assert_eq!(list(c, Mailbox::Inbox), ["chat"], "not archived");
+            undo(c, entries);
+            assert!(get(c, a, "chat")?.is_some());
+
+            // Snoozed as well: that's what is listed, so that's what changes.
+            actions::snooze(c, a, "chat", later, None)?;
+            actions::snooze_again(c, &[(a, "chat".into())], later + chrono::Duration::hours(1))?;
+            assert_eq!(get(c, a, "chat")?.unwrap().until, until);
+            actions::apply(c, a, "chat", Action::ArchiveSnoozed)?;
+            assert_eq!(get(c, a, "chat")?, None);
+            assert_eq!(list(c, Mailbox::Done), ["chat"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_that_came_in_before_yours_went_isnt_an_answer_to_it() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let nudge = Draft { remind_at: Some("2099-01-01T08:00:00.000Z".into()), ..Default::default() };
+            // Priya wrote at 9:00, which hadn't been synced when yours went at 9:05.
+            sent(c, a, &nudge, &json!({ "conversationId": "q" }), on_time("2026-10-05T09:05:00Z"))?;
+            message(c, a, ("inbox", "q"), "q2", "priya@x.com", "One more thing", "2026-10-05T09:00:00Z");
+            assert_eq!(check(c)?, Checked::default());
+            message(c, a, ("inbox", "q"), "q3", "priya@x.com", "RE: Quote?", "2026-10-05T09:06:00Z");
+            assert_eq!(check(c)?.settled, [(a, "q".to_string())]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_message_that_went_late_leaves_as_long_to_answer() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let went = chrono::Utc::now() - chrono::Duration::minutes(1);
+            let hours = |n| chrono::Duration::hours(n);
+            let send = |c: &Connection, planned, picked| -> Result<String> {
+                let d = Draft { remind_at: Some(stamp(picked)), ..Default::default() };
+                sent(c, a, &d, &json!({ "conversationId": "new" }), Times { planned, went })?;
+                Ok(get(c, a, "new")?.unwrap().until)
+            };
+            assert_eq!(send(c, went - hours(30), went + hours(2))?, stamp(went + hours(2)), "the time picked is still ahead");
+            assert_eq!(send(c, went - hours(30), went - hours(6))?, stamp(went + hours(24)));
+            // Mail checked before it went doesn't say anything, and it isn't here yet either.
+            assert_eq!(check(c)?, Checked::default());
+            assert!(get(c, a, "new")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_due_reminder_waits_a_few_days_for_its_mail_to_be_here() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let sent_at = chrono::Utc::now() - chrono::Duration::days(3);
+            let set = |c: &Connection, until| replace(c, a, "new", Some(&Followup { until: stamp(until), since: stamp(sent_at), fired_at: None }));
+            set(c, sent_at + chrono::Duration::hours(1))?;
+            assert_eq!(check(c)?, Checked::default());
+            assert!(get(c, a, "new")?.is_some(), "the sent copy hasn't come in yet");
+            message(c, a, ("sentitems", "new"), "n1", ME, "Hello?", &stamp(sent_at));
+            assert_eq!(check(c)?.fired, [(a, "new".to_string())]);
+            c.execute("DELETE FROM messages WHERE remote_id = 'n1'", [])?;
+            set(c, sent_at - chrono::Duration::days(5))?;
+            check(c)?;
+            assert_eq!(get(c, a, "new")?, None, "gone for good");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_leaves_a_reminder_set_since_alone() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let set = remind(c, a, "q");
+            let removed = set_many(c, &[(a, "q".into())], None)?;
+            let d = Draft { remind_at: Some("2099-01-01T08:00:00.000Z".into()), ..Default::default() };
+            sent(c, a, &d, &json!({ "conversationId": "q" }), on_time("2026-10-05T09:05:00Z"))?;
+            let now = get(c, a, "q")?;
+            undo(c, removed);
+            assert_eq!(get(c, a, "q")?, now);
+            undo(c, set);
+            assert_eq!(get(c, a, "q")?, now);
+
+            // Coming up isn't another change: undo still takes it off.
+            let set = remind(c, a, "chat");
+            make_due(c);
+            check(c)?;
+            assert!(get(c, a, "chat")?.unwrap().fired_at.is_some());
+            c.execute("UPDATE followups SET until = ?1 WHERE conversation_id = 'chat'", [set[0].followup.as_ref().unwrap().after.as_ref().unwrap().until.clone()])?;
+            undo(c, set);
+            assert_eq!(get(c, a, "chat")?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_keeps_failing_holds_reminders_back_for_a_day_at_most() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let checked = |c: &Connection| -> Result<String> { Ok(c.query_row("SELECT mail_checked_at FROM accounts", [], |r| r.get(0))?) };
+            let day = |n: i64| "2026-10-01T10:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(24 * n);
+            db::set_mail_checked(c, a, day(0))?;
+            db::set_mail_partly_checked(c, a, day(1))?;
+            assert_eq!(checked(c)?, stamp(day(0)));
+            db::set_mail_partly_checked(c, a, day(2))?;
+            assert_eq!(checked(c)?, stamp(day(2)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_inbox_finds_what_came_up_without_going_through_all_mail() {
+        let (db, a) = seed();
+        db.with(|c| {
+            remind(c, a, "q");
+            make_due(c);
+            check(c)?;
+            let plan = db::inbox_plan(c)?;
+            assert!(!plan.iter().any(|step| step.starts_with("SCAN w") || step.starts_with("SCAN i") || step.starts_with("SCAN m")), "{plan:#?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_with_a_reminder_outlives_the_search_that_found_it() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let archive = db::folder_by_role(c, a, "archive")?.unwrap().id;
+            for (id, conv) in [("s1", "old"), ("s2", "older")] {
+                let m = MessageUpsert { remote_id: id.into(), conversation_id: Some(conv.into()), received_at: Some("2020-01-01T10:00:00Z".into()), ..Default::default() };
+                db::keep_search_result(c, a, archive, &m, true)?;
+            }
+            remind(c, a, "old");
+            assert_eq!(db::clear_search_cache(c)?, 1);
+            assert_eq!(list(c, Mailbox::Done), ["old"]);
             Ok(())
         })
         .unwrap();

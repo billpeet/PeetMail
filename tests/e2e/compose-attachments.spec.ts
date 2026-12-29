@@ -229,6 +229,58 @@ test("a send Graph took but whose answer was lost isn't sent twice", async ({ in
   expect(fake.state.drafts.size).toBe(0); // and nothing left half-built in Drafts
 });
 
+test("a send whose answer was lost isn't repeated when asking what became of it fails too", async ({ inbox: page, fake }) => {
+  await fake.control("config", { dropSendResponse: 1, failDraftLookup: 1 });
+  await startNew(page, "priya@fabrikam.io", "Only once");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  await page.waitForTimeout(5000);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+  // Nor is the sent copy, which has the draft's id, taken for a leftover and deleted.
+  expect(sentOfKind(fake, "delete-message")).toHaveLength(0);
+  expect(sentOfKind(fake, "delete-draft")).toHaveLength(0);
+  expect(fake.state.drafts.size).toBe(0);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+});
+
+test("a message that vanished while it was being sent is back in Drafts, not taken for sent", async ({ inbox: page, fake }) => {
+  await fake.control("config", { loseSend: 1 });
+  await startNew(page, "priya@fabrikam.io", "Gone missing");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect(async () => {
+    await page.keyboard.press("Control+r"); // each sync gives the outbox another go
+    await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 1000 });
+  }).toPass({ timeout: 30_000 });
+  await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /look in Sent/);
+  expect(sentOfKind(fake, "new")).toHaveLength(0);
+  await page.keyboard.press("g");
+  await page.keyboard.press("d");
+  await expect(page.getByTestId("draft-row")).toHaveCount(1);
+  await expect(page.getByTestId("draft-row")).toContainText("Gone missing");
+});
+
+test("a send cut off half-way leaves no copy in Drafts once it has gone", async ({ inbox: page, fake }) => {
+  await fake.control("config", { offlineAtAttachment: 1 });
+  await startNew(page, "priya@fabrikam.io", "Cut off");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => fake.state.config.offline, { timeout: 10_000 }).toBe(true);
+  await page.waitForTimeout(2500); // the quick retry fails as well
+  await fake.control("config", { offline: false });
+  await page.keyboard.press("Control+r");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(sentOfKind(fake, "new")[0].attachments.map((a: Sent) => a.name)).toEqual(["a.txt"]);
+  await expect.poll(() => fake.state.drafts.size).toBe(0);
+});
+
 test("a message that mentions an attachment and has none asks before it's sent", async ({ inbox: page, fake }, testInfo) => {
   const asked = page.getByTestId("compose-forgot");
   await startNew(page, "priya@fabrikam.io", "Drawings"); // "Files attached."
@@ -236,6 +288,20 @@ test("a message that mentions an attachment and has none asks before it's sent",
   await page.keyboard.press("Control+Enter");
   await page.keyboard.press("Control+Enter");
   await snap(page, testInfo, "forgotten-attachment");
+  await expect(asked).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(asked).toHaveCount(0);
+  await page.waitForTimeout(600);
+
+  // Nor are the repeats of a key held down, however late they start.
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Enter");
+  await expect(asked).toBeVisible();
+  await page.waitForTimeout(700);
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await page.keyboard.up("Control");
+  await page.waitForTimeout(300);
   await expect(asked).toBeVisible();
 
   // Esc is "not yet": the question goes, the message stays.

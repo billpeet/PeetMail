@@ -367,18 +367,18 @@ export const api = {
     invoke<void>("delete_calendar_event", { accountId, remoteId, cancel, comment }),
   respondToEvent: (accountId: number, eventRemoteId: string, response: Rsvp, series = false) =>
     invoke<void>("respond_to_event", { accountId, eventRemoteId, response, series }),
-  snoozeThread: (accountId: number, conversationId: string, until: string, folderId: number | null = null) =>
-    invoke<ActionOutcome>("snooze_thread", { accountId, conversationId, until, folderId }),
+  snoozeThread: (accountId: number, conversationId: string, until: string, folderId: number | null = null, inSnoozed = false) =>
+    invoke<ActionOutcome>("snooze_thread", { accountId, conversationId, until, folderId, inSnoozed }),
   /** Snoozes several conversations as one undo step. */
-  snoozeThreads: (targets: ThreadRef[], until: string, folderId: number | null = null) => invoke<ActionOutcome>("snooze_threads", { targets, until, folderId }),
+  snoozeThreads: (targets: ThreadRef[], until: string, folderId: number | null = null, inSnoozed = false) => invoke<ActionOutcome>("snooze_threads", { targets, until, folderId, inSnoozed }),
   unsnoozeThread: (accountId: number, conversationId: string) => invoke<void>("unsnooze_thread", { accountId, conversationId }),
   /** Sets a "no reply" reminder on conversations, or removes it (null), as one undo step. */
   remindThreads: (targets: ThreadRef[], until: string | null) => invoke<ActionOutcome>("remind_threads", { targets, until }),
   listSnoozed: () => invoke<SnoozedThread[]>("list_snoozed"),
   /** How to leave the mailing list a message came from; null if it isn't from one. */
-  unsubscribeWay: (messageId: number) => invoke<UnsubscribeWay | null>("unsubscribe_way", { messageId }),
+  unsubscribeWay: (accountId: number, messageId: number) => invoke<UnsubscribeWay | null>("unsubscribe_way", { accountId, messageId }),
   /** Leaves it with its one-click request. False: the list turned it down. */
-  unsubscribeOneClick: (messageId: number) => invoke<boolean>("unsubscribe_one_click", { messageId }),
+  unsubscribeOneClick: (accountId: number, messageId: number) => invoke<boolean>("unsubscribe_one_click", { accountId, messageId }),
   listSnippets: () => invoke<Snippet[]>("list_snippets"),
   desktopInstallation: () => invoke<"portable" | "installed" | "elsewhere" | null>("desktop_installation"),
   changeDesktopInstallation: (remove: boolean) => invoke<void>("change_desktop_installation", { remove }),

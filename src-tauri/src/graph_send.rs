@@ -4,13 +4,22 @@
 //! it's a draft: create it (createReply etc. still thread and quote the original), take out
 //! any forwarded attachments the user removed, add each file (inline under 3 MB, an upload
 //! session above), then send the draft. A failure part-way deletes the draft again.
+//!
+//! The draft is noted on the outbox row (`Handoff`) before each step, so a retry, also after
+//! a restart, knows what's on the server: it finishes or removes that draft, and never makes
+//! another while Graph may have sent the first.
+
+use std::collections::HashSet;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::Method;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::draft_files::{self, DraftFile};
+use crate::draft_sync;
 use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::mail::graph_call;
@@ -55,27 +64,158 @@ pub fn chunks(total: usize) -> Vec<(usize, usize)> {
     (0..total).step_by(CHUNK).map(|start| (start, (start + CHUNK).min(total) - 1)).collect()
 }
 
-/// Returns the conversation it went to, `{"conversationId": …}`.
-pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: &Draft) -> Result<Value> {
-    let base = graph::base();
-    let (url, body) = draft_request(base, reply_to, d)?;
-    let created = graph_call(state, account_id, Method::POST, &url, Some(&body), &[PREFER_IMMUTABLE]).await?;
-    let id = created["id"].as_str().ok_or_else(|| AppError::Other("Graph returned a draft without an id".into()))?;
-    // In Drafts only for a moment: a draft sync meanwhile mustn't take it for one of yours.
-    state.transient_drafts.lock().expect("transient drafts").insert(id.to_string());
-    let msg = format!("{base}/me/messages/{id}");
-    let result = fill_and_send(state, account_id, &msg, d).await;
-    state.transient_drafts.lock().expect("transient drafts").remove(id);
-    if result.is_err() {
-        // Don't leave a half-built copy in Drafts; a retry starts over.
-        if let Err(e) = graph_call(state, account_id, Method::DELETE, &msg, None, &[PREFER_IMMUTABLE]).await {
-            log::warn!("couldn't delete an unsent draft: {e}");
-        }
-    }
-    result.map(|_| json!({ "conversationId": created["conversationId"] }))
+/// A send's draft on the server, kept on its outbox row from the moment it exists. A sent
+/// draft keeps its (immutable) id, so asking about that id tells whether it went.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Handoff {
+    pub draft: String,
+    conversation: Option<String>,
+    internet_message_id: Option<String>,
+    /// Made for this send alone (not a draft of yours sent through the server's copy).
+    pub own: bool,
+    /// When Graph was asked to send it (UTC RFC 3339). From then on it may have gone, whatever
+    /// the answer: it's neither deleted nor made again until Graph says it's still a draft.
+    pub asked_at: Option<String>,
+    /// How often it was neither in Drafts nor among the sent mail.
+    missing: u32,
 }
 
-async fn fill_and_send(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result<Value> {
+impl Handoff {
+    pub fn new(message: &Value, own: bool) -> Result<Self> {
+        let text = |k: &str| message[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+        Ok(Handoff {
+            draft: text("id").ok_or_else(|| AppError::Other("Graph returned a draft without an id".into()))?,
+            conversation: text("conversationId"),
+            internet_message_id: text("internetMessageId"),
+            own,
+            ..Default::default()
+        })
+    }
+
+    /// What a send answers: the conversation it's in, and when it went.
+    fn sent(&self) -> Value {
+        json!({ "conversationId": self.conversation, "sentAt": self.asked_at })
+    }
+}
+
+/// How often a message that's nowhere to be found is looked for, before it's handed back.
+const MISSING_LIMIT: u32 = 3;
+
+/// Sends outbox row `row`. `left`: what an earlier attempt left behind. Returns the
+/// conversation it went to and when, `{"conversationId": …, "sentAt": …}`.
+pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<&str>, d: &Draft, left: Option<Handoff>) -> Result<Value> {
+    if let Some(h) = left {
+        if h.asked_at.is_some() {
+            return resume(state, row, account_id, h).await;
+        }
+        // Half-built when the connection went or PeetMail quit: start over without it.
+        draft_sync::delete_remote(state, account_id, &h.draft).await?;
+        state.db.with(|c| set_handoff(c, row, None))?;
+    }
+    let (url, body) = draft_request(graph::base(), reply_to, d)?;
+    let created = graph_call(state, account_id, Method::POST, &url, Some(&body), &[PREFER_IMMUTABLE]).await?;
+    let h = Handoff::new(&created, true)?;
+    state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+    if let Err(e) = fill(state, account_id, &message_url(&h.draft), d).await {
+        // Don't leave a half-built copy in Drafts. If that fails too, the next attempt does it.
+        match draft_sync::delete_remote(state, account_id, &h.draft).await {
+            Ok(()) => state.db.with(|c| set_handoff(c, row, None))?,
+            Err(e) => log::warn!("couldn't delete an unsent draft yet: {e}"),
+        }
+        return Err(e);
+    }
+    deliver(state, row, account_id, h).await
+}
+
+fn message_url(id: &str) -> String {
+    format!("{}/me/messages/{id}", graph::base())
+}
+
+/// Asks Graph to send a finished draft, having noted that it was asked.
+pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
+    h.asked_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+    // An empty JSON body rather than none, so the POST carries a Content-Length.
+    match graph_call(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
+        Ok(_) => Ok(h.sent()),
+        // No answer (or a server error, or no such draft any more): Graph may have sent it.
+        Err(e) if outcome_unknown(&e) => match whereabouts(state, account_id, &h).await {
+            Ok(Whereabouts::Sent) => Ok(h.sent()),
+            // Asked about again before the next attempt.
+            _ => Err(AppError::Other(format!("no answer on whether it was sent ({e})"))),
+        },
+        Err(e) => {
+            // Turned down: it certainly hasn't gone.
+            h.asked_at = None;
+            state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+            Err(e)
+        }
+    }
+}
+
+/// An earlier attempt asked Graph to send it, and what came of that isn't known.
+pub async fn resume(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
+    match whereabouts(state, account_id, &h).await? {
+        Whereabouts::Sent => Ok(h.sent()),
+        Whereabouts::Draft => deliver(state, row, account_id, h).await,
+        Whereabouts::Missing => {
+            h.missing += 1;
+            state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+            let message = "it's neither in Drafts nor in Sent".to_string();
+            Err(if h.missing >= MISSING_LIMIT { AppError::Graph { status: 404, message } } else { AppError::Other(message) })
+        }
+    }
+}
+
+enum Whereabouts {
+    Draft,
+    Sent,
+    /// No such message. That alone doesn't say it went: it may have been deleted unsent.
+    Missing,
+}
+
+async fn whereabouts(state: &AppState, account_id: i64, h: &Handoff) -> Result<Whereabouts> {
+    match graph_call(state, account_id, Method::GET, &format!("{}?$select=isDraft", message_url(&h.draft)), None, &[PREFER_IMMUTABLE]).await {
+        Ok(v) if v["isDraft"] == json!(false) => return Ok(Whereabouts::Sent),
+        Ok(_) => return Ok(Whereabouts::Draft),
+        Err(AppError::Graph { status: 404, .. }) => {}
+        Err(e) => return Err(e),
+    }
+    // In case its id did change: the sent copy has the draft's Message-ID.
+    let Some(id) = &h.internet_message_id else { return Ok(Whereabouts::Missing) };
+    let filter: String = url::form_urlencoded::byte_serialize(format!("internetMessageId eq '{}'", id.replace('\'', "''")).as_bytes()).collect();
+    let url = format!("{}/me/messages?$filter={}&$select=id,isDraft&$top=5", graph::base(), filter.replace('+', "%20"));
+    let found = graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
+    let sent = found["value"].as_array().into_iter().flatten().any(|m| m["isDraft"] == json!(false));
+    Ok(if sent { Whereabouts::Sent } else { Whereabouts::Missing })
+}
+
+/// Notes what a send has on the server (None: nothing any more).
+fn set_handoff(conn: &Connection, row: i64, h: Option<&Handoff>) -> Result<()> {
+    let json = h.map(serde_json::to_string).transpose()?;
+    conn.execute("UPDATE outbox SET server_draft = ?2 WHERE id = ?1", params![row, json])?;
+    Ok(())
+}
+
+pub fn handoff(conn: &Connection, row: i64) -> Result<Option<Handoff>> {
+    let json: Option<String> = conn.query_row("SELECT server_draft FROM outbox WHERE id = ?1", [row], |r| r.get(0)).optional()?.flatten();
+    Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+}
+
+/// Drafts on the server that are sends on their way: a draft sync mustn't take one for a
+/// draft of yours.
+pub fn drafts_on_their_way(conn: &Connection, account_id: i64) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(server_draft, '$.draft') FROM outbox
+         WHERE account_id = ?1 AND server_draft IS NOT NULL AND json_extract(server_draft, '$.own') AND status IN ('pending', 'inflight')",
+    )?;
+    let ids = stmt.query_map([account_id], |r| r.get(0))?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Takes out the forwarded attachments you removed, and adds the files.
+async fn fill(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result<()> {
     if d.kind == DraftKind::Forward && !d.dropped_attachments.is_empty() {
         let list = graph_call(state, account_id, Method::GET, &format!("{msg}/attachments?$select=id,name,isInline"), None, &[PREFER_IMMUTABLE]).await?;
         for a in list["value"].as_array().into_iter().flatten() {
@@ -94,22 +234,12 @@ async fn fill_and_send(state: &AppState, account_id: i64, msg: &str, d: &Draft) 
             upload(state, account_id, msg, f, &data).await?;
         }
     }
-    // An empty JSON body rather than none, so the POST carries a Content-Length.
-    match graph_call(state, account_id, Method::POST, &format!("{msg}/send"), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
-        // No answer (or a server error): Graph may have sent it anyway, and a retry would
-        // send it twice. A sent draft leaves Drafts; one still there as a draft wasn't sent.
-        Err(e) if outcome_unknown(&e) => match graph_call(state, account_id, Method::GET, &format!("{msg}?$select=isDraft"), None, &[PREFER_IMMUTABLE]).await {
-            Err(AppError::Graph { status: 404, .. }) => Ok(Value::Null),
-            Ok(v) if v["isDraft"] == json!(false) => Ok(Value::Null),
-            _ => Err(e),
-        },
-        other => other,
-    }
+    Ok(())
 }
 
 /// An error that leaves it unknown whether Graph acted on the request.
 fn outcome_unknown(e: &AppError) -> bool {
-    matches!(e, AppError::Http(_)) || matches!(e, AppError::Graph { status, .. } if *status >= 500)
+    matches!(e, AppError::Http(_)) || matches!(e, AppError::Graph { status, .. } if *status >= 500 || *status == 404)
 }
 
 /// A big file through an upload session. The upload URL carries its own authorization, so

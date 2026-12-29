@@ -72,11 +72,13 @@
   let dragging = $state(false);
   /** The original's attachments, when forwarding. */
   let forwarded = $state<Attachment[]>([]);
-  let forwardedKnown = c.kind !== "forward" || c.referenceMessageId === null;
+  /** Until the original's attachments have been looked up. */
+  let listing: Promise<void> | null = null;
   const keptForwarded = $derived(forwarded.filter((a) => !c.droppedAttachments.includes(a.name)));
 
   if (c.kind === "forward" && c.referenceMessageId !== null) {
-    api.listAttachments(c.referenceMessageId).then((a) => ((forwarded = a), (forwardedKnown = true)), () => {});
+    // Couldn't be listed: asked about like a message without any, rather than not at all.
+    listing = api.listAttachments(c.referenceMessageId).then((a) => void (forwarded = a), () => {}).finally(() => (listing = null));
   }
 
   async function addFiles(files: File[]) {
@@ -149,16 +151,20 @@
   let sendPressed = 0;
 
   function forgotAttachment(): boolean {
-    if (c.attachments.length || attaching || keptForwarded.length || !forwardedKnown || !editor) return false;
+    if (c.attachments.length || attaching || keptForwarded.length || !editor) return false;
     return mentionsAttachment(`${c.kind === "new" ? subject : ""}\n${ownText(editor.getJSON())}`);
   }
 
   /** Every way of sending comes here. The second time, it goes without the attachment. */
-  function send(at?: Date) {
+  async function send(at?: Date) {
     // Ctrl+Enter held down or pressed twice in a hurry isn't an answer to a question not seen yet.
     const now = Date.now();
     const hurried = now - sendPressed < AGAIN_MS;
     sendPressed = now;
+    if (listing) {
+      await listing;
+      if (mail.composer !== c) return;
+    }
     if (forgot) {
       if (!hurried) mail.send(at ?? forgot.at);
     } else if (forgotAttachment()) forgot = { at };
@@ -584,7 +590,7 @@
       if (inline) root?.scrollIntoView({ block: "nearest" });
     }
     return keymap.register([
-      { id: "compose.send", keys: "ctrl+Enter", label: "Send", group: "Compose", when: () => mail.composerActive, run: () => send() },
+      { id: "compose.send", keys: "ctrl+Enter", label: "Send", group: "Compose", when: () => mail.composerActive, run: (e) => { if (!e.repeat) send(); } },
       { id: "compose.forgot.close", keys: "Escape", label: "Don't send yet (attachment missing)", group: "Compose", when: () => mail.composerActive && forgot !== null, run: () => (forgot = null) },
       { id: "compose.later", keys: "ctrl+shift+Enter", label: "Send later", group: "Compose", when: () => mail.composerActive, run: () => ask("later") },
       { id: "compose.remind", keys: "ctrl+shift+h", label: "Remind me if nobody replies", group: "Compose", when: () => mail.composerActive, run: () => ask("remind") },

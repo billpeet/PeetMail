@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test, expect, bodyRequests, messageBody, row, selectedRow, snap, syncNow, waitForQuiet } from "./fixtures";
 
 test("j/k move the selection and Enter/Esc open and close the reader", async ({ inbox: page }) => {
@@ -134,6 +136,22 @@ test("bodies are prefetched after sync, so opening needs no network", async ({ i
   await page.keyboard.press("Enter");
   await expect(messageBody(page).locator("body")).toContainText("Just landed in your inbox.");
   expect(bodyRequests(fake, ids[0], before)).toEqual([]);
+});
+
+test("showing a quote that sits in one of the sender's links doesn't open the link", async ({ inbox: page, fake, app }) => {
+  await fake.control("deliver", { subject: "RE: Rooms", conversationId: "conv-rooms", receivedAt: new Date(Date.now() - 3_600_000).toISOString(), body: "<p>Which one?</p>" });
+  await fake.control("deliver", { subject: "RE: Rooms", conversationId: "conv-rooms", body: `<p>The big one.</p><a href="https://tracker.example/x"><blockquote type="cite">Which one?</blockquote></a>` });
+  await syncNow(page, fake);
+  await row(page, "conv-rooms").click();
+  await page.keyboard.press("Enter");
+  const reply = page.getByTestId("message-body").last().contentFrame();
+  await reply.getByTestId("quote-toggle").click();
+  await expect(reply.getByText("Which one?")).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(await readFile(join(app.dataDir, "opened.txt"), "utf8").catch(() => "")).toBe("");
+  // The link itself still works.
+  await reply.getByText("Which one?").click();
+  await expect.poll(() => readFile(join(app.dataDir, "opened.txt"), "utf8").catch(() => "")).toContain("tracker.example");
 });
 
 test("what a reply quotes is folded away, and q or its button shows it", async ({ inbox: page, fake }, testInfo) => {

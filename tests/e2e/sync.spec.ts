@@ -169,4 +169,14 @@ test.describe("a folder with more mail than a delta query lists", () => {
     await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS + 1} conversations`);
     expect(fake.requestsSince(before).filter((r) => r.path.endsWith("/messages") && r.path.includes("inbox"))).toEqual([]);
   });
+
+  test("misses nothing when mail is deleted while it's being listed", async ({ page, fake }) => {
+    await fake.control("config", { deltaCap: 20, tidyWhileListing: 10 });
+    await signIn(page, fake.clientId);
+    await waitForSyncIdle(page);
+    expect(fake.state.config.tidyWhileListing).toBe(0);
+    await syncNow(page, fake); // the deleted ones go
+    const inbox = [...fake.state.messages.values()].filter((m) => m.parentFolderId === "AAMkAGI2-inbox");
+    await expect(page.getByTestId("thread-count")).toHaveText(`${new Set(inbox.map((m) => m.conversationId)).size} conversations`);
+  });
 });

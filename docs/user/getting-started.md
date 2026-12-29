@@ -91,17 +91,19 @@ While conversations are selected, **e**, **#**, **u**, **s**, **h**, **H** and *
 
 ### If nobody replies
 
-Waiting for an answer? Press **Ctrl+Shift+H** while you write (or click the bell next to **Send later**) and pick a time. If nobody has replied by then, the conversation comes back to the top of your inbox, marked **No reply**, with a notification. If somebody does reply, you hear nothing more about it. Out-of-office replies don't count.
+Waiting for an answer? Press **Ctrl+Shift+H** while you write (or click the bell next to **Send later**) and pick a time. If nobody has replied by then, the conversation comes back to the top of your inbox, marked **No reply**, with a notification. If somebody does reply, you hear nothing more about it. Out-of-office replies don't count. If your message goes out late (you were offline, say) and the time you picked has already passed, people get as long to answer as they would have had.
 
-**H** (Shift+H) does the same for a conversation you've already sent or received; pressing it again changes or removes the reminder. You can archive the conversation meanwhile. Snoozed (**g h**) lists what you're waiting for, marked **If no reply**: **u** brings one back now and **e** drops its reminder. Once one is back in your inbox, **e** is done with it, **h** puts it off, and writing again settles it.
+**H** (Shift+H) does the same for a conversation you've already sent or received; pressing it again changes or removes the reminder. You can archive the conversation meanwhile. Snoozed (**g h**) lists what you're waiting for, marked **If no reply**: **u** brings one back now, **h** gives it another time and **e** drops its reminder; the mail itself stays where it is. Once one is back in your inbox, **e** is done with it, **h** puts it off, and writing again settles it.
 
 Reminders are kept on the PC you set them on, and come up while PeetMail is running there and can check for new mail.
 
 ## Reading
 
-A reply usually repeats the messages before it. PeetMail folds those away, since they're already in the conversation above: press **q** to show them in every message, or click **•••** in one. Forwarded messages, and answers written between quoted lines, always show in full. So does the oldest message you have in a conversation, as what it repeats isn't on your PC.
+A reply usually repeats the messages before it. PeetMail folds those away, since they're already in the conversation above: press **q** to show them in every message, or click **•••** in one. Forwarded messages show in full, and so does the oldest message you have in a conversation, as what it repeats isn't on your PC.
 
-Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
+Some people answer inside the quoted text. PeetMail leaves a message whole when it can tell: when there's an answer between or after the quoted parts, or when the message says so ("see below", "in red"). Outlook doesn't mark such answers, so if a reply seems to be missing something, press **q**.
+
+Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to; you see what it says first), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
 ## Your mail on this PC
 

@@ -145,6 +145,24 @@ test("a draft from Outlook is sent through Outlook's copy", async ({ inbox: page
   expect(fake.state.drafts.size).toBe(0);
 });
 
+test("a draft from Outlook whose send lost its answer goes once", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await page.getByTestId("compose-body").click();
+  await fake.control("config", { dropSendResponse: 1, failDraftLookup: 1 });
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  await page.waitForTimeout(5000);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+  expect(fake.state.drafts.size).toBe(0);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  await syncNow(page, fake);
+  await expect(draftRows(page)).toHaveCount(0);
+});
+
 test.describe("undo send", () => {
   test.use({ undoSendSecs: 3 });
 

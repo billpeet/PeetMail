@@ -4,15 +4,24 @@
 // which only marks where it starts and runs to the end.
 //
 // When in doubt it folds nothing: hidden text you don't know about is worse than a long
-// message. So answers written between quoted lines stay as they are, and so does a message
-// with nothing of its own (a bare forward).
+// message. A quote has to say it's one ("On … wrote:", a From/Sent/To block), and nothing of
+// the sender's own may show in it. Outlook doesn't mark answers typed inside its quote at
+// all, so a message that speaks of them ("see below", "in red") isn't folded either. Nor is
+// one with nothing of its own (a bare forward).
 
 /** Elements that hold a quote. */
 const HOLDERS = ".gmail_quote, .peetmail_quote, .yahoo_quoted, .protonmail_quote, blockquote[type=cite]";
 /** Where Outlook's quote starts: by name (kept by sanitize.rs), then by how it draws the line. */
-const NAMED = "#divRplyFwdMsg, #appendonsend, #mail-editor-reference-message-container, .ms-outlook-mobile-reference-message";
+const NAMED = "#divRplyFwdMsg, #mail-editor-reference-message-container, .ms-outlook-mobile-reference-message";
 const STARTS = `${NAMED}, hr, div[style]`;
 const ORIGINAL_MESSAGE = /^-{3,}\s*Original Message\s*-{3,}$/i;
+/** "On Mon, 2 Nov 2026 at 10:00, Sam wrote:", in the languages it's most often in. */
+const WROTE = /(wrote|writes|schrieb|écrit|escribió|escribio|scritto|escreveu|schreef|geschreven|skrev|napisał|napisał\(a\)|kirjoitti)[^:]{0,80}:$/i;
+/** How such a line starts. */
+const OPENS = /^\s*(On|Am|Le|El|Il|Em|Op|Den|Dnia|W dniu)\s/;
+const isIntro = (text: string) => /[\d@]/.test(text) && text.length < 400 && WROTE.test(text.replace(/\s+/g, " ").trim());
+/** The sender's words for answers they typed into the quote. */
+const ANSWERS_INSIDE = /\b(below|in-?line|interspersed|highlighted|in (red|blue|green|purple|orange|pink|bold|caps|capitals|colou?r)|(my|our) (answers?|comments?|replies|responses|notes))\b/i;
 
 type Place = { node: Node; offset: number };
 
@@ -63,35 +72,52 @@ export function findQuote(body: HTMLElement): Range | null {
     const place = plainTextQuote(body);
     if (!place) return null;
     range.setStart(place.node, place.offset);
-    range.setEnd(body, body.childNodes.length);
+    range.setEndAfter(place.of);
   }
+  if (isBlank(range.cloneContents())) return null;
 
-  const around = (from: Range) => !isBlank(from.cloneContents());
   const before = doc.createRange();
   before.setStart(body, 0);
   before.setEnd(range.startContainer, range.startOffset);
   const after = doc.createRange();
   after.setStart(range.endContainer, range.endOffset);
   after.setEnd(body, body.childNodes.length);
-  return around(before) || around(after) ? range : null;
+  const own = [before.cloneContents(), after.cloneContents()];
+  if (own.every(isBlank) || own.some((part) => ANSWERS_INSIDE.test(part.textContent ?? ""))) return null;
+  return range;
 }
 
 /** Whether Outlook's quote starts at this element. */
 function startsQuote(el: HTMLElement): boolean {
   const style = (el.getAttribute("style") ?? "").toLowerCase().replace(/\s+/g, "");
   // Outlook on the web and phones: a line of its own width, then the header block.
-  if (el.tagName === "HR") return style.includes("display:inline-block") && style.includes("width:98%") && !!el.nextElementSibling;
-  if (el.matches(NAMED)) return true;
+  if (el.tagName === "HR") return style.includes("display:inline-block") && style.includes("width:98%") && hasHeaders(el.nextElementSibling);
   // Outlook on the desktop: a header block with a line along its top. Its colours are always these.
-  return /border:none;border-top:solid#(e1e1e1|b5c4df)/.test(style) && !!el.querySelector("b, strong");
+  return (el.matches(NAMED) || /border:none;border-top:solid#(e1e1e1|b5c4df)/.test(style)) && hasHeaders(el);
 }
+
+/** Outlook's From, Sent, To and Subject, in whatever language: labels in bold. */
+const hasHeaders = (el: Element | null) => !!el && [...el.querySelectorAll("b, strong")].filter((b) => b.textContent!.trim().endsWith(":")).length >= 3;
 
 /** A holder with nothing of the sender's own in it: an "On … wrote:", then the quote. A
  * forward has its header and text there instead of a blockquote, and isn't a repeat. */
 function isWholeQuote(holder: HTMLElement): boolean {
-  if (holder.tagName === "BLOCKQUOTE" || holder.matches(".yahoo_quoted, .protonmail_quote")) return true;
+  if (holder.tagName === "BLOCKQUOTE") return !/^\s*Begin forwarded message:/i.test(holder.textContent ?? "");
   const quote = holder.querySelector("blockquote");
-  if (!quote) return false;
+  // Yahoo has only the introduction, then the message.
+  if (!quote) {
+    const text = holder.textContent!.trimStart();
+    return holder.matches(".yahoo_quoted") && [...holder.querySelectorAll("div, p, span")].some((el) => isIntro(el.textContent!) && text.startsWith(el.textContent!.trim()));
+  }
+  const intro = holder.ownerDocument.createRange();
+  intro.setStart(holder, 0);
+  intro.setEndBefore(quote);
+  const above = intro.cloneContents();
+  if (/^\s*-{5,}/.test(above.textContent ?? "")) return false; // "---- Forwarded message ----"
+  if (!isIntro(above.textContent ?? "")) {
+    above.querySelectorAll(".gmail_attr").forEach((a) => a.remove());
+    if (!isBlank(above)) return false;
+  }
   const rest = holder.ownerDocument.createRange();
   rest.setStartAfter(quote);
   rest.setEnd(holder, holder.childNodes.length);
@@ -106,24 +132,28 @@ function isBlank(part: DocumentFragment): boolean {
 }
 
 /** Where the "> " lines at the end of a plain-text message start, with the line that
- * introduces them, or an "Original Message" line. */
-function plainTextQuote(body: HTMLElement): Place | null {
-  const plain = body.childElementCount === 1 && body.firstElementChild!.tagName === "PRE" ? body.firstElementChild! : body.querySelector(".PlainText");
+ * introduces them (without one they may be anything), or an "Original Message" line with its
+ * headers. `of`: the element that holds the text. */
+function plainTextQuote(body: HTMLElement): (Place & { of: Element }) | null {
+  const parts = body.querySelectorAll(".PlainText");
+  const plain = body.childElementCount === 1 && body.firstElementChild!.tagName === "PRE" ? body.firstElementChild! : parts.length === 1 ? parts[0] : null;
   if (!plain) return null;
   const lines = linesOf(plain);
   const original = lines.findIndex((l) => ORIGINAL_MESSAGE.test(l.text.trim()));
-  if (original >= 0) return lines[original];
+  if (original >= 0) {
+    const headers = lines.slice(original + 1, original + 6).filter((l) => /^\s*[^\s:]{2,20}\s?:\s+\S/.test(l.text));
+    return headers.length >= 2 ? { ...lines[original], of: plain } : null;
+  }
 
   const quoted = (l: { text: string }) => l.text.trimStart().startsWith(">");
   const last = lines.findLastIndex((l) => l.text.trim() !== "" && !quoted(l));
-  let first = lines.findIndex((l, i) => i > last && quoted(l));
-  if (first < 0 || lines.some((l, i) => i < last && quoted(l))) return null;
-  // "On Tue, 3 Nov 2026, Sam wrote:", which may have wrapped.
-  if (last >= 0 && first - last <= 2 && lines[last].text.trimEnd().endsWith(":")) {
-    first = last;
-    if (!/^\s*On\s/.test(lines[last].text) && /^\s*On\s/.test(lines[last - 1]?.text ?? "")) first = last - 1;
-  }
-  return lines[first];
+  const first = lines.findIndex((l, i) => i > last && quoted(l));
+  if (last < 0 || first < 0 || first - last > 2 || lines.some((l, i) => i < last && quoted(l))) return null;
+  // The introduction may have wrapped.
+  const above = lines[last - 1]?.text ?? "";
+  const wrapped = OPENS.test(above) && !OPENS.test(lines[last].text);
+  if (!isIntro(wrapped ? `${above} ${lines[last].text}` : lines[last].text)) return null;
+  return { ...lines[wrapped ? last - 1 : last], of: plain };
 }
 
 /** A plain-text element's lines (split by line breaks and, in <pre>, newlines), and where each starts. */

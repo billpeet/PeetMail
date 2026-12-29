@@ -86,6 +86,25 @@ test("a message sent with a reminder waits in Snoozed, and comes back when nobod
   await expect(row(page, conversation).getByTestId("thread-no-reply")).toHaveCount(0);
 });
 
+test("in Snoozed, h and e change the reminder and leave the mail in the inbox", async ({ inbox: page }) => {
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("H");
+  await preset(page, "week").click();
+  await expect(page.getByTestId("toast")).toContainText("You'll be reminded");
+  await go(page, "h", "snoozed");
+  await expect(row(page, "conv-plain").getByTestId("thread-if-no-reply")).toBeVisible();
+  await page.keyboard.press("h");
+  await page.getByTestId("snooze-input").fill("in 3 hours");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("toast")).toContainText("Snoozed until");
+  await expect(row(page, "conv-plain").getByTestId("thread-if-no-reply")).toBeVisible();
+  await page.keyboard.press("e");
+  await expect(page.getByTestId("toast")).toContainText("Reminder removed");
+  await expect(row(page, "conv-plain")).toHaveCount(0);
+  await goInbox(page);
+  await expect(row(page, "conv-plain")).toBeVisible();
+});
+
 test("H sets, changes and removes a conversation's reminder, and leaves it where it is", async ({ inbox: page }, testInfo) => {
   await selectWithKeys(page, "conv-plain");
   await page.keyboard.press("H");

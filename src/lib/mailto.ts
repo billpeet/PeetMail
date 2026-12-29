@@ -43,3 +43,10 @@ export function parseMailto(url: string): Mailto {
   }
   return { to: to.join(", "), cc: cc.join(", "), bcc: bcc.join(", "), subject, body: body.join("\n") };
 }
+
+/** The email a mailing list's `mailto:` link asks for. The list's sender wrote it and it goes
+ * out in your name, so: one recipient, a short text, and the dialog shows all of it first. */
+export function unsubscribeMail(url: string): { to: string; subject: string; body: string } {
+  const { to, subject, body } = parseMailto(url);
+  return { to: to.split(",")[0].trim(), subject: subject.slice(0, 200) || "unsubscribe", body: body.trim().slice(0, 1000) || "unsubscribe" };
+}

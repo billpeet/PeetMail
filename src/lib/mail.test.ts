@@ -93,6 +93,14 @@ describe("drafts", () => {
     await mail.refreshDrafts();
   });
 
+  it("sent twice before the first is through, it goes once", async () => {
+    reset();
+    const before = sentInputs.length;
+    mail.composer = composer({ to: "p@x.com", body: "once" });
+    await Promise.all([mail.send(), mail.send()]);
+    expect(sentInputs.length).toBe(before + 1);
+  });
+
   it("closing an empty one leaves nothing behind", async () => {
     reset();
     mail.composer = composer({ kind: "reply", to: "a@b.c", subject: "RE: x" });

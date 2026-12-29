@@ -35,6 +35,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0023_folders_cut_off.sql"),
     include_str!("../migrations/0024_mailing_lists.sql"),
     include_str!("../migrations/0025_followups.sql"),
+    include_str!("../migrations/0026_outbox_server_draft.sql"),
+    include_str!("../migrations/0027_list_folders_again.sql"),
 ];
 
 pub struct Db {
@@ -956,12 +958,13 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Ends a server search: what it added leaves the cache again (snoozed mail stays, its
-/// snooze needs it) and the rest goes back to normal pruning. Returns how many messages went.
+/// Ends a server search: what it added leaves the cache again (snoozed mail and mail with a
+/// "no reply" reminder stay: those need it) and the rest goes back to normal pruning. Returns how many messages went.
 pub fn clear_search_cache(conn: &Connection) -> Result<usize> {
     let n = conn.execute(
         "DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1)
-           AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')",
+           AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')
+           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)",
         [],
     )?;
     conn.execute("DELETE FROM search_cache", [])?;
@@ -1061,12 +1064,14 @@ impl Scope {
                 if !conn.query_row("SELECT EXISTS (SELECT 1 FROM followups WHERE fired_at IS NOT NULL)", [], |r| r.get(0))? {
                     return Ok(format!("m.folder_id IN ({ROLE_FOLDERS})"));
                 }
+                // CROSS JOIN keeps the order written: from the few reminders to their mail, not
+                // through all mail.
                 format!(
                     "m.id IN (SELECT i.id FROM messages i WHERE i.folder_id IN ({ROLE_FOLDERS})
                               UNION ALL
-                              SELECT w.id FROM followups fu JOIN accounts a ON a.id = fu.account_id
-                              JOIN messages w ON w.account_id = fu.account_id AND w.conversation_id = fu.conversation_id
-                              JOIN folders f ON f.id = w.folder_id
+                              SELECT w.id FROM followups fu CROSS JOIN accounts a ON a.id = fu.account_id
+                              CROSS JOIN messages w ON w.account_id = fu.account_id AND w.conversation_id = fu.conversation_id
+                              CROSS JOIN folders f ON f.id = w.folder_id
                               WHERE fu.fired_at IS NOT NULL AND a.token_blob IS NOT NULL AND NOT {HIDDEN_ROLES})"
                 )
             }
@@ -1156,6 +1161,16 @@ pub fn list_threads(
     Ok(rows)
 }
 
+/// How SQLite would find the inbox's mail, step by step.
+#[cfg(test)]
+pub fn inbox_plan(conn: &Connection) -> Result<Vec<String>> {
+    let mut params = Vec::new();
+    let sql = Scope::Inbox.sql(conn, &mut params)?;
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN SELECT m.id FROM messages m WHERE {sql}"))?;
+    let steps = stmt.query_map(rusqlite::params_from_iter(params), |r| r.get(3))?;
+    Ok(steps.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Conversations (and unread conversations) in a scope matching a filter. Used for split tab counts.
 pub fn count_threads(conn: &Connection, scope: Scope, filter: &crate::query::Filter) -> Result<(i64, i64)> {
     let mut params = Vec::new();
@@ -1237,6 +1252,17 @@ pub fn conversation_states(
 /// Notes that a sync which began at `at` got all of an account's mail.
 pub fn set_mail_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
     conn.execute("UPDATE accounts SET mail_checked_at = ?2 WHERE id = ?1", params![account_id, at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()])?;
+    Ok(())
+}
+
+/// Notes a sync that began at `at` and couldn't get some folder. A folder that keeps failing
+/// mustn't hold reminders back for good, so after a day of it this counts as well.
+pub fn set_mail_partly_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    let day_before = (at - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let last: Option<String> = conn.query_row("SELECT mail_checked_at FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?;
+    if last.is_some_and(|l| l < day_before) {
+        set_mail_checked(conn, account_id, at)?;
+    }
     Ok(())
 }
 
@@ -1626,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_that_may_have_been_cut_off_are_listed_again() {
+    fn outlook_folders_are_listed_again_whatever_is_left_in_them() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_to(&mut c, 22).unwrap();
         let folder = |c: &Connection, provider: &str, name: &str, messages: i64| {
@@ -1646,7 +1672,7 @@ mod tests {
         let (big, small, gmail) = (folder(&c, "microsoft", "big", 5000), folder(&c, "microsoft", "small", 4000), folder(&c, "google", "gmail", 5000));
         migrate(&mut c).unwrap();
         let link = |f: i64| c.query_row("SELECT delta_link FROM folders WHERE id = ?1", [f], |r| r.get::<_, Option<String>>(0)).unwrap();
-        assert_eq!((link(big), link(small).as_deref(), link(gmail).as_deref()), (None, Some("link"), Some("link")));
+        assert_eq!((link(big), link(small).as_deref(), link(gmail).as_deref()), (None, None, Some("link")));
     }
 
     #[test]

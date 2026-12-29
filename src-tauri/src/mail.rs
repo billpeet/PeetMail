@@ -205,8 +205,8 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         }
         return Ok(());
     }
-    sync_mail(app, state, account.id).await?;
-    state.db.with(|c| db::set_mail_checked(c, account.id, began))?;
+    let complete = sync_mail(app, state, account.id).await?;
+    state.db.with(|c| if complete { db::set_mail_checked(c, account.id, began) } else { db::set_mail_partly_checked(c, account.id, began) })?;
     // Calendar problems (e.g. a tenant that blocks calendar access) mustn't stop mail.
     if let Err(e) = traced("sync.calendar", vec![attr(Key::Provider, "microsoft")], crate::calendar::sync_account(app, state, account.id)).await {
         log::warn!("calendar sync failed for {}: {e}", account.email);
@@ -215,7 +215,8 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
 }
 
 /// Syncs a Microsoft account's folders, then drops the mail found gone from all of them.
-async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
+/// Returns whether it got all of them.
+async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<bool> {
     let mut gone = Vec::new();
     let synced = sync_folders(app, state, account_id, &mut gone).await;
     // Even when a folder failed: what the others found still counts.
@@ -239,7 +240,7 @@ async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> 
     if changed {
         folders_changed(app, account_id);
     }
-    synced.map(|_| ())
+    synced
 }
 
 fn folders_changed(app: &Core, account_id: i64) {
@@ -349,25 +350,44 @@ fn delta_limit() -> usize {
     crate::testenv::get("PEETMAIL_DELTA_LIMIT").and_then(|v| v.parse().ok()).unwrap_or(DELTA_LIMIT)
 }
 
+/// Messages a page of an ordinary listing asks for.
+const LIST_PAGE: usize = 100;
+
 /// Lists a folder's messages since `cutoff` the ordinary way and stores the ones not in
 /// `listed`, for a folder with more than a delta query gives.
+///
+/// Each page asks for what's older than the last one, by date. Graph's own next page counts
+/// from the top (`$skip`), so mail filed or deleted meanwhile would move others past it unseen.
 async fn list_rest(app: &Core, state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, meeting_field: bool, listed: &mut HashSet<String>) -> Result<()> {
-    let mut url = Url::parse_with_params(
-        &format!("{}/me/mailFolders/{}/messages", graph::base(), folder.remote_id),
-        &[
-            ("$select", select_fields(meeting_field)),
-            ("$filter", format!("receivedDateTime ge {cutoff}")),
-            ("$orderby", "receivedDateTime desc".to_string()),
-            ("$top", "100".to_string()),
-        ],
-    )
-    .expect("valid url")
-    .to_string();
+    let page_before = |before: Option<&str>| {
+        let filter = match before {
+            Some(b) => format!("receivedDateTime ge {cutoff} and receivedDateTime lt {b}"),
+            None => format!("receivedDateTime ge {cutoff}"),
+        };
+        Url::parse_with_params(
+            &format!("{}/me/mailFolders/{}/messages", graph::base(), folder.remote_id),
+            &[("$select", select_fields(meeting_field)), ("$filter", filter), ("$orderby", "receivedDateTime desc".into()), ("$top", LIST_PAGE.to_string())],
+        )
+        .expect("valid url")
+        .to_string()
+    };
+    let mut before: Option<String> = None;
+    let mut url = page_before(None);
+    // Graph's own next page, in case it won't take the dates.
+    let mut fallback: Option<String> = None;
     let mut added = 0;
     loop {
         let asked = Instant::now();
-        let page = graph_get(state, account_id, &url, &[PREFER_IMMUTABLE]).await?;
+        let page = match graph_get(state, account_id, &url, &[PREFER_IMMUTABLE]).await {
+            Err(AppError::Graph { status: 400, message }) if fallback.is_some() => {
+                log::warn!("listing by date rejected ({message}), going by position");
+                url = fallback.take().unwrap_or_default();
+                continue;
+            }
+            other => other?,
+        };
         let mut items = page["value"].as_array().cloned().unwrap_or_default();
+        let oldest = items.last().and_then(|i| i["receivedDateTime"].as_str()).and_then(second_after);
         items.retain(|i| i["id"].as_str().is_some_and(|id| listed.insert(id.to_string())));
         if !items.is_empty() {
             added += items.len();
@@ -375,13 +395,26 @@ async fn list_rest(app: &Core, state: &AppState, account_id: i64, folder: &Folde
             store_page(state, account_id, folder.id, &items, asked, None)?;
             let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
         }
-        match page["@odata.nextLink"].as_str() {
-            Some(next) => url = next.to_string(),
-            None => break,
-        }
+        let Some(next) = page["@odata.nextLink"].as_str() else { break };
+        (url, fallback) = match oldest {
+            Some(o) if before.as_ref().is_none_or(|b| o < *b) => {
+                let by_date = page_before(Some(&o));
+                before = Some(o);
+                (by_date, Some(next.to_string()))
+            }
+            // A whole page from the same second: only its position gets past it.
+            _ => (next.to_string(), None),
+        };
     }
     log::info!("folder {}: {added} messages more than a delta query lists", folder.id);
     Ok(())
+}
+
+/// The second after a time from Graph. It shows whole seconds but compares with what it cut
+/// off, so "before 10:00:00" would leave out a message from 10:00:00.4.
+fn second_after(at: &str) -> Option<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc);
+    Some((at + Duration::seconds(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// `began`: `db::resyncs` from before `folder` was read. Returns false if something has to be
