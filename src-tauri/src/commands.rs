@@ -1064,6 +1064,9 @@ pub struct SendInput {
     /// The saved draft this is, which sending removes.
     #[serde(default)]
     draft_id: Option<i64>,
+    /// The files it had when the composer last saved or opened it.
+    #[serde(default)]
+    had: Option<Vec<i64>>,
     /// The conversation it answers, for the draft it's kept as until it has gone.
     #[serde(default)]
     conversation_id: Option<String>,
@@ -1151,6 +1154,12 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         // draft without its send.
         let tx = conn.transaction()?;
         let c = &tx;
+        if let (Some(id), Some(had)) = (draft.draft_id, &input.had) {
+            let (came, _) = drafts::files_since(c, id, input.account_id, had)?;
+            if let Some(f) = came.first() {
+                return Err(AppError::Other(format!("{} was attached to this draft somewhere else just now. Check it, then send again.", f.name)));
+            }
+        }
         draft.draft_id = Some(keep_as_draft(c, input.account_id, input.conversation_id.clone(), &draft)?);
         let id = outbox::enqueue_at(c, input.account_id, reference.as_deref(), &Op::Send(draft.clone()), at)?;
         tx.commit()?;
@@ -1239,10 +1248,15 @@ fn body_bytes(body: &tauri::ipc::InvokeBody) -> Option<std::borrow::Cow<'_, [u8]
 /// Saves the composer's message as a draft (as it's typed, and when it's closed). Returns
 /// the draft's id, which later saves pass back.
 #[tauri::command]
-pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, account_id: i64, draft: drafts::DraftDoc) -> Result<i64> {
+pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, account_id: i64, mut draft: drafts::DraftDoc, had: Option<Vec<i64>>) -> Result<i64> {
     let id = state.db.with(|conn| {
         let tx = conn.transaction()?;
         let c = &tx;
+        if let (Some(id), Some(had)) = (id, had) {
+            let (came, went) = drafts::files_since(c, id, account_id, &had)?;
+            draft.attachments.retain(|f| f.content_id.is_some() || !went.contains(&f.id));
+            draft.attachments.extend(came);
+        }
         let saved = drafts::save(c, id, account_id, &draft)?;
         // Up to the server a moment later (one push for a burst of typing).
         outbox::enqueue_push_draft(c, account_id, saved.id)?;

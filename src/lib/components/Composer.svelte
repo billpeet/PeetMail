@@ -30,7 +30,7 @@
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
   import { PictureNode } from "#lib/pictureNode.js";
-  import { attached, going, isPicture, PICTURE_ACCEPT, pictureSize, shownWidth, withoutEmbedded } from "#lib/pictures.js";
+  import { attached, going, isPicture, PICTURE_ACCEPT, pictureSize, shownWidth, withoutEmbedded, sameId } from "#lib/pictures.js";
   import { layout } from "#lib/layout.svelte.js";
   import { mentionsAttachment, ownText } from "#lib/forgotten.js";
 
@@ -126,7 +126,7 @@
     pictureInput?.click();
   }
 
-  const pictureFile = (cid: string) => c.attachments.find((f) => f.contentId === cid);
+  const pictureFile = (cid: string) => c.attachments.find((f) => f.contentId && sameId(cid, f.contentId));
 
   const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
 

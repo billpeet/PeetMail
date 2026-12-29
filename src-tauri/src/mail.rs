@@ -200,6 +200,7 @@ async fn sync_account(app: &Core, state: &AppState, account: &Account) -> Result
     match crate::draft_sync::pull(state, account.id).await {
         Ok(true) => {
             let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+            crate::outbox::kick(app.clone()); // one of them may have something to put up
         }
         Ok(false) => {}
         Err(e) => log::warn!("drafts sync failed for account {}: {e}", account.id),

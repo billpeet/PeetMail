@@ -1,4 +1,4 @@
-import { closed, test, expect, row, syncNow } from "./fixtures";
+import { closed, test, expect, row, syncNow, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,6 +12,12 @@ const draftRows = (page: Page) => page.getByTestId("draft-row");
 const contents = (list: Sent[], key = "contentBytes") => list.map((a) => `${a.name}: ${Buffer.from(a[key], "base64")}`).sort();
 const text = (name: string, content: string | Buffer) => ({ name, mimeType: "text/plain", buffer: Buffer.from(content) });
 const addresses = (list: Sent[]) => list.map((r) => r.emailAddress.address);
+
+/** `syncNow` while a composer is open: it has the keyboard then. */
+async function syncBehind(page: Page) {
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("sync_now"));
+  await waitForSyncIdle(page);
+}
 
 async function goToDrafts(page: Page) {
   await page.keyboard.press("g");
@@ -227,7 +233,8 @@ test("a file of the same name attached in Outlook while one's answer was lost st
   await expect.poll(() => fake.state.config.loseAttachmentAnswer, { timeout: 10_000 }).toBe(0);
   await fake.control("draft-update", { id, attach: { name: "plan.txt", text: "Outlook's" } });
   const both = ["plan.txt: Outlook's", "plan.txt: the plan"];
-  await expect.poll(() => fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length, { timeout: 20_000 }).toBe(2);
+  // (The fake lists only requests it answered.)
+  await expect.poll(() => fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length, { timeout: 20_000 }).toBe(1);
   await expect.poll(() => contents(serverDrafts(fake)[0].attachments)).toEqual(both);
   await page.waitForTimeout(1500); // noted
   await page.keyboard.press("Escape");
@@ -256,7 +263,7 @@ test("a file attached in Outlook to a draft that's open here shows, and stays wh
     await page.waitForTimeout(1500); // noted
   };
   await subject("One");
-  await syncNow(page, fake);
+  await syncBehind(page);
   await expect(files).toHaveCount(2);
   await expect(page.getByTestId("toast")).toContainText("Attached in Outlook: photo.txt");
   await subject("Two");
@@ -265,16 +272,30 @@ test("a file attached in Outlook to a draft that's open here shows, and stays wh
   // Taken out here, it goes there.
   await files.filter({ hasText: "photo.txt" }).getByRole("button").last().click();
   await expect.poll(() => contents(serverDrafts(fake)[0].attachments), { timeout: 10_000 }).toEqual(["plan.txt: the plan"]);
-  await syncNow(page, fake);
+  await page.waitForTimeout(1500); // noted
+  await syncBehind(page);
   await expect(files).toHaveCount(1);
 });
 
 test("a picture Outlook refers to in another way is still in the text, and sent", async ({ inbox: page, fake }) => {
-  const { id } = await fake.control("draft", { subject: "Outlook started this", html: '<div>Hi <img src="cid:pic%40host" width="20"></div>', to: ["priya@fabrikam.io"], attachments: [{ name: "pic.png", contentId: "pic@host" }] });
+  const { id } = await fake.control("draft", { subject: "Outlook started this", html: '<div>Hi <img src="cid:pic@host" width="20"></div>', to: ["priya@fabrikam.io"], attachments: [{ name: "pic.png", contentId: "pic@host" }] });
   await syncNow(page, fake);
   await goToDrafts(page);
   await expect(draftRows(page)).toHaveCount(1);
-  await fake.control("draft-update", { id, subject: "Saved again", html: '<div>Hi <img src="cid:pic@host" width="20"></div>' });
+  // Open here with the old way of writing it when the new one comes in...
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("compose-body").getByTestId("text-picture")).toHaveCount(1);
+  await fake.control("draft-update", { id, subject: "Saved again", html: '<div>Hi <img src="cid:pic%40host" width="20"></div>' });
+  await syncBehind(page);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("still here");
+  await expect.poll(() => serverDrafts(fake)[0].html, { timeout: 10_000 }).toContain("still here");
+  await page.waitForTimeout(1500); // noted
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("composer")).toHaveCount(0);
+  // ...and opened with it.
+  await fake.control("draft-update", { id, subject: "Saved again", html: '<div>Hi <img src="cid:pic%40host" width="20"></div>' });
   await syncNow(page, fake);
   await expect(draftRows(page)).toContainText("Saved again");
   await page.keyboard.press("Enter");
@@ -282,7 +303,7 @@ test("a picture Outlook refers to in another way is still in the text, and sent"
   await page.keyboard.press("Control+Enter");
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
   const sent = sentOfKind(fake, "new")[0];
-  expect(sent.html).toContain("cid:pic@host");
+  expect(sent.html).toContain("cid:pic%40host");
   expect(sent.attachments.map((a: Sent) => a.name)).toEqual(["pic.png"]);
 });
 
@@ -365,8 +386,14 @@ test("after the update, a corrected file that never got to Outlook stays, and on
   await fake.control("draft-update", { id: there, detach: "there.txt", attach: { name: "there.txt", text: "newer" } });
   const again = await launchApp({ fake, dataDir: app.dataDir });
   try {
+    // It goes up by itself, so nothing changed there later can bring the old one back.
+    const inOutlook = () => contents(fake.state.drafts.get(here)!.attachments);
+    await expect.poll(inOutlook, { timeout: 20_000 }).toEqual(["FW: Quote: mail", "here.txt: corrected"]);
+    await again.page.waitForTimeout(1500); // noted
+    await fake.control("draft-update", { id: here, html: "<div>Hi again</div>" });
     await syncNow(again.page, fake);
     await goToDrafts(again.page);
+    await expect(draftRows(again.page).filter({ hasText: "Hi again" })).toHaveCount(1);
     await draftRows(again.page).filter({ hasText: "here" }).filter({ hasNotText: "there" }).click();
     await again.page.getByTestId("compose-body").click();
     await again.page.keyboard.press("Control+Enter");
@@ -377,7 +404,7 @@ test("after the update, a corrected file that never got to Outlook stays, and on
     await again.close();
   }
   db = new DatabaseSync(file);
-  expect(db.prepare("SELECT CAST(data AS TEXT) AS t FROM draft_files WHERE name = 'there.txt'").all().map((r) => r.t)).toEqual(["newer"]);
+  expect(db.prepare("SELECT CAST(f.data AS TEXT) AS t FROM drafts d, json_each(d.data, '$.attachments') a JOIN draft_files f ON f.id = json_extract(a.value, '$.id') WHERE f.name = 'there.txt'").all().map((r) => r.t)).toEqual(["newer"]);
   db.close();
 });
 

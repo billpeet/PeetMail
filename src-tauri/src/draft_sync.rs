@@ -514,7 +514,7 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
         let wanted: Vec<&Wanted> = pulled.files.iter().filter(|w| !keep_files || w.cid.is_some()).collect();
         // From before attachments were noted, and not changed there since.
         let as_left = local.is_some_and(|l| l.remote_version == Some(drafts::unnoted(version)));
-        let mut files = match fetch_files(state, account_id, local, &wanted, &pulled.html, !keep_files, as_left).await {
+        let (mut files, corrected) = match fetch_files(state, account_id, local, &wanted, &pulled.html, !keep_files, as_left).await {
             Ok(f) => f,
             Err(e) => {
                 log::warn!("couldn't bring in a server draft's attachments: {e}");
@@ -546,12 +546,19 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
         let body = sanitize::html_to_text(&pulled.html);
         let doc = DraftDoc { to: pulled.to, cc: pulled.cc, bcc: pulled.bcc, subject: pulled.subject, html: pulled.html, body, attachments: files, ..base };
         // Edited here while it was fetched: the local edit is the later save; drop what came in.
-        let applied = state.db.with(|c| {
+        let applied = state.db.with(|conn| {
+            let tx = conn.transaction()?;
+            let c = &tx;
             let applied = drafts::apply_remote(c, account_id, rid, version, &pulled.meta, &doc)?;
+            if let Some(id) = applied.filter(|_| corrected) {
+                drafts::set_dirty(c, id)?;
+                crate::outbox::enqueue_push_draft(c, account_id, id)?;
+            }
             if applied.is_none() {
                 let kept: Vec<i64> = local.map(|l| l.doc.attachments.iter().map(|f| f.id).collect()).unwrap_or_default();
                 draft_files::remove(c, &doc.attachments.iter().map(|f| f.id).filter(|id| !kept.contains(id)).collect::<Vec<_>>())?;
             }
+            tx.commit()?;
             Ok(applied)
         })?;
         changed |= applied.is_some();
@@ -570,9 +577,10 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
 /// Files of a pulled draft: the local copy's where it's the same one (no download for a
 /// text-only edit), else downloaded. All or nothing: a draft is never brought in short of
 /// a file. `html`: the draft's text. `all`: a picture it doesn't show comes in as a file, else
-/// it's left out (it's of the message a reply answers). `as_left`: a file that isn't known to
-/// be another one is the local copy's, which may be a corrected one that never got there.
-async fn fetch_files(state: &AppState, account_id: i64, local: Option<&DraftRow>, wanted: &[&Wanted], html: &str, all: bool, as_left: bool) -> Result<Vec<DraftFile>> {
+/// it's left out (it's of the message a reply answers). `as_left`: nothing changed there since
+/// the local copy was brought up to date, before it was noted which file is which. One that's
+/// different here was corrected and never got there: it stays, and true is returned.
+async fn fetch_files(state: &AppState, account_id: i64, local: Option<&DraftRow>, wanted: &[&Wanted], html: &str, all: bool, as_left: bool) -> Result<(Vec<DraftFile>, bool)> {
     let mut added = Vec::new();
     let result = fetch_files_into(state, account_id, local, wanted, html, all, as_left, &mut added).await;
     if result.is_err() {
@@ -591,16 +599,16 @@ async fn fetch_files_into(
     all: bool,
     as_left: bool,
     added: &mut Vec<i64>,
-) -> Result<Vec<DraftFile>> {
-    // Word for word: the composer finds a picture by what the text calls it.
-    let shows = |cid: &str| pictures::reference(html, cid).as_deref() == Some(cid);
+) -> Result<(Vec<DraftFile>, bool)> {
+    let shows = |cid: &str| pictures::reference(html, cid).is_some();
+    let mut corrected = false;
     let mut out: Vec<DraftFile> = Vec::new();
     for w in wanted {
         let by_name = || local.and_then(|l| {
             l.doc.attachments.iter().find(|f| {
                 let same = match (&w.cid, &f.content_id) {
                     (None, None) => true,
-                    (Some(theirs), Some(ours)) => theirs == ours,
+                    (Some(theirs), Some(ours)) => pictures::same_id(theirs, ours),
                     _ => false,
                 };
                 // Two pictures can have one name (Gmail calls every pasted one image.png).
@@ -612,11 +620,7 @@ async fn fetch_files_into(
         let have = match &w.id {
             Some(id) => {
                 let files: Vec<&DraftFile> = local.iter().flat_map(|l| &l.doc.attachments).filter(|f| f.content_id.as_deref().is_none_or(shows)).collect();
-                let unnoted = by_name().filter(|_| as_left && w.cid.is_none());
-                state.db.with(|c| Ok(match draft_files::matching(c, &files, id)? {
-                    None => unnoted.map(|f| Ok::<_, AppError>((f, draft_files::remote_id(c, f.id)?))).transpose()?.filter(|(_, r)| r.as_deref() == Some("")).map(|(f, _)| f),
-                    found => found,
-                }))?
+                state.db.with(|c| draft_files::matching(c, &files, id))?
             }
             None => by_name().filter(|f| w.cid.is_some() || f.size > REFETCHED && w.size == Some(f.size)),
         };
@@ -640,10 +644,22 @@ async fn fetch_files_into(
         };
         let same = by_name().filter(|_| cid.is_none());
         let f = state.db.with(|c| {
-            // The same after all: an open composer has it already.
-            let f = match same {
-                Some(f) if draft_files::data(c, f.id)?.as_ref() == Some(&data) => f.clone(),
-                _ => {
+            let f = if let Some(f) = same {
+                // The same after all: an open composer has it already.
+                if draft_files::data(c, f.id)?.as_ref() == Some(&data) {
+                    Some(f.clone())
+                } else if as_left && draft_files::remote_id(c, f.id)?.as_deref() == Some("") {
+                    corrected = true;
+                    return Ok(f.clone());
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let f = match f {
+                Some(f) => f,
+                None => {
                     let f = draft_files::add_with(c, &w.name, &w.mime, &data, cid.as_deref())?;
                     added.push(f.id);
                     f
@@ -654,7 +670,7 @@ async fn fetch_files_into(
         })?;
         out.push(f);
     }
-    Ok(out)
+    Ok((out, corrected))
 }
 
 /// A Gmail file up to this size is fetched again whenever its draft changed.

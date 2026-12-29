@@ -79,9 +79,24 @@ export async function logo(file: File): Promise<{ src: string; width: number }> 
 /** The composer's attachments that go as files, not as pictures in the text. */
 export const attached = <T extends { contentId?: string }>(files: T[]): T[] => files.filter((f) => !f.contentId);
 
+function decoded(cid: string): string {
+  try {
+    return decodeURIComponent(cid);
+  } catch {
+    return cid;
+  }
+}
+
+/** Whether the text's `cid:` reference is to this picture: another mail app can write the same id
+ * differently (percent-encoded) when it saves a draft. */
+export const sameId = (reference: string, contentId: string): boolean =>
+  reference === contentId || decoded(reference) === contentId || decoded(reference) === decoded(contentId);
+
 /** The files a message goes with: not the pictures that were taken out of its text again. */
-export const going = <T extends { contentId?: string }>(files: T[], html: string): T[] =>
-  files.filter((f) => !f.contentId || html.includes(`"cid:${f.contentId.replaceAll("&", "&amp;")}"`));
+export function going<T extends { contentId?: string }>(files: T[], html: string): T[] {
+  const shown = [...html.matchAll(/"cid:([^"]*)"/g)].map((m) => m[1].replaceAll("&amp;", "&"));
+  return files.filter((f) => !f.contentId || shown.some((s) => sameId(s, f.contentId!)));
+}
 
 /**
  * HTML about to be pasted into a message, without the pictures kept in the HTML itself: they'd

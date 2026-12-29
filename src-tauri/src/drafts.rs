@@ -156,15 +156,22 @@ pub fn save(conn: &Connection, id: Option<i64>, account_id: i64, doc: &DraftDoc)
     Ok(Saved { id, moved_from: None })
 }
 
+/// What happened to a draft's attachments elsewhere since the composer last knew them (`had`):
+/// the files a pull brought in, and the ids of the ones it took out. A composer that hasn't
+/// heard of it yet mustn't undo it. (Pictures go with the text.)
+pub fn files_since(conn: &Connection, id: i64, account_id: i64, had: &[i64]) -> Result<(Vec<DraftFile>, Vec<i64>)> {
+    let Some(row) = get(conn, id)?.filter(|r| r.account_id == account_id) else { return Ok(Default::default()) };
+    let mut now = row.doc.attachments;
+    let went = had.iter().filter(|id| !now.iter().any(|f| f.id == **id)).copied().collect();
+    now.retain(|f| f.content_id.is_none() && !had.contains(&f.id));
+    Ok((now, went))
+}
+
 /// Removes a draft deleted on the server, unless it was changed here (or is being sent)
 /// since the caller looked: then the local copy is the later save. Returns whether it went.
+/// Its files stay until the next start (`purge_orphans`): it can be open in the composer.
 pub fn delete_if_unchanged(conn: &Connection, id: i64) -> Result<bool> {
-    let data: Option<String> =
-        conn.query_row("DELETE FROM drafts WHERE id = ?1 AND dirty = 0 AND hidden = 0 RETURNING data", [id], |r| r.get(0)).optional()?;
-    let Some(data) = data else { return Ok(false) };
-    let doc: DraftDoc = serde_json::from_str(&data).unwrap_or_default();
-    draft_files::remove(conn, &doc.attachments.iter().map(|f| f.id).collect::<Vec<_>>())?;
-    Ok(true)
+    Ok(conn.execute("DELETE FROM drafts WHERE id = ?1 AND dirty = 0 AND hidden = 0", [id])? > 0)
 }
 
 fn row_from(r: &rusqlite::Row) -> rusqlite::Result<(DraftRow, String)> {
@@ -279,6 +286,12 @@ pub fn detach(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// A pulled draft has something the server's copy doesn't: it goes up.
+pub fn set_dirty(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("UPDATE drafts SET dirty = 1 WHERE id = ?1", [id])?;
+    Ok(())
+}
+
 /// Drafts changed here that haven't reached the server, as (account, id): left by a push
 /// that failed for good, or saved before drafts synced. Pushed again at startup.
 pub fn unpushed(conn: &Connection) -> Result<Vec<(i64, i64)>> {
@@ -295,24 +308,21 @@ pub fn set_hidden(conn: &Connection, id: i64, hidden: bool) -> Result<()> {
 
 /// The server's version of a draft, pulled: replaces what's here, or adds it if it's new.
 /// Checked again here, in the same write: a draft changed here (or being sent) since the
-/// pull looked keeps its local version (the later save), and None is returned.
+/// pull looked keeps its local version (the later save), and None is returned. Files the new
+/// version no longer has stay until the next start, as in `delete_if_unchanged`.
 pub fn apply_remote(conn: &Connection, account_id: i64, remote_id: &str, version: &str, meta: &RemoteMeta, doc: &DraftDoc) -> Result<Option<i64>> {
     let data = serde_json::to_string(doc)?;
     let meta = serde_json::to_string(meta)?;
-    let existing: Option<(i64, String, bool, bool)> = conn
+    let existing: Option<(i64, bool, bool)> = conn
         .query_row(
-            "SELECT id, data, dirty, hidden FROM drafts WHERE account_id = ?1 AND remote_id = ?2",
+            "SELECT id, dirty, hidden FROM drafts WHERE account_id = ?1 AND remote_id = ?2",
             params![account_id, remote_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     match existing {
-        Some((_, _, dirty, hidden)) if dirty || hidden => Ok(None),
-        Some((id, old, _, _)) => {
-            // Files the new version no longer has go.
-            let old: DraftDoc = serde_json::from_str(&old).unwrap_or_default();
-            let gone: Vec<i64> = old.attachments.iter().filter(|f| !doc.attachments.iter().any(|n| n.id == f.id)).map(|f| f.id).collect();
-            draft_files::remove(conn, &gone)?;
+        Some((_, dirty, hidden)) if dirty || hidden => Ok(None),
+        Some((id, ..)) => {
             conn.execute(
                 &format!(
                     "UPDATE drafts SET data = ?2, remote_version = ?3, remote_meta = ?4, dirty = 0, seq = {NEXT_SEQ},
@@ -412,6 +422,22 @@ mod tests {
     }
 
     #[test]
+    fn what_a_pull_did_to_the_files_of_an_open_draft_is_known_to_its_next_save() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let (kept, went, came) = (draft_files::add(c, "a", "", b"a")?, draft_files::add(c, "b", "", b"b")?, draft_files::add(c, "c", "", b"c")?);
+            let picture = draft_files::add_with(c, "p.png", "image/png", b"p", Some("p@x"))?;
+            let id = save(c, None, a, &DraftDoc { attachments: vec![kept.clone(), came.clone(), picture], ..doc("x") })?.id;
+            assert_eq!(files_since(c, id, a, &[kept.id, went.id])?, (vec![came.clone()], vec![went.id]));
+            assert_eq!(files_since(c, id, a, &[kept.id, came.id])?, (vec![], vec![]));
+            assert_eq!(files_since(c, id, a + 1, &[])?, (vec![], vec![]), "moved to another account");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn a_draft_started_elsewhere_stays_one_when_its_send_is_taken_back() {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| {
@@ -496,6 +522,8 @@ mod tests {
             assert_eq!(apply_remote(c, a, "R1", "v2", &meta, &DraftDoc { attachments: vec![new.clone()], imported: true, ..doc("edited in Outlook") })?, Some(id));
             let row = get(c, id)?.unwrap();
             assert_eq!((row.doc.subject.as_str(), row.remote_version.as_deref()), ("edited in Outlook", Some("v2")));
+            assert!(draft_files::data(c, old.id)?.is_some(), "an open composer may still have it");
+            draft_files::purge_orphans(c)?;
             assert!(draft_files::data(c, old.id)?.is_none(), "the replaced file goes");
             assert_eq!(with_remote(c, a)?.len(), 1);
             // Being sent: hidden from the list, back when the send is taken back.

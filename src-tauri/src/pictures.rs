@@ -38,12 +38,18 @@ pub fn reference(html: &str, cid: &str) -> Option<String> {
     let mut found = None;
     sanitize::rewrite_img_src(html, |src| {
         let src = src.replace("&amp;", "&");
-        if let Some(r) = src.strip_prefix("cid:").filter(|r| *r == cid || decoded(r) == cid) {
+        if let Some(r) = src.strip_prefix("cid:").filter(|r| same_id(r, cid)) {
             found.get_or_insert_with(|| r.to_string());
         }
         None
     });
     found
+}
+
+/// Whether the text's reference is to the picture with this content id, or with the one that
+/// `cid` refers to: another mail app can write the same one differently when it saves a draft.
+pub fn same_id(reference: &str, cid: &str) -> bool {
+    reference == cid || decoded(reference) == cid || decoded(reference) == decoded(cid)
 }
 
 fn decoded(reference: &str) -> String {
@@ -101,7 +107,7 @@ pub fn content(d: &Draft) -> Content {
     let html = sanitize::map_images(&d.own_html(), |src| {
         let kept = src.strip_prefix("cid:");
         let picture = if let Some(cid) = kept {
-            let f = d.attachments.iter().find(|f| f.content_id.as_deref() == Some(cid));
+            let f = d.attachments.iter().find(|f| f.content_id.as_deref().is_some_and(|id| same_id(cid, id)));
             f.map(|f| Picture { cid: decoded(cid), name: f.name.clone(), mime: f.mime.clone(), bytes: Bytes::File(f.clone()) })
         } else {
             data_uri(src).and_then(|(mime, b64)| from_data(mime, b64))
@@ -185,6 +191,10 @@ mod tests {
         let d = Draft { html: html.into(), attachments: vec![file(1, "p.png", Some("pic%40host")), file(2, "a.png", Some("a&b@x"))], ..Default::default() };
         let c = content(&d);
         assert_eq!(c.pictures.iter().map(|p| p.cid.as_str()).collect::<Vec<_>>(), ["pic@host", "a&b@x"]);
+        // Outlook has written it differently since it came in.
+        let again = Draft { html: r#"<img src="cid:pic@host">"#.into(), ..d };
+        assert_eq!((content(&again).pictures.len(), content(&again).pictures[0].file().unwrap().id), (1, 1));
+        assert!(reference(&again.html, "pic%40host").is_some() && reference(html, "pic@host").is_some());
         assert!(c.html.contains(r#"src="cid:pic%40host""#) && c.html.contains(r#"src="cid:a&amp;b@x""#), "{}", c.html);
     }
 

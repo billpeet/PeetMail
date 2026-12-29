@@ -90,17 +90,25 @@ test("what an out-of-office reply says is what the boxes show, for people outsid
   expect(fake.state.automaticReplies.externalReplyMessage).not.toContain("4411");
 });
 
-test("who gets a reply stays as it was set in Outlook while the form was open", async ({ inbox: page, fake }) => {
-  Object.assign(fake.state.automaticReplies, { status: "alwaysEnabled", externalAudience: "all", internalReplyMessage: "<p>Away</p>", externalReplyMessage: "<p>Away</p>" });
+test("a reply changed in Outlook while the form was open isn't saved over: you see it first", async ({ inbox: page, fake }) => {
+  Object.assign(fake.state.automaticReplies, { status: "alwaysEnabled", externalAudience: "none", internalReplyMessage: "<p>Away</p>", externalReplyMessage: "" });
   await openSettings(page, "away");
   await page.getByTestId("ooo-connect").click();
   await expect(page.getByTestId("ooo-form")).toBeVisible({ timeout: 15_000 });
-  fake.state.automaticReplies.externalAudience = "none";
-  await message(page, "ooo-message").fill("Back on Monday");
+  await expect(page.getByTestId("ooo-audience")).toHaveValue("none");
+  Object.assign(fake.state.automaticReplies, { externalAudience: "all", externalReplyMessage: "<p>For everyone</p>" });
+  await message(page, "ooo-message").fill("Door code 4411");
+  await page.getByTestId("ooo-save").click();
+  await expect(page.getByTestId("ooo-error")).toContainText("changed in Outlook");
+  expect(fake.state.automaticReplies.internalReplyMessage).toBe("<p>Away</p>");
+  // What it says there now, with what you wrote.
+  await expect(page.getByTestId("ooo-audience")).toHaveValue("all");
+  await expect(message(page, "ooo-external")).toHaveText("For everyone");
+  await expect(message(page, "ooo-message")).toHaveText("Door code 4411");
   await page.getByTestId("ooo-save").click();
   await expect(page.getByTestId("ooo-form")).toHaveCount(0);
-  expect(fake.state.automaticReplies.internalReplyMessage).toContain("Monday");
-  expect(fake.state.automaticReplies.externalAudience).toBe("none");
+  expect(fake.state.automaticReplies.internalReplyMessage).toContain("4411");
+  expect(fake.state.automaticReplies.externalReplyMessage).toBe("<p>For everyone</p>");
 });
 
 test.describe("Gmail", () => {

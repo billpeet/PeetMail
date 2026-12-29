@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { attached, going, isPicture, shownWidth, withoutEmbedded } from "./pictures";
+import { attached, going, isPicture, sameId, shownWidth, withoutEmbedded } from "./pictures";
 import { docToText } from "./richtext";
 
 describe("pictures in the text", () => {
@@ -24,6 +24,10 @@ describe("pictures in the text", () => {
     expect(going(files, '<p><img src="cid:b@peetmail"></p>').map((f) => f.id)).toEqual([1, 3]);
     // Not by the start of another's id, and as HTML writes it.
     expect(going([{ id: 4, contentId: "a" }, { id: 5, contentId: "a&b" }], '<img src="cid:a&amp;b">').map((f) => f.id)).toEqual([5]);
+    // However it's written.
+    expect(going([{ id: 6, contentId: "pic@host" }], '<img src="cid:pic%40host">')).toHaveLength(1);
+    expect(sameId("pic@host", "pic%40host") && sameId("100%", "100%")).toBe(true);
+    expect(sameId("pic", "pic@host")).toBe(false);
   });
 
   it("don't come in with pasted HTML that holds them itself, except the signature's logo", () => {

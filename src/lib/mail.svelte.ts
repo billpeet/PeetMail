@@ -152,6 +152,12 @@ export function withDraftRows(rows: ThreadRow[], drafts: SavedDraft[], complete:
  * save over a newer version of its draft from Outlook or Gmail. */
 const lastSaved = new WeakMap<ComposerState, string>();
 
+/** The ids of the files it had then. */
+function hadFiles(c: ComposerState): number[] | null {
+  const last = lastSaved.get(c);
+  return last ? (JSON.parse(last)[1] as DraftDoc).attachments.map((f) => f.id) : null;
+}
+
 const draftDoc = (c: ComposerState): DraftDoc => ({
   kind: c.kind,
   referenceMessageId: c.referenceMessageId,
@@ -1470,7 +1476,7 @@ class MailStore {
       const doc = $state.snapshot(draftDoc(c)) as DraftDoc;
       const json = JSON.stringify([c.accountId, doc]);
       if (c.draftId !== null && lastSaved.get(c) === json) return; // nothing new
-      c.draftId = await api.saveDraft(c.draftId, c.accountId, doc);
+      c.draftId = await api.saveDraft(c.draftId, c.accountId, doc, hadFiles(c));
       lastSaved.set(c, json);
     })
       .then(() => this.refreshDrafts())
@@ -1564,8 +1570,8 @@ class MailStore {
     }
   }
 
-  /** A file attached to the open draft in Outlook or Gmail shows here too. Without this the next
-   * save, which doesn't have it, would take it out there. */
+  /** A file attached to the open draft in Outlook or Gmail shows here too. (A save before that
+   * keeps it: see `had` in `saveDraft`.) */
   #takeFiles() {
     const c = this.#composer;
     const last = c && lastSaved.get(c);
@@ -1574,6 +1580,12 @@ class MailStore {
     const [account, doc] = JSON.parse(last) as [number, DraftDoc];
     const merged = mergeFiles(c.attachments, doc.attachments, d.draft.attachments);
     if (!merged) return;
+    // Nothing of yours is left in it, and saving that would delete the draft: show what's there now.
+    if (!worthKeeping({ ...c, attachments: merged.files })) {
+      this.#composer = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id };
+      lastSaved.set(this.#composer!, JSON.stringify([d.accountId, draftDoc(this.#composer!)]));
+      return;
+    }
     const unchanged = JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) === last;
     c.attachments = merged.files;
     // With nothing else to save this isn't an edit: what was written there meanwhile stays.
@@ -1678,6 +1690,7 @@ class MailStore {
         attachments: going(c.attachments, c.html).map((f) => f.id),
         droppedAttachments: c.kind === "forward" ? c.droppedAttachments : [],
         draftId: c.draftId,
+        had: hadFiles(c),
         conversationId: c.conversationId,
         remindAt: c.remindAt,
       });
@@ -1689,6 +1702,7 @@ class MailStore {
       this.#sendQueued(out, out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…");
     } catch (e) {
       this.showToast({ text: String(e), error: true });
+      this.refreshDrafts(); // it may be about a file attached elsewhere
     } finally {
       if (this.#sending === c) this.#sending = null;
     }
@@ -1727,6 +1741,7 @@ class MailStore {
       // Back on its draft (out of Drafts while it was being sent).
       draftId: d.draftId ?? null,
     };
+    lastSaved.set(this.composer!, JSON.stringify([q.accountId, draftDoc(this.composer!)]));
     this.refreshDrafts();
     return true;
   }

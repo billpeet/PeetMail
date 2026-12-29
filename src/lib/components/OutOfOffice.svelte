@@ -25,7 +25,19 @@
       same: s.externalMessage === null,
       externalMessage: null as string | null,
       external: s.external,
-      was: s.external,
+      seen: { message: s.message, externalMessage: s.externalMessage, external: s.external },
+    };
+  }
+
+  /** Changed in Outlook or Gmail meanwhile: the form shows that, with what you changed on top. */
+  function refill(f: NonNullable<typeof form>, s: OutOfOffice) {
+    const { seen } = f;
+    if (s.message === seen.message && s.externalMessage === seen.externalMessage && s.external === seen.external) return;
+    form = {
+      ...fill(s),
+      ...{ on: f.on, start: f.start, end: f.end, message: f.message, externalMessage: f.externalMessage },
+      ...(f.external !== seen.external && { external: f.external }),
+      ...(f.same !== (seen.externalMessage === null) && { same: f.same }),
     };
   }
 
@@ -71,15 +83,24 @@
     const f = form;
     if (!f) return;
     void attempt("saving", async () => {
-      await outOfOffice.save(account.id, {
+      const change = {
         on: f.on,
         start: changedInput(f.start, known?.settings?.start ?? null),
         end: changedInput(f.end, known?.settings?.end ?? null),
         message: f.message,
         same: google || f.same,
         externalMessage: f.externalMessage,
-        external: f.external === f.was ? null : f.external,
-      });
+        external: f.external,
+        seen: { ...f.seen },
+      };
+      try {
+        await outOfOffice.save(account.id, change);
+      } catch (err) {
+        await outOfOffice.check([account.id]);
+        const now = outOfOffice.accounts[account.id]?.settings;
+        if (now) refill(f, now);
+        throw err;
+      }
       form = null;
       saved = true;
     });
@@ -140,7 +161,7 @@
         </div>
         <div data-testid="ooo-message">
           <!-- With what you wrote so far: it goes and comes back with the checkbox. -->
-          <RichText html={form.message ?? known.settings.message} placeholder="I'm away until… For anything urgent, contact…" onchange={(h) => form && (form.message = h)} />
+          {#key form}<RichText html={form.message ?? known.settings.message} placeholder="I'm away until… For anything urgent, contact…" onchange={(h) => form && (form.message = h)} />{/key}
         </div>
         <label class="flex items-center gap-2 text-sm text-ink-300">
           Reply to
@@ -155,7 +176,7 @@
           </label>
           {#if !form.same}
             <div data-testid="ooo-external">
-              <RichText html={form.externalMessage ?? known.settings.externalMessage ?? ""} onchange={(h) => form && (form.externalMessage = h)} />
+              {#key form}<RichText html={form.externalMessage ?? known.settings.externalMessage ?? ""} onchange={(h) => form && (form.externalMessage = h)} />{/key}
             </div>
           {/if}
         {/if}

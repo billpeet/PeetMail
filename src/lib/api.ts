@@ -131,6 +131,8 @@ export type SendInput = {
   droppedAttachments?: string[];
   /** The saved draft this is (sending removes it). */
   draftId?: number | null;
+  /** As for `saveDraft`. With a file it doesn't know of, it isn't sent. */
+  had?: number[] | null;
   /** The conversation it answers (kept with its draft until it has gone). */
   conversationId?: string | null;
   /** Remind me then (UTC ISO) if nobody has replied. */
@@ -331,7 +333,8 @@ export type OutOfOffice = {
   external: Audience;
 };
 
-/** A null message or audience stays as it is on the server. */
+/** A null message stays as it is on the server. `seen`: what the form was filled in from; it isn't
+ * saved over anything newer. */
 export type OutOfOfficeChange = {
   on: boolean;
   start: string | null;
@@ -339,7 +342,8 @@ export type OutOfOfficeChange = {
   message: string | null;
   same: boolean;
   externalMessage: string | null;
-  external: Audience | null;
+  external: Audience;
+  seen: Pick<OutOfOffice, "message" | "externalMessage" | "external">;
 };
 
 export const api = {
@@ -458,7 +462,9 @@ export const api = {
   draftPicture: (id: number) => invoke<string>("draft_picture", { id }),
   removeDraftFiles: (ids: number[]) => invoke<void>("remove_draft_files", { ids }),
   /** Saves (or updates, with its id) a draft. Returns its id. */
-  saveDraft: (id: number | null, accountId: number, draft: DraftDoc) => invoke<number>("save_draft", { id, accountId, draft }),
+  /** `had`: the ids of the files it had when it was last saved or opened. What a sync attached to it
+   * since, or took out, stays that way. */
+  saveDraft: (id: number | null, accountId: number, draft: DraftDoc, had: number[] | null) => invoke<number>("save_draft", { id, accountId, draft, had }),
   listDrafts: () => invoke<SavedDraft[]>("list_drafts"),
   /** Discards a draft and its files. */
   deleteDraft: (id: number, keepFiles = false) => invoke<void>("delete_draft", { id, keepFiles }),
