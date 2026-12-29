@@ -23,6 +23,7 @@ import {
   type Sender,
 } from "./fixtures.ts";
 import { defaultCalendar, makeEvent, type GraphEvent } from "./calendar-fixtures.ts";
+import { FakeChats } from "./fake-chat.ts";
 
 /** The only client ID the fake authority accepts. Anything else never redirects back, like Entra. */
 /** The tenant's meeting rooms (findRooms). */
@@ -115,6 +116,8 @@ export type FakeConfig = {
   failAttachments: number;
   /** The next N draft sends go out, but their response is lost (the connection drops). */
   dropSendResponse: number;
+  /** The account is a personal one (Outlook.com): a short id, and no Teams. */
+  personal?: boolean;
 };
 
 export type FakeOptions = {
@@ -180,6 +183,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   const server = createServer((req, res) => handle(req, res).catch((e) => send(res, 500, { error: { message: String(e) } })));
   await new Promise<void>((r) => server.listen(port, "127.0.0.1", r));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  /** Teams chats (fake-chat.ts). */
+  const chats = new FakeChats({ id: objectId(account.mail), name: account.displayName, mail: account.mail }, `${origin}/v1.0`);
 
   let replyBytes: (status: number, bytes: Buffer, contentType: string) => void = () => {};
 
@@ -363,7 +369,12 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return graphError(reply, state.config.failWrites, "ErrorInternalServerError", "Write failed (test)");
     }
 
-    if (p === "/me") return reply(200, { ...account, userPrincipalName: account.mail });
+    if (p === "/me") return reply(200, { id: state.config.personal ? "0f1e2d3c4b5a6978" : objectId(account.mail), ...account, userPrincipalName: account.mail });
+    if (/^\/(me\/chats|chats|users)(\/|$)/.test(p)) {
+      const r = chats.handle(method, p, url.searchParams, isWrite ? await readBody(req) : {}, granted);
+      if (r.bytes) return replyBytes(200, r.bytes, "image/png");
+      return reply(r.status, r.body ?? "");
+    }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
 
     if (p === "/me/mailFolders" && method === "GET") {
@@ -1004,6 +1015,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]]}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",
+            "POST /_test/chat {chatId?, text: html, from?: name}   (someone writes in a Teams chat; see fake-chat.ts)",
             "POST /_test/expire-tokens",
             "GET  /_test/state",
             "GET  /_test/requests   DELETE /_test/requests",
@@ -1012,6 +1024,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         });
       case "POST /_test/reset":
         reset(body);
+        chats.reset();
         state.requests = [];
         return ok();
       case "POST /_test/deliver": {
@@ -1100,6 +1113,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         const e = state.events.get(url.searchParams.get("id") ?? "");
         return e ? ok(fullForm(e)) : send(res, 404, { error: "no such event" });
       }
+      case "POST /_test/chat":
+        return ok(chats.receive(body.chatId ?? "19:sam@unq.gbl.spaces", body.text ?? "Hello", body.from ?? "Sam Carter"));
       case "GET /_test/sent":
         return ok(state.sent);
       case "GET /_test/message": {
@@ -1159,6 +1174,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorityUrl: `${origin}/oauth`,
     clientId: CLIENT_ID,
     state,
+    /** Teams chats: `chats.receive(chatId, html, from)` is someone writing. */
+    chats,
     /** Calls the control API, e.g. control("deliver", { subject: "Hi" }). */
     async control(route: string, body?: Json): Promise<any> {
       const isGet = body === undefined && /^(state|requests|sent|message\?.*|event\?.*)$/.test(route);

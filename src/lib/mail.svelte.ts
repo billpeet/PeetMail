@@ -32,6 +32,8 @@ import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
 import { visibility } from "./accounts.svelte";
 import * as selection from "./selection";
+import { chatApi } from "./chat";
+import { isDesktop } from "./platform";
 
 const PAGE = 200;
 /** Most rows `list_threads` returns for one query. */
@@ -504,6 +506,12 @@ class MailStore {
     if (this.mailbox === "done" && action === "archive") return "moveToInbox";
     if (this.mailbox === "trash" && action !== "spam") return "moveToInbox";
     return action;
+  }
+
+  /** Teams chat needs a Microsoft account, and a desktop to give it a window. */
+  hasChat = $derived(isDesktop() && this.accounts.some((a) => a.provider === "microsoft"));
+  openChat() {
+    chatApi.open().catch((e) => this.showToast({ text: String(e), error: true }));
   }
 
   /** Opens Help (the user docs), at `page` if given. */

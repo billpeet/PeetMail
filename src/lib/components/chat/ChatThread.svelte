@@ -1,0 +1,70 @@
+<script lang="ts">
+  import { ExternalLink } from "@lucide/svelte";
+  import { api } from "#lib/api.js";
+  import { chat } from "#lib/chat.svelte.js";
+  import { dayLabel, rows, type Chat } from "#lib/chat.js";
+  import { count } from "#lib/format.js";
+  import ChatComposer from "./ChatComposer.svelte";
+  import MessageBubble from "./MessageBubble.svelte";
+
+  let { c, input = $bindable() }: { c: Chat; input?: HTMLTextAreaElement } = $props();
+
+  let scroller: HTMLElement | undefined = $state();
+  const list = $derived(rows(chat.thread?.messages ?? []));
+  const people = $derived(c.members.map((m) => m.name).join(", "));
+
+  const find = (id: string) => scroller?.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
+  $effect(() => {
+    if (chat.messageId) find(chat.messageId)?.scrollIntoView({ block: "nearest" });
+  });
+
+  function jump(id: string) {
+    const el = find(id);
+    if (!el) return chat.show({ text: "That message is further back. Scroll up to load it." });
+    chat.messageId = id;
+    el.scrollIntoView({ block: "center" });
+  }
+
+  // The scroller runs bottom up (flex-col-reverse): it starts at the newest message, stays
+  // there as more arrive, and doesn't jump when older ones load above. scrollTop is negative.
+  function onscroll() {
+    if (scroller && scroller.scrollHeight + scroller.scrollTop - scroller.clientHeight < 300) chat.loadOlder();
+  }
+</script>
+
+<section data-testid="chat-thread" data-chat-id={c.id} class="flex min-h-0 min-w-0 flex-1 flex-col">
+  <header class="flex h-12 shrink-0 items-center gap-3 border-b border-ink-800 px-5">
+    <h1 data-testid="chat-title" class="truncate text-[15px] font-semibold text-ink-100">{c.title}</h1>
+    {#if c.kind !== "oneOnOne"}<span title={people} class="shrink-0 text-xs text-ink-500">{count(c.members.length + 1, "person", "people")}</span>{/if}
+    {#if c.webUrl}
+      <button data-testid="chat-open-teams" title="Open in Teams" aria-label="Open in Teams" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn ml-auto"><ExternalLink size={15} /></button>
+    {/if}
+  </header>
+
+  <div data-testid="chat-messages" data-loaded={!!chat.thread} bind:this={scroller} {onscroll} class="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto">
+    <div class="pb-4">
+      {#if chat.thread?.older}
+        <button data-testid="chat-older" onclick={() => chat.loadOlder()} class="w-full py-3 text-xs text-ink-500 hover:text-ink-100">{chat.loadingOlder ? "Loading…" : "Load older messages"}</button>
+      {/if}
+      {#each list as row (row.key)}
+        {#if row.kind === "day"}
+          <div class="flex items-center gap-3 px-5 pt-4 text-xs text-ink-500"><span class="h-px flex-1 bg-ink-800"></span>{dayLabel(row.at)}<span class="h-px flex-1 bg-ink-800"></span></div>
+        {:else}
+          <MessageBubble
+            m={row.m}
+            first={row.first}
+            onjump={jump}
+            onquote={() => {
+              chat.quote(row.m);
+              input?.focus();
+            }}
+          />
+        {/if}
+      {:else}
+        <p class="py-10 text-center text-sm text-ink-500">{chat.thread ? "No messages yet." : chat.error ? "" : "Loading…"}</p>
+      {/each}
+    </div>
+  </div>
+
+  <ChatComposer {c} bind:input />
+</section>

@@ -114,6 +114,7 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
 | `g c` | Calendar (week view, first day set in Settings; ←/→ change week, `t` this week, Esc back) | ✓ |
 | `1` / `2` | Mail / Calendar (also the left sidebar) | ✓ |
+| `3` | Teams chat, in its own window, which has its own keys (`?` there) | ✓ |
 | `Shift+C` | New event (quick add: "lunch with Sam fri 1pm @ Café") | ✓ |
 | `0` | Toggle calendar side panel | ✓ |
 
@@ -271,6 +272,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 ### General
 
+- **Teams chat** (experimental, in its own window). Live messages need a webhook relay, probably the sync server. `docs/CHAT.md`.
 - **Cloud sync** of settings, signatures, snippets, splits and the account list between devices, end-to-end encrypted through a self-hosted server. Planned in `docs/SYNC.md`.
 - A light theme that follows Windows' setting. `theme.test.ts` contrast checks would need a light palette too.
 - Density options (compact rows).

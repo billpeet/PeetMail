@@ -316,6 +316,16 @@ impl AppState {
         })
     }
 
+    /// What an account's saved sign-in was granted, without going to the network. None when
+    /// it has no saved sign-in, or one from before scopes were recorded.
+    pub async fn stored_scopes(&self, account_id: i64) -> Result<Option<String>> {
+        if let Some(t) = self.tokens.lock().await.get(&account_id) {
+            return Ok(t.scopes.clone());
+        }
+        let Some(blob) = self.db.with(|c| db::get_token_blob(c, account_id))? else { return Ok(None) };
+        Ok(serde_json::from_slice::<TokenSet>(&secure::unprotect(&blob)?)?.scopes)
+    }
+
     /// A just-issued OpenID id_token for an account, and its provider: settings sync's proof
     /// of who the account is (the server accepts only fresh ones). Always refreshes.
     pub async fn fresh_id_token(&self, account_id: i64) -> Result<(String, String)> {
