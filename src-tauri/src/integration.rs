@@ -8,6 +8,7 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_autostart::ManagerExt;
 use tempfile::NamedTempFile;
 
+use crate::datadir::IDENTIFIER;
 use crate::error::{AppError, Result};
 
 const ICON: &[u8] = include_bytes!("../icons/128x128@2x.png");
@@ -28,13 +29,33 @@ impl Paths {
     }
 
     fn entry(&self, login: bool) -> Result<String> {
+        // A new hicolor icon may not be in the shell's theme cache yet.
+        let icon = self.icon.to_str().filter(|p| !p.contains(['\n', '\r', '\t']))
+            .ok_or_else(|| AppError::Other("Invalid desktop icon path.".into()))?;
+        let icon = icon.replace('\\', "\\\\");
+        self.render_entry(login, &format!("{icon}\nStartupWMClass={IDENTIFIER}"))
+    }
+
+    fn render_entry(&self, login: bool, icon_fields: &str) -> Result<String> {
         let path = self.image.to_str().filter(|p| !p.contains(['\n', '\r', '\t']))
             .ok_or_else(|| AppError::Other("This folder name can't be used in a desktop launcher.".into()))?;
         // Exec has two levels of escaping: argument quoting, then desktop string escaping.
         let quoted = path.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`")
             .replace('\\', "\\\\").replace('%', "%%");
         let args = if login { " --minimized" } else { "" };
-        Ok(format!("[Desktop Entry]\nType=Application\nName=PeetMail\nComment=Mail and calendar\nExec=\"{quoted}\"{args}\nIcon=com.peetsoftware.peetmail\nTerminal=false\nCategories=Office;Email;Calendar;\n"))
+        Ok(format!("[Desktop Entry]\nType=Application\nName=PeetMail\nComment=Mail and calendar\nExec=\"{quoted}\"{args}\nIcon={icon_fields}\nTerminal=false\nCategories=Office;Email;Calendar;\n"))
+    }
+
+    fn upgrade_launcher(&self) -> Result<()> {
+        // Only replace the exact file written by the old installer.
+        if self.launcher.is_symlink() || fs::read_to_string(&self.launcher)? != self.render_entry(false, IDENTIFIER)? {
+            return Ok(());
+        }
+        let mut temp = staging(&self.launcher)?;
+        temp.write_all(self.entry(false)?.as_bytes())?;
+        temp.as_file().set_permissions(fs::Permissions::from_mode(0o644))?;
+        temp.persist(&self.launcher).map_err(|e| e.error)?;
+        Ok(())
     }
 
     fn status(&self, source: &Path) -> &'static str {
@@ -96,6 +117,18 @@ impl Paths {
             fs::remove_file(&self.icon)?;
         }
         Ok(())
+    }
+}
+
+// GTK uses the program name for the Wayland app ID and X11 resource name.
+// Set it before GTK starts, without registering a second single-instance service.
+pub fn prepare() {
+    let Some(source) = std::env::var_os("APPIMAGE") else { return };
+    let paths = Paths::new(&glib::home_dir(), &glib::user_data_dir());
+    if paths.image != Path::new(&source) { return; }
+    glib::set_prgname(Some(IDENTIFIER));
+    if let Err(e) = paths.upgrade_launcher() {
+        eprintln!("PeetMail: could not update the desktop launcher: {e}");
     }
 }
 
@@ -168,10 +201,51 @@ mod tests {
         let launcher = fs::read_to_string(&paths.launcher).unwrap();
         assert!(launcher.contains(r#"Someone \\$100%% \\"name\\""#));
         assert!(!launcher.contains("--minimized"));
+        assert!(launcher.contains(&format!("\nIcon={}\n", paths.icon.display())));
+        assert!(launcher.contains(&format!("\nStartupWMClass={IDENTIFIER}\n")));
+        assert_eq!(paths.launcher.file_stem().unwrap(), IDENTIFIER);
         assert!(paths.remove(&source).is_err());
         paths.remove(&paths.image).unwrap();
         assert!(!paths.image.exists() && !paths.icon.exists() && !paths.launcher.exists());
         assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn installed_window_uses_the_launcher_id_before_gtk_starts() {
+        // GLib caches home paths and the program name is process-wide.
+        if std::env::var_os("PEETMAIL_ICON_TEST_CHILD").is_some() {
+            prepare();
+            assert_eq!(glib::prgname().as_deref(), Some(IDENTIFIER));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path(), &dir.path().join("xdg"));
+        fs::create_dir_all(paths.launcher.parent().unwrap()).unwrap();
+        fs::write(&paths.launcher, paths.render_entry(false, IDENTIFIER).unwrap()).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "integration::tests::installed_window_uses_the_launcher_id_before_gtk_starts"])
+            .env("PEETMAIL_ICON_TEST_CHILD", "1")
+            .env("HOME", dir.path())
+            .env("XDG_DATA_HOME", dir.path().join("xdg"))
+            .env("APPIMAGE", &paths.image)
+            .status().unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&paths.launcher).unwrap(), paths.entry(false).unwrap());
+    }
+
+    #[test]
+    fn upgrades_only_the_original_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path(), &dir.path().join("data folder"));
+        fs::create_dir_all(paths.launcher.parent().unwrap()).unwrap();
+        let old = paths.render_entry(false, IDENTIFIER).unwrap();
+        fs::write(&paths.launcher, &old).unwrap();
+        paths.upgrade_launcher().unwrap();
+        assert_eq!(fs::read_to_string(&paths.launcher).unwrap(), paths.entry(false).unwrap());
+        let custom = old + "X-Custom=true\n";
+        fs::write(&paths.launcher, &custom).unwrap();
+        paths.upgrade_launcher().unwrap();
+        assert_eq!(fs::read_to_string(&paths.launcher).unwrap(), custom);
     }
 
     #[test]

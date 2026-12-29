@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { autostartLabel, isDesktop, platformOf } from "./platform";
+import { autostartLabel, isDesktop, platformOf, titleBarStyle } from "./platform";
 
 describe("platform", () => {
   it("tells WebKitGTK on Linux from WebView2 on Windows", () => {
@@ -12,6 +12,14 @@ describe("platform", () => {
     expect(platformOf(pixel)).toBe("android");
     expect(isDesktop("android")).toBe(false);
     expect(isDesktop("linux") && isDesktop("windows")).toBe(true);
+  });
+
+  it("uses Breeze controls only on KDE Linux desktops", () => {
+    expect(titleBarStyle("linux", "breeze")).toBe("breeze");
+    expect(titleBarStyle("linux", undefined)).toBe("linux");
+    expect(titleBarStyle("windows", undefined)).toBe("windows");
+    expect(titleBarStyle("windows", "breeze")).toBe("breeze");
+    expect(titleBarStyle("windows", "linux")).toBe("linux");
   });
 
   it("names autostart the way each desktop does", () => {

@@ -20,3 +20,9 @@ export function autostartLabel(p: Platform = platform) {
     ? { label: "Start when you log in", hint: "Starts in the tray when you log in to your desktop." }
     : { label: "Start with Windows", hint: "Starts in the tray when you sign in to Windows." };
 }
+
+/** Prefer the native Linux shell's choice even when WebKit masks its user agent. */
+export function titleBarStyle(p: Platform, nativeStyle: unknown) {
+  if (nativeStyle === "breeze" || nativeStyle === "linux") return nativeStyle;
+  return p === "linux" ? "linux" : "windows";
+}

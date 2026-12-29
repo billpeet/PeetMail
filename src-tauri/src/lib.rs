@@ -193,6 +193,21 @@ fn create_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn kde_session(desktop: &str) -> bool {
+    // XDG_CURRENT_DESKTOP is a colon-separated list, including on derivative desktops.
+    desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE") || name.eq_ignore_ascii_case("Plasma"))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn detects_plasma_in_desktop_lists() {
+    assert!(kde_session("KDE"));
+    assert!(kde_session("vendor:plasma"));
+    assert!(!kde_session("ubuntu:GNOME"));
+    assert!(!kde_session("notKDE"));
+}
+
 /// `dev_data`: a dev build gets a WebView profile (localStorage) of its own, apart from the
 /// installed app's.
 #[cfg(desktop)]
@@ -213,6 +228,16 @@ fn create_main_window(app: &tauri::App, dev_data: bool) -> tauri::Result<()> {
         .background_color(tauri::window::Color(38, 38, 42, 255))
         // Files dropped on the window reach the page as HTML drag and drop (the composer).
         .disable_drag_drop_handler();
+    // WebKit can mask the platform in its user agent. Send only the control style.
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        builder = builder.initialization_script(if kde_session(&desktop) {
+            "window.__PEETMAIL_CONTROLS__ = 'breeze';"
+        } else {
+            "window.__PEETMAIL_CONTROLS__ = 'linux';"
+        });
+    }
     // Tests: WebView2's browser arguments (the DevTools port), set on the window itself.
     // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS can't be relied on: whether WebView2 lets it
     // override the app's own arguments varies (on CI it never did).
@@ -256,6 +281,8 @@ pub fn run() {
     let dev_build = tauri::is_dev();
     let mut data_dir_override = testenv::get("PEETMAIL_DATA_DIR").map(std::path::PathBuf::from);
     let is_test = data_dir_override.is_some();
+    #[cfg(target_os = "linux")]
+    if !dev_build && !is_test { integration::prepare(); }
     // A phone running `tauri android dev` has no checkout to keep `.peetmail-dev` in, and no
     // installed copy beside it to protect: it uses its own app data folder.
     let dev_data = cfg!(desktop) && dev_build && !is_test;
