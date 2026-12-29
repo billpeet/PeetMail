@@ -2,7 +2,8 @@
   // New message, reply, reply all, forward. The text is rich text (Tiptap): Ctrl+B/I/U,
   // lists, links (Ctrl+K in the text), and Markdown shortcuts as you type (**bold**,
   // *italic*, "- " and "1. " lists, "> " quotes). It's sent as HTML (sanitized in Rust)
-  // plus a plain-text version. Ctrl+Enter sends, Ctrl+Shift+Enter sends later. It's saved
+  // plus a plain-text version. Ctrl+Enter sends, Ctrl+Shift+Enter sends later,
+  // Ctrl+Shift+H sets a reminder for if nobody replies. It's saved
   // as a draft as you type, so Esc just closes it (Drafts, g d, has it); Ctrl+Shift+D
   // throws it away. Files come from Ctrl+Shift+A (a file picker),
   // dropping them on the composer, or pasting; a forward lists the original's attachments,
@@ -19,11 +20,12 @@
   import { api, type Attachment, type Contact } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
-  import { Bold, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
+  import { BellRing, Bold, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
   import { formatSendAt, attachmentRoom, fileSize } from "#lib/format.js";
   import { latestOnly, STALE } from "#lib/latest.js";
   import { narrow } from "#lib/contacts.js";
   import { parseSendTime } from "#lib/quickAdd.js";
+  import { remindPresets } from "#lib/snooze.js";
   import { expandSnippet, matchSnippets, snippetTrigger, type Snippet } from "#lib/snippets.js";
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
@@ -52,7 +54,7 @@
   let primed = false;
   $effect(() => {
     // Everything a draft keeps.
-    void [to, cc, bcc, subject, html, from, c.attachments.length, c.droppedAttachments.length];
+    void [to, cc, bcc, subject, html, from, c.attachments.length, c.droppedAttachments.length, c.remindAt];
     if (!primed) {
       primed = true; // opening it isn't a change
       return;
@@ -169,40 +171,51 @@
     forgot = null;
   });
 
-  // ----- send later -----
-  /** Text of the send-later picker; null while it's closed. */
-  let later = $state<string | null>(null);
-  let laterInput: HTMLInputElement | undefined = $state();
-  const laterParsed = $derived(later?.trim() ? parseSendTime(later) : null);
+  // ----- send later, and "remind me if nobody replies": both ask for a time -----
+  /** The time being asked for; null while the picker is closed. */
+  let asking = $state<"later" | "remind" | null>(null);
+  let when = $state("");
+  let whenInput: HTMLInputElement | undefined = $state();
+  const whenParsed = $derived(asking && when.trim() ? parseSendTime(when) : null);
 
   function nextWeekday(day: number, hour: number): Date {
     const now = new Date();
     const diff = (day - now.getDay() + 7) % 7 || 7;
     return new Date(now.getFullYear(), now.getMonth(), now.getDate() + diff, hour);
   }
-  const presets = $derived.by(() => {
+  const laterPresets = () => {
     const now = new Date();
     const list: { label: string; at: Date }[] = [{ label: "In 1 hour", at: new Date(now.getTime() + 3_600_000) }];
     if (now.getHours() < 16) list.push({ label: "This evening", at: new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18) });
     list.push({ label: "Tomorrow morning", at: new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 8) });
     list.push({ label: "Monday morning", at: nextWeekday(1, 8) });
     return list;
-  });
+  };
+  const presets = $derived(asking === "later" ? laterPresets() : asking === "remind" ? remindPresets() : []);
 
-  function openLater() {
-    later = "";
-    queueMicrotask(() => laterInput?.focus());
+  function ask(what: "later" | "remind") {
+    if (asking === what) return closeAsking();
+    asking = what;
+    when = "";
+    queueMicrotask(() => whenInput?.focus());
   }
 
-  function closeLater() {
-    later = null;
-    editor?.commands.focus();
+  function closeAsking() {
+    asking = null;
+    // Not the focus command: it waits a frame, and by then another picker can be open.
+    editor?.view.focus();
   }
 
-  function laterKeys(e: KeyboardEvent) {
+  function answer(at: Date) {
+    if (asking === "later") return send(at);
+    c.remindAt = at.toISOString();
+    closeAsking();
+  }
+
+  function whenKeys(e: KeyboardEvent) {
     if (e.key !== "Enter" || e.ctrlKey) return;
     e.preventDefault();
-    if (laterParsed?.ok) send(laterParsed.at);
+    if (whenParsed?.ok) answer(whenParsed.at);
   }
 
   // ----- snippets: ";name" in the body, or Ctrl+; -----
@@ -573,10 +586,11 @@
     return keymap.register([
       { id: "compose.send", keys: "ctrl+Enter", label: "Send", group: "Compose", when: () => mail.composerActive, run: () => send() },
       { id: "compose.forgot.close", keys: "Escape", label: "Don't send yet (attachment missing)", group: "Compose", when: () => mail.composerActive && forgot !== null, run: () => (forgot = null) },
-      { id: "compose.later", keys: "ctrl+shift+Enter", label: "Send later", group: "Compose", when: () => mail.composerActive, run: () => (later === null ? openLater() : closeLater()) },
-      { id: "compose.later.close", keys: "Escape", label: "Close send later", group: "Compose", when: () => mail.composerActive && later !== null && forgot === null, run: closeLater },
-      { id: "compose.snippet", keys: "ctrl+;", label: "Insert snippet", group: "Compose", when: () => mail.composerActive && later === null, run: openSnippets },
-      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !suggestions.length && later === null && linkUrl === null && !snipOpen && forgot === null, run: close },
+      { id: "compose.later", keys: "ctrl+shift+Enter", label: "Send later", group: "Compose", when: () => mail.composerActive, run: () => ask("later") },
+      { id: "compose.remind", keys: "ctrl+shift+h", label: "Remind me if nobody replies", group: "Compose", when: () => mail.composerActive, run: () => ask("remind") },
+      { id: "compose.later.close", keys: "Escape", label: "Close the time picker", group: "Compose", when: () => mail.composerActive && asking !== null && forgot === null, run: closeAsking },
+      { id: "compose.snippet", keys: "ctrl+;", label: "Insert snippet", group: "Compose", when: () => mail.composerActive && asking === null, run: openSnippets },
+      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !suggestions.length && asking === null && linkUrl === null && !snipOpen && forgot === null, run: close },
       { id: "compose.discard", keys: "ctrl+shift+d", label: "Discard draft", group: "Compose", when: () => mail.composerActive, run: () => mail.discardComposer() },
       { id: "compose.cc", keys: "ctrl+shift+c", label: "Show Cc", group: "Compose", when: () => mail.composerActive, run: () => (showCc = true) },
       { id: "compose.bcc", keys: "ctrl+shift+b", label: "Show Bcc", group: "Compose", when: () => mail.composerActive, run: revealBcc },
@@ -789,32 +803,42 @@
       </div>
     {/if}
 
-    {#if later !== null}
-      <div data-testid="compose-later" class="space-y-2 border-t border-ink-800 px-4 py-3 text-sm">
+    {#if c.remindAt}
+      <div class="border-t border-ink-800 px-4 py-2">
+        <span data-testid="compose-reminder" class="inline-flex items-center gap-2 rounded-md border border-ink-700 bg-ink-800 py-0.5 pr-0.5 pl-2.5 text-xs text-ink-300">
+          <BellRing size={12} class="shrink-0 text-accent" />
+          Reminder {formatSendAt(c.remindAt)} if nobody replies
+          <button data-testid="compose-reminder-remove" title="Remove the reminder" aria-label="Remove the reminder" onclick={() => (c.remindAt = null)} class="icon-btn size-6"><X size={12} /></button>
+        </span>
+      </div>
+    {/if}
+
+    {#if asking}
+      <div data-testid="compose-{asking}" class="space-y-2 border-t border-ink-800 px-4 py-3 text-sm">
         <div class="flex items-center gap-3">
-          <span class="shrink-0 text-ink-500">Send</span>
+          <span class="shrink-0 text-ink-500">{asking === "later" ? "Send" : "If nobody replies, remind me"}</span>
           <input
-            data-testid="compose-later-input"
-            bind:this={laterInput}
-            bind:value={later}
-            onkeydown={laterKeys}
-            placeholder="tomorrow 9am, mon, in 2 hours…"
+            data-testid="compose-{asking}-input"
+            bind:this={whenInput}
+            bind:value={when}
+            onkeydown={whenKeys}
+            placeholder={asking === "later" ? "tomorrow 9am, mon, in 2 hours…" : "fri 9am, in 2 hours…"}
             spellcheck="false"
             autocomplete="off"
             class="min-w-0 flex-1 bg-transparent text-ink-100 outline-none select-text"
           />
-          {#if laterParsed?.ok}
-            <span data-testid="compose-later-when" class="shrink-0 text-accent">{formatSendAt(laterParsed.at.toISOString())}</span>
-          {:else if laterParsed}
-            <span data-testid="compose-later-hint" class="shrink-0 text-ink-500">{laterParsed.reason}</span>
+          {#if whenParsed?.ok}
+            <span data-testid="compose-{asking}-when" class="shrink-0 text-accent">{formatSendAt(whenParsed.at.toISOString())}</span>
+          {:else if whenParsed}
+            <span data-testid="compose-{asking}-hint" class="shrink-0 text-ink-500">{whenParsed.reason}</span>
           {/if}
         </div>
         <div class="flex flex-wrap gap-2">
           {#each presets as p (p.label)}
             <button
-              data-testid="compose-later-preset"
+              data-testid="compose-{asking}-preset"
               type="button"
-              onclick={() => send(p.at)}
+              onclick={() => answer(p.at)}
               class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:border-accent hover:text-ink-100"
             >
               {p.label} <span class="text-ink-500">{formatSendAt(p.at.toISOString())}</span>
@@ -900,6 +924,9 @@
         <button data-testid="compose-attach" title="Attach files (Ctrl+Shift+A)" aria-label="Attach files" onclick={pickFiles} class="icon-btn size-8">
           <Paperclip size={15} />
         </button>
+        <button data-testid="compose-remind-toggle" title="Remind me if nobody replies (Ctrl+Shift+H)" aria-label="Remind me if nobody replies" onclick={() => ask("remind")} class={["icon-btn size-8", c.remindAt && "text-accent"]}>
+          <BellRing size={15} />
+        </button>
         {#if !hasSignature() && sigSetting?.html && !sigSetting.managed}
           <button data-testid="compose-signature-add" title="Add signature (Ctrl+Shift+S)" onmousedown={(e) => e.preventDefault()} onclick={toggleSignature} class="px-2 py-1.5 text-sm text-ink-500 hover:text-ink-100">
             Signature
@@ -908,7 +935,7 @@
         <button
           data-testid="compose-later-toggle"
           title="Send later (Ctrl+Shift+Enter)"
-          onclick={() => (later === null ? openLater() : closeLater())}
+          onclick={() => ask("later")}
           class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100"
         >
           Send later

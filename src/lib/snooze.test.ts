@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { snoozePresets } from "./snooze";
+import { remindPresets, snoozePresets } from "./snooze";
 
 const at = (d: number, h = 0, m = 0) => new Date(2026, 9, d, h, m); // October 2026; the 26th is a Monday
 const presets = (now: Date) => Object.fromEntries(snoozePresets(now).map((p) => [p.id, p.at]));
@@ -27,5 +27,20 @@ describe("snoozePresets", () => {
     expect(presets(new Date(2026, 10, 1, 10)).weekend).toEqual(new Date(2026, 10, 7, 8)); // Sunday
     expect(presets(new Date(2026, 10, 1, 10)).nextweek).toEqual(new Date(2026, 10, 2, 8)); // Sunday -> tomorrow, Monday
     expect(presets(at(30, 10)).weekend).toEqual(at(31, 8)); // Friday -> tomorrow
+  });
+});
+
+describe("remindPresets", () => {
+  const reminders = (now: Date) => remindPresets(now).map((p) => [p.label, p.at]);
+
+  it("offers mornings ahead", () => {
+    expect(reminders(at(26, 15))).toEqual([["Tomorrow", at(27, 8)], ["In 3 days", at(29, 8)], ["In a week", new Date(2026, 10, 2, 8)], ["In 2 weeks", new Date(2026, 10, 9, 8)]]);
+  });
+
+  it("moves off the weekend, and offers a day once", () => {
+    // Wednesday: three days on is a Saturday.
+    expect(reminders(at(28, 9))[1]).toEqual(["In 3 days", new Date(2026, 10, 2, 8)]);
+    // Friday: tomorrow and three days on are both Monday.
+    expect(reminders(at(30, 9)).slice(0, 2)).toEqual([["Monday", new Date(2026, 10, 2, 8)], ["In a week", new Date(2026, 10, 6, 8)]]);
   });
 });

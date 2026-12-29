@@ -138,7 +138,7 @@ PolyCode's own PII handling is per-call-site discipline (hashes for IDs, allowli
 | Bodies | `body.fetch` span, `body.sanitize.duration`, `body.fetch.size` histogram, `peetmail.body.reads` (cache hit/miss) | size bucket |
 | Search | `search.query` span | number of free-text terms and of operators, result count |
 | UI | `ui.action` span per keymap binding, key press to next painted frame; `ui.long_task` (> 50 ms) | binding id, view |
-| Updater, snooze | `peetmail.update.checks`, `peetmail.snooze.woke` counters | channel, outcome |
+| Updater, snooze, no-reply reminders | `peetmail.update.checks`, `peetmail.snooze.woke`, `peetmail.followup.fired` counters | channel, outcome |
 | Process (every minute) | `peetmail.outbox.depth`, `peetmail.body_cache.size`, `peetmail.db.size`, `peetmail.accounts`, `process.memory.usage` gauges | provider |
 
 Every span also feeds a `<name>.duration` histogram (ms buckets up to 2 minutes) with its low-cardinality attributes and outcome, so Mimir has latency and error rates without querying Tempo.

@@ -54,12 +54,12 @@ const TOAST_MS = 5000;
 const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
-export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe";
+export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind";
 /** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder (`Mail.folderId`). */
 export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 
 /** Actions that take a conversation out of the list it's in. */
-const REMOVALS: Action[] = ["archive", "trash", "moveToInbox", "spam", "notSpam"];
+const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
 
 /** The pages of Settings, in sidebar order. */
 export type SettingsPage = "accounts" | "mail" | "calendar" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
@@ -84,6 +84,8 @@ export type ComposerState = {
   attachments: DraftFile[];
   /** Forwards: names of the original's attachments taken out. */
   droppedAttachments: string[];
+  /** Remind me then (UTC ISO) if nobody has replied. */
+  remindAt?: string | null;
   /** The saved draft it's kept in, once it has been saved. */
   draftId: number | null;
   /** A draft started in Outlook or Gmail. */
@@ -122,6 +124,7 @@ function draftRow(d: SavedDraft): ThreadRow {
     hasAttachments: d.draft.attachments.length > 0,
     sortAt: d.updatedAt,
     reminder: false,
+    noReply: false,
     draftId: d.id,
     draftTo: d.draft.to.replace(/[,;\s]+$/, "") || d.draft.bcc.replace(/[,;\s]+$/, ""),
   };
@@ -159,8 +162,12 @@ const draftDoc = (c: ComposerState): DraftDoc => ({
   html: c.html,
   attachments: c.attachments,
   droppedAttachments: c.droppedAttachments,
+  remindAt: c.remindAt ?? null,
   imported: c.imported,
 });
+
+/** A draft's reminder, unless its time went by while it lay there. */
+const stillAhead = (at: string | null | undefined) => (at && new Date(at).getTime() > Date.now() ? at : null);
 
 export type MailingList = { messageId: number; accountId: number; name: string; way: UnsubscribeWay };
 
@@ -538,6 +545,7 @@ class MailStore {
    */
   triageFor(action: "archive" | "trash" | "spam"): Action {
     if (this.search !== null) return action;
+    if (this.mailbox === "snoozed" && action === "archive") return "archiveSnoozed";
     if (this.mailbox === "junk") return action === "trash" ? "trash" : "notSpam";
     if (this.mailbox === "done" && action === "archive") return "moveToInbox";
     if (this.mailbox === "trash" && action !== "spam") return "moveToInbox";
@@ -1262,6 +1270,48 @@ class MailStore {
     }
   }
 
+  // ---------- "remind me if nobody replies" ----------
+
+  /** The current conversation's reminder, while it's waiting for a reply. */
+  reminder = $derived.by(() => {
+    const t = this.current;
+    return t ? this.snoozed.find((s) => s.ifNoReply && s.accountId === t.accountId && s.conversationId === t.conversationId) : undefined;
+  });
+
+  /** H: asks when to be reminded about the selection, else the current conversation. */
+  startRemind() {
+    const targets = this.batching ? this.batch : this.current ? [this.current] : [];
+    if (!targets.length) return;
+    if (targets.length === 1 && targets[0].draftId !== undefined) return this.showToast({ text: "That's a draft: open it and press Ctrl+Shift+H" });
+    this.snoozeTargets = targets;
+    this.overlay = "remind";
+  }
+
+  /** Whether any of the conversations the picker is for has a reminder to remove. */
+  get remindersPicked(): boolean {
+    return this.snoozeTargets.some((t) => this.snoozed.some((s) => s.ifNoReply && s.accountId === t.accountId && s.conversationId === t.conversationId));
+  }
+
+  /** Sets the reminder of the conversations the picker is for, or removes it (null). */
+  async remind(until: Date | null, targets = this.snoozeTargets) {
+    if (this.overlay === "remind") this.overlay = null;
+    this.snoozeTargets = [];
+    if (!targets.length) return;
+    const cur = this.current;
+    const listed = () => !!cur && this.threads.some((t) => t.accountId === cur.accountId && t.conversationId === cur.conversationId);
+    const was = listed();
+    try {
+      const out = await api.remindThreads(targets.map(ref), until?.toISOString() ?? null);
+      this.clearChecked();
+      if (out.label) this.showToast({ text: until ? `You'll be reminded ${formatSendAt(until.toISOString())} if nobody replies` : out.label, undo: true });
+      await Promise.all([this.refresh(), this.refreshSnoozed()]);
+      // One that was here because nobody replied has gone again.
+      if (was && !listed()) await this.#afterRemoval();
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
   /** Wakes snoozed conversations now (u in Snoozed): the selection, else the current one. */
   async unsnooze(t: ThreadRow | null = null) {
     const targets = t ? [t] : this.batching ? this.batch : this.current ? [this.current] : [];
@@ -1452,7 +1502,7 @@ class MailStore {
   /** Reopens a saved draft in the composer. */
   openDraft(d: SavedDraft) {
     if (this.#composer?.draftId === d.id) return;
-    const c: ComposerState = { ...d.draft, accountId: d.accountId, draftId: d.id };
+    const c: ComposerState = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id };
     this.composer = c;
     lastSaved.set(this.composer!, JSON.stringify([c.accountId, draftDoc(c)]));
   }
@@ -1557,6 +1607,9 @@ class MailStore {
     if (!c) return;
     // Sent now, it would go without the file still on its way.
     if (this.pendingFiles > 0) return this.showToast({ text: "Still attaching: send again in a moment", error: true });
+    if (c.remindAt && new Date(c.remindAt) <= (sendAt ?? new Date())) {
+      return this.showToast({ text: "The reminder is set for before it's sent: change it (Ctrl+Shift+H) and send again", error: true });
+    }
     const split = (s: string) => s.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
     this.#sending = c;
     try {
@@ -1577,6 +1630,7 @@ class MailStore {
         droppedAttachments: c.kind === "forward" ? c.droppedAttachments : [],
         draftId: c.draftId,
         conversationId: c.conversationId,
+        remindAt: c.remindAt,
       });
       // Not the setter: the outbox has the files now, and the draft goes with the send. And
       // only this one: another composer may have opened while the send was on its way.
@@ -1619,6 +1673,7 @@ class MailStore {
       html: d.html || textToHtml(d.body),
       attachments: d.attachments ?? [],
       droppedAttachments: d.droppedAttachments ?? [],
+      remindAt: stillAhead(d.remindAt),
       // Back on its draft (out of Drafts while it was being sent).
       draftId: d.draftId ?? null,
     };

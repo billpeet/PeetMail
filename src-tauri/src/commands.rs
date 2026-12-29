@@ -409,7 +409,7 @@ pub fn thread_action(
     folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
     let entry = state.db.with(|c| actions::apply_from(c, account_id, &conversation_id, action, folder_id))?;
-    let changed = entry.before.len();
+    let changed = entry.before.len() + entry.followup.is_some() as usize;
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
         push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
@@ -427,7 +427,8 @@ pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     let targets = thread_refs(targets);
     let entries = state.db.with(|c| actions::apply_many(c, &targets, action, folder_id))?;
     let changed = entries.len();
-    let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
+    // Named after what was done to mail, if some of them only lost a reminder.
+    let Some(first) = entries.iter().find(|e| !e.before.is_empty()).or(entries.first()) else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = actions::batch_label(&first.label, changed);
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
@@ -476,7 +477,7 @@ pub fn snooze_thread(
 ) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
     let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until, folder_id))?;
-    let changed = entry.snooze.is_some() as usize;
+    let changed = !entry.is_empty() as usize;
     if changed > 0 {
         push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
     }
@@ -499,10 +500,30 @@ pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     Ok(ActionOutcome { label, changed })
 }
 
-/// Brings a snoozed conversation back to the inbox now.
+/// Sets a "no reply" reminder on conversations for `until` (RFC 3339), or removes it (None),
+/// as one undo step.
+#[tauri::command]
+pub fn remind_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: Option<String>) -> Result<ActionOutcome> {
+    let until = until.as_deref().map(parse_snooze_time).transpose()?;
+    let targets = thread_refs(targets);
+    let entries = state.db.with(|c| crate::followups::set_many(c, &targets, until))?;
+    let changed = entries.len();
+    let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
+    let label = first.label.clone();
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    after_triage(&app, &state, targets.iter().map(|t| t.0));
+    Ok(ActionOutcome { label: Some(label), changed })
+}
+
+/// Brings a snoozed conversation, or one waiting for a reply, back to the inbox now.
 #[tauri::command]
 pub fn unsnooze_thread(app: AppHandle, state: State<'_, AppState>, account_id: i64, conversation_id: String) -> Result<()> {
-    state.db.with(|c| actions::wake(c, Some((account_id, &conversation_id))))?;
+    state.db.with(|c| {
+        if actions::wake(c, Some((account_id, &conversation_id)))?.is_empty() {
+            crate::followups::fire(c, account_id, &conversation_id)?;
+        }
+        Ok(())
+    })?;
     outbox::emit_status(&app, &state);
     outbox::kick(&app);
     mail_changed(&app, account_id);
@@ -1030,6 +1051,9 @@ pub struct SendInput {
     /// The conversation it answers, for the draft it's kept as until it has gone.
     #[serde(default)]
     conversation_id: Option<String>,
+    /// Remind me then (RFC 3339) if nobody has replied.
+    #[serde(default)]
+    remind_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1064,6 +1088,11 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         }
         None => None,
     };
+    let remind_at = input.remind_at.as_deref().map(parse_snooze_time).transpose()?;
+    if let (Some(remind), Some(goes)) = (remind_at, when)
+        && remind <= goes {
+        return Err(AppError::Other("the reminder is set for before the message goes".into()));
+    }
     let attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
     let total: i64 = attachments.iter().map(|f| f.size).sum();
     if total > draft_files::MAX_TOTAL {
@@ -1086,6 +1115,7 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         attachments,
         dropped_attachments: if input.kind == DraftKind::Forward { input.dropped_attachments } else { vec![] },
         draft_id: input.draft_id,
+        remind_at: remind_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
     };
     if matches!(draft.kind, DraftKind::New | DraftKind::Forward) && draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err(AppError::Other("add at least one recipient".into()));
@@ -1118,6 +1148,7 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
                     html: draft.html.clone(),
                     attachments: draft.attachments.clone(),
                     dropped_attachments: draft.dropped_attachments.clone(),
+                    remind_at: draft.remind_at.clone(),
                     imported: false,
                 };
                 drafts::save(c, None, input.account_id, &doc)?.id

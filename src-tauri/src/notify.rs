@@ -1,4 +1,4 @@
-//! Notifications: new mail, snoozes coming back, and showing meeting reminders (reminders.rs).
+//! Notifications: new mail, snoozes coming back, nobody having replied (followups.rs), and showing meeting reminders (reminders.rs).
 //!
 //! After each sync, unread inbox mail newer than a per-account watermark is announced,
 //! then the watermark moves past everything seen. The first sync only sets the watermark,
@@ -183,6 +183,21 @@ pub fn reminder_toasts(conn: &Connection, woke: &[(i64, String)]) -> Result<Vec<
                 Some((*account_id, conversation_id.clone())),
             ));
         }
+    }
+    Ok(out)
+}
+
+/// Toasts for conversations that came up because nobody replied.
+pub fn no_reply_toasts(conn: &Connection, fired: &[(i64, String)]) -> Result<Vec<Toast>> {
+    let mut out = Vec::new();
+    for (account_id, conversation_id) in fired {
+        let Some(t) = db::conversation_row(conn, *account_id, conversation_id)? else { continue };
+        let who = crate::followups::waiting_on(conn, *account_id, conversation_id)?;
+        out.push(Toast::new(
+            format!("No reply: {}", if t.subject.is_empty() { "(no subject)" } else { &t.subject }),
+            who.map(|w| format!("Nothing back from {w} yet")).unwrap_or_else(|| "Nobody has replied yet".into()),
+            Some((*account_id, conversation_id.clone())),
+        ));
     }
     Ok(out)
 }

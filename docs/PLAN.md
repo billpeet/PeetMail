@@ -95,12 +95,14 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `u` | Toggle read | ✓ |
 | `s` | Flag | ✓ |
 | `h` | Snooze: presets (later today, this evening, tomorrow, weekend, next week) or a typed time | ✓ |
-| `g h` | Snoozed, a list view (`Enter` read, `h` change time, `u` back now, `e`/`#` archive/delete; undo returns them to Snoozed) | ✓ |
+| `H` | Remind me if nobody replies: a conversation, by a preset or a typed time | ✓ |
+| `g h` | Snoozed, a list view, with what's waiting for a reply (`Enter` read, `h` change time, `u` back now, `e`/`#` archive/delete; undo returns them to Snoozed) | ✓ |
 | `r` / `a` / `f` | Reply / reply all / forward | ✓ |
 | `c` | Compose | ✓ |
 | `/` | Search | ✓ |
 | `Tab` / `Shift+Tab` | Next / previous split | ✓ |
 | `z` | Undo last action (also takes back a send during its undo window) | ✓ |
+| `Ctrl+Shift+H` | Remind me if nobody replies to this message, in the composer | ✓ |
 | `Ctrl+Shift+Enter` | Send later, in the composer ("tomorrow 9am", "mon", "in 2 hours", or a preset) | ✓ |
 | `;name`, `Ctrl+;` | Insert a snippet, in the composer | ✓ |
 | `Ctrl+Shift+S` | Remove or restore the signature, in the composer | ✓ |
@@ -166,7 +168,7 @@ Deferred from Phase 1:
 
 ### Phase 3: polish
 
-- [x] Snooze (`h`). The conversation moves to a hidden "PeetMail Snoozed" server folder (visible if the mailbox refuses hidden folders), so other clients stop showing it too. PeetMail wakes it on time (a 1s local check; on next start if it was closed): back to the inbox, newest message unread, sorted on top by its wake time (`messages.sort_at`) with a Reminder badge. Undoable. Not done: "remind me if nobody replies".
+- [x] Snooze (`h`). The conversation moves to a hidden "PeetMail Snoozed" server folder (visible if the mailbox refuses hidden folders), so other clients stop showing it too. PeetMail wakes it on time (a 1s local check; on next start if it was closed): back to the inbox, newest message unread, sorted on top by its wake time (`messages.sort_at`) with a Reminder badge. Undoable.
 - [x] Undo send (delay window, 10s by default, set in Settings), scheduled send. Both wait in the local outbox, so a scheduled message only goes out while PeetMail is running (or as soon as it next starts). Server-side deferred delivery (`PR_DEFERRED_SEND_TIME`) would send with the PC off, but needs the draft-then-send flow; revisit if that matters.
 - [x] Snippets: made in Settings (name + text); in the composer type `;name` or press `Ctrl+;`, pick with ↑/↓, Enter inserts. Placeholders `{first_name}` `{name}` (first recipient; guessed from the address when there's no name) and `{my_first_name}` `{my_name}`. Stored in settings as JSON.
 - [x] Multiple accounts in one unified view. Settings > Accounts adds (the browser sign-in asks which account) and signs out accounts. The inbox, split tabs and counts span every signed-in account's inbox (`Scope::Inboxes`); search spans all mail. With two or more accounts each row gets an account-coloured dot, the composer a From picker (replies and forwards go from the account the mail came to), and `account:` (alias `in:`) filters by account in search and splits. Conversations never merge across accounts. Calendar already showed every account's events.
@@ -253,7 +255,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 ### Tier 2: Superhuman-style power features
 
-- **Remind me if nobody replies.** On send or from a conversation: if no reply has arrived by a time, the conversation comes back to the inbox. Reuses the snooze machinery (wake time, Reminder badge). Noted as not done under Snooze.
+- [x] **Remind me if nobody replies** (`H` on a conversation, `Ctrl+Shift+H` in the composer). If no reply has arrived by the time picked, the conversation comes back to the top of the inbox with a "No reply" badge and a notification (`followups.rs`, migration 0025). Nothing moves, here or on the server, since what's waiting is mostly in Sent: the inbox scope also takes in conversations whose reminder has come up, until they're archived, deleted, snoozed or answered. A reply is mail in the conversation newer than when the reminder was set, not from you, not in Trash or Junk and not an automatic reply (told by its subject). It only comes up once a sync has begun since it was due (`accounts.mail_checked_at`), so a reply still on the server counts. A message sent with a reminder goes through a draft on Graph, the only way to learn its conversation. Not done: reminders are on the PC they were set on, not synced; automatic replies aren't told by their headers.
 - **Move to folder / label.**
   - [x] Outlook folders: synced, opened (`g l`) and moved to (`l`); see "Custom Outlook folders" above.
   - Gmail labels: list a label's mail, and add or remove labels with `l` (a message can carry several, so it's not a move).

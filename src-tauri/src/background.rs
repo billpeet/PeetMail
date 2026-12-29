@@ -3,7 +3,8 @@
 //! Android stops a backgrounded app's timers and cuts it off the network, so on a phone a
 //! WorkManager job (`SyncWorker.kt`) calls in here every 15 minutes or so, with the network
 //! allowed for the length of the job. One run brings due snoozes back, sends what the
-//! outbox holds (scheduled sends included), syncs every account and collects the meeting
+//! outbox holds (scheduled sends included), syncs every account, looks for mail nobody has
+//! replied to and collects the meeting
 //! reminders due before the next run, then hands the notifications back to Kotlin to show.
 //!
 //! The job runs in PeetMail's process. If the app is already running there (in the
@@ -11,7 +12,7 @@
 //! no Tauri app, and the run opens the database itself (`Core::headless`).
 
 use crate::context::Core;
-use crate::{actions, mail, notify, outbox, reminders, telemetry};
+use crate::{actions, followups, mail, notify, outbox, reminders, telemetry};
 
 /// Brings back the snoozes that are due: the inbox, the server, and a reminder. Run every
 /// second while the app is up (lib.rs), and at the start of each background run.
@@ -42,6 +43,32 @@ pub fn wake_snoozes(core: &Core) {
     }
 }
 
+/// Brings up the conversations nobody has replied to by the time set, and drops the
+/// reminders that have been answered. Run every second while the app is up (lib.rs), and
+/// after the sync of each background run (before it, a reply may still be on the server).
+pub fn check_followups(core: &Core) {
+    let state = core.state();
+    match state.db.with(followups::check) {
+        Ok(done) if done != followups::Checked::default() => {
+            if !done.fired.is_empty() {
+                telemetry::count("peetmail.followup.fired", done.fired.len() as u64, &[]);
+            }
+            let accounts: std::collections::BTreeSet<i64> = done.fired.iter().chain(&done.settled).map(|d| d.0).collect();
+            for a in accounts {
+                let _ = core.emit(mail::EVENT_MAIL_CHANGED, serde_json::json!({ "accountId": a, "folderId": null }));
+            }
+            if !done.fired.is_empty() && state.preferences().map(|p| p.notify != "off").unwrap_or(true) {
+                match state.db.with(|c| notify::no_reply_toasts(c, &done.fired)) {
+                    Ok(t) => core.notify(t),
+                    Err(e) => log::error!("no-reply notifications: {e}"),
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => log::error!("checking for replies: {e}"),
+    }
+}
+
 /// One background run. Returns the notifications to show.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
@@ -50,6 +77,7 @@ pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
     if let Err(e) = mail::sync_all(core).await {
         log::error!("background sync: {e}");
     }
+    check_followups(core);
     // Last: this marks them as shown, but they only show once this returns. If Android ends the
     // job in between, they're lost, so nothing slow comes after.
     reminders::remind(core);

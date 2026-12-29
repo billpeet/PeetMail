@@ -142,7 +142,14 @@
 </script>
 
 {#snippet who(t: ThreadRow)}
-  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-red-400">Draft</span> {t.draftTo || "(no recipients)"}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
+  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-red-400">Draft</span> {t.draftTo || "(no recipients)"}{:else if t.waitingOn}<span class="text-ink-500">To</span> {t.waitingOn}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
+{/snippet}
+
+<!-- Why it's here again, or what it's waiting for. -->
+{#snippet why(t: ThreadRow)}
+  {#if t.noReply}<span data-testid="thread-no-reply" class="shrink-0 text-xs text-accent" title="Nobody has replied by the time you set">No reply</span>
+  {:else if "ifNoReply" in t && t.ifNoReply}<span data-testid="thread-if-no-reply" class="shrink-0 text-xs text-ink-500" title="Comes back to the inbox then, unless someone replies">If no reply</span>
+  {:else if t.reminder}<span data-testid="thread-reminder" class="shrink-0 text-xs text-accent" title="Back from a snooze">Reminder</span>{/if}
 {/snippet}
 
 <!-- Under search results once they've all loaded: search the server for older mail. -->
@@ -232,7 +239,7 @@
                   {#if checked}<span data-testid="row-checked" title="Selected" class="mr-1.5 inline-block align-[-2px] text-accent"><Check size={14} strokeWidth={3} /></span>{/if}{#if mail.accounts.length > 1}<span data-testid="row-account" title={mail.accountOf(t.accountId)?.email} class={["mr-2 inline-block size-2 rounded-full align-middle", mail.accountColor(t.accountId)]}></span>{/if}{@render who(t)}
                   {#if t.messageCount > 1}<span class="ml-1 text-xs font-normal text-ink-500">{t.messageCount}</span>{/if}
                 </span>
-                {#if t.reminder}<span data-testid="thread-reminder" class="text-xs text-accent" title="Back from a snooze">Reminder</span>{/if}
+                {@render why(t)}
                 {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={13} /></span>{/if}
                 {#if t.isFlagged}<span class="text-amber-400" title="Flagged"><Flag size={13} fill="currentColor" /></span>{/if}
                 {#if until(t)}
@@ -253,7 +260,7 @@
               <span class={unread ? "font-semibold text-ink-100" : "text-ink-300"}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-red-400">Draft</span>{/if}{t.subject || "(no subject)"}</span>
               <span class="ml-2 text-ink-500">{t.preview}</span>
             </span>
-            {#if t.reminder}<span data-testid="thread-reminder" class="shrink-0 text-xs text-accent" title="Back from a snooze">Reminder</span>{/if}
+            {@render why(t)}
             {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={14} /></span>{/if}
             {#if t.isFlagged}<span class="text-amber-400" title="Flagged"><Flag size={14} fill="currentColor" /></span>{/if}
             {#if until(t)}

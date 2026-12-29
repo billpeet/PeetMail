@@ -1,4 +1,5 @@
-//! Sending from a Microsoft account when files are involved. A plain message is one Graph
+//! Sending from a Microsoft account when files are involved, or a "no reply" reminder (only a
+//! draft says which conversation it's in). A plain message is one Graph
 //! call (sendMail, reply, replyAll, forward; see `outbox::send_request`). With attachments
 //! it's a draft: create it (createReply etc. still thread and quote the original), take out
 //! any forwarded attachments the user removed, add each file (inline under 3 MB, an upload
@@ -54,6 +55,7 @@ pub fn chunks(total: usize) -> Vec<(usize, usize)> {
     (0..total).step_by(CHUNK).map(|start| (start, (start + CHUNK).min(total) - 1)).collect()
 }
 
+/// Returns the conversation it went to, `{"conversationId": …}`.
 pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: &Draft) -> Result<Value> {
     let base = graph::base();
     let (url, body) = draft_request(base, reply_to, d)?;
@@ -70,7 +72,7 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
             log::warn!("couldn't delete an unsent draft: {e}");
         }
     }
-    result
+    result.map(|_| json!({ "conversationId": created["conversationId"] }))
 }
 
 async fn fill_and_send(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result<Value> {

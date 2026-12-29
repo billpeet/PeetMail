@@ -60,6 +60,10 @@ export type ThreadRow = {
   sortAt: string;
   /** Back from a snooze. */
   reminder: boolean;
+  /** Back because nobody replied by the time you set. */
+  noReply: boolean;
+  /** With that, or while waiting for a reply: who hasn't ("Priya Nair +2"). */
+  waitingOn?: string;
   /** A new-message draft shown in the Inbox among the conversations (its local id). */
   draftId?: number;
   /** For a draft row: who it's to. */
@@ -69,8 +73,8 @@ export type ThreadRow = {
 /** How a mailing list can be left: one request, an email (`url` is a mailto: link), or a page of its own. */
 export type UnsubscribeWay = { kind: "oneClick" | "mail" | "page"; url: string };
 
-/** A snoozed conversation and when it comes back (UTC). */
-export type SnoozedThread = ThreadRow & { until: string };
+/** A snoozed conversation, or one waiting for a reply (`ifNoReply`), and when it comes back (UTC). */
+export type SnoozedThread = ThreadRow & { until: string; ifNoReply: boolean };
 
 export type Recipient = { name: string | null; address: string | null };
 
@@ -96,9 +100,10 @@ export type MessageRow = {
 
 /**
  * `moveToInbox`: archived or deleted mail back to the inbox (e in Done, # in Trash).
+ * `archiveSnoozed`: archive in the Snoozed view, where a "no reply" reminder goes with it.
  * `spam`: to Junk (Gmail: report spam); `notSpam`: from Junk back to the inbox.
  */
-export type Action = "archive" | "trash" | "moveToInbox" | "spam" | "notSpam" | "markRead" | "markUnread" | "flag" | "unflag";
+export type Action = "archive" | "archiveSnoozed" | "trash" | "moveToInbox" | "spam" | "notSpam" | "markRead" | "markUnread" | "flag" | "unflag";
 export type ActionOutcome = { label: string | null; changed: number };
 /** A conversation, as the batch commands take it. */
 export type ThreadRef = { accountId: number; conversationId: string };
@@ -128,6 +133,8 @@ export type SendInput = {
   draftId?: number | null;
   /** The conversation it answers (kept with its draft until it has gone). */
   conversationId?: string | null;
+  /** Remind me then (UTC ISO) if nobody has replied. */
+  remindAt?: string | null;
 };
 /** The composer's state as a draft keeps it. */
 export type DraftDoc = {
@@ -142,6 +149,8 @@ export type DraftDoc = {
   html: string;
   attachments: DraftFile[];
   droppedAttachments: string[];
+  /** Remind me then (UTC ISO) if nobody has replied. */
+  remindAt?: string | null;
   /** Started in Outlook or Gmail (sent through the server's copy). */
   imported?: boolean;
 };
@@ -168,6 +177,7 @@ export type Draft = {
   referenceMessageId?: number;
   attachments?: DraftFile[];
   droppedAttachments?: string[];
+  remindAt?: string;
   /** The saved draft it was, back in Drafts if the send is taken back. */
   draftId?: number;
 };
@@ -362,6 +372,8 @@ export const api = {
   /** Snoozes several conversations as one undo step. */
   snoozeThreads: (targets: ThreadRef[], until: string, folderId: number | null = null) => invoke<ActionOutcome>("snooze_threads", { targets, until, folderId }),
   unsnoozeThread: (accountId: number, conversationId: string) => invoke<void>("unsnooze_thread", { accountId, conversationId }),
+  /** Sets a "no reply" reminder on conversations, or removes it (null), as one undo step. */
+  remindThreads: (targets: ThreadRef[], until: string | null) => invoke<ActionOutcome>("remind_threads", { targets, until }),
   listSnoozed: () => invoke<SnoozedThread[]>("list_snoozed"),
   /** How to leave the mailing list a message came from; null if it isn't from one. */
   unsubscribeWay: (messageId: number) => invoke<UnsubscribeWay | null>("unsubscribe_way", { messageId }),

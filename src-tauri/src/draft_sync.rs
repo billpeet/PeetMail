@@ -285,7 +285,14 @@ pub async fn send_server_copy(state: &AppState, account_id: i64, d: &Draft) -> R
     if is_google(state, account_id)? {
         gmail::call(state, account_id, Method::POST, &format!("{}/drafts/send", gmail::base()), Some(&json!({ "id": rid }))).await
     } else {
-        graph_call(state, account_id, Method::POST, &format!("{}/me/messages/{rid}/send", graph::base()), Some(&json!({})), &[PREFER_IMMUTABLE]).await
+        let msg = format!("{}/me/messages/{rid}", graph::base());
+        // Which conversation it's in, for its "no reply" reminder: sending doesn't say.
+        let known = match d.remind_at {
+            Some(_) => graph_call(state, account_id, Method::GET, &format!("{msg}?$select=conversationId"), None, &[PREFER_IMMUTABLE]).await?,
+            None => Value::Null,
+        };
+        graph_call(state, account_id, Method::POST, &format!("{msg}/send"), Some(&json!({})), &[PREFER_IMMUTABLE]).await?;
+        Ok(known)
     }
 }
 

@@ -194,8 +194,10 @@ async fn sync_account(app: &Core, state: &AppState, account: &Account) -> Result
 
 async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account) -> Result<()> {
     use crate::telemetry::{attr, traced, Key};
+    let began = Utc::now();
     if account.provider == "google" {
         traced("sync.mail", vec![attr(Key::Provider, "google")], crate::gmail::background(crate::gmail::sync_account(app, state, account.id))).await?;
+        state.db.with(|c| db::set_mail_checked(c, account.id, began))?;
         // Calendar problems (e.g. no calendar permission yet) mustn't stop mail.
         let cal = traced("sync.calendar", vec![attr(Key::Provider, "google")], crate::gmail::background(crate::gcal::sync_account(app, state, account.id)));
         if let Err(e) = cal.await {
@@ -204,6 +206,7 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         return Ok(());
     }
     sync_mail(app, state, account.id).await?;
+    state.db.with(|c| db::set_mail_checked(c, account.id, began))?;
     // Calendar problems (e.g. a tenant that blocks calendar access) mustn't stop mail.
     if let Err(e) = traced("sync.calendar", vec![attr(Key::Provider, "microsoft")], crate::calendar::sync_account(app, state, account.id)).await {
         log::warn!("calendar sync failed for {}: {e}", account.email);

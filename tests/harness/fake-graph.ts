@@ -443,9 +443,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (method === "POST" && p === "/me/messages") {
       const m = await readBody(req);
       const id = `draft-${++draftCount}`;
-      state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp() });
+      state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp(), conversationId: `conv-${id}` });
       state.sent.push({ kind: "draft-create", id });
-      return reply(201, { id, subject: m.subject ?? "" });
+      return reply(201, { id, subject: m.subject ?? "", conversationId: `conv-${id}` });
     }
     // The Drafts folder, listed (draft sync).
     if (p === "/me/mailFolders/drafts/messages" && method === "GET") {
@@ -517,7 +517,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         const attachments = kind === "forward" ? (msg.attachments ?? []).map((a, i) => ({ ...a, id: `${id}-fwd-${i}` })) : [];
         state.drafts.set(id, { ...fields, attachments, modified: stamp() });
         state.sent.push({ kind: "draft-create", id, from: action[2] });
-        return reply(201, { id, subject: fields.subject });
+        return reply(201, { id, subject: fields.subject, conversationId: fields.conversationId });
       }
       sendCopy(fields);
       return reply(202, "");
