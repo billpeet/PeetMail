@@ -37,6 +37,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0025_followups.sql"),
     include_str!("../migrations/0026_outbox_server_draft.sql"),
     include_str!("../migrations/0027_list_folders_again.sql"),
+    include_str!("../migrations/0028_mail_partly_checked.sql"),
 ];
 
 pub struct Db {
@@ -1251,18 +1252,29 @@ pub fn conversation_states(
 
 /// Notes that a sync which began at `at` got all of an account's mail.
 pub fn set_mail_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    conn.execute("UPDATE accounts SET mail_checked_at = ?2 WHERE id = ?1", params![account_id, at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()])?;
+    conn.execute(
+        "UPDATE accounts SET mail_checked_at = ?2, partly_checked_since = NULL, partly_checked = 0 WHERE id = ?1",
+        params![account_id, at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()],
+    )?;
     Ok(())
 }
 
+/// How many syncs in a row have to miss a folder, over a day at least, before they count as
+/// having got the mail. (A few tries after days offline say nothing about the folder.)
+const PARTLY_ENOUGH: i64 = 20;
+
 /// Notes a sync that began at `at` and couldn't get some folder. A folder that keeps failing
-/// mustn't hold reminders back for good, so after a day of it this counts as well.
+/// mustn't hold reminders back for good, so in the end this counts as well.
 pub fn set_mail_partly_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
-    let day_before = (at - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
-    let last: Option<String> = conn.query_row("SELECT mail_checked_at FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?;
-    if last.is_some_and(|l| l < day_before) {
-        set_mail_checked(conn, account_id, at)?;
-    }
+    let stamp = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    conn.execute(
+        "UPDATE accounts SET partly_checked = partly_checked + 1, partly_checked_since = COALESCE(partly_checked_since, ?2) WHERE id = ?1",
+        params![account_id, stamp(at)],
+    )?;
+    conn.execute(
+        "UPDATE accounts SET mail_checked_at = ?2 WHERE id = ?1 AND partly_checked >= ?3 AND partly_checked_since <= ?4",
+        params![account_id, stamp(at), PARTLY_ENOUGH, stamp(at - chrono::Duration::days(1))],
+    )?;
     Ok(())
 }
 

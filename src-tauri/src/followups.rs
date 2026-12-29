@@ -61,6 +61,12 @@ fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// A time to the second, which is all that mail has: as text, "10:00:00Z" is later than
+/// "10:00:00.900Z".
+fn second(at: &str) -> &str {
+    at.get(..19).unwrap_or(at)
+}
+
 pub fn get(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<Option<Followup>> {
     Ok(conn
         .query_row(
@@ -150,6 +156,10 @@ pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value, tim
         log::warn!("sent, but its conversation isn't known, so there's no reminder");
         return Ok(changed);
     };
+    // Known to have gone only now, and you've written there again since: that one's waiting.
+    if get(conn, account_id, &conversation_id)?.is_some_and(|f| second(&f.since) > second(&stamp(times.went))) {
+        return Ok(changed);
+    }
     // Only what comes after it is an answer to it, not what had come in before it went.
     let until = times.remind_at(at.with_timezone(&chrono::Utc));
     replace(conn, account_id, &conversation_id, Some(&Followup { until: stamp(until), since: stamp(times.went), fired_at: None }))?;
@@ -201,9 +211,9 @@ pub fn check(conn: &mut Connection) -> Result<Checked> {
              WHERE EXISTS (
                SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
                WHERE m.account_id = fu.account_id AND m.conversation_id = fu.conversation_id AND (
-                 (m.received_at > fu.since AND COALESCE(f.role, '') NOT IN ('sentitems', 'deleteditems', '{junk}')
+                 (substr(m.received_at, 1, 19) > substr(fu.since, 1, 19) AND COALESCE(f.role, '') NOT IN ('sentitems', 'deleteditems', '{junk}')
                    AND lower(COALESCE(m.from_address, '')) <> lower(a.email) AND NOT ({automatic}))
-                 OR (f.role = 'sentitems' AND m.received_at > fu.fired_at)))",
+                 OR (f.role = 'sentitems' AND substr(m.received_at, 1, 19) > substr(fu.fired_at, 1, 19))))",
             junk = db::JUNK_ROLE
         ),
         [],
@@ -698,11 +708,72 @@ mod tests {
         db.with(|c| {
             let checked = |c: &Connection| -> Result<String> { Ok(c.query_row("SELECT mail_checked_at FROM accounts", [], |r| r.get(0))?) };
             let day = |n: i64| "2026-10-01T10:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap() + chrono::Duration::hours(24 * n);
+            let partly = |c: &Connection, times: i64, at| (0..times).for_each(|_| db::set_mail_partly_checked(c, a, at).unwrap());
             db::set_mail_checked(c, a, day(0))?;
-            db::set_mail_partly_checked(c, a, day(1))?;
-            assert_eq!(checked(c)?, stamp(day(0)));
-            db::set_mail_partly_checked(c, a, day(2))?;
-            assert_eq!(checked(c)?, stamp(day(2)));
+            partly(c, 50, day(0));
+            assert_eq!(checked(c)?, stamp(day(0)), "over a day");
+            partly(c, 1, day(1));
+            assert_eq!(checked(c)?, stamp(day(1)));
+            partly(c, 1, day(2));
+            assert_eq!(checked(c)?, stamp(day(2)), "and from then on");
+
+            // Days offline, then a few tries: that says nothing about the folder.
+            db::set_mail_checked(c, a, day(3))?;
+            partly(c, 1, day(3));
+            partly(c, 1, day(9));
+            assert_eq!(checked(c)?, stamp(day(3)));
+
+            // It never got everything: not held back for good either.
+            c.execute("UPDATE accounts SET mail_checked_at = NULL, partly_checked = 0, partly_checked_since = NULL", [])?;
+            partly(c, 30, day(10));
+            partly(c, 1, day(11));
+            assert_eq!(checked(c)?, stamp(day(11)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_send_found_out_about_late_leaves_the_reminder_of_a_later_one() {
+        let (db, a) = seed();
+        db.with(|c| {
+            let send = |c: &Connection, went: &str, remind: &str| sent(c, a, &Draft { remind_at: Some(remind.into()), ..Default::default() }, &json!({ "conversationId": "x" }), on_time(went));
+            assert!(send(c, "2026-11-20T11:00:00Z", "2026-12-02T08:00:00Z")?);
+            assert!(!send(c, "2026-11-20T10:00:00Z", "2026-12-01T08:00:00Z")?);
+            let f = get(c, a, "x")?.unwrap();
+            assert_eq!((f.until.as_str(), f.since.as_str()), ("2026-12-02T08:00:00.000Z", "2026-11-20T11:00:00.000Z"));
+            assert!(send(c, "2026-11-20T12:00:00Z", "2026-12-03T08:00:00Z")?, "a later one does replace it");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_from_the_second_yours_went_isnt_an_answer_to_it() {
+        let (db, a) = seed();
+        db.with(|c| {
+            message(c, a, ("inbox", "x"), "x1", "sam@x.com", "Plan", "2026-11-20T10:00:00Z");
+            let d = Draft { remind_at: Some("2026-12-01T08:00:00Z".into()), ..Default::default() };
+            let went = "2026-11-20T10:00:00.900Z";
+            sent(c, a, &d, &json!({ "conversationId": "x" }), on_time(went))?;
+            assert_eq!(check(c)?.settled, []);
+            message(c, a, ("inbox", "x"), "x2", "sam@x.com", "Re: Plan", "2026-11-20T10:00:01Z");
+            assert_eq!(check(c)?.settled.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_answer_that_came_while_you_were_in_the_snoozed_view_stays_in_the_inbox() {
+        let (db, a) = seed();
+        db.with(|c| {
+            // Listed there as "if no reply" until a moment ago.
+            let later = chrono::Utc::now() + chrono::Duration::hours(5);
+            assert!(actions::snooze_again(c, &[(a, "chat".into())], later)?.is_empty());
+            assert!(actions::apply_many(c, &[(a, "chat".into())], Action::ArchiveSnoozed, None)?.is_empty());
+            assert_eq!(list(c, Mailbox::Inbox), ["chat"]);
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get::<_, i64>(0))?, 0);
             Ok(())
         })
         .unwrap();

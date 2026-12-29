@@ -83,7 +83,7 @@ export function findQuote(body: HTMLElement): Range | null {
   after.setStart(range.endContainer, range.endOffset);
   after.setEnd(body, body.childNodes.length);
   const own = [before.cloneContents(), after.cloneContents()];
-  if (own.every(isBlank) || own.some((part) => ANSWERS_INSIDE.test(part.textContent ?? ""))) return null;
+  if (own.every(isBlank) || own.some((part) => ANSWERS_INSIDE.test(linesIn(part).join("\n")))) return null;
   return range;
 }
 
@@ -114,9 +114,12 @@ function isWholeQuote(holder: HTMLElement): boolean {
   intro.setEndBefore(quote);
   const above = intro.cloneContents();
   if (/^\s*-{5,}/.test(above.textContent ?? "")) return false; // "---- Forwarded message ----"
-  if (!isIntro(above.textContent ?? "")) {
-    above.querySelectorAll(".gmail_attr").forEach((a) => a.remove());
-    if (!isBlank(above)) return false;
+  const attribution = above.querySelectorAll(".gmail_attr");
+  attribution.forEach((a) => a.remove());
+  if (!isBlank(above)) {
+    // The introduction may have wrapped, but nothing comes before it.
+    const lines = linesIn(above);
+    if (attribution.length || !isIntro(lines.join(" ")) || (lines.length > 1 && (!OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l))))) return false;
   }
   const rest = holder.ownerDocument.createRange();
   rest.setStartAfter(quote);
@@ -124,6 +127,27 @@ function isWholeQuote(holder: HTMLElement): boolean {
   const left = rest.cloneContents();
   left.querySelectorAll(".gmail_signature, .gmail_signature_prefix").forEach((s) => s.remove());
   return isBlank(left);
+}
+
+/** Elements that go on in the line they're in. */
+const INLINE = "a, abbr, b, bdi, bdo, big, cite, code, em, font, i, img, ins, del, label, mark, s, small, span, strike, strong, sub, sup, tt, u, wbr";
+
+/** The lines of text in a part of a message, without the blank ones. */
+function linesIn(part: Node): string[] {
+  let text = "";
+  const walk = (parent: Node) => {
+    for (const node of parent.childNodes) {
+      if (node.nodeType === 3) text += node.nodeValue!.replace(/\s+/g, " ");
+      else if (node.nodeType === 1) {
+        const ends = !(node as Element).matches(INLINE);
+        if (ends) text += "\n";
+        walk(node);
+        if (ends) text += "\n";
+      }
+    }
+  };
+  walk(part);
+  return text.split("\n").map((l) => l.trim()).filter(Boolean);
 }
 
 function isBlank(part: DocumentFragment): boolean {

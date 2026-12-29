@@ -77,6 +77,20 @@ pub async fn graph_call(
     }
 }
 
+/// `graph_call`, asking only once (`graph::request_once`). A 401 is a clear no, so that one
+/// is asked again.
+pub async fn graph_call_once(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
+    let token = state.access_token(account_id).await?;
+    match graph::request_once(&state.http, &token, method.clone(), url, body, prefer).await {
+        Err(AppError::Graph { status: 401, .. }) => {
+            state.invalidate_access_token(account_id).await;
+            let token = state.access_token(account_id).await?;
+            graph::request_once(&state.http, &token, method, url, body, prefer).await
+        }
+        other => other,
+    }
+}
+
 async fn graph_get(state: &AppState, account_id: i64, url: &str, prefer: &[&str]) -> Result<Value> {
     graph_call(state, account_id, Method::GET, url, None, prefer).await
 }

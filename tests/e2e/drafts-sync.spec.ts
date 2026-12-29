@@ -163,6 +163,24 @@ test("a draft from Outlook whose send lost its answer goes once", async ({ inbox
   await expect(draftRows(page)).toHaveCount(0);
 });
 
+test("a draft from Outlook that has to be sent again goes as it was written here", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await page.getByTestId("compose-body").click();
+  // Turned down once, and changed in Outlook before the next go.
+  await fake.control("config", { refuseSend: 1 });
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(fake.state.config.refuseSend).toBe(0);
+  const sent = sentOfKind(fake, "new")[0];
+  expect(addresses(sent.to)).toEqual(["priya@fabrikam.io"]);
+  expect(sent.html).toContain("Hi Priya");
+  expect(sent.html).not.toContain("Changed in Outlook");
+});
+
 test.describe("undo send", () => {
   test.use({ undoSendSecs: 3 });
 

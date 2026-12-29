@@ -254,21 +254,28 @@ async fn gmail_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
 
 /// Deletes a server draft (gone already is fine). Not one that has been sent since: in Outlook
 /// the sent message keeps the draft's id, and this would delete it.
-pub async fn delete_remote(state: &AppState, account_id: i64, rid: &str) -> Result<()> {
+pub async fn delete_remote(state: &AppState, account_id: i64, rid: &str) -> Result<Deleted> {
     let result = if is_google(state, account_id)? {
         gmail::call(state, account_id, Method::DELETE, &format!("{}/drafts/{rid}", gmail::base()), None).await
     } else {
         let msg = format!("{}/me/messages/{rid}", graph::base());
         match graph_call(state, account_id, Method::GET, &format!("{msg}?$select=isDraft"), None, &[PREFER_IMMUTABLE]).await {
-            Ok(v) if v["isDraft"] == json!(false) => return Ok(()),
+            Ok(v) if v["isDraft"] == json!(false) => return Ok(Deleted::WasSent),
             Ok(_) => graph_call(state, account_id, Method::DELETE, &msg, None, &[PREFER_IMMUTABLE]).await,
             Err(e) => Err(e),
         }
     };
     match result {
-        Ok(_) | Err(AppError::Graph { status: 404, .. }) => Ok(()),
+        Ok(_) | Err(AppError::Graph { status: 404, .. }) => Ok(Deleted::Gone),
         Err(e) => Err(e),
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Deleted {
+    Gone,
+    /// Left alone: it's a sent message now.
+    WasSent,
 }
 
 /// Sends a draft started elsewhere through its server copy, after putting the final

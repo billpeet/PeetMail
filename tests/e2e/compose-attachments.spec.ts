@@ -246,6 +246,40 @@ test("a send whose answer was lost isn't repeated when asking what became of it 
   await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
 });
 
+test("a send that went out although Graph said it was busy isn't repeated", async ({ inbox: page, fake }) => {
+  await fake.control("config", { busySend: 5 });
+  await startNew(page, "priya@fabrikam.io", "Only once");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  await page.waitForTimeout(4000);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+  // Asked once: after that first answer, "too many requests" would only have hidden it.
+  expect(fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/send"))).toHaveLength(1);
+});
+
+test("sending twice before a forward's attachments are known still asks about the missing one", async ({ inbox: page, fake }) => {
+  await row(page, "conv-plain").click();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("reader")).toBeVisible();
+  await fake.control("config", { latencyMs: 2500 });
+  await page.keyboard.press("f");
+  await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.type("The plan is attached.");
+  await page.keyboard.press("Control+Enter");
+  await page.waitForTimeout(700); // no double press: two of them
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("compose-forgot")).toBeVisible({ timeout: 10_000 });
+  await fake.control("config", { latencyMs: 0 });
+  await page.waitForTimeout(600);
+  await page.keyboard.press("Control+Enter"); // that's an answer
+  await expect.poll(() => sentOfKind(fake, "forward").length, { timeout: 10_000 }).toBe(1);
+});
+
 test("a message that vanished while it was being sent is back in Drafts, not taken for sent", async ({ inbox: page, fake }) => {
   await fake.control("config", { loseSend: 1 });
   await startNew(page, "priya@fabrikam.io", "Gone missing");

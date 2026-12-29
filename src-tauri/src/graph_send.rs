@@ -19,10 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::draft_files::{self, DraftFile};
-use crate::draft_sync;
+use crate::draft_sync::{self, Deleted};
 use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
-use crate::mail::graph_call;
+use crate::mail::{graph_call, graph_call_once};
 use crate::outbox::{send_request, Draft, DraftKind};
 use crate::state::AppState;
 
@@ -110,7 +110,9 @@ pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<
             return resume(state, row, account_id, h).await;
         }
         // Half-built when the connection went or PeetMail quit: start over without it.
-        draft_sync::delete_remote(state, account_id, &h.draft).await?;
+        if draft_sync::delete_remote(state, account_id, &h.draft).await? == Deleted::WasSent {
+            return Ok(h.sent()); // from Outlook, or by an attempt that was told no
+        }
         state.db.with(|c| set_handoff(c, row, None))?;
     }
     let (url, body) = draft_request(graph::base(), reply_to, d)?;
@@ -120,7 +122,7 @@ pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<
     if let Err(e) = fill(state, account_id, &message_url(&h.draft), d).await {
         // Don't leave a half-built copy in Drafts. If that fails too, the next attempt does it.
         match draft_sync::delete_remote(state, account_id, &h.draft).await {
-            Ok(()) => state.db.with(|c| set_handoff(c, row, None))?,
+            Ok(_) => state.db.with(|c| set_handoff(c, row, None))?,
             Err(e) => log::warn!("couldn't delete an unsent draft yet: {e}"),
         }
         return Err(e);
@@ -134,10 +136,12 @@ fn message_url(id: &str) -> String {
 
 /// Asks Graph to send a finished draft, having noted that it was asked.
 pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
+    let asked_before = h.asked_at.take();
     h.asked_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;
     // An empty JSON body rather than none, so the POST carries a Content-Length.
-    match graph_call(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
+    // Once: after a 503 that sent it all the same, asking again would get another answer.
+    match graph_call_once(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
         Ok(_) => Ok(h.sent()),
         // No answer (or a server error, or no such draft any more): Graph may have sent it.
         Err(e) if outcome_unknown(&e) => match whereabouts(state, account_id, &h).await {
@@ -146,8 +150,8 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
             _ => Err(AppError::Other(format!("no answer on whether it was sent ({e})"))),
         },
         Err(e) => {
-            // Turned down: it certainly hasn't gone.
-            h.asked_at = None;
+            // Turned down, so this time it hasn't gone.
+            h.asked_at = asked_before;
             state.db.with(|c| set_handoff(c, row, Some(&h)))?;
             Err(e)
         }
@@ -155,10 +159,19 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
 }
 
 /// An earlier attempt asked Graph to send it, and what came of that isn't known.
-pub async fn resume(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
+async fn resume(state: &AppState, row: i64, account_id: i64, h: Handoff) -> Result<Value> {
+    match settled(state, row, account_id, h.clone()).await? {
+        Some(sent) => Ok(sent),
+        None => deliver(state, row, account_id, h).await,
+    }
+}
+
+/// What came of asking Graph to send it: what a send answers if it went, None if it's still a
+/// draft.
+pub async fn settled(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Option<Value>> {
     match whereabouts(state, account_id, &h).await? {
-        Whereabouts::Sent => Ok(h.sent()),
-        Whereabouts::Draft => deliver(state, row, account_id, h).await,
+        Whereabouts::Sent => Ok(Some(h.sent())),
+        Whereabouts::Draft => Ok(None),
         Whereabouts::Missing => {
             h.missing += 1;
             state.db.with(|c| set_handoff(c, row, Some(&h)))?;

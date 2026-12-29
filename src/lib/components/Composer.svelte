@@ -149,6 +149,8 @@
   let forgot = $state<{ at?: Date } | null>(null);
   const AGAIN_MS = 500;
   let sendPressed = 0;
+  /** A send is waiting to hear what the original has attached. */
+  let waiting = false;
 
   function forgotAttachment(): boolean {
     if (c.attachments.length || attaching || keptForwarded.length || !editor) return false;
@@ -162,7 +164,11 @@
     const hurried = now - sendPressed < AGAIN_MS;
     sendPressed = now;
     if (listing) {
+      // Pressed again meanwhile: still the same press, not an answer to what it may ask.
+      if (waiting) return;
+      waiting = true;
       await listing;
+      waiting = false;
       if (mail.composer !== c) return;
     }
     if (forgot) {

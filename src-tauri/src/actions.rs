@@ -213,7 +213,9 @@ pub fn snooze_again(conn: &mut Connection, targets: &[(i64, String)], until: chr
                 let followup = Some(followups::put_off(&tx, *account_id, conversation_id, f, until)?);
                 UndoEntry { label: "Snoozed".into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup }
             }
-            _ => snooze_in(&tx, *account_id, conversation_id, until, None)?,
+            _ if is_snoozed(&tx, *account_id, conversation_id)? => snooze_in(&tx, *account_id, conversation_id, until, None)?,
+            // Not there any more: an answer came while the time was being picked.
+            _ => continue,
         };
         if !entry.is_empty() {
             out.push(entry);
@@ -400,10 +402,10 @@ fn settle(tx: &Connection, account_id: i64, conversation_id: &str, all: bool) ->
 fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action: Action, view: Option<i64>) -> Result<UndoEntry> {
     // In the Snoozed view only because it waits for a reply: that's all there is to end. Its
     // mail isn't what's listed there, and may well still be in the inbox.
-    if action == Action::ArchiveSnoozed
-        && !is_snoozed(tx, account_id, conversation_id)?
-        && let Some(change) = settle(tx, account_id, conversation_id, true)? {
-        return Ok(UndoEntry { label: followups::REMOVED.into(), account_id, before: vec![], ops: vec![], snooze: None, followup: Some(change) });
+    if action == Action::ArchiveSnoozed && !is_snoozed(tx, account_id, conversation_id)? {
+        // Without one either, an answer has just taken it out of there: that isn't what you archived.
+        let followup = settle(tx, account_id, conversation_id, true)?;
+        return Ok(UndoEntry { label: followups::REMOVED.into(), account_id, before: vec![], ops: vec![], snooze: None, followup });
     }
     let all = db::conversation_states(tx, account_id, conversation_id, None)?;
 

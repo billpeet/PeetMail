@@ -140,6 +140,38 @@ describe("drafts", () => {
     expect(removed).toEqual([]);
     expect(saved).toEqual([]); // not even the one queued just before: the send removes the draft
   });
+
+  it("sent or thrown away, its conversation doesn't open it again from the list as it was", async () => {
+    for (const done of [() => mail.send(), () => mail.discardComposer()]) {
+      reset();
+      const answer = { kind: "reply" as const, conversationId: "a", to: "p@x.com" };
+      const stale = [{ id: 17, accountId: 1, updatedAt: "2026-10-28T00:00:00Z", draft: composer({ ...answer, body: "old" }) }] as never;
+      mail.threads = [row("a")];
+      mail.selected = 0;
+      mail.view = "reader";
+      mail.threadFor = "a";
+      mail.composer = composer({ ...answer, body: "final", draftId: 17 });
+      mail.drafts = stale;
+      // A list asked for just before still has it, and arrives after.
+      let late: (list: unknown[]) => void = () => {};
+      listDrafts = () => new Promise((r) => (late = r));
+      const refreshing = mail.refreshDrafts();
+      const lists: ((list: unknown[]) => void)[] = [];
+      listDrafts = () => new Promise((r) => lists.push(r));
+      await done();
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+      late(stale);
+      await refreshing;
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+      lists.forEach((r) => r([]));
+      await settle();
+      listDrafts = () => Promise.resolve([]);
+      mail.view = "list";
+      mail.threadFor = null;
+    }
+  });
 });
 
 describe("sending", () => {

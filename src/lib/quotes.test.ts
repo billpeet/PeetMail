@@ -26,6 +26,18 @@ describe("folding quoted text", () => {
     expect(out).toEqual({ hidden: "On 2 Nov, Sam wrote:Friday?", shown: "Yes, Friday." });
   });
 
+  it("not with an answer above the attribution, inside the quote", () => {
+    for (const attr of ['<div class="gmail_attr">On 2 Nov, Sam wrote:<br></div>', "<div>On 2 Nov, Sam wrote:</div>"]) {
+      expect(fold(`<div>Hi Sam</div><div class="gmail_quote"><div>Please cancel the order.</div>${attr}<blockquote class="gmail_quote">Go ahead?</blockquote></div>`)).toBeNull();
+    }
+    // An introduction on two lines is still only that.
+    expect(fold(`<div>Yes</div><div class="gmail_quote">On 2 Nov 2026 at 10:00,<br>Sam wrote:<blockquote>Go ahead?</blockquote></div>`)?.shown).toBe("Yes");
+  });
+
+  it("not when a line of its own says the answers are below", () => {
+    expect(fold(`<div class="WordSection1"><p>Hello</p><p>See below</p><p>Sam</p><div id="divRplyFwdMsg">${OUTLOOK_HEAD}</div><p>Go ahead? Please cancel the order.</p></div>`)).toBeNull();
+  });
+
   it("our own replies from Gmail accounts", () => {
     const out = fold(`<div>Yes</div><br><div class="peetmail_quote"><div>On 2 Nov, Sam wrote:</div><blockquote>Friday?</blockquote></div>`);
     expect(out).toEqual({ hidden: "On 2 Nov, Sam wrote:Friday?", shown: "Yes" });

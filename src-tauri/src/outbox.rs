@@ -503,7 +503,10 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         let mut lost_move = false;
         let mut drafts_touched = false;
         let mut reminders_touched = false;
-        state.db.with(|c| {
+        state.db.with(|conn| {
+            // All or nothing: a draft handed back mustn't still have its send waiting.
+            let tx = conn.transaction()?;
+            let c = &tx;
             if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
                 state.settled.change_landed(c, row.account_id, id, &row.op)?;
             }
@@ -585,6 +588,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     )?;
                 }
             }
+            tx.commit()?;
             Ok(())
         })?;
         sent_any |= result.is_ok() || lost_move;
@@ -681,7 +685,13 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
         }
         // An earlier attempt may have sent it: that comes first.
         Op::Send(_) if row.handoff.as_ref().is_some_and(|h| h.asked_at.is_some() && !h.own) => {
-            return crate::graph_send::resume(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await;
+            if let Some(sent) = crate::graph_send::settled(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await? {
+                return Ok(sent);
+            }
+            // Still a draft, which may have been changed in Outlook since: it goes as you
+            // wrote it here, or not at all.
+            let Op::Send(d) = &row.op else { unreachable!() };
+            return crate::draft_sync::send_server_copy(state, row.id, row.account_id, d).await;
         }
         // A draft started elsewhere goes through the server's copy, keeping its threading.
         Op::Send(d) if crate::draft_sync::server_copy_to_send(state, d)?.is_some() => {

@@ -1489,6 +1489,7 @@ class MailStore {
   async discardComposer() {
     const c = this.#composer;
     if (!c) return;
+    this.#forgetDraft(c.draftId);
     this.#composer = null;
     await this.#queueDraftOp(async () => {
       if (c.draftId !== null) await api.deleteDraft(c.draftId);
@@ -1513,6 +1514,13 @@ class MailStore {
     await this.#queueDraftOp(() => api.deleteDraft(id)).catch((e) => this.showToast({ text: String(e), error: true }));
     await this.refreshDrafts();
     this.showToast({ text: "Draft discarded" });
+  }
+
+  /** A draft that's on its way or thrown away: its conversation mustn't open it again from
+   * the list as it was. A list asked for before now may still have it, and is ignored. */
+  #forgetDraft(id: number | null) {
+    this.#draftsAsked++;
+    if (id !== null) this.drafts = this.drafts.filter((d) => d.id !== id);
   }
 
   #draftsAsked = 0;
@@ -1634,6 +1642,7 @@ class MailStore {
       });
       // Not the setter: the outbox has the files now, and the draft goes with the send. And
       // only this one: another composer may have opened while the send was on its way.
+      this.#forgetDraft(c.draftId);
       if (this.#composer === c) this.#composer = null;
       this.refreshDrafts();
       this.#sendQueued(out, out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…");

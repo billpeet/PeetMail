@@ -140,6 +140,10 @@ export type FakeConfig = {
   failAttachments: number;
   /** The next N draft sends go out, but their response is lost (the connection drops). */
   dropSendResponse: number;
+  /** The next draft send goes out, but answers 503; the N after it are turned down with 429. */
+  busySend: number;
+  /** The next N draft sends answer 503 without going out, and someone changes the draft in Outlook. */
+  refuseSend: number;
   /** The next N times someone asks whether a message is still a draft fail with a 500. */
   failDraftLookup: number;
   /** The next N draft sends lose both the draft (gone, not sent) and their response. */
@@ -181,7 +185,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -494,6 +498,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(200, body);
     }
     const draftRoute = p.match(/^\/me\/messages\/(draft-[^/]+)(?:\/(.*))?$/);
+    if (draftRoute?.[2] === "send" && state.config.busySend > 0 && state.messages.has(decodeURIComponent(draftRoute[1]))) {
+      state.config.busySend--;
+      return graphError(reply, 429, "TooManyRequests", "Busy (test)");
+    }
     // A sent draft keeps its immutable id: from then on it's an ordinary message.
     if (draftRoute && !state.messages.has(decodeURIComponent(draftRoute[1]))) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
 
@@ -886,6 +894,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(201, { uploadUrl: `${origin}/upload/${sid}?authtoken=secret`, expirationDateTime: new Date(Date.now() + 3600_000).toISOString(), nextExpectedRanges: ["0-"] });
     }
     if (rest === "send" && method === "POST") {
+      if (state.config.refuseSend > 0) {
+        state.config.refuseSend--;
+        Object.assign(d, { to: [recipient("someone.else@contoso.com")], html: "<p>Changed in Outlook</p>", modified: stamp() });
+        return graphError(reply, 503, "ServiceUnavailable", "Busy (test)");
+      }
       state.drafts.delete(id);
       if (state.config.loseSend > 0) {
         state.config.loseSend--;
@@ -893,6 +906,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return;
       }
       sendCopy({ ...d, id });
+      if (state.config.busySend > 0) return graphError(reply, 503, "ServiceUnavailable", "Busy (test)");
       if (state.config.dropSendResponse > 0) {
         state.config.dropSendResponse--;
         req.socket.destroy();
@@ -1161,7 +1175,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, offline?, tidyWhileListing?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, offline?, tidyWhileListing?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",
