@@ -109,19 +109,21 @@ pub fn set_remote(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The one of `files` that's attachment `remote_id` of Outlook's draft, called `name` there.
-/// One of the same name that hasn't been there is another file.
-pub fn matching<'a>(conn: &Connection, files: &[&'a DraftFile], remote_id: &str, name: &str) -> Result<Option<&'a DraftFile>> {
-    let mut by_name = None;
+/// Which attachment of Outlook's draft a file is. None: not there. "": it isn't known, as it's
+/// from before this was noted.
+pub fn remote_id(conn: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT remote_id FROM draft_files WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+}
+
+/// The one of `files` that's attachment `remote_id` of Outlook's draft. Never by its name: a
+/// corrected file often has the same one.
+pub fn matching<'a>(conn: &Connection, files: &[&'a DraftFile], remote_id: &str) -> Result<Option<&'a DraftFile>> {
     for f in files {
-        let theirs: Option<String> = conn.query_row("SELECT remote_id FROM draft_files WHERE id = ?1", [f.id], |r| r.get(0)).optional()?.flatten();
-        match theirs.as_deref() {
-            Some("") if f.name == name => by_name = by_name.or(Some(*f)),
-            Some(id) if id == remote_id => return Ok(Some(f)),
-            _ => {}
+        if self::remote_id(conn, f.id)?.as_deref() == Some(remote_id) {
+            return Ok(Some(f));
         }
     }
-    Ok(by_name)
+    Ok(None)
 }
 
 /// What's known about these files, in the order given; an error names any that are gone.
@@ -205,12 +207,24 @@ mod tests {
             let old = add(c, "plan.pdf", "", b"old")?;
             set_remote(c, old.id, "A1")?;
             let corrected = add(c, "plan.pdf", "", b"corrected")?;
-            assert_eq!(matching(c, &[&corrected, &old], "A1", "plan.pdf")?, Some(&old));
-            assert_eq!(matching(c, &[&corrected], "A1", "plan.pdf")?, None);
-            assert_eq!(matching(c, &[&old], "A2", "plan.pdf")?, None, "replaced in Outlook");
-            // From before the ids were noted.
-            set_remote(c, old.id, "")?;
-            assert_eq!(matching(c, &[&corrected, &old], "A1", "plan.pdf")?, Some(&old));
+            assert_eq!(matching(c, &[&corrected, &old], "A1")?, Some(&old));
+            assert_eq!(matching(c, &[&corrected], "A1")?, None);
+            assert_eq!(matching(c, &[&old], "A2")?, None, "replaced in Outlook");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_removed_files_id_never_becomes_anothers() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let uploading = add(c, "plan.pdf", "", b"old")?;
+            remove(c, &[uploading.id])?;
+            let corrected = add(c, "plan.pdf", "", b"corrected")?;
+            // The upload of the first one finishes.
+            set_remote(c, uploading.id, "A1")?;
+            assert_eq!(remote_id(c, corrected.id)?, None);
             Ok(())
         })
         .unwrap();

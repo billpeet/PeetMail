@@ -1460,7 +1460,8 @@ class MailStore {
     return this.#queueDraftOp(async () => {
       if (this.#sending === c) return;
       if (!worthKeeping(c)) {
-        if (c.draftId !== null) await api.deleteDraft(c.draftId);
+        // Its files are pictures taken out of the text: Ctrl+Z can bring them back while it's open.
+        if (c.draftId !== null) await api.deleteDraft(c.draftId, true);
         c.draftId = null;
         lastSaved.delete(c);
         return;
@@ -1652,7 +1653,7 @@ class MailStore {
         body: c.body,
         html: c.html,
         sendAt: sendAt?.toISOString(),
-        attachments: c.attachments.map((f) => f.id),
+        attachments: going(c.attachments, c.html).map((f) => f.id),
         droppedAttachments: c.kind === "forward" ? c.droppedAttachments : [],
         draftId: c.draftId,
         conversationId: c.conversationId,

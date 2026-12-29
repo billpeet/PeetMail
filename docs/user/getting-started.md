@@ -79,7 +79,7 @@ Drafts are the same as in Outlook and Gmail: one you start here shows up there a
 
 Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; copy and paste those on their own).
 
-To put a picture in the text, paste it (a screenshot, say) or click the picture button. It goes where the cursor is. Click it and press **Delete** to take it out again. A kind of picture that some mail apps can't show, such as HEIC, is attached instead.
+To put a picture in the text, paste it (a screenshot, say), or press **Ctrl+Shift+P** or click the picture button to pick one. It goes where the cursor is. Click it and press **Delete** to take it out again. A kind of picture that some mail apps can't show, such as HEIC, is attached instead.
 
 **Ctrl+Shift+C** and **Ctrl+Shift+B** add Cc and Bcc. People in Bcc get the message, but no one else sees their addresses.
 
@@ -109,7 +109,7 @@ Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Un
 
 ## Out of office
 
-Under **Settings → Out of office**, turn on replies for an account and write what they say. Leave the dates empty to start now, or choose when they start and end. With Outlook you can write another message for people outside your organisation. The first time, PeetMail asks for permission in your browser.
+Under **Settings → Out of office**, turn on replies for an account and write what they say. Leave the dates empty to start now, or choose when they start and end. With Outlook you can write another message for people outside your organisation. It starts as a copy of the first; after that, changes to one don't touch the other. The first time, PeetMail asks for permission in your browser.
 
 Outlook or Gmail sends the replies, so they go out with your PC off, and what you set in either place shows in both. While they're on, **Out of office** shows at the bottom of the window; click it to turn them off.
 

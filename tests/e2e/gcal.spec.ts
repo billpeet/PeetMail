@@ -57,7 +57,7 @@ test("Google Calendar events sync in: invitations, series instances, all-day, in
   await snap(page, testInfo, "google-calendar-week");
 
   // One from before the window shows when its days are opened (the week view asks like this).
-  const failed = await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("fetch_events", { from: "2015-01-01T00:00:00Z", to: "2100-01-01T00:00:00Z" }));
+  const failed = await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("fetch_events", { from: "2015-01-01T00:00:00Z", to: "2100-01-01T00:00:00Z", fromDate: "2015-01-01", toDate: "2100-01-01" }));
   expect(failed).toEqual([]);
   expect((await gEvents(page)).map((e) => e.remoteId)).toContain("gcal-old");
 });

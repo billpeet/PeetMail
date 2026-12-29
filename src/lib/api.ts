@@ -386,7 +386,7 @@ export const api = {
   listEvents: (from: string, to: string, fromDate: string, toDate: string) =>
     invoke<CalendarEvent[]>("list_events", { from, to, fromDate, toDate }),
   /** Fetches the days of a range outside the synced calendar. Resolves with the accounts that couldn't be asked. */
-  fetchEvents: (from: string, to: string) => invoke<string[]>("fetch_events", { from, to }),
+  fetchEvents: (from: string, to: string, fromDate: string, toDate: string) => invoke<string[]>("fetch_events", { from, to, fromDate, toDate }),
   inviteEvent: (messageId: number) => invoke<Invite | null>("invite_event", { messageId }),
   listRooms: (accountId: number) => invoke<RoomList>("list_rooms", { accountId }),
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */
@@ -461,7 +461,7 @@ export const api = {
   saveDraft: (id: number | null, accountId: number, draft: DraftDoc) => invoke<number>("save_draft", { id, accountId, draft }),
   listDrafts: () => invoke<SavedDraft[]>("list_drafts"),
   /** Discards a draft and its files. */
-  deleteDraft: (id: number) => invoke<void>("delete_draft", { id }),
+  deleteDraft: (id: number, keepFiles = false) => invoke<void>("delete_draft", { id, keepFiles }),
   cancelSend: (id: number) => invoke<QueuedSend | null>("cancel_send", { id }),
   scheduledSends: () => invoke<QueuedSend[]>("scheduled_sends"),
   suggestContacts: (prefix: string) => invoke<Contact[]>("suggest_contacts", { prefix }),

@@ -59,11 +59,14 @@ fn compose_builder() -> ammonia::Builder<'static> {
     ]))
     .url_schemes(HashSet::from(["http", "https", "mailto", "cid", "data"]))
     .attribute_filter(|tag, attribute, value| {
-        let own = value.starts_with("cid:") || value.starts_with("data:");
         let keep = match (tag, attribute) {
             ("img", "src") => value.starts_with("cid:") || crate::pictures::data_uri(value).is_some(),
             ("img", "width") => value.parse::<u32>().is_ok(),
-            (_, "href") => !own,
+            // The scheme as a browser reads it: whatever its case, past spaces and control characters.
+            (_, "href") => {
+                let url: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(8).collect::<String>().to_ascii_lowercase();
+                !url.starts_with("cid:") && !url.starts_with("data:")
+            }
             _ => true,
         };
         keep.then_some(value.into())
@@ -384,10 +387,22 @@ mod tests {
 
     #[test]
     fn imported_drafts_keep_their_own_pictures_but_no_remote_ones() {
-        let h = import_draft_html(r#"<div>Look <img src="cid:image001.png@01DB" width="300" style="x" onerror="x()"></div><div><img src="https://t/p.gif"><img src="data:image/png;base64,AAEC">end</div><a href="cid:x">l</a>"#);
+        let h = import_draft_html(r#"<div>Look <img src="cid:image001.png@01DB" width="300" style="x" onerror="x()"></div><div><img src="https://t/p.gif"><img src="data:image/png;base64,AAEC">end</div><a href="cid:x">l</a><a href=" DATA:text/html,x">m</a><a href="d&#9;ata:text/html,x">n</a>"#);
         assert!(h.contains(r#"<p>Look <img src="cid:image001.png@01DB" width="300"></p>"#), "{h}");
         assert!(h.contains("<p>end</p>"), "{h}");
         assert!(!h.contains("href"), "{h}");
+    }
+
+    #[test]
+    fn a_pictures_description_cant_break_out_of_its_tag() {
+        for alt in ["a > b", "><script>x()</script>", "><img src=https://t/p.gif>"] {
+            let html = format!(r#"<p><img alt="{alt}" src="cid:a"></p>"#);
+            let out = import_draft_html(&html);
+            assert!(out.contains(r#"src="cid:a""#) && !out.contains("<script") && out.matches("<img").count() == 1, "{out}");
+            // Dropped, it goes whole.
+            let gone = map_images(&compose_rich(&html), |_| Img::Drop);
+            assert!(gone.contains("<div></div>") && !gone.contains("cid:"), "{gone}");
+        }
     }
 
     #[test]

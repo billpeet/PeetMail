@@ -57,6 +57,39 @@ test("out-of-office replies are set in Outlook, and the footer says while they'r
   await expect(page.getByTestId("footer-out-of-office")).toHaveCount(0);
 });
 
+test("what an out-of-office reply says is what the boxes show, for people outside too", async ({ inbox: page, fake }) => {
+  Object.assign(fake.state.automaticReplies, { status: "alwaysEnabled", externalAudience: "all", internalReplyMessage: "<p>Away</p>", externalReplyMessage: "<p>Away</p>" });
+  await openSettings(page, "away");
+  await page.getByTestId("ooo-connect").click();
+  const form = page.getByTestId("ooo-form");
+  await expect(form).toBeVisible({ timeout: 15_000 });
+
+  // It starts as a copy. What's written in the first after that doesn't get out.
+  await page.getByTestId("ooo-separate").check();
+  await expect(message(page, "ooo-external")).toHaveText("Away");
+  await message(page, "ooo-message").fill("Door code 4411");
+  await expect(message(page, "ooo-external")).toHaveText("Away");
+  // Turned off and on again, both still show what's going to be saved.
+  await page.getByTestId("ooo-on").uncheck();
+  await page.getByTestId("ooo-on").check();
+  await expect(message(page, "ooo-message")).toHaveText("Door code 4411");
+  await expect(message(page, "ooo-external")).toHaveText("Away");
+
+  // A link is only a link: nothing is turned on until Save.
+  await message(page, "ooo-message").press("Control+k");
+  await page.getByTestId("ooo-message").getByTestId("rich-link-input").fill("example.com");
+  await page.getByTestId("ooo-message").getByTestId("rich-link-input").press("Enter");
+  await expect(page.getByTestId("rich-link-input")).toHaveCount(0);
+  await expect(form).toBeVisible();
+  expect(fake.state.automaticReplies.internalReplyMessage).toBe("<p>Away</p>");
+
+  await page.getByTestId("ooo-save").click();
+  await expect(form).toHaveCount(0);
+  expect(fake.state.automaticReplies.internalReplyMessage).toContain("4411");
+  expect(fake.state.automaticReplies.externalReplyMessage).toContain("Away");
+  expect(fake.state.automaticReplies.externalReplyMessage).not.toContain("4411");
+});
+
 test.describe("Gmail", () => {
   test.use({ withGmail: true });
 

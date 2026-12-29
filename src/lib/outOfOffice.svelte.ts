@@ -28,12 +28,17 @@ export function toLocalInput(at: string | null): string {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 export const fromLocalInput = (value: string): string | null => (value ? new Date(value).toISOString() : null);
+/** The instant to save for a box that showed `was`: the same one unless it was changed, as a
+ * time that comes twice (the clocks going back) doesn't say which it is. */
+export const changedInput = (value: string, was: string | null): string | null => (value === toLocalInput(was) ? was : fromLocalInput(value));
 
 class OutOfOfficeStore {
   accounts = $state.raw<Record<number, AccountState>>({});
   /** Re-read each minute, so a start or an end shows when it comes. */
   now = $state(new Date());
   #checked = 0;
+  /** Counts each account's changes: an answer from before one is out of date. */
+  #saves: Record<number, number> = {};
 
   #set(id: number, s: AccountState) {
     this.accounts = { ...this.accounts, [id]: s };
@@ -42,13 +47,15 @@ class OutOfOfficeStore {
   async check(ids: number[]) {
     this.#checked = Date.now();
     await Promise.all(
-      ids.map((id) =>
-        api.outOfOffice(id).then(
-          (s) => this.#set(id, s),
+      ids.map((id) => {
+        const saves = this.#saves[id];
+        const set = (s: AccountState) => saves === this.#saves[id] && this.#set(id, s);
+        return api.outOfOffice(id).then(
+          set,
           // What was known stands; Settings says what went wrong.
-          (e) => this.#set(id, { access: true, settings: this.accounts[id]?.settings ?? null, error: String(e) }),
-        ),
-      ),
+          (e) => set({ access: true, settings: this.accounts[id]?.settings ?? null, error: String(e) }),
+        );
+      }),
     );
   }
 
@@ -63,7 +70,9 @@ class OutOfOfficeStore {
   }
 
   async save(id: number, change: OutOfOfficeChange) {
-    this.#set(id, { access: true, settings: await api.setOutOfOffice(id, change) });
+    const settings = await api.setOutOfOffice(id, change);
+    this.#saves[id] = (this.#saves[id] ?? 0) + 1;
+    this.#set(id, { access: true, settings });
     this.now = new Date();
   }
 

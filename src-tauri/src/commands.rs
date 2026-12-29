@@ -1111,7 +1111,7 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
     }
     let mut attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
     // Pictures taken out of the text again don't go (and don't count).
-    attachments.retain(|f| f.content_id.as_ref().is_none_or(|cid| input.html.contains(&format!("cid:{cid}"))));
+    attachments.retain(|f| f.content_id.as_ref().is_none_or(|cid| crate::pictures::reference(&input.html, cid).is_some()));
     let total: i64 = attachments.iter().map(|f| f.size).sum();
     if total > draft_files::MAX_TOTAL {
         return Err(AppError::Other(format!(
@@ -1263,11 +1263,12 @@ pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>
     state.db.with(|c| drafts::list(c))
 }
 
-/// Discards a draft and its attached files.
+/// Discards a draft and its attached files. `keep_files`: the composer still has them (Ctrl+Z
+/// can bring a picture back).
 #[tauri::command]
-pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<()> {
+pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64, keep_files: Option<bool>) -> Result<()> {
     state.db.with(|c| {
-        if let Some((account_id, remote_id)) = drafts::delete(c, id, false)? {
+        if let Some((account_id, remote_id)) = drafts::delete(c, id, keep_files.unwrap_or(false))? {
             outbox::enqueue(c, account_id, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
         }
         Ok(())
@@ -1564,17 +1565,17 @@ pub fn list_events(
 /// that has a calendar. Returns the addresses of those that couldn't be asked: their events are
 /// missing, which mustn't look like a free day.
 #[tauri::command]
-pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String) -> Result<Vec<String>> {
+pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String, from_date: String, to_date: String) -> Result<Vec<String>> {
     let utc = |s: &str| {
         chrono::DateTime::parse_from_rfc3339(s)
             .map(|d| d.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
             .map_err(|_| AppError::Other("That isn't a date".into()))
     };
-    let (from, to) = (utc(&from)?, utc(&to)?);
+    let range = crate::calendar::Range { from: utc(&from)?, to: utc(&to)?, from_date, to_date };
     let accounts = state.db.with(|c| db::list_accounts(c))?;
     let mut failed = Vec::new();
     for a in accounts.iter().filter(|a| a.signed_in) {
-        if let Err(e) = crate::calendar::fetch_range(&state, a, &from, &to).await {
+        if let Err(e) = crate::calendar::fetch_range(&state, a, &range).await {
             log::warn!("days outside the synced calendar failed for account {}: {e}", a.id);
             failed.push(a.email.clone());
         }

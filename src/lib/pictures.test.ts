@@ -1,5 +1,6 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
-import { attached, going, isPicture, shownWidth } from "./pictures";
+import { attached, going, isPicture, shownWidth, withoutEmbedded } from "./pictures";
 import { docToText } from "./richtext";
 
 describe("pictures in the text", () => {
@@ -21,6 +22,15 @@ describe("pictures in the text", () => {
     const files = [{ id: 1 }, { id: 2, contentId: "a@peetmail" }, { id: 3, contentId: "b@peetmail" }];
     expect(attached(files).map((f) => f.id)).toEqual([1]);
     expect(going(files, '<p><img src="cid:b@peetmail"></p>').map((f) => f.id)).toEqual([1, 3]);
+    // Not by the start of another's id, and as HTML writes it.
+    expect(going([{ id: 4, contentId: "a" }, { id: 5, contentId: "a&b" }], '<img src="cid:a&amp;b">').map((f) => f.id)).toEqual([5]);
+  });
+
+  it("don't come in with pasted HTML that holds them itself, except the signature's logo", () => {
+    const logo = "data:image/png;base64,AAEC";
+    const pasted = `<p>Hi <img src="data:image/png;base64,AAAA"><img src=" DATA:image/png;base64,BBBB"><img src="${logo}"><img src="cid:a@peetmail"></p>`;
+    expect(withoutEmbedded(pasted, ["", `<p><img src="${logo}"></p>`])).toBe(`<p>Hi <img src="${logo}"><img src="cid:a@peetmail"></p>`);
+    expect(withoutEmbedded("<p>a & b</p>", [])).toBe("<p>a & b</p>");
   });
 
   it("are named in the plain text, but not a signature's logo", () => {

@@ -635,7 +635,10 @@ pub fn parse_message(v: &Value) -> MessageUpsert {
 
 /// Searches the whole mailbox (Graph `$search`, KQL from `query::graph_search`) and keeps
 /// what it finds for the open search. Returns how many messages it found.
-pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: usize, generation: u64) -> Result<usize> {
+/// `in_dates`: whether a message received then is in the query's dates.
+pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: usize, generation: u64, in_dates: impl Fn(Option<&str>) -> bool) -> Result<usize> {
+    /// Newest first, a busy day after the ones asked for can fill the first page.
+    const PAGES: usize = 5;
     let url = Url::parse_with_params(
         &format!("{}/me/messages", graph::base()),
         &[
@@ -645,8 +648,18 @@ pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: 
         ],
     )
     .expect("valid url");
-    let page = graph_get(state, account_id, url.as_str(), &[PREFER_IMMUTABLE]).await?;
-    keep_search_results(state, account_id, &page, true, generation)
+    let (mut next, mut found, mut kept) = (Some(url.to_string()), 0, 0);
+    for _ in 0..PAGES {
+        let Some(url) = next.filter(|_| found < limit && crate::server_search::still_open(generation)) else { break };
+        let mut page = graph_get(state, account_id, &url, &[PREFER_IMMUTABLE]).await?;
+        if let Some(items) = page["value"].as_array_mut() {
+            items.retain(|m| in_dates(m["receivedDateTime"].as_str()));
+            found += items.len();
+        }
+        kept += keep_search_results(state, account_id, &page, true, generation)?;
+        next = page["@odata.nextLink"].as_str().map(String::from);
+    }
+    Ok(kept)
 }
 
 /// Fetches the rest of a conversation opened from server search results (its other messages

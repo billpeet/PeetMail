@@ -42,13 +42,42 @@ pub struct SavedDraft {
     pub draft: DraftDoc,
 }
 
-/// Threading of a Gmail draft started elsewhere, needed to push it back unchanged.
+/// What's known about the server's copy, needed to push the draft back without changing the rest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RemoteMeta {
+    /// Threading of a Gmail draft started elsewhere.
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    /// Outlook's attachments. None: from before they were noted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<ServerFiles>,
+}
+
+/// The attachments of Outlook's draft that are this draft's (they came in with it, or went up
+/// from here), by their ids there. Only these are ever taken out: anything else was put there
+/// by Outlook, and PeetMail may not be able to show it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerFiles {
+    pub ids: Vec<String>,
+    /// One on its way up. Its answer can get lost, and then its id isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sending: Option<Sending>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Sending {
+    pub name: String,
+    /// What was there before it.
+    pub before: Vec<String>,
+}
+
+impl ServerFiles {
+    pub fn has(&self, id: &str, name: &str) -> bool {
+        self.ids.iter().any(|i| i == id) || self.sending.as_ref().is_some_and(|s| s.name == name && !s.before.iter().any(|b| b == id))
+    }
 }
 
 /// A draft with its sync state.
@@ -203,6 +232,16 @@ pub fn mark_pushed(conn: &Connection, id: i64, seq: i64, remote_id: &str, versio
     Ok(())
 }
 
+/// Notes the server's copy while a push is still filling it. (Not once the draft has moved to
+/// another account.)
+pub fn note_remote(conn: &Connection, id: i64, account_id: i64, remote_id: &str, meta: &RemoteMeta) -> Result<()> {
+    conn.execute(
+        "UPDATE drafts SET remote_id = ?3, remote_meta = ?4 WHERE id = ?1 AND account_id = ?2",
+        params![id, account_id, remote_id, serde_json::to_string(meta)?],
+    )?;
+    Ok(())
+}
+
 /// Makes a draft one of its own, no longer the server's `remote_id` (if it was): that one
 /// comes in as another draft.
 pub fn detach(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
@@ -314,6 +353,16 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn only_attachments_known_to_be_the_drafts_are_its_own() {
+        let mut files = ServerFiles { ids: vec!["A1".into()], sending: None };
+        assert!(files.has("A1", "plan.pdf") && !files.has("O1", "plan.pdf"));
+        // One whose upload lost its answer: it's the one that wasn't there before.
+        files.sending = Some(Sending { name: "plan.pdf".into(), before: vec!["A1".into(), "O1".into()] });
+        assert!(files.has("A2", "plan.pdf"));
+        assert!(!files.has("O1", "plan.pdf") && !files.has("O2", "notes.txt"));
     }
 
     #[test]

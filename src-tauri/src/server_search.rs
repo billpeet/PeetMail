@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::state::AppState;
 use crate::{gmail, mail, query};
 
-/// The newest matches fetched per account.
+/// The newest matches fetched per account (a page more can come with a date).
 pub const LIMIT: usize = 100;
 
 /// Bumped (under the database lock) whenever the search closes or a new one starts. A
@@ -67,7 +67,7 @@ pub async fn search(app: &AppHandle, state: &AppState, input: &str, hidden: &[i6
             gmail::search_server(&app.into(), state, a.id, &q, LIMIT, generation).await
         } else {
             let Some(kql) = query::graph_search(input) else { continue };
-            mail::search_server(state, a.id, &kql, LIMIT, generation).await
+            mail::search_server(state, a.id, &kql, LIMIT, generation, query::in_dates(input)).await
         };
         out.searched += 1;
         match result {

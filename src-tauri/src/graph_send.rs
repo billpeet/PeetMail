@@ -351,9 +351,9 @@ pub async fn add_file(state: &AppState, account_id: i64, msg: &str, f: &DraftFil
     attach(state, account_id, msg, &f.name, &f.mime, None, &data).await
 }
 
-/// Adds a picture its text shows to the message at `msg`.
-pub async fn add_picture(state: &AppState, account_id: i64, msg: &str, p: &Picture) -> Result<()> {
-    attach(state, account_id, msg, &p.name, &p.mime, Some(&p.cid), &p.data(state)?).await.map(|_| ())
+/// Adds a picture its text shows to the message at `msg`. Returns what `add_file` does.
+pub async fn add_picture(state: &AppState, account_id: i64, msg: &str, p: &Picture) -> Result<Option<String>> {
+    attach(state, account_id, msg, &p.name, &p.mime, Some(&p.cid), &p.data(state)?).await
 }
 
 async fn attach(state: &AppState, account_id: i64, msg: &str, name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Result<Option<String>> {

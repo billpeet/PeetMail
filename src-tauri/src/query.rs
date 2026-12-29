@@ -404,6 +404,16 @@ pub fn server_hits(input: &str) -> Filter {
     Filter { sql: format!("m.id IN (SELECT message_id FROM search_cache WHERE hit = 1){extra}"), params: checks.params }
 }
 
+/// Whether a message received then (UTC RFC 3339) is in the query's dates. The server is asked
+/// for whole days, on a clock that may not be this PC's.
+pub fn in_dates(input: &str) -> impl Fn(Option<&str>) -> bool {
+    let spans: Vec<(bool, Span)> = parse(input).into_iter().filter_map(|c| if let Term::Received(Some(s)) = c.term { Some((c.negated, s)) } else { None }).collect();
+    move |at| {
+        let at = at.and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+        spans.iter().all(|(negated, s)| at.is_some_and(|at| (s.from.is_none_or(|f| at >= f) && s.to.is_none_or(|t| at < t)) != *negated))
+    }
+}
+
 /// Adds the server search's results to a search filter.
 pub fn with_server_hits(local: Filter, input: &str) -> Filter {
     let hits = server_hits(input);
@@ -464,6 +474,15 @@ mod tests {
                 Clause { negated: false, term: Term::HasAttachment },
             ]
         );
+    }
+
+    #[test]
+    fn a_servers_answers_are_kept_to_the_dates_asked_for() {
+        let ok = in_dates("survey after:2026-10-03 -on:2026-10-10 is:unread");
+        let noon = |d: &str| Local.from_local_datetime(&format!("{d}T12:00:00").parse().unwrap()).unwrap().with_timezone(&Utc).to_rfc3339();
+        assert!(ok(Some(&noon("2026-10-03"))) && ok(Some(&noon("2026-10-11"))));
+        assert!(!ok(Some(&noon("2026-10-02"))) && !ok(Some(&noon("2026-10-10"))) && !ok(None));
+        assert!(in_dates("survey is:unread")(None));
     }
 
     #[test]

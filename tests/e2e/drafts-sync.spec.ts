@@ -1,11 +1,16 @@
 import { closed, test, expect, row, syncNow } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { killTree, launchApp } from "../harness/app.ts";
 
 type Sent = Record<string, any>;
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
 const sentOfKind = (fake: Fake, kind: string) => fake.state.sent.filter((s: Sent) => s.kind === kind);
 const serverDrafts = (fake: Fake) => [...fake.state.drafts.values()];
 const draftRows = (page: Page) => page.getByTestId("draft-row");
+const contents = (list: Sent[], key = "contentBytes") => list.map((a) => `${a.name}: ${Buffer.from(a[key], "base64")}`).sort();
+const text = (name: string, content: string | Buffer) => ({ name, mimeType: "text/plain", buffer: Buffer.from(content) });
 const addresses = (list: Sent[]) => list.map((r) => r.emailAddress.address);
 
 async function goToDrafts(page: Page) {
@@ -158,12 +163,108 @@ test("a file of a draft from Outlook swapped for a corrected one of the same nam
   await page.getByTestId("compose-file-input").setInputFiles([{ name: "plan.txt", mimeType: "text/plain", buffer: Buffer.from("corrected") }]);
   await expect(files).toHaveCount(2);
   // In Outlook too, once it's saved.
-  const contents = (list: Sent[], key: string) => list.map((a) => `${a.name}: ${Buffer.from(a[key], "base64")}`).sort();
   await expect.poll(() => contents(serverDrafts(fake)[0].attachments, "contentBytes"), { timeout: 10_000 }).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
   await page.getByTestId("compose-body").click();
   await page.keyboard.press("Control+Enter");
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
   expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+});
+
+test("a file swapped while the old one was still going up to Outlook is the one that's sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  const files = page.getByTestId("compose-attachment");
+  await fake.control("config", { slowAttachment: 3000 });
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "old")]);
+  await expect.poll(() => serverDrafts(fake)[0].attachments.length, { timeout: 10_000 }).toBe(1); // no answer yet
+  await fake.control("config", { slowAttachment: 0 });
+  await files.getByRole("button").last().click();
+  await expect(files).toHaveCount(0);
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "corrected")]);
+  await expect(files).toHaveCount(1);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["plan.txt: corrected"]);
+});
+
+test("a file whose upload lost its answer is in Outlook's draft once", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "agenda.txt", text: "1. budget" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await fake.control("config", { loseAttachmentAnswer: 1 });
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "the plan")]);
+  await expect.poll(() => fake.state.config.loseAttachmentAnswer, { timeout: 10_000 }).toBe(0);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["agenda.txt: 1. budget", "plan.txt: the plan"]);
+});
+
+test("of two files with one name, a big one too, the one you remove is the one that goes", async ({ inbox: page, fake }) => {
+  const big = Buffer.alloc(3 * 1024 * 1024 + 10, 66);
+  await page.keyboard.press("c");
+  await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+  await page.getByTestId("compose-subject").fill("Two plans");
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "small"), text("plan.txt", big)]);
+  const sizes = () => serverDrafts(fake)[0]?.attachments.map((a) => a.size).sort((a, b) => a - b);
+  await expect.poll(sizes, { timeout: 20_000 }).toEqual([5, big.length]);
+  await page.waitForTimeout(1500); // both noted
+  await page.getByTestId("compose-attachment").first().getByRole("button").last().click();
+  await expect.poll(sizes, { timeout: 15_000 }).toEqual([big.length]);
+  // It was there already: it isn't sent up again.
+  expect(sentOfKind(fake, "upload")).toHaveLength(1);
+});
+
+test("what Outlook attached that can't be shown here stays, and is sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", {
+    subject: "Outlook started this", html: '<div>Hi Priya <img src="cid:pic%40host" width="20"></div>', to: ["priya@fabrikam.io"],
+    attachments: [{ name: "terms.pdf", text: "terms", inline: true }, { name: "pic.png", contentId: "pic@host" }, { name: "FW: Quote", text: "mail", type: "itemAttachment" }],
+  });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  // The file marked as being in the text is listed; the picture is in it.
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await expect(page.getByTestId("compose-attachment")).toContainText("terms.pdf");
+  await expect(page.getByTestId("compose-body").getByTestId("text-picture")).toHaveCount(1);
+  await page.getByTestId("compose-subject").fill("Changed here");
+  await expect.poll(() => serverDrafts(fake)[0].subject, { timeout: 10_000 }).toBe("Changed here");
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  const sent = sentOfKind(fake, "new")[0];
+  expect(sent.attachments.map((a: Sent) => a.name).sort()).toEqual(["FW: Quote", "pic.png", "terms.pdf"]);
+  expect(sent.html).toContain("cid:pic%40host");
+  expect(sentOfKind(fake, "draft-create")).toHaveLength(0);
+});
+
+test("a file swapped before the update that notes which is which is still the one that's sent", async ({ app, inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "notes.txt", text: "notes" }, { name: "plan.txt", text: "old" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await app.browser.close().catch(() => {});
+  killTree(app.proc.pid);
+  // As the version before left it: swapped here, and Outlook's draft not brought up to date.
+  const db = new DatabaseSync(join(app.dataDir, "peetmail.db"));
+  db.exec("UPDATE draft_files SET remote_id = ''; UPDATE drafts SET remote_meta = '{}', dirty = 1");
+  db.prepare("UPDATE draft_files SET data = ?, size = ? WHERE name = 'plan.txt'").run(Buffer.from("corrected"), 9);
+  db.close();
+  const again = await launchApp({ fake, dataDir: app.dataDir });
+  try {
+    await expect.poll(() => contents(serverDrafts(fake)[0].attachments), { timeout: 20_000 }).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+    // The one that was the same wasn't sent up again.
+    expect(fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments"))).toHaveLength(1);
+  } finally {
+    await again.close();
+  }
 });
 
 test("a draft from Outlook whose send lost its answer goes once", async ({ inbox: page, fake }) => {

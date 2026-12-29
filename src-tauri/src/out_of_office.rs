@@ -142,14 +142,19 @@ fn google_time(v: &Value) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms).filter(|_| ms > 0)
 }
 
+/// One of Graph's enum values: its docs write them with a capital at times.
+fn is(v: &Value, value: &str) -> bool {
+    v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(value))
+}
+
 fn parse(v: &Value, google: bool, now: DateTime<Utc>) -> Settings {
     let text = |k: &str| v[k].as_str().unwrap_or_default();
     let (on, start, end) = if google {
         (v["enableAutoReply"] == true, google_time(&v["startTime"]), google_time(&v["endTime"]))
-    } else if v["status"] == "scheduled" {
+    } else if is(&v["status"], "scheduled") {
         (true, graph_time(&v["scheduledStartDateTime"]), graph_time(&v["scheduledEndDateTime"]))
     } else {
-        (v["status"] == "alwaysEnabled", None, None)
+        (is(&v["status"], "alwaysEnabled"), None, None)
     };
     // Both keep saying it's on after the last day has passed.
     let on = on && end.is_none_or(|e| e > now);
@@ -167,10 +172,13 @@ fn parse(v: &Value, google: bool, now: DateTime<Utc>) -> Settings {
     } else {
         let message = imported(text("internalReplyMessage"));
         let other = imported(text("externalReplyMessage"));
-        let external = match text("externalAudience") {
-            "none" => Audience::None,
-            "contactsOnly" => Audience::Contacts,
-            _ => Audience::All,
+        // One it doesn't know isn't everyone.
+        let external = if is(&v["externalAudience"], "all") {
+            Audience::All
+        } else if is(&v["externalAudience"], "contactsOnly") {
+            Audience::Contacts
+        } else {
+            Audience::None
         };
         let differs = !blank(&other) && other != message;
         (message, differs.then_some(other), external)
@@ -222,12 +230,13 @@ fn message(edited: &Option<String>, current: &Value) -> String {
 fn graph_body(current: &Value, c: &Change, now: DateTime<Utc>) -> Result<Value> {
     let internal = message(&c.message, &current["internalReplyMessage"]);
     let external = if c.same { internal.clone() } else { message(&c.external_message, &current["externalReplyMessage"]) };
-    let mut body = json!({
-        "status": "disabled",
-        "externalAudience": match c.external { Audience::None => "none", Audience::Contacts => "contactsOnly", Audience::All => "all" },
-        "internalReplyMessage": internal,
-        "externalReplyMessage": external,
-    });
+    let mut body = json!({ "status": "disabled", "internalReplyMessage": internal, "externalReplyMessage": external });
+    // Unless it's changed it goes back as it was, also when this can't show it.
+    body["externalAudience"] = if parse(current, false, now).external == c.external && current["externalAudience"].is_string() {
+        current["externalAudience"].clone()
+    } else {
+        json!(match c.external { Audience::None => "none", Audience::Contacts => "contactsOnly", Audience::All => "all" })
+    };
     if !c.on {
         return Ok(body);
     }
@@ -252,8 +261,11 @@ fn google_body(current: &Value, c: &Change, now: DateTime<Utc>) -> Result<Value>
         body["responseBodyHtml"] = json!(message(&Some(html.clone()), &Value::Null));
         body["responseBodyPlainText"] = json!("");
     }
-    body["restrictToDomain"] = json!(c.external == Audience::None);
-    body["restrictToContacts"] = json!(c.external == Audience::Contacts);
+    // Only when it's changed: both can be on.
+    if parse(current, true, now).external != c.external {
+        body["restrictToDomain"] = json!(c.external == Audience::None);
+        body["restrictToContacts"] = json!(c.external == Audience::Contacts);
+    }
     if !c.on {
         return Ok(body);
     }
@@ -326,6 +338,27 @@ mod tests {
         let body = google_body(&server, &change, now()).unwrap();
         assert_eq!((&body["endTime"], &body["responseBodyPlainText"]), (&json!("1797811200000"), &json!("")));
         assert_eq!(parse(&body, true, now()).start.as_deref(), Some("2026-12-20T00:00:00Z"));
+    }
+
+    #[test]
+    fn who_gets_a_reply_only_changes_when_you_change_it() {
+        // As Graph's documentation writes them.
+        let server = json!({ "status": "Scheduled", "externalAudience": "None", "scheduledEndDateTime": { "dateTime": "2027-01-05T22:00:00.0000000", "timeZone": "UTC" }, "internalReplyMessage": "<p>Away</p>" });
+        let s = parse(&server, false, now());
+        assert_eq!((s.on, s.external), (true, Audience::None));
+        assert_eq!(parse(&json!({ "externalAudience": "someNewOne" }), false, now()).external, Audience::None);
+        let save = |external| Change { external, ..on(None) };
+        assert_eq!(graph_body(&server, &save(Audience::None), now()).unwrap()["externalAudience"], "None");
+        let new = json!({ "externalAudience": "someNewOne", "internalReplyMessage": "<p>Away</p>" });
+        assert_eq!(graph_body(&new, &save(Audience::None), now()).unwrap()["externalAudience"], "someNewOne");
+        assert_eq!(graph_body(&server, &save(Audience::Contacts), now()).unwrap()["externalAudience"], "contactsOnly");
+
+        // Gmail: only contacts who are in the organisation too.
+        let both = json!({ "enableAutoReply": true, "responseBodyHtml": "<p>Away</p>", "restrictToContacts": true, "restrictToDomain": true });
+        let body = google_body(&both, &save(parse(&both, true, now()).external), now()).unwrap();
+        assert_eq!((&body["restrictToContacts"], &body["restrictToDomain"]), (&json!(true), &json!(true)));
+        let body = google_body(&both, &save(Audience::All), now()).unwrap();
+        assert_eq!((&body["restrictToContacts"], &body["restrictToDomain"]), (&json!(false), &json!(false)));
     }
 
     #[test]

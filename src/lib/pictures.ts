@@ -80,4 +80,20 @@ export async function logo(file: File): Promise<{ src: string; width: number }> 
 export const attached = <T extends { contentId?: string }>(files: T[]): T[] => files.filter((f) => !f.contentId);
 
 /** The files a message goes with: not the pictures that were taken out of its text again. */
-export const going = <T extends { contentId?: string }>(files: T[], html: string): T[] => files.filter((f) => !f.contentId || html.includes(`cid:${f.contentId}`));
+export const going = <T extends { contentId?: string }>(files: T[], html: string): T[] =>
+  files.filter((f) => !f.contentId || html.includes(`"cid:${f.contentId.replaceAll("&", "&amp;")}"`));
+
+/**
+ * HTML about to be pasted into a message, without the pictures kept in the HTML itself: they'd
+ * be saved again with every change, and count for no limit. A signature's logo (in `known`,
+ * other HTML) is one, and stays.
+ */
+export function withoutEmbedded(html: string, known: string[]): string {
+  if (!/<img/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const img of doc.querySelectorAll("img")) {
+    const src = img.getAttribute("src") ?? "";
+    if (/^\s*data:/i.test(src) && !known.some((k) => k.includes(src))) img.remove();
+  }
+  return doc.body.innerHTML;
+}

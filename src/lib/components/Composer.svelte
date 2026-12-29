@@ -30,7 +30,7 @@
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
   import { PictureNode } from "#lib/pictureNode.js";
-  import { attached, going, isPicture, PICTURE_ACCEPT, pictureSize, shownWidth } from "#lib/pictures.js";
+  import { attached, going, isPicture, PICTURE_ACCEPT, pictureSize, shownWidth, withoutEmbedded } from "#lib/pictures.js";
   import { layout } from "#lib/layout.svelte.js";
   import { mentionsAttachment, ownText } from "#lib/forgotten.js";
 
@@ -447,7 +447,7 @@
     { id: "bullets", label: "Bulleted list (Ctrl+Shift+8, or type - and a space)", icon: List, on: "bulletList", run: () => format((e) => e.chain().focus().toggleBulletList().run()) },
     { id: "numbers", label: "Numbered list (Ctrl+Shift+7, or type 1. and a space)", icon: ListOrdered, on: "orderedList", run: () => format((e) => e.chain().focus().toggleOrderedList().run()) },
     { id: "link", label: "Link (Ctrl+K in the text)", icon: Link2, on: "link", run: openLink },
-    { id: "picture", label: "Picture (or paste one)", icon: Image, on: "picture", run: pickPicture },
+    { id: "picture", label: "Picture (Ctrl+Shift+P, or paste one)", icon: Image, on: "picture", run: pickPicture },
   ];
 
   function createEditor(element: HTMLElement) {
@@ -493,6 +493,7 @@
           }
           return false;
         },
+        transformPastedHTML: (pasted) => withoutEmbedded(pasted, [html, sigSetting?.html ?? ""]),
         handlePaste: (_view, e) => pasteFiles(e),
         // Files dropped on the text are attached by the composer's own drop handler.
         handleDrop: (_view, e) => !!(e as DragEvent).dataTransfer?.types.includes("Files"),
@@ -637,7 +638,7 @@
       { id: "compose.numbers", keys: "ctrl+shift+7", label: "Numbered list", group: "Compose", when: inText, run: tools[4].run },
       // Taken by the text itself (Ctrl+K is the command palette everywhere else).
       { id: "compose.link", keys: "ctrl+k", label: "Insert link (in the message text)", group: "Compose", when: () => false, run: openLink },
-      { id: "compose.picture", keys: "", label: "Insert picture in the text", group: "Compose", when: () => mail.composerActive, run: pickPicture },
+      { id: "compose.picture", keys: "ctrl+shift+p", label: "Insert picture in the text", group: "Compose", when: () => mail.composerActive, run: pickPicture },
       { id: "compose.attach", keys: "ctrl+shift+a", label: "Attach files", group: "Compose", when: () => mail.composerActive, run: pickFiles },
     ]);
   });

@@ -224,7 +224,7 @@ class CalendarStore {
       await new Promise((r) => setTimeout(r, SETTLE_MS));
       if (!current()) return;
       const slow = setTimeout(() => current() && !again && beyond({ loading: true, failed: [] }), SLOW_MS);
-      const failed = await api.fetchEvents(from.toISOString(), to.toISOString()).catch(() => ["your accounts"]);
+      const failed = await api.fetchEvents(from.toISOString(), to.toISOString(), localDate(from), localDate(to)).catch(() => ["your accounts"]);
       clearTimeout(slow);
       if (!current()) return;
       const events = await fetchEvents(from, to);

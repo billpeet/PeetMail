@@ -448,19 +448,38 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
 
 // ---------- outside the window ----------
 
-/// Shows the days of `[from, to)` (UTC instants) that aren't in the synced window, for an
-/// account whose calendar has synced: the calendar can be opened on any day. Returns false,
-/// asking nothing, when the window covers them.
-pub async fn fetch_range(state: &AppState, account: &crate::db::Account, from: &str, to: &str) -> Result<bool> {
-    let Some(window) = state.db.with(|c| sync_state(c, account.id))? else { return Ok(false) };
-    if window.window_start.as_str() <= from && to <= window.window_end.as_str() {
-        return Ok(false);
+/// Days shown in the calendar, up to but without the last one.
+pub struct Range {
+    /// For timed events: UTC instants.
+    pub from: String,
+    pub to: String,
+    /// For all-day events, which have dates.
+    pub from_date: String,
+    pub to_date: String,
+}
+
+impl Range {
+    fn covers(&self, all_day: bool, start: &str, end: &str) -> bool {
+        if all_day { start < self.to_date.as_str() && end > self.from_date.as_str() } else { start < self.to.as_str() && end > self.from.as_str() }
     }
-    let events = if account.provider == "google" {
-        crate::gcal::list_range(state, account.id, from, to).await?
+}
+
+/// Shows the days of `range` that aren't in the synced window: the calendar can be opened on any
+/// day. Returns false, asking nothing, when the window covers them or the account's calendar
+/// isn't PeetMail's to see. One that hasn't synced yet is asked: its days aren't known to be free.
+pub async fn fetch_range(state: &AppState, account: &crate::db::Account, range: &Range) -> Result<bool> {
+    let google = account.provider == "google";
+    match state.db.with(|c| sync_state(c, account.id))? {
+        Some(w) if w.window_start <= range.from && range.to <= w.window_end => return Ok(false),
+        None if google && state.stored_scopes(account.id).await?.is_some_and(|s| !crate::auth::has_scope(&s, crate::gcal::SCOPE)) => return Ok(false),
+        _ => {}
+    }
+    let asked = std::time::Instant::now();
+    let events = if google {
+        crate::gcal::list_range(state, account.id, &range.from, &range.to).await?
     } else {
         let base = format!("{}/me/calendarView", graph::base());
-        let mut url = Url::parse_with_params(&base, &[("startDateTime", from), ("endDateTime", to), ("$top", "100")]).expect("valid url").to_string();
+        let mut url = Url::parse_with_params(&base, &[("startDateTime", range.from.as_str()), ("endDateTime", &range.to), ("$top", "100")]).expect("valid url").to_string();
         let mut events = Vec::new();
         loop {
             let page = mail::graph_call(state, account.id, reqwest::Method::GET, &url, None, &[PREFER_IMMUTABLE, PREFER_UTC]).await?;
@@ -472,36 +491,48 @@ pub async fn fetch_range(state: &AppState, account: &crate::db::Account, from: &
         }
     };
     state.db.with(|c| {
+        // Changed here, and what the server answered may be from before that.
+        let mut busy = crate::outbox::busy_remote_ids(c, account.id)?;
+        busy.extend(state.settled.since(account.id, asked));
         let tx = c.transaction()?;
-        store_range(&tx, account.id, from, to, &events)?;
+        store_range(&tx, account.id, range, &events, &busy)?;
         tx.commit()?;
         Ok(())
     })?;
     Ok(true)
 }
 
-/// Keeps what the server has in `[from, to)`, apart from what's in the synced window (that's
-/// delta's to say) or has a change on its way to the server.
-fn store_range(conn: &Connection, account_id: i64, from: &str, to: &str, events: &[EventUpsert]) -> Result<()> {
+/// Keeps what the server has in `range`, apart from what's in the synced window (that's delta's
+/// to say) or is in `busy`, itself or its series: changed here.
+fn store_range(conn: &Connection, account_id: i64, range: &Range, events: &[EventUpsert], busy: &HashSet<String>) -> Result<()> {
     // Read again: a sync can have moved the window while the server was answering.
-    let Some(window) = sync_state(conn, account_id)? else { return Ok(()) };
-    let busy = crate::outbox::busy_remote_ids(conn, account_id)?;
-    // All-day events have dates, not times: a bare date sorts just before that day's midnight.
-    let in_window = |start: &str, end: &str| start < window.window_end.as_str() && end > window.window_start.as_str();
+    let window = sync_state(conn, account_id)?;
+    // The window's ends are midnights, UTC. An all-day event is on the days of the calendar's own
+    // time zone, so one at an end counts as outside: delta may not have it.
+    let in_window = |all_day: bool, start: &str, end: &str| {
+        window.as_ref().is_some_and(|w| {
+            let (from, to) = (w.window_start.as_str(), w.window_end.as_str());
+            let day = |at: &str| at.chars().take(10).collect::<String>();
+            if all_day { start < day(to).as_str() && end > day(from).as_str() } else { start < to && end > from }
+        })
+    };
+    let changed = |id: &str, series: Option<&str>| busy.contains(id) || series.is_some_and(|s| busy.contains(s));
     let mut stmt = conn.prepare(
-        "SELECT remote_id, start_at, end_at FROM events
-         WHERE account_id = ?1 AND start_at < ?3 AND end_at > ?2 AND event_type <> 'seriesMaster' AND remote_id NOT LIKE 'local:%'",
+        "SELECT remote_id, start_at, end_at, is_all_day, series_master_id FROM events
+         WHERE account_id = ?1 AND start_at < MAX(?3, ?5) AND end_at > MIN(?2, ?4) AND event_type <> 'seriesMaster' AND remote_id NOT LIKE 'local:%'",
     )?;
     let had = stmt
-        .query_map(params![account_id, from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .query_map(params![account_id, range.from, range.to, range.from_date, range.to_date], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, Option<String>>(4)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, start, end) in &had {
-        if !in_window(start, end) && !busy.contains(id) {
+    for (id, start, end, all_day, series) in &had {
+        if range.covers(*all_day, start, end) && !in_window(*all_day, start, end) && !changed(id, series.as_deref()) {
             delete_event(conn, account_id, id)?;
         }
     }
     for e in events {
-        if e.event_type == "seriesMaster" || in_window(&e.start_at, &e.end_at) || busy.contains(&e.remote_id) {
+        if e.event_type == "seriesMaster" || in_window(e.is_all_day, &e.start_at, &e.end_at) || changed(&e.remote_id, e.series_master_id.as_deref()) {
             continue;
         }
         upsert_event(conn, account_id, e)?;
@@ -1154,8 +1185,11 @@ mod tests {
                 list_events(c, "2027-01-01T00:00:00Z", "2027-12-31T00:00:00Z", "2027-01-01", "2027-12-31").unwrap().into_iter().map(|e| e.remote_id).collect()
             };
             upsert_event(c, a, &event("synced", "2027-02-27T09:00:00.0000000", "2027-02-27T10:00:00.0000000"))?;
-            let week = ("2027-02-25T00:00:00Z", "2027-03-04T00:00:00Z");
-            store_range(c, a, week.0, week.1, &[
+            let days = |from: &str, to: &str| Range { from: format!("{from}T00:00:00Z"), to: format!("{to}T00:00:00Z"), from_date: from.into(), to_date: to.into() };
+            let week = days("2027-02-25", "2027-03-04");
+            let june = days("2027-06-01", "2027-06-08");
+            let store = |c: &Connection, range: &Range, events: &[EventUpsert]| store_range(c, a, range, events, &crate::outbox::busy_remote_ids(c, a).unwrap());
+            store(c, &week, &[
                 event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000"),
                 event("moved", "2027-03-03T09:00:00.0000000", "2027-03-03T10:00:00.0000000"),
                 event("unlisted", "2027-02-26T09:00:00.0000000", "2027-02-26T10:00:00.0000000"),
@@ -1163,18 +1197,75 @@ mod tests {
             assert_eq!(ids(c), ["synced", "far", "moved"], "what's in the window is delta's to say");
 
             // Looked at again: one is gone. What another week showed stays.
-            store_range(c, a, "2027-06-01T00:00:00Z", "2027-06-08T00:00:00Z", &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
-            store_range(c, a, week.0, week.1, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
+            store(c, &june, &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
+            store(c, &week, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
             assert_eq!(ids(c), ["synced", "far", "june"]);
 
             // One you've just deleted, or answered, isn't touched while that's on its way.
             let far = event_by_remote(c, a, "far")?.unwrap();
             respond(c, a, &far.remote_id, crate::outbox::Rsvp::Decline)?;
-            store_range(c, a, week.0, week.1, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
+            store(c, &week, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
             assert_eq!(event_by_remote(c, a, "far")?.unwrap().response.as_deref(), Some("declined"));
             remove(c, a, "june", false, None)?;
-            store_range(c, a, "2027-06-01T00:00:00Z", "2027-06-08T00:00:00Z", &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
+            store(c, &june, &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
             assert_eq!(ids(c), ["synced", "far"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn all_day_events_outside_the_window_go_by_the_days_on_screen() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "google", "a@x.com", None, b"t")?.id;
+            save_sync_state(c, a, &SyncState { delta_link: None, window_start: "2026-10-01T00:00:00Z".into(), window_end: "2027-02-28T00:00:00Z".into() })?;
+            let all_day = |id: &str, start: &str, end: &str| {
+                let mut v = timed(id, &format!("{start}T00:00:00.0000000"), &format!("{end}T00:00:00.0000000"));
+                v["isAllDay"] = json!(true);
+                parse_event(&v).unwrap()
+            };
+            // A day in New York, where it starts and ends at five UTC.
+            let day = |from: &str, to: &str| Range { from: format!("{from}T05:00:00Z"), to: format!("{to}T05:00:00Z"), from_date: from.into(), to_date: to.into() };
+            let ids = |c: &Connection| -> Vec<String> { list_events(c, "", "", "2027-02-01", "2027-12-31").unwrap().into_iter().map(|e| e.remote_id).collect() };
+            // The day the window ends on: it's over by then there, so delta doesn't have it.
+            store_range(c, a, &day("2027-02-28", "2027-03-01"), &[all_day("last", "2027-02-28", "2027-03-01")], &HashSet::new())?;
+            store_range(c, a, &day("2027-03-02", "2027-03-03"), &[all_day("tuesday", "2027-03-02", "2027-03-03")], &HashSet::new())?;
+            assert_eq!(ids(c), ["last", "tuesday"]);
+            // The day before says nothing about Tuesday, though that has begun in UTC.
+            store_range(c, a, &day("2027-03-01", "2027-03-02"), &[], &HashSet::new())?;
+            assert_eq!(ids(c), ["last", "tuesday"]);
+            store_range(c, a, &day("2027-03-02", "2027-03-03"), &[], &HashSet::new())?;
+            assert_eq!(ids(c), ["last"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn days_outside_the_window_dont_undo_a_change_to_a_series() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            // Its calendar hasn't synced yet: everything is outside.
+            let a = crate::db::upsert_account(c, "microsoft", "a@x.com", None, b"t")?.id;
+            let occurrence = |response: &str| {
+                let mut v = timed("occ", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000");
+                v["type"] = json!("occurrence");
+                v["seriesMasterId"] = json!("series");
+                v["responseStatus"] = json!({ "response": response });
+                parse_event(&v).unwrap()
+            };
+            let week = Range { from: "2027-03-01T00:00:00Z".into(), to: "2027-03-08T00:00:00Z".into(), from_date: "2027-03-01".into(), to_date: "2027-03-08".into() };
+            store_range(c, a, &week, &[occurrence("accepted")], &HashSet::new())?;
+            let busy = HashSet::from(["series".to_string()]);
+            store_range(c, a, &week, &[occurrence("declined")], &busy)?;
+            assert_eq!(event_by_remote(c, a, "occ")?.unwrap().response.as_deref(), Some("accepted"));
+            store_range(c, a, &week, &[], &busy)?;
+            assert!(event_by_remote(c, a, "occ")?.is_some());
+            // Deleted here, and an answer from before that comes in.
+            delete_event(c, a, "occ")?;
+            store_range(c, a, &week, &[occurrence("accepted")], &busy)?;
+            assert!(event_by_remote(c, a, "occ")?.is_none());
             Ok(())
         })
         .unwrap();
@@ -1189,7 +1280,8 @@ mod tests {
             let mut full = timed("occ", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000");
             full["type"] = json!("occurrence");
             full["seriesMasterId"] = json!("series");
-            store_range(c, a, "2027-03-01T00:00:00Z", "2027-03-08T00:00:00Z", &[parse_event(&full).unwrap()])?;
+            let week = Range { from: "2027-03-01T00:00:00Z".into(), to: "2027-03-08T00:00:00Z".into(), from_date: "2027-03-01".into(), to_date: "2027-03-08".into() };
+            store_range(c, a, &week, &[parse_event(&full).unwrap()], &HashSet::new())?;
             let mut master = timed("series", "2026-10-06T09:00:00.0000000", "2026-10-06T10:00:00.0000000");
             master["type"] = json!("seriesMaster");
             master["subject"] = json!("Renamed since");

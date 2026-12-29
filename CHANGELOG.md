@@ -12,8 +12,10 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
-- Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. The picture button in the composer picks one from a file. Drafts from Outlook and Gmail keep theirs too.
+- Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
 - In a draft started in Outlook, a file you swap for another of the same name is the one that's sent. Before, the old one went.
+- Editing or sending a draft started in Outlook no longer drops what PeetMail can't show, such as an attached email.
+- Setting a link in a signature no longer saves the signature before you're done.
 - Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.
 - Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.
 - Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.

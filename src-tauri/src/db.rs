@@ -1694,6 +1694,27 @@ mod tests {
     }
 
     #[test]
+    fn drafts_from_before_their_attachments_were_noted_keep_them_and_come_in_again() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 30).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO draft_files (id, name, mime, size, data) VALUES (4, 'plan.pdf', 'application/pdf', 3, x'010203'), (9, 'b.txt', '', 1, x'00');
+               INSERT INTO drafts (id, account_id, data, remote_id, remote_version, dirty) VALUES
+                 (1, 1, '{"imported":true}', 'R1', 'v', 0), (2, 1, '{"imported":true}', 'R2', 'v', 1), (3, 1, '{"kind":"reply"}', 'R3', 'v', 0), (4, 1, 'unreadable', 'R4', 'v', 0);"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(crate::draft_files::data(&c, 4).unwrap().as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(crate::draft_files::remote_id(&c, 4).unwrap().as_deref(), Some(""), "not known which it is in Outlook");
+        crate::draft_files::remove(&c, &[9]).unwrap();
+        assert_eq!(crate::draft_files::add(&c, "c.txt", "", b"x").unwrap().id, 10);
+        // Its pictures were left out: an unchanged one from Outlook is fetched again.
+        let versions: Vec<Option<String>> = c.prepare("SELECT remote_version FROM drafts ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|v| v.unwrap()).collect();
+        assert_eq!(versions, [None, Some("v".into()), Some("v".into()), Some("v".into())]);
+    }
+
+    #[test]
     fn a_draft_from_before_ids_were_kept_apart_never_answers_another_message() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_to(&mut c, 21).unwrap();

@@ -5,6 +5,8 @@ let resolveRows: (rows: unknown[]) => void = () => {};
 const removed: number[] = [];
 const saved: { id: number | null; draft: Record<string, unknown> & { body: string } }[] = [];
 const deleted: number[] = [];
+/** Drafts deleted without their files. */
+const keptFiles: number[] = [];
 /** A save doesn't answer until this has. */
 let slowSave: Promise<void> = Promise.resolve();
 const sentInputs: { draftId?: number | null }[] = [];
@@ -21,7 +23,7 @@ vi.mock("./api", () => ({
     removeDraftFiles: (ids: number[]) => (removed.push(...ids), Promise.resolve()),
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
     saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), slowSave.then(() => id ?? 100 + saved.length)),
-    deleteDraft: (id: number) => (deleted.push(id), Promise.resolve()),
+    deleteDraft: (id: number, keepFiles = false) => (deleted.push(id), keepFiles && keptFiles.push(id), Promise.resolve()),
     listDrafts: () => listDrafts(),
     scheduledSends: () => Promise.resolve([]),
   },
@@ -64,6 +66,7 @@ describe("drafts", () => {
     removed.length = 0;
     saved.length = 0;
     deleted.length = 0;
+    keptFiles.length = 0;
   };
 
   it("keeps only what you wrote or attached; a reply's own To and subject don't count", () => {
@@ -121,6 +124,26 @@ describe("drafts", () => {
     mail.composer = null;
     await settle();
     expect(deleted).toEqual([9]);
+  });
+
+  it("a picture taken out of the text is kept while the composer is open, and isn't sent", async () => {
+    reset();
+    const picture = { ...file(3), contentId: "a@peetmail" };
+    const c = composer({ kind: "reply", html: "<p></p>", draftId: 11, attachments: [picture] });
+    mail.composer = c;
+    mail.autosave(mail.composer!); // nothing left in it
+    await settle();
+    expect([deleted, keptFiles, removed]).toEqual([[11], [11], []]);
+    Object.assign(mail.composer!, { to: "p@x.com", html: "<p>ok</p>", body: "ok" });
+    await mail.send();
+    expect(sentInputs.at(-1)).toMatchObject({ attachments: [] });
+
+    // Closed instead: it goes.
+    reset();
+    mail.composer = composer({ kind: "reply", html: "<p></p>", attachments: [picture] });
+    mail.composer = null;
+    await settle();
+    expect(removed).toEqual([3]);
   });
 
   it("discarding removes the draft and its files", async () => {

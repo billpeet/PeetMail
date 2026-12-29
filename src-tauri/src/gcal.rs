@@ -24,6 +24,9 @@ const DEFAULT_BASE: &str = "https://www.googleapis.com/calendar/v3";
 static BASE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::testenv::get("PEETMAIL_GCAL_URL").unwrap_or_else(|| DEFAULT_BASE.to_string()));
 
+/// The permission it takes (auth::GOOGLE_SCOPES). Google lets you leave out single ones.
+pub const SCOPE: &str = "calendar.events";
+
 fn events_url() -> String {
     format!("{}/calendars/primary/events", *BASE)
 }

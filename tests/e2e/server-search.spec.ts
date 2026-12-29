@@ -106,6 +106,19 @@ test("a date finds that day's mail on the server, and only that day's", async ({
   await expect(page.getByTestId("thread-row")).toHaveCount(1);
 });
 
+test("a date is found behind a busy day after it", async ({ inbox: page, fake }) => {
+  // The server is asked for a day more, newest first, and that day fills more than a page.
+  const noon = (days: number) => { const d = new Date(Date.now() - days * DAY); d.setHours(12, 0, 0, 0); return d; };
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  await fake.control("deliver", { count: 120, subject: "Survey", receivedAt: iso(noon(399)), folder: "archive" });
+  await fake.control("deliver", { subject: "Survey asked for", receivedAt: iso(noon(400)), folder: "archive", conversationId: "conv-survey-wanted" });
+  const d = noon(400);
+  await search(page, `survey on:${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`);
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("server-search-found")).toHaveText("1 message found on the server");
+  await expect(row(page, "conv-survey-wanted")).toBeVisible();
+});
+
 test("a new server search replaces the last one's results", async ({ inbox: page, fake }) => {
   await deliverOldThread(fake);
   await fake.control("deliver", { subject: "Gym membership renewal", preview: "Renew by Friday.", receivedAt: daysAgo(300), folder: "archive", conversationId: "conv-gym" });

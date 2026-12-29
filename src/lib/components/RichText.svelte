@@ -1,6 +1,7 @@
 <script lang="ts">
   // Rich-text editing (event descriptions) on Tiptap/ProseMirror: bold, italic, underline,
-  // lists, links. Keys: Ctrl+B / I / U, Ctrl+Shift+8 / 7 (lists), Ctrl+K (link). `onchange`
+  // lists, links. Keys: Ctrl+B / I / U, Ctrl+Shift+8 / 7 (lists), Ctrl+K (link), Ctrl+Shift+P
+  // (picture). `html` is what it starts with: later changes to it don't show. `onchange`
   // fires only for your edits, not when the content is first loaded (Tiptap normalises
   // HTML, so "changed" can't be judged by comparing strings). `pictures`: they can be pasted
   // or picked, and are kept in the HTML (a signature's logo).
@@ -53,6 +54,11 @@
             openLink();
             return true;
           }
+          if (pictures && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "p") {
+            e.preventDefault();
+            pictureInput?.click();
+            return true;
+          }
           return false;
         },
         handlePaste: (_view, e) => {
@@ -82,7 +88,9 @@
     pictureError = null;
     for (const file of files) {
       try {
-        editor?.chain().focus().insertContent({ type: "picture", attrs: await logo(file) }).run();
+        // First, as you can go on typing meanwhile: an edit started before that wouldn't fit any more.
+        const attrs = await logo(file);
+        if (!editor?.isDestroyed) editor?.chain().focus().insertContent({ type: "picture", attrs }).run();
       } catch (e) {
         pictureError = e instanceof Error ? e.message : String(e);
       }
@@ -99,8 +107,7 @@
     queueMicrotask(() => linkInput?.focus());
   }
 
-  function applyLink(e?: Event) {
-    e?.preventDefault();
+  function applyLink() {
     if (!editor) return;
     const url = linkUrl.trim();
     const chain = editor.chain().focus().extendMarkRange("link");
@@ -116,7 +123,7 @@
     { id: "bullets", label: "Bulleted list (Ctrl+Shift+8)", icon: List, run: () => editor?.chain().focus().toggleBulletList().run(), on: "bulletList" },
     { id: "numbers", label: "Numbered list (Ctrl+Shift+7)", icon: ListOrdered, run: () => editor?.chain().focus().toggleOrderedList().run(), on: "orderedList" },
     { id: "link", label: "Link (Ctrl+K)", icon: Link2, run: openLink, on: "link" },
-    ...(pictures ? [{ id: "picture", label: "Picture (or paste one)", icon: Image, run: () => pictureInput?.click(), on: "picture" }] : []),
+    ...(pictures ? [{ id: "picture", label: "Picture (Ctrl+Shift+P, or paste one)", icon: Image, run: () => pictureInput?.click(), on: "picture" }] : []),
   ]);
 </script>
 
@@ -140,13 +147,17 @@
         </button>
       {/each}
       {#if linkOpen}
-        <form onsubmit={applyLink} class="ml-2 flex flex-1 items-center gap-1">
+        <!-- Not a form: it can be in one, which submitting this would submit too. -->
+        <div class="ml-2 flex flex-1 items-center gap-1">
           <input
             data-testid="rich-link-input"
             bind:this={linkInput}
             bind:value={linkUrl}
             onkeydown={(e) => {
-              if (e.key === "Escape") {
+              if (e.key === "Enter" && !e.ctrlKey) {
+                e.preventDefault();
+                applyLink();
+              } else if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
                 linkOpen = false;
@@ -156,8 +167,8 @@
             placeholder="https://… (empty removes the link)"
             class="min-w-0 flex-1 rounded border border-ink-700 bg-ink-900 px-2 py-0.5 text-xs text-ink-100 outline-none focus:border-accent"
           />
-          <button data-testid="rich-link-apply" class="rounded border border-ink-700 px-2 py-0.5 text-xs text-ink-300 hover:text-ink-100">Set</button>
-        </form>
+          <button type="button" data-testid="rich-link-apply" onclick={applyLink} class="rounded border border-ink-700 px-2 py-0.5 text-xs text-ink-300 hover:text-ink-100">Set</button>
+        </div>
       {/if}
     </div>
   {/if}

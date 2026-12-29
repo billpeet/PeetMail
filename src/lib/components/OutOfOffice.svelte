@@ -2,7 +2,7 @@
   // One account's out-of-office replies (Settings > Out of office). They're set on the mail
   // server, so it asks for a permission first, and nothing changes until Save.
   import { api, type Account, type Audience, type OutOfOffice } from "#lib/api.js";
-  import { describe, fromLocalInput, outOfOffice, toLocalInput } from "#lib/outOfOffice.svelte.js";
+  import { changedInput, describe, outOfOffice, toLocalInput } from "#lib/outOfOffice.svelte.js";
   import RichText from "./RichText.svelte";
 
   let { account }: { account: Account } = $props();
@@ -72,17 +72,24 @@
     void attempt("saving", async () => {
       await outOfOffice.save(account.id, {
         on: f.on,
-        start: fromLocalInput(f.start),
-        end: fromLocalInput(f.end),
+        start: changedInput(f.start, known?.settings?.start ?? null),
+        end: changedInput(f.end, known?.settings?.end ?? null),
         message: f.message,
         same: google || f.same,
-        // Another message starts as a copy of the first; unedited, that copy is what's meant.
-        externalMessage: f.externalMessage ?? (known?.settings?.externalMessage === null && !f.same ? (f.message ?? known.settings.message) : null),
+        externalMessage: f.externalMessage,
         external: f.external,
       });
       form = null;
       saved = true;
     });
+  }
+
+  /** Another message for people outside starts as a copy of the first. From then on it's its own:
+   * what you change in the first doesn't get to them. */
+  function separate(on: boolean) {
+    if (!form) return;
+    form.same = !on;
+    if (on && known?.settings?.externalMessage === null) form.externalMessage ??= form.message ?? known.settings.message;
   }
 
   function edit() {
@@ -131,7 +138,8 @@
           <span class="text-xs text-ink-500">Leave them empty to start now and turn it off yourself.</span>
         </div>
         <div data-testid="ooo-message">
-          <RichText html={known.settings.message} placeholder="I'm away until… For anything urgent, contact…" onchange={(h) => form && (form.message = h)} />
+          <!-- With what you wrote so far: it goes and comes back with the checkbox. -->
+          <RichText html={form.message ?? known.settings.message} placeholder="I'm away until… For anything urgent, contact…" onchange={(h) => form && (form.message = h)} />
         </div>
         <label class="flex items-center gap-2 text-sm text-ink-300">
           Reply to
@@ -141,12 +149,12 @@
         </label>
         {#if !google && form.external !== "none"}
           <label class="flex items-center gap-2 text-sm text-ink-300">
-            <input type="checkbox" data-testid="ooo-separate" checked={!form.same} onchange={(e) => form && (form.same = !e.currentTarget.checked)} class="size-4 accent-accent" />
+            <input type="checkbox" data-testid="ooo-separate" checked={!form.same} onchange={(e) => separate(e.currentTarget.checked)} class="size-4 accent-accent" />
             A different message for people outside my organisation
           </label>
           {#if !form.same}
             <div data-testid="ooo-external">
-              <RichText html={known.settings.externalMessage ?? form.message ?? known.settings.message} onchange={(h) => form && (form.externalMessage = h)} />
+              <RichText html={form.externalMessage ?? known.settings.externalMessage ?? ""} onchange={(h) => form && (form.externalMessage = h)} />
             </div>
           {/if}
         {/if}

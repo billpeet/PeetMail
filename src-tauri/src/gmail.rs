@@ -390,6 +390,8 @@ pub struct Parts {
     /// Attachments that are in `inline` too, as (attachment id, cid): pictures the text shows,
     /// from mail apps that mark them as attached.
     pub shown: Vec<(String, String)>,
+    /// The file names of `inline` ones that have one, by cid.
+    pub names: HashMap<String, String>,
     /// An invitation's text/calendar part.
     pub calendar: Option<(String, bool, String)>,
 }
@@ -433,6 +435,9 @@ fn walk(part: &Value, out: &mut Parts) {
     if !filename.is_empty() || (cid.is_some() && mime.starts_with("image/")) {
         if let Some(cid) = cid.filter(|_| inline_disposition || filename.is_empty() || mime.starts_with("image/")) {
             out.inline.insert(cid.clone(), (mime.clone(), content.clone(), is_id));
+            if !filename.is_empty() {
+                out.names.insert(cid.clone(), decode_words(filename));
+            }
             if inline_disposition || filename.is_empty() {
                 return;
             }

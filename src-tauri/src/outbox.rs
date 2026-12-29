@@ -566,6 +566,10 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     }
                     if let (Op::CreateEvent(_), Some(local)) = (&row.op, row.remote_id.as_deref()) {
                         crate::calendar::finish_create(c, row.account_id, local, response)?;
+                        // A list of events asked for before it was there doesn't have it.
+                        if let Some(id) = response["id"].as_str() {
+                            state.settled.note(row.account_id, id);
+                        }
                     }
                     c.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
                 }

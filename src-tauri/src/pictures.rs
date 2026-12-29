@@ -22,10 +22,6 @@ const TYPES: [(&str, &str); 4] = [("image/png", "png"), ("image/jpeg", "jpg"), (
 const PASTED: &str = "image-";
 const LOGO: &str = "logo-";
 
-pub fn made_here(name: &str) -> bool {
-    name.starts_with(PASTED) || name.starts_with(LOGO)
-}
-
 pub fn is_picture(mime: &str) -> bool {
     TYPES.iter().any(|(t, _)| *t == mime)
 }
@@ -34,6 +30,24 @@ pub fn is_picture(mime: &str) -> bool {
 pub fn data_uri(src: &str) -> Option<(&str, &str)> {
     let (mime, data) = src.strip_prefix("data:")?.split_once(";base64,")?;
     is_picture(mime).then_some((mime, data))
+}
+
+/// How the text refers to the picture with this content id, without the `cid:`; None if it
+/// doesn't show it. Usually it's the id itself, but a `cid:` URL can be percent-encoded.
+pub fn reference(html: &str, cid: &str) -> Option<String> {
+    let mut found = None;
+    sanitize::rewrite_img_src(html, |src| {
+        let src = src.replace("&amp;", "&");
+        if let Some(r) = src.strip_prefix("cid:").filter(|r| *r == cid || decoded(r) == cid) {
+            found.get_or_insert_with(|| r.to_string());
+        }
+        None
+    });
+    found
+}
+
+fn decoded(reference: &str) -> String {
+    percent_encoding::percent_decode_str(reference).decode_utf8_lossy().into_owned()
 }
 
 /// What a message goes out with.
@@ -49,6 +63,7 @@ pub struct Content {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
+    /// Its content id.
     pub cid: String,
     pub name: String,
     pub mime: String,
@@ -62,6 +77,14 @@ enum Bytes {
 }
 
 impl Picture {
+    /// The draft's file it is, unless it's kept in the HTML itself.
+    pub fn file(&self) -> Option<&DraftFile> {
+        match &self.bytes {
+            Bytes::File(f) => Some(f),
+            Bytes::Here(_) => None,
+        }
+    }
+
     pub fn data(&self, state: &AppState) -> Result<Vec<u8>> {
         match &self.bytes {
             Bytes::File(f) => state.db.with(|c| draft_files::for_send(c, f)),
@@ -76,18 +99,19 @@ impl Picture {
 pub fn content(d: &Draft) -> Content {
     let mut pictures: Vec<Picture> = Vec::new();
     let html = sanitize::map_images(&d.own_html(), |src| {
-        let picture = if let Some(cid) = src.strip_prefix("cid:") {
+        let kept = src.strip_prefix("cid:");
+        let picture = if let Some(cid) = kept {
             let f = d.attachments.iter().find(|f| f.content_id.as_deref() == Some(cid));
-            f.map(|f| Picture { cid: cid.into(), name: f.name.clone(), mime: f.mime.clone(), bytes: Bytes::File(f.clone()) })
+            f.map(|f| Picture { cid: decoded(cid), name: f.name.clone(), mime: f.mime.clone(), bytes: Bytes::File(f.clone()) })
         } else {
             data_uri(src).and_then(|(mime, b64)| from_data(mime, b64))
         };
         let Some(p) = picture else { return Img::Drop };
-        let src = format!("cid:{}", p.cid);
+        let answer = if kept.is_some() { Img::Keep } else { Img::Src(format!("cid:{}", p.cid)) };
         if !pictures.iter().any(|x| x.cid == p.cid) {
             pictures.push(p);
         }
-        Img::Src(src)
+        answer
     });
     Content { html, pictures, files: d.attachments.iter().filter(|f| f.content_id.is_none()).cloned().collect() }
 }
@@ -102,8 +126,7 @@ fn from_data(mime: &str, b64: &str) -> Option<Picture> {
     Some(Picture { cid: format!("{name}@peetmail"), name, mime: mime.into(), bytes: Bytes::Here(bytes) })
 }
 
-/// A new content id for a picture put in the text, and the name it's sent under. Unique, as
-/// Outlook's drafts are matched with ours by the names of their files.
+/// A new content id for a picture put in the text, and the name it's sent under.
 pub fn new_id(mime: &str) -> (String, String) {
     let mut b = [0u8; 6];
     getrandom::fill(&mut b).expect("OS RNG unavailable");
@@ -150,6 +173,19 @@ mod tests {
             let c = content(&d);
             assert!(c.pictures.is_empty() && !c.html.contains("<img"), "{bad}: {}", c.html);
         }
+    }
+
+    #[test]
+    fn a_picture_is_found_however_the_text_writes_its_id() {
+        let html = r#"<p><img src="cid:pic%40host"><img src="cid:a&amp;b@x"></p>"#;
+        assert_eq!(reference(html, "pic@host").as_deref(), Some("pic%40host"));
+        assert_eq!(reference(html, "a&b@x").as_deref(), Some("a&b@x"));
+        assert_eq!(reference(html, "a"), None);
+        // It's sent as the text has it, under the id that stands for.
+        let d = Draft { html: html.into(), attachments: vec![file(1, "p.png", Some("pic%40host")), file(2, "a.png", Some("a&b@x"))], ..Default::default() };
+        let c = content(&d);
+        assert_eq!(c.pictures.iter().map(|p| p.cid.as_str()).collect::<Vec<_>>(), ["pic@host", "a&b@x"]);
+        assert!(c.html.contains(r#"src="cid:pic%40host""#) && c.html.contains(r#"src="cid:a&amp;b@x""#), "{}", c.html);
     }
 
     #[test]

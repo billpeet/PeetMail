@@ -119,6 +119,83 @@ test("a draft from Outlook comes in with its pictures, and is sent with them", a
   expect(sent.attachments.map((a: Sent) => [a.name, a.isInline])).toEqual([["image001.png", true], ["agenda.txt", false]]);
 });
 
+test("of two Outlook pictures with one name, the one taken out of the text isn't sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", {
+    subject: "From Outlook", html: '<div>One <img src="cid:one@01DB" width="20"></div><div>Two <img src="cid:two@01DB" width="20"></div>', to: ["priya@fabrikam.io"],
+    attachments: [{ name: "image.png", contentId: "one@01DB" }, { name: "image.png", contentId: "two@01DB" }],
+  });
+  await syncNow(page, fake);
+  await page.keyboard.press("g");
+  await page.keyboard.press("d");
+  await page.getByTestId("draft-row").click();
+  await expect(pictures(page)).toHaveCount(2);
+  await loaded(page);
+  await pictures(page).first().click();
+  await page.keyboard.press("Delete");
+  await expect(pictures(page)).toHaveCount(1);
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  const sent = sentOfKind(fake, "new")[0];
+  expect(shown(sent.html)).toEqual(["two@01DB"]);
+  expect(sent.attachments.map((a: Sent) => a.contentId)).toEqual(["two@01DB"]);
+});
+
+test("a reply's only picture, taken out, comes back with Ctrl+Z and is sent", async ({ inbox: page, fake }) => {
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("r");
+  await expect(page.getByTestId("compose-body")).toBeFocused();
+  await pastePicture(page);
+  await expect(pictures(page)).toHaveCount(1);
+  await expect.poll(() => fake.state.drafts.size, { timeout: 10_000 }).toBe(1);
+  await pictures(page).click();
+  await page.keyboard.press("Delete");
+  await expect(pictures(page)).toHaveCount(0);
+  // Empty again: it's no draft any more.
+  await expect.poll(() => fake.state.drafts.size, { timeout: 10_000 }).toBe(0);
+  await page.keyboard.press("Control+z");
+  await expect(pictures(page)).toHaveCount(1);
+  await loaded(page);
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "reply").length, { timeout: 15_000 }).toBe(1);
+  expect(sentOfKind(fake, "reply")[0].attachments).toHaveLength(1);
+});
+
+test("Ctrl+Shift+P picks a picture for the text; one inside pasted formatting is left out", async ({ inbox: page }) => {
+  await startNew(page, "Picked");
+  const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  await page.getByTestId("compose-body").evaluate((el, pixel) => {
+    const dt = new DataTransfer();
+    dt.setData("text/html", `<p>From a <b>page</b> <img src="data:image/png;base64,${pixel}"></p>`);
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, pixel);
+  await expect(page.getByTestId("compose-body").locator("strong")).toHaveText("page");
+  await expect(pictures(page)).toHaveCount(0);
+  const chooser = page.waitForEvent("filechooser");
+  await page.keyboard.press("Control+Shift+P");
+  await (await chooser).setFiles([{ name: "dot.png", mimeType: "image/png", buffer: Buffer.from(pixel, "base64") }]);
+  await expect(pictures(page)).toHaveCount(1);
+});
+
+test("typing while a logo is made ready, and setting a link, both leave the signature open and whole", async ({ inbox: page }) => {
+  await openSettings(page, "mail");
+  const row = page.getByTestId("signature-row");
+  const editor = row.getByTestId("rich-editor");
+  await editor.click();
+  await page.evaluate(() => {
+    const make = window.createImageBitmap.bind(window) as (...a: unknown[]) => Promise<ImageBitmap>;
+    window.createImageBitmap = (async (...a: unknown[]) => (await new Promise((r) => setTimeout(r, 800)), make(...a))) as typeof createImageBitmap;
+  });
+  await pastePicture(page, "rich-editor", 400, 100);
+  await page.keyboard.type("Boris");
+  await expect(editor.getByTestId("text-picture")).toHaveCount(1);
+  await expect(editor).toContainText("Boris");
+  await page.keyboard.press("Control+k");
+  await row.getByTestId("rich-link-input").fill("example.com");
+  await row.getByTestId("rich-link-apply").click();
+  await expect(row.getByTestId("rich-link-input")).toHaveCount(0);
+  await expect(page.getByTestId("signature-editor")).not.toContainText("Saved");
+});
+
 test("a signature can have a logo, and it's sent as part of the message", async ({ inbox: page, fake }, testInfo) => {
   await openSettings(page, "mail");
   const editor = page.getByTestId("signature-row").getByTestId("rich-editor");
