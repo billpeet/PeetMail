@@ -182,7 +182,7 @@ pub fn make_default_mail(app: &AppHandle) -> Result<()> {
 
 /// Saved in the desktop's mimeapps.list, which GNOME, KDE and xdg-open all read.
 fn set_default_mail() -> Result<()> {
-    let app = gio::DesktopAppInfo::new(&launcher_id()).ok_or_else(|| AppError::Other("Your desktop doesn't list PeetMail yet. Try again in a moment.".into()))?;
+    let app = gio_unix::DesktopAppInfo::new(&launcher_id()).ok_or_else(|| AppError::Other("Your desktop doesn't list PeetMail yet. Try again in a moment.".into()))?;
     app.set_as_default_for_type(MAILTO).map_err(|e| AppError::Other(format!("Couldn't make PeetMail the default: {e}")))
 }
 

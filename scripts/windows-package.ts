@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const templateHash = "d00089d3b1a2c4a30d7b6e098079100cb8f25e980f84d4515aca4597b95e967d";
+const templateHash = "e313b8af98f5359f0008aeff78138e3b29e905537d79a30f4c709eaccecf4c10";
 
 export function firstInstall(source: string) {
   const init = "  ; Abort downgrades if they are disabled";
