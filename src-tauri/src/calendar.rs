@@ -16,6 +16,7 @@ use url::Url;
 use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::mail;
+use crate::reminders::Reminders;
 use crate::state::AppState;
 
 pub const EVENT_CALENDAR_CHANGED: &str = "calendar-changed";
@@ -88,6 +89,8 @@ pub struct EventUpsert {
     /// False for bare items (only id/start/end, e.g. occurrences of a series): their details
     /// come from the series master, or are fetched separately.
     pub has_details: bool,
+    /// None: not said (bare items).
+    pub reminders: Option<Reminders>,
 }
 
 // ---------- parsing ----------
@@ -151,6 +154,9 @@ pub fn parse_event(v: &Value) -> Option<EventUpsert> {
         event_type: s("/type").unwrap_or_else(|| "singleInstance".into()),
         series_master_id: s("/seriesMasterId"),
         has_details,
+        reminders: v.get("isReminderOn").and_then(Value::as_bool).map(|on| {
+            Reminders::At(if on { vec![v["reminderMinutesBeforeStart"].as_i64().unwrap_or(15)] } else { vec![] })
+        }),
     })
 }
 
@@ -162,8 +168,9 @@ pub fn upsert_event(conn: &Connection, account_id: i64, e: &EventUpsert) -> Resu
     conn.execute(
         "INSERT INTO events (account_id, remote_id, subject, start_at, end_at, is_all_day, location, organizer_name,
                              organizer_address, attendees_json, response, is_organizer, is_cancelled, show_as,
-                             join_url, web_link, preview, event_type, series_master_id, has_details)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                             join_url, web_link, preview, event_type, series_master_id, has_details,
+                             reminders)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT (account_id, remote_id) DO UPDATE SET
            start_at = excluded.start_at, end_at = excluded.end_at, is_all_day = excluded.is_all_day,
            is_cancelled = excluded.is_cancelled, event_type = excluded.event_type,
@@ -179,26 +186,31 @@ pub fn upsert_event(conn: &Connection, account_id: i64, e: &EventUpsert) -> Resu
            join_url          = CASE WHEN excluded.has_details THEN excluded.join_url ELSE join_url END,
            web_link          = CASE WHEN excluded.has_details THEN excluded.web_link ELSE web_link END,
            preview           = CASE WHEN excluded.has_details THEN excluded.preview ELSE preview END,
+           reminders         = COALESCE(excluded.reminders, reminders),
            has_details       = MAX(has_details, excluded.has_details)",
         params![
             account_id, e.remote_id, e.subject, e.start_at, e.end_at, e.is_all_day, e.location, e.organizer_name,
             e.organizer_address, e.attendees_json, e.response, e.is_organizer, e.is_cancelled, e.show_as,
-            e.join_url, e.web_link, e.preview, e.event_type, e.series_master_id, e.has_details
+            e.join_url, e.web_link, e.preview, e.event_type, e.series_master_id, e.has_details,
+            e.reminders.as_ref().map(Reminders::stored)
         ],
     )?;
     Ok(())
 }
 
 /// Events whose details still need fetching: series masters that bare occurrences point at
-/// but we don't have, and bare items that aren't part of a series.
+/// but we don't have, and bare items that aren't part of a series. One synced before its
+/// reminder was kept counts as missing it.
 fn missing_details(conn: &Connection, account_id: i64, limit: i64) -> Result<Vec<String>> {
     let mut stmt = conn.prepare_cached(
         "SELECT id FROM (
            SELECT DISTINCT e.series_master_id AS id FROM events e
            WHERE e.account_id = ?1 AND e.has_details = 0 AND e.series_master_id IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM events m WHERE m.account_id = ?1 AND m.remote_id = e.series_master_id AND m.has_details = 1)
+             AND NOT EXISTS (SELECT 1 FROM events m WHERE m.account_id = ?1 AND m.remote_id = e.series_master_id AND m.has_details = 1
+                               AND m.reminders IS NOT NULL)
            UNION
-           SELECT remote_id FROM events WHERE account_id = ?1 AND has_details = 0 AND series_master_id IS NULL
+           SELECT remote_id FROM events WHERE account_id = ?1 AND series_master_id IS NULL
+             AND (has_details = 0 OR (reminders IS NULL AND event_type <> 'seriesMaster' AND remote_id NOT LIKE 'local:%'))
          ) LIMIT ?2",
     )?;
     let ids = stmt.query_map(params![account_id, limit], |r| r.get(0))?;
@@ -326,6 +338,12 @@ pub(crate) fn save_sync_state(conn: &Connection, account_id: i64, s: &SyncState)
            window_start = excluded.window_start, window_end = excluded.window_end",
         params![account_id, s.delta_link, s.window_start, s.window_end],
     )?;
+    Ok(())
+}
+
+/// The reminders Google events get unless they set their own, in minutes before the start.
+pub(crate) fn save_default_reminders(conn: &Connection, account_id: i64, minutes: &[i64]) -> Result<()> {
+    conn.execute("UPDATE calendar_sync SET default_reminders = ?2 WHERE account_id = ?1", params![account_id, json!(minutes).to_string()])?;
     Ok(())
 }
 
@@ -460,7 +478,9 @@ async fn hydrate(state: &AppState, account_id: i64) -> Result<bool> {
         let url = format!("{}/me/events/{id}", graph::base());
         match mail::graph_call(state, account_id, reqwest::Method::GET, &url, None, &[PREFER_IMMUTABLE, PREFER_UTC]).await {
             Ok(v) => {
-                if let Some(e) = parse_event(&v) {
+                if let Some(mut e) = parse_event(&v) {
+                    // Known now, even if the server left it out: don't ask again.
+                    e.reminders.get_or_insert(Reminders::At(vec![]));
                     state.db.with(|c| upsert_event(c, account_id, &e))?;
                     changed = true;
                 }
@@ -470,7 +490,7 @@ async fn hydrate(state: &AppState, account_id: i64) -> Result<bool> {
                 log::info!("event {id} not found while fetching details");
                 state.db.with(|c| {
                     c.execute(
-                        "UPDATE events SET has_details = 1 WHERE account_id = ?1 AND remote_id = ?2",
+                        "UPDATE events SET has_details = 1, reminders = COALESCE(reminders, '[]') WHERE account_id = ?1 AND remote_id = ?2",
                         params![account_id, id],
                     )?;
                     Ok(())
@@ -654,6 +674,7 @@ pub fn create(conn: &mut Connection, account_id: i64, e: &crate::outbox::NewEven
             event_type: "singleInstance".into(),
             series_master_id: None,
             has_details: true,
+            reminders: Some(e.details.reminder.as_ref().map_or(Reminders::Default, |r| Reminders::At(r.minutes.into_iter().collect()))),
         },
     )?;
     crate::outbox::enqueue(&tx, account_id, Some(&local_id), &crate::outbox::Op::CreateEvent(e.clone()), std::time::Duration::ZERO)?;
@@ -664,6 +685,9 @@ pub fn create(conn: &mut Connection, account_id: i64, e: &crate::outbox::NewEven
 
 /// Swaps a placeholder for the event Graph created.
 pub fn finish_create(conn: &Connection, account_id: i64, local_id: &str, created: &Value) -> Result<()> {
+    let reminded: Option<(Option<String>, Option<String>)> = conn
+        .query_row("SELECT reminded_start, reminded_at FROM events WHERE account_id = ?1 AND remote_id = ?2", params![account_id, local_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
     delete_event(conn, account_id, local_id)?;
     let parsed = if created["kind"] == "calendar#event" { crate::gcal::parse_event(created) } else { parse_event(created) };
     if let Some(e) = parsed {
@@ -683,6 +707,13 @@ pub fn finish_create(conn: &Connection, account_id: i64, local_id: &str, created
         )?;
         if !deleting {
             upsert_event(conn, account_id, &e)?;
+            // Already reminded about while it was a placeholder (it starts soon): not twice.
+            if let Some((start, at)) = reminded {
+                conn.execute(
+                    "UPDATE events SET reminded_start = ?3, reminded_at = ?4 WHERE account_id = ?1 AND remote_id = ?2",
+                    params![account_id, e.remote_id, start, at],
+                )?;
+            }
         }
     }
     Ok(())
@@ -717,10 +748,12 @@ pub fn uuid_like() -> String {
 }
 
 /// Records an RSVP locally and queues it. Answering a series master answers every
-/// occurrence too (until the server says otherwise).
+/// occurrence too (until the server says otherwise): bare ones follow it (event_view), unless
+/// they were answered on their own.
 pub fn respond(conn: &Connection, account_id: i64, event_remote_id: &str, response: crate::outbox::Rsvp) -> Result<()> {
     conn.execute(
-        "UPDATE events SET response = ?3 WHERE account_id = ?1 AND (remote_id = ?2 OR series_master_id = ?2)",
+        "UPDATE events SET response = CASE WHEN remote_id = ?2 OR has_details THEN ?3 END
+         WHERE account_id = ?1 AND (remote_id = ?2 OR series_master_id = ?2)",
         params![account_id, event_remote_id, response.status()],
     )?;
     crate::outbox::enqueue(
@@ -748,6 +781,7 @@ mod tests {
             "attendees": [{ "emailAddress": { "name": "Boris", "address": "b@x.com" }, "status": { "response": "accepted" }, "type": "required" }],
             "responseStatus": { "response": "accepted" },
             "onlineMeeting": { "joinUrl": "https://teams.example/join/1" },
+            "isReminderOn": true, "reminderMinutesBeforeStart": 15,
         })
     }
 
@@ -853,6 +887,71 @@ mod tests {
             upsert_event(c, a, &parse_event(&bare("occ1", "2026-10-27T23:00:00", "2026-10-27T23:15:00")).unwrap())?;
             let got = event_by_remote(c, a, "occ1")?.unwrap();
             assert_eq!((got.start_at.as_str(), got.subject.as_str()), ("2026-10-27T23:00:00Z", "Standup"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reminders_are_read_from_events_and_kept_when_an_update_leaves_them_out() {
+        let with = |on: Option<bool>| {
+            let mut v = timed("e", "2026-10-27T03:00:00", "2026-10-27T03:30:00");
+            v["reminderMinutesBeforeStart"] = json!(30);
+            match on {
+                Some(on) => v["isReminderOn"] = json!(on),
+                None => drop(v.as_object_mut().unwrap().remove("isReminderOn")),
+            }
+            parse_event(&v).unwrap()
+        };
+        assert_eq!(with(Some(true)).reminders, Some(Reminders::At(vec![30])));
+        assert_eq!(with(Some(false)).reminders, Some(Reminders::At(vec![])), "off, whatever the minutes say");
+        assert_eq!(with(None).reminders, None);
+
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let stored = |c: &Connection| c.query_row("SELECT reminders FROM events", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+            upsert_event(c, a, &with(None))?;
+            assert_eq!(missing_details(c, a, 10)?, ["e"], "its reminder isn't known: fetch it");
+            upsert_event(c, a, &with(Some(true)))?;
+            assert!(missing_details(c, a, 10)?.is_empty());
+            upsert_event(c, a, &with(None))?;
+            assert_eq!(stored(c).as_deref(), Some("[30]"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_new_event_keeps_its_reminder_and_isnt_reminded_about_twice() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let new = crate::outbox::NewEvent {
+                subject: "Call".into(),
+                start: "2026-10-27T03:00:00Z".into(),
+                end: "2026-10-27T03:30:00Z".into(),
+                all_day: false,
+                location: None,
+                time_zone: "UTC".into(),
+                details: crate::event_edit::EventChanges { reminder: Some(crate::event_edit::Reminder { minutes: Some(10) }), ..Default::default() },
+            };
+            let placeholder = create(c, a, &new, ("b@x.com", None))?.remote_id;
+            let row = |c: &Connection| {
+                c.query_row("SELECT remote_id, reminders, reminded_start, reminded_at FROM events", [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
+                })
+                .unwrap()
+            };
+            assert_eq!(row(c).1, "[10]");
+            c.execute("UPDATE events SET reminded_start = start_at, reminded_at = '2026-10-27T02:55:00Z'", [])?;
+            finish_create(c, a, &placeholder, &timed("real", "2026-10-27T03:00:00", "2026-10-27T03:30:00"))?;
+            let (id, _, start, at) = row(c);
+            assert_eq!((id.as_str(), start.as_deref(), at.as_deref()), ("real", Some("2026-10-27T03:00:00Z"), Some("2026-10-27T02:55:00Z")));
+
+            let changes = crate::event_edit::EventChanges { reminder: Some(crate::event_edit::Reminder { minutes: None }), ..Default::default() };
+            crate::event_edit::apply_locally(c, a, "real", &changes)?;
+            assert_eq!(row(c).1, "[]", "turned off at once, before the server hears");
             Ok(())
         })
         .unwrap();

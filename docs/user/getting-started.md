@@ -45,12 +45,14 @@ Everything has a keyboard shortcut. The ones to start with:
 | **g h** / **g s** | Snoozed / Scheduled |
 | **g a** / **g #** | All mail / Trash |
 | **g !** | Junk |
+| **g l** | Open an Outlook folder |
 | **r** / **a** / **f** | Reply / reply all / forward |
 | **c** | Write a new message (**Ctrl+Enter** sends) |
 | **g d** | Drafts |
 | **z** | Undo, including a send for a few seconds |
 | **/** | Search |
 | **h** | Snooze until later |
+| **l** | Move to a folder |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
 | **3** | [Teams chat](chat.md), in its own window (early version) |
@@ -60,6 +62,8 @@ Everything has a keyboard shortcut. The ones to start with:
 The mouse works too, everywhere.
 
 The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent, Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
+
+Folders you've made in Outlook are under **Folders** in the sidebar (**g l**): type part of a name and press **Enter** to open one. Each shows its mail from your mail window. **l** moves the conversation you're on to a folder, and can also put it back in the Inbox or in Done; messages you sent stay in Sent. While a folder is open, **e** archives what's in it and **h** snoozes it (it comes back to your inbox). Anywhere else, **e** leaves mail that's already in a folder where it is, but **#** deletes the whole conversation, filed messages included. Make, rename and delete folders in Outlook; PeetMail picks up the changes. Gmail labels don't show as folders yet.
 
 **!** moves a conversation to Junk; in Gmail that's the same as Report spam. Check Junk (**g !**) now and then for real mail caught by mistake: **!** or **e** there marks it as not spam and moves it back to your inbox. Junk mail stays out of All mail and search.
 
@@ -81,14 +85,18 @@ To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag th
 
 Press **x** to select the conversation you're on, and **x** again to take it out. **Shift+J** and **Shift+K** select as you move down or up, and **Ctrl+A** selects everything in the view, including what's further down the list. With the mouse, Ctrl+click a conversation to select it and Shift+click to select everything up to it. The number selected shows at the top of the list.
 
-While conversations are selected, **e**, **#**, **u**, **s** and **h** act on all of them: archive, delete, mark read, flag or snooze. If only some are unread, **u** marks them all read; if they're all read, it marks them all unread (**s** does the same with flags). One **z** undoes the whole lot. **Esc** clears the selection, and so does opening a conversation or going to another mailbox. To clear a whole view in one go, press **Ctrl+A** and then **e**.
+While conversations are selected, **e**, **#**, **u**, **s**, **h** and **l** act on all of them: archive, delete, mark read, flag, snooze or move to a folder (one account at a time). If only some are unread, **u** marks them all read; if they're all read, it marks them all unread (**s** does the same with flags). One **z** undoes the whole lot. **Esc** clears the selection, and so does opening a conversation or going to another mailbox. To clear a whole view in one go, press **Ctrl+A** and then **e**.
 
 ## Your mail on this PC
 
-PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
+PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
 
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 
-Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
+Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. Click a notification to open its conversation. Mail that a rule puts straight into a folder isn't announced unless you turn on **Include mail filed in folders**. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
+
+PeetMail reminds you about calendar events at the time set on each one, even while you're using it. Click the reminder to open the event, or **Join** to go straight to an online meeting. Open an event to see its reminder, and press **e** there to change it. If your PC was asleep when a reminder was due, it shows when you're back, unless the event is over or started more than an hour ago. If Outlook or another app reminds you too, turn off **Event reminders** under **Settings → Notifications & startup**.
+
+To write in PeetMail when you click an email address on a web page or in another app, make it your **Default mail app** under **Settings → Notifications & startup**. Windows has you choose it in its own settings: find **MAILTO** in the list there and pick PeetMail. On Linux, PeetMail has to be installed first (**Settings → Updates**); a portable AppImage can't be the default. The link only fills in a new message: nothing is sent until you send it.
 
 On Linux the tray icon needs a desktop that shows tray icons: KDE, Cinnamon, Xfce and Ubuntu's GNOME do; plain GNOME (Fedora, Debian) needs the *AppIndicator and KStatusNotifierItem Support* extension. Without a tray, open PeetMail again from wherever you started it and the running window comes back.

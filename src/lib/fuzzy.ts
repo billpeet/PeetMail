@@ -1,4 +1,7 @@
-/** Subsequence match; tighter and earlier matches score higher. 0 is no match. */
+/**
+ * Subsequence match: 0 when `q`'s letters aren't all in `label` in order; tighter and
+ * earlier matches score higher.
+ */
 export function score(label: string, q: string): number {
   if (!q) return 1;
   const l = label.toLowerCase();

@@ -39,7 +39,7 @@ const sessionKey = "peetmail.updateSession";
 function captureSession() {
   const row = mail.current;
   return {
-    mailbox: mail.mailbox, split: mail.splitIndex, view: mail.view, index: mail.selected,
+    mailbox: mail.mailbox, folder: mail.folderId, split: mail.splitIndex, view: mail.view, index: mail.selected,
     account: row?.accountId, conversation: row?.conversationId,
     listTop: document.querySelector('[data-testid="thread-list"]')?.scrollTop,
     readerTop: document.querySelector('[data-testid="reader"]')?.scrollTop,
@@ -56,6 +56,12 @@ async function restoreSession(restarted: boolean) {
     return;
   }
   if (saved.mailbox === "inbox" && saved.split < mail.splits.length) await mail.switchSplit(saved.split);
+  else if (saved.mailbox === "folder") {
+    // It may have been deleted meanwhile: the inbox is already showing then.
+    await mail.refreshFolders();
+    if (!mail.folders.some((f) => f.id === saved.folder)) return;
+    await mail.goTo("folder", saved.folder);
+  }
   else await mail.goTo(saved.mailbox);
   while (mail.threads.length <= saved.index) {
     const count = mail.threads.length;

@@ -20,6 +20,7 @@
 //! | PEETMAIL_OPEN_LOG             | Links and attachments the UI opens are appended here, not opened |
 //! | PEETMAIL_NOTIFY_LOG           | Toasts are appended here as JSON lines, not shown        |
 //! | PEETMAIL_FAKE_AUTOSTART=1     | "Start with Windows" lives in settings, not the registry |
+//! | PEETMAIL_FAKE_DEFAULT_MAIL=1  | "Default mail app" lives in settings, not the desktop's   |
 //! | PEETMAIL_TEST_CANARY=1        | Treat the harness as a Canary install for channel tests  |
 //! | PEETMAIL_UPDATE_URL           | Update feeds: <url>/<channel>/latest.json (else GitHub)   |
 //! | PEETMAIL_UPDATE_FIRST_CHECK_SECS | First background update check after this (default 60) |

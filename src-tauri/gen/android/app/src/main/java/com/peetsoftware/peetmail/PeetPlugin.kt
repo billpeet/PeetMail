@@ -215,6 +215,10 @@ class PeetPlugin(private val activity: Activity) : Plugin(activity) {
           .put("accountId", intent.getLongExtra(SyncWorker.EXTRA_ACCOUNT, 0))
           .put("conversationId", intent.getStringExtra(SyncWorker.EXTRA_CONVERSATION))
           .let { "open" to it }
+        intent.hasExtra(SyncWorker.EXTRA_EVENT) -> JSObject()
+          .put("accountId", intent.getLongExtra(SyncWorker.EXTRA_ACCOUNT, 0))
+          .put("eventId", intent.getStringExtra(SyncWorker.EXTRA_EVENT))
+          .let { "open" to it }
         else -> null
       }
     } catch (e: Exception) {
@@ -259,11 +263,11 @@ class PeetPlugin(private val activity: Activity) : Plugin(activity) {
       .put("failed", failed)
   }
 
-  /** The conversation a tapped notification was about (src-tauri/src/notify.rs puts it in `extra`). */
+  /** The conversation or event a tapped notification was about (src-tauri/src/notify.rs puts it in `extra`). */
   private fun notificationTarget(intent: Intent): JSObject? {
     val extra = JSONObject(intent.getStringExtra(NOTIFICATION_KEY) ?: return null).optJSONObject("extra") ?: return null
-    if (!extra.has("conversationId")) return null
-    return JSObject().put("accountId", extra.getLong("accountId")).put("conversationId", extra.getString("conversationId"))
+    val id = listOf("conversationId", "eventId").firstOrNull { extra.has(it) } ?: return null
+    return JSObject().put("accountId", extra.getLong("accountId")).put(id, extra.getString(id))
   }
 
   private fun displayName(uri: Uri): String? =

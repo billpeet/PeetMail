@@ -12,8 +12,20 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
+- Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
+- New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.
+- PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
+- Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
+- Clicking a new-mail notification or a reminder opens its conversation, and clicking a Teams chat one opens the chat window. (On Windows that works while the notification is on screen, not later from the notification centre.)
+- PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
+- Email links inside messages and events start a message in PeetMail instead of opening another mail app.
+- A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
+- Scheduling a reply no longer stops PeetMail noticing when you move or delete the original in Outlook or Gmail.
+- Declining one meeting of a recurring series shows as declined straight away.
 - A message the mail server refuses shows up in Drafts straight away, even with Drafts already open.
 - A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
+
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 
 - On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.

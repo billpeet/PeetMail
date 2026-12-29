@@ -17,7 +17,7 @@ test("remote read-state changes and deletions sync through delta", async ({ inbo
   await expect(row(page, "conv-plain")).toHaveCount(0);
 });
 
-test("a sync with no changes costs one request per synced folder, the calendar and the drafts list", async ({ inbox: page, fake }) => {
+test("a sync with no changes costs one request per synced folder, the folder list, the calendar and the drafts list", async ({ inbox: page, fake }) => {
   const before = fake.state.requests.length;
   await syncNow(page, fake);
   const reqs = fake.requestsSince(before);
@@ -27,6 +27,7 @@ test("a sync with no changes costs one request per synced folder, the calendar a
     "/v1.0/me/mailFolders/AAMkAGI2-archive/messages/delta",
     "/v1.0/me/mailFolders/AAMkAGI2-deleted/messages/delta",
     "/v1.0/me/mailFolders/AAMkAGI2-junk/messages/delta",
+    "/v1.0/me/mailFolders",
     "/v1.0/me/calendarView/delta",
     "/v1.0/me/mailFolders/drafts/messages",
   ]);
@@ -100,6 +101,31 @@ test("an expired delta link triggers a full resync", async ({ inbox: page, fake 
   await expect(page.getByTestId("thread-row").first()).toContainText("After the resync");
   expect(fake.state.requests.some((r) => r.status === 410)).toBe(true);
   await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS + 1} conversations`);
+});
+
+test("a full resync drops mail deleted meanwhile, but not mail the server just didn't list", async ({ inbox: page, fake }) => {
+  const row = (id: string) => page.locator(`[data-testid=thread-row][data-conversation-id="${fake.state.messages.get(id)!.conversationId}"]`);
+  const [deleted, unlisted] = [row("msg-plain"), row("msg-hostile")];
+  await expect(deleted).toBeVisible();
+  await expect(unlisted).toBeVisible();
+  await fake.control("remove", { id: "msg-plain" });
+  await fake.control("config", { expireDelta: true, unlisted: ["msg-hostile"] });
+  await syncNow(page, fake);
+  await expect(deleted).toHaveCount(0);
+  await expect(unlisted).toBeVisible();
+  await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS - 1} conversations`);
+});
+
+test("a deleted message the server can't look up during a full resync goes at the next sync", async ({ inbox: page, fake }) => {
+  const deleted = page.locator(`[data-testid=thread-row][data-conversation-id="${fake.state.messages.get("msg-plain")!.conversationId}"]`);
+  await expect(deleted).toBeVisible();
+  await fake.control("remove", { id: "msg-plain" });
+  await fake.control("config", { expireDelta: true, throttleBatched: 3 }); // every try
+  await syncNow(page, fake);
+  expect(fake.state.config.throttleBatched).toBe(0);
+  await expect(deleted).toBeVisible();
+  await syncNow(page, fake);
+  await expect(deleted).toHaveCount(0);
 });
 
 test("a revoked access token is refreshed and the request retried", async ({ inbox: page, fake }) => {

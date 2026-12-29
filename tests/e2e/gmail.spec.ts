@@ -221,6 +221,18 @@ test("triage becomes label changes: archive, read, star, delete, snooze, and und
   // A sync sees the label change and keeps it snoozed.
   await syncGmail(page, gmail);
   await expect(row(page, "g-thread-trip")).toHaveCount(0);
+
+  // l: from Snoozed to Done. Our label comes off too, or the next change would snooze it again.
+  await page.keyboard.press("g");
+  await page.keyboard.press("h");
+  await row(page, "g-thread-trip").click();
+  await page.keyboard.press("l");
+  await expect(page.getByTestId("folder-input")).toBeFocused();
+  await page.keyboard.type("done");
+  await expect(page.getByTestId("folder-item").first()).toContainText("Done");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("toast")).toContainText("Moved to Done");
+  await expect.poll(async () => (await labelsOf(gmail, "g-2")).join(","), { timeout: 10_000 }).toBe("CATEGORY_PERSONAL");
 });
 
 test("Gmail-only setup: no Microsoft client needed", async ({ page }) => {

@@ -10,6 +10,7 @@ import {
   type DraftKind,
   type SavedDraft,
   type Folder,
+  type MailFolder,
   type Mailbox,
   type MessageRow,
   type OutboxStatus,
@@ -23,6 +24,7 @@ import {
   type QueuedSend,
   type SnoozedThread,
 } from "./api";
+import { parseMailto } from "./mailto";
 import { textToHtml } from "./richtext";
 import type { HelpPage } from "./docs";
 import { prefetchBody } from "./bodies";
@@ -32,6 +34,8 @@ import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
 import { visibility } from "./accounts.svelte";
 import * as selection from "./selection";
+import { folderLabel } from "./folders";
+import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
 import { formatSendAt } from "./format";
@@ -48,9 +52,9 @@ const TOAST_MS = 5000;
 const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
-export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs";
-/** What the mail list shows: a mailbox, or messages scheduled to send. */
-export type MailView = Mailbox | "scheduled" | "drafts";
+export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move";
+/** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder (`Mail.folderId`). */
+export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 
 /** Actions that take a conversation out of the list it's in. */
 const REMOVALS: Action[] = ["archive", "trash", "moveToInbox", "spam", "notSpam"];
@@ -236,6 +240,14 @@ class MailStore {
   #fetchedConversations = new Set<string>();
   /** What the list shows (the sidebar, g i / g e / g t / g h / g s / g a / g #). */
   mailbox = $state<MailView>("inbox");
+  /** The custom folder showing, when `mailbox` is "folder". */
+  folderId = $state<number | null>(null);
+  /** Folders to open or move mail to, in every signed-in account. */
+  folders = $state.raw<MailFolder[]>([]);
+  /** The folder showing, if one is. */
+  shownFolder = $derived(this.mailbox === "folder" ? (this.folders.find((f) => f.id === this.folderId) ?? null) : null);
+  /** The conversations the move picker acts on (one, or a selection). */
+  moveTargets = $state.raw<ThreadRow[]>([]);
 
   threads = $state.raw<ThreadRow[]>([]);
   selected = $state(0);
@@ -343,10 +355,12 @@ class MailStore {
    */
   /**
    * The composer has the keyboard: a dialog always; one under its conversation only while
-   * focus is in it, so j/k, e and Esc still work in the reader around a draft.
+   * focus is in it, so j/k, e and Esc still work in the reader around a draft. Anything
+   * over it (an event from a clicked reminder, then Help) takes the keyboard: Ctrl+Enter saves
+   * the event, and mustn't send what's underneath. Not the palette, which lists Send.
    */
   get composerActive(): boolean {
-    return !!this.composer && (!this.composerInline || this.composerFocused);
+    return !!this.composer && (this.overlay === null || this.overlay === "palette") && (!this.composerInline || this.composerFocused);
   }
 
   /**
@@ -424,9 +438,10 @@ class MailStore {
   }
 
   /** Query and scope behind the current list. */
-  get listQuery(): { mailbox: Mailbox | null; query: string; split: number | null } {
+  get listQuery(): { mailbox: Mailbox | null; query: string; split: number | null; folderId?: number | null } {
     // Search covers all mail.
     if (this.search !== null) return { mailbox: null, query: this.search, split: null };
+    if (this.mailbox === "folder") return { mailbox: null, query: "", split: null, folderId: this.folderId };
     // The unified inbox of every signed-in account, by split tab.
     if (this.mailbox === "inbox") return { mailbox: "inbox", query: "", split: this.splitIndex };
     return { mailbox: this.mailbox === "scheduled" || this.mailbox === "drafts" ? null : this.mailbox, query: "", split: null };
@@ -444,6 +459,11 @@ class MailStore {
   #mergeDrafts(rows: ThreadRow[], complete: boolean): ThreadRow[] {
     if (!this.#draftRowsHere) return rows.filter((r) => r.draftId === undefined);
     return withDraftRows(rows, this.drafts.filter((d) => !this.hiddenIds.includes(d.accountId)), complete);
+  }
+
+  /** What the list is called, for headers. */
+  get title(): string {
+    return this.mailbox === "folder" ? (this.shownFolder?.name ?? "Folder") : MAILBOX_TITLES[this.mailbox];
   }
 
   /** Conversations in the list (not the drafts shown among them). */
@@ -474,13 +494,13 @@ class MailStore {
       this.snoozed = all;
       return all.filter((t) => !this.hiddenIds.includes(t.accountId));
     }
-    const { mailbox, query, split } = this.listQuery;
+    const { mailbox, query, split, folderId } = this.listQuery;
     // One query returns at most LIST_MAX rows; a list loaded further (Ctrl+A) reloads in chunks.
     const out: ThreadRow[] = [];
     let cursor: { sortAt: string; messageId: number } | null = null;
     while (out.length < count) {
       const n = Math.min(LIST_MAX, count - out.length);
-      const rows = await api.listThreads(mailbox, query, split, cursor, n, this.hiddenIds, this.#withServer);
+      const rows = await api.listThreads(mailbox, query, split, cursor, n, this.hiddenIds, this.#withServer, folderId);
       out.push(...rows);
       const last = rows.at(-1);
       if (rows.length < n || !last) break;
@@ -495,6 +515,11 @@ class MailStore {
    */
   get #openedFrom(): Mailbox | null {
     return this.search === null && (this.mailbox === "trash" || this.mailbox === "junk") ? this.mailbox : null;
+  }
+
+  /** The custom folder whose list is being acted on: archiving or snoozing takes its mail too. */
+  get #viewedFolder(): number | null {
+    return this.search === null && this.mailbox === "folder" && !this.pinned ? this.folderId : null;
   }
 
   /**
@@ -531,6 +556,7 @@ class MailStore {
     try {
       this.boot = await api.bootstrap();
       this.refreshElsewhere();
+      this.refreshFolders();
       api.listSnippets().then((s) => (this.snippets = s)).catch(() => {});
       api.listSignatures().then((s) => (this.signatures = s)).catch(() => {});
       calendar.setWeekStartsOn(this.boot.preferences.weekStartsOn);
@@ -590,6 +616,7 @@ class MailStore {
       if (this.account) this.refresh();
       else this.loadFolder();
       this.refreshSnoozed();
+      this.refreshFolders();
     }, REFRESH_DEBOUNCE_MS);
   }
 
@@ -682,8 +709,8 @@ class MailStore {
       const last = this.threads.findLast((t) => t.draftId === undefined);
       if (this.#exhausted || !last) return;
       const seq = this.#listSeq;
-      const { mailbox, query, split } = this.listQuery;
-      const rows = await api.listThreads(mailbox, query, split, { sortAt: last.sortAt, messageId: last.messageId }, PAGE, this.hiddenIds, this.#withServer);
+      const { mailbox, query, split, folderId } = this.listQuery;
+      const rows = await api.listThreads(mailbox, query, split, { sortAt: last.sortAt, messageId: last.messageId }, PAGE, this.hiddenIds, this.#withServer, folderId);
       if (seq !== this.#listSeq) return; // the list was reloaded meanwhile
       this.#exhausted = rows.length < PAGE;
       this.threads = this.#mergeDrafts([...this.threads, ...rows], this.#exhausted);
@@ -746,13 +773,13 @@ class MailStore {
 
   /** What the list shows; a change means another view. */
   get #viewKey(): string {
-    return JSON.stringify([this.mailbox, this.splitIndex, this.search, this.hiddenIds]);
+    return JSON.stringify([this.mailbox, this.folderId, this.splitIndex, this.search, this.hiddenIds]);
   }
 
   /** Acts on every selected conversation as one undo step. */
   async #actOnBatch(rows: ThreadRow[], action: Action) {
     try {
-      const out = await api.threadsAction(rows.map(ref), action);
+      const out = await api.threadsAction(rows.map(ref), action, this.#viewedFolder);
       const removal = REMOVALS.includes(action);
       // Those leave the list; read and flag keep the selection, so u then e works.
       if (removal) this.checked = new Set();
@@ -881,19 +908,20 @@ class MailStore {
 
   // ---------- splits and search ----------
 
-  /** Shows a mailbox (Inbox opens on the tab you were on). */
-  async goTo(mailbox: MailView) {
+  /** Shows a mailbox (Inbox opens on the tab you were on), or the custom folder `folderId`. */
+  async goTo(mailbox: MailView, folderId = mailbox === "folder" ? this.folderId : null) {
     this.clearChecked();
     this.search = null;
     this.#closeServerSearch();
     this.pinned = null;
-    if (this.mailbox !== mailbox) {
+    if (this.mailbox !== mailbox || this.folderId !== folderId) {
       // Drop the old list at once: a key pressed before the new one loads (e, #) must not
       // act on a conversation from the mailbox you just left.
       this.threads = [];
       this.selected = 0;
     }
     this.mailbox = mailbox;
+    this.folderId = folderId;
     this.view = "list";
     await this.refresh();
     if (this.previewing) await this.preview();
@@ -905,6 +933,7 @@ class MailStore {
     this.clearChecked();
     this.#closeServerSearch();
     this.mailbox = "inbox";
+    this.folderId = null;
     this.splitIndex = (index + this.splits.length) % this.splits.length;
     this.selected = 0;
     this.view = "list";
@@ -1007,7 +1036,7 @@ class MailStore {
       return;
     }
     try {
-      const out = await api.threadAction(t.accountId, t.conversationId, action, undoable);
+      const out = await api.threadAction(t.accountId, t.conversationId, action, undoable, this.#viewedFolder);
       if (out.label && !quiet) this.showToast({ text: out.label, undo: undoable });
       // mail-changed triggers the refresh; do it now too so the list never lags a keypress.
       await this.refresh();
@@ -1028,6 +1057,85 @@ class MailStore {
       else if (this.current) await this.open();
     } else if (this.previewing) {
       await this.preview(); // the next conversation slid into place; restart its dwell timer
+    }
+  }
+
+  // ---------- folders ----------
+
+  /** Whether there are any custom folders (the sidebar only offers them then). */
+  hasFolders = $derived(this.folders.some((f) => f.role === null));
+
+  async refreshFolders() {
+    try {
+      this.folders = await api.listMailFolders();
+    } catch {
+      return;
+    }
+    // Deleted in Outlook while it was open, or behind the calendar, which stays.
+    if (this.mailbox === "folder" && !this.shownFolder) {
+      const { view } = this;
+      const switched = this.switchSplit(0);
+      if (view === "calendar") this.view = view;
+      await switched;
+    }
+  }
+
+  /** The folders `g l` lists: custom ones, of the accounts showing. */
+  get openChoices(): MailFolder[] {
+    return this.folders.filter((f) => f.role === null && !this.hiddenIds.includes(f.accountId));
+  }
+
+  /** Where the picked conversations can go: their account's folders, but not where they are. */
+  get moveChoices(): MailFolder[] {
+    const account = this.moveTargets[0]?.accountId;
+    // A pinned conversation (from Recent Opens) isn't in the list behind it.
+    const here = this.search === null && !this.pinned ? this.mailbox : null;
+    return this.folders.filter(
+      (f) =>
+        f.accountId === account &&
+        !(f.role === "inbox" && here === "inbox") &&
+        !(f.role === "archive" && here === "done") &&
+        !(here === "folder" && f.id === this.folderId),
+    );
+  }
+
+  /** g l: picks a folder to open. */
+  pickFolder() {
+    this.overlay = "folders";
+  }
+
+  async openFolder(f: MailFolder) {
+    this.overlay = null;
+    await this.goTo("folder", f.id);
+  }
+
+  /** l: picks a folder to move the selection, or the current conversation, to. */
+  startMove() {
+    const targets = this.batching ? this.batch : this.current ? [this.current] : [];
+    if (!targets.length) return;
+    if (targets.length === 1 && targets[0].draftId !== undefined) return this.showToast({ text: "That's a draft: Enter opens it, # discards it" });
+    // A folder belongs to one account.
+    if (targets.some((t) => t.accountId !== targets[0].accountId)) return this.showToast({ text: "Select conversations from one account to move them" });
+    this.moveTargets = targets;
+    this.overlay = "move";
+  }
+
+  async moveTo(f: MailFolder) {
+    const targets = this.moveTargets;
+    if (this.overlay === "move") this.overlay = null;
+    this.moveTargets = [];
+    if (!targets.length) return;
+    const cur = this.current;
+    const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
+    try {
+      const out = await api.moveThreads(targets.map(ref), f.id, this.#openedFrom);
+      this.clearChecked();
+      this.showToast(out.label ? { text: out.label, undo: true } : { text: `Nothing to move to ${folderLabel(f)}. Mail you sent stays in Sent.` });
+      if (!out.changed) return;
+      await this.refresh();
+      if (wasCurrent) await this.#afterRemoval();
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
     }
   }
 
@@ -1053,8 +1161,8 @@ class MailStore {
     try {
       const batch = targets.length > 1;
       const out = batch
-        ? await api.snoozeThreads(targets.map(ref), until.toISOString())
-        : await api.snoozeThread(targets[0].accountId, targets[0].conversationId, until.toISOString());
+        ? await api.snoozeThreads(targets.map(ref), until.toISOString(), this.#viewedFolder)
+        : await api.snoozeThread(targets[0].accountId, targets[0].conversationId, until.toISOString(), this.#viewedFolder);
       if (batch) this.clearChecked();
       const what = out.changed > 1 ? ` ${out.changed} conversations` : "";
       if (out.label) this.showToast({ text: `Snoozed${what} until ${formatSendAt(until.toISOString())}`, undo: true });
@@ -1172,7 +1280,7 @@ class MailStore {
     }
     try {
       const label = await api.undo();
-      this.showToast({ text: label ? `Undid: ${label.toLowerCase()}` : "Nothing to undo" });
+      this.showToast({ text: label ? `Undid: ${label[0].toLowerCase()}${label.slice(1)}` : "Nothing to undo" });
       await this.refresh();
       this.refreshSnoozed();
     } catch (e) {
@@ -1296,9 +1404,16 @@ class MailStore {
 
   // ---------- compose ----------
 
-  compose(prefill: { to?: string; subject?: string; body?: string; attachments?: DraftFile[] } = {}) {
+  compose(prefill: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; attachments?: DraftFile[] } = {}) {
     if (!this.account) return;
-    this.composer = { accountId: this.account.id, kind: "new", referenceMessageId: null, conversationId: null, to: prefill.to ?? "", cc: "", bcc: "", subject: prefill.subject ?? "", body: prefill.body ?? "", html: withSignature(textToHtml(prefill.body ?? ""), this.startingSignature(this.account.id, "new")), attachments: prefill.attachments ?? [], droppedAttachments: [], draftId: null };
+    this.composer = { accountId: this.account.id, kind: "new", referenceMessageId: null, conversationId: null, to: prefill.to ?? "", cc: prefill.cc ?? "", bcc: prefill.bcc ?? "", subject: prefill.subject ?? "", body: prefill.body ?? "", html: withSignature(textToHtml(prefill.body ?? ""), this.startingSignature(this.account.id, "new")), attachments: prefill.attachments ?? [], droppedAttachments: [], draftId: null };
+  }
+
+  /** An email link: a new message with what the link fills in, over whatever's open. */
+  composeMailto(url: string) {
+    this.overlay = null;
+    calendar.selected = null;
+    this.compose(parseMailto(url));
   }
 
   /** Reply, reply all or forward the newest message of the current conversation. */

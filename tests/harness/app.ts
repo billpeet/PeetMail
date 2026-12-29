@@ -4,7 +4,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, statSync, readdirSync, writeFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -22,6 +22,8 @@ export type LaunchOptions = {
   syncIntervalSecs?: number;
   /** Undo-send delay. 0 (the default here) sends at once, so tests don't wait out the app's 10s. */
   undoSendSecs?: number;
+  /** Arguments to start it with (an email link, say). */
+  args?: string[];
   /** More environment for the app (e.g. the fake Gmail's URLs). */
   extraEnv?: Record<string, string>;
   headed?: boolean;
@@ -158,6 +160,7 @@ export function testEnv({
     // Toasts go to a file the tests read; "start with Windows" never touches the registry.
     PEETMAIL_NOTIFY_LOG: join(dataDir, "notifications.jsonl"),
     PEETMAIL_FAKE_AUTOSTART: "1",
+    PEETMAIL_FAKE_DEFAULT_MAIL: "1",
     // Links the app opens are written here instead of opening a browser on this machine.
     PEETMAIL_OPEN_LOG: join(dataDir, "opened.txt"),
     PEETMAIL_DOWNLOAD_DIR: join(dataDir, "downloads"),
@@ -306,6 +309,36 @@ export async function removeDataDir(dir: string, timeoutMs = 10_000) {
   }
 }
 
+/**
+ * Waits until a killed app's WebView2 has let go of its profile. Its processes outlive the
+ * kill by a moment, and an app started on the profile before then can fail to make its
+ * window ("The requested resource is in use"). Windows won't rename a folder with a file
+ * open in it, so renaming the profile (and back) tells.
+ */
+export async function waitForFreeProfile(dataDir: string, timeoutMs = 10_000) {
+  const profile = join(dataDir, "webview2");
+  if (!existsSync(profile)) return;
+  const moved = `${profile}-free`;
+  const deadline = Date.now() + timeoutMs;
+  const tryRename = async (from: string, to: string) => {
+    for (;;) {
+      try {
+        return await rename(from, to);
+      } catch (e) {
+        if (Date.now() > deadline) throw e;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  };
+  try {
+    await tryRename(profile, moved);
+  } catch (e) {
+    console.warn(`[harness] ${profile} is still in use after ${timeoutMs / 1000}s: ${e}`);
+    return;
+  }
+  await tryRename(moved, profile);
+}
+
 /** Removes temp data dirs left by earlier runs (crashed or killed before cleaning up). */
 export async function sweepStaleDataDirs(olderThanMs = 15 * 60_000) {
   const now = Date.now();
@@ -321,12 +354,13 @@ export async function sweepStaleDataDirs(olderThanMs = 15 * 60_000) {
   return stale.length;
 }
 
-export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, extraEnv, headed, dev = false, detached = false, viewport }: LaunchOptions): Promise<LaunchedApp> {
+export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, args = [], extraEnv, headed, dev = false, detached = false, viewport }: LaunchOptions): Promise<LaunchedApp> {
   if (viewport) extraEnv = { ...extraEnv, PEETMAIL_WINDOW_SIZE: `${viewport.width}x${viewport.height}` };
   // A temp dir we create is ours to delete; one passed in (the drive CLI's) is kept.
   const ownsDataDir = !dataDir && !detached;
   dataDir ??= await mkdtemp(join(tmpdir(), TEMP_PREFIX));
   mkdirSync(dataDir, { recursive: true });
+  await waitForFreeProfile(dataDir);
   cdpPort ??= await freePort();
   const logPath = join(dataDir, "app-stdout.log");
   const env = { ...process.env, ...testEnv({ fake, dataDir, cdpPort, syncIntervalSecs, undoSendSecs, headed }), ...extraEnv };
@@ -334,7 +368,7 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
   const out = detached ? "ignore" : createWriteStream(logPath);
   const proc = dev
     ? spawn(`pnpm tauri dev --config ${HARNESS_CONFIG}`, { cwd: ROOT, env, shell: true, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] })
-    : spawn(EXE, [], { cwd: ROOT, env, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] });
+    : spawn(EXE, args, { cwd: ROOT, env, detached, stdio: detached ? "ignore" : ["ignore", "pipe", "pipe"] });
   if (!detached && typeof out !== "string") {
     proc.stdout?.pipe(out);
     proc.stderr?.pipe(out);

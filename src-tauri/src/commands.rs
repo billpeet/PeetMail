@@ -239,11 +239,7 @@ pub async fn remove_account(state: &AppState, account_id: i64) -> Result<()> {
     if let Some(email) = email {
         crate::chat::forget(state, &email);
     }
-    state.db.with(|c| {
-        db::delete_account(c, account_id)?;
-        // Account ids can be reused: a later account mustn't inherit this one's link state.
-        db::delete_setting(c, &crate::sync::store::link_key(account_id))
-    })?;
+    state.db.with(|c| db::delete_account(c, account_id))?;
     crate::crash::refresh_known(&state.db);
     crate::chat::live::wake();
     Ok(())
@@ -401,7 +397,7 @@ fn thread_refs(targets: Vec<ThreadRef>) -> Vec<(i64, String)> {
 }
 
 /// Applies a triage action to a conversation. Local state changes immediately; the
-/// server catches up through the outbox.
+/// server catches up through the outbox. `folder_id`: the custom folder it was taken in.
 #[tauri::command]
 pub fn thread_action(
     app: AppHandle,
@@ -410,8 +406,9 @@ pub fn thread_action(
     conversation_id: String,
     action: Action,
     undoable: Option<bool>,
+    folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
-    let entry = state.db.with(|c| actions::apply(c, account_id, &conversation_id, action))?;
+    let entry = state.db.with(|c| actions::apply_from(c, account_id, &conversation_id, action, folder_id))?;
     let changed = entry.before.len();
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
@@ -426,12 +423,33 @@ pub fn thread_action(
 /// Applies a triage action to several conversations at once (a selection), as one undo
 /// step. `changed` counts the conversations that changed.
 #[tauri::command]
-pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, action: Action) -> Result<ActionOutcome> {
+pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::apply_many(c, &targets, action))?;
+    let entries = state.db.with(|c| actions::apply_many(c, &targets, action, folder_id))?;
     let changed = entries.len();
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = actions::batch_label(&first.label, changed);
+    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    after_triage(&app, &state, accounts);
+    Ok(ActionOutcome { label: Some(label), changed })
+}
+
+/// Folders mail can be moved to or opened, of every signed-in account.
+#[tauri::command]
+pub fn list_mail_folders(state: State<'_, AppState>) -> Result<Vec<db::MailFolder>> {
+    state.db.with(|c| db::mail_folders(c))
+}
+
+/// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or
+/// Junk, when that's where they were picked.
+#[tauri::command]
+pub fn move_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    let targets = thread_refs(targets);
+    let (name, entries) = state.db.with(|c| actions::move_many(c, &targets, folder_id, from))?;
+    let changed = entries.len();
+    let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
+    let label = if changed == 1 { first.label.clone() } else { format!("Moved {changed} conversations to {name}") };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
     after_triage(&app, &state, accounts);
@@ -454,9 +472,10 @@ pub fn snooze_thread(
     account_id: i64,
     conversation_id: String,
     until: String,
+    folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
-    let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until))?;
+    let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until, folder_id))?;
     let changed = entry.snooze.is_some() as usize;
     if changed > 0 {
         push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
@@ -467,10 +486,10 @@ pub fn snooze_thread(
 
 /// Snoozes several conversations until `until`, as one undo step.
 #[tauri::command]
-pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String) -> Result<ActionOutcome> {
+pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
     let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::snooze_many(c, &targets, until))?;
+    let entries = state.db.with(|c| actions::snooze_many(c, &targets, until, folder_id))?;
     let changed = entries.len();
     let label = (changed > 0).then(|| actions::batch_label("Snoozed", changed));
     if let Some(label) = &label {
@@ -565,6 +584,34 @@ pub fn debug_panic() -> Result<()> {
     Ok(())
 }
 
+/// Test hook (debug builds only): PeetMail launched again with these arguments. Test runs
+/// aren't single-instance, so a real second launch would start another copy.
+#[tauri::command]
+pub fn debug_launch(app: AppHandle, args: Vec<String>) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Other("not available".into()));
+    }
+    #[cfg(desktop)]
+    crate::handoff::launched_again(&app, &args);
+    #[cfg(mobile)]
+    let _ = (app, args);
+    Ok(())
+}
+
+/// Test hook (debug builds only): something done to a notification, as the notification
+/// plugin reports it (tests log notifications instead of showing them).
+#[tauri::command]
+pub fn debug_notification_action(app: AppHandle, action: tauri_plugin_notification::ActionPerformed) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        return Err(AppError::Other("not available".into()));
+    }
+    #[cfg(desktop)]
+    crate::handoff::notification_action(&app, &action);
+    #[cfg(mobile)]
+    let _ = (app, action);
+    Ok(())
+}
+
 /// Opens a link (http, https, mailto) in the default browser or mail app. Every link the
 /// UI opens comes through here, so tests (PEETMAIL_OPEN_LOG, debug builds only) record it
 /// in a file instead of popping windows open on the test machine.
@@ -612,12 +659,29 @@ pub fn move_to_background(app: AppHandle) -> Result<()> {
     Ok(())
 }
 
-/// What another app handed PeetMail (Android), ready for the page: shared files already
-/// added as draft attachments, and a tapped notification's conversation.
+/// What was handed to PeetMail from outside, ready for the page: a share (Android; its files
+/// already added as draft attachments), an email link, and a clicked notification's conversation
+/// or event.
 #[derive(Serialize, Default)]
 pub struct Pending {
     shared: Option<Shared>,
+    /// `mailto:` URLs, oldest first (desktop).
+    mailto: Vec<String>,
     open: Option<db::ThreadRow>,
+    event: Option<crate::calendar::Event>,
+}
+
+/// The conversation or event a notification was about, unless it has gone since.
+fn opened(state: &AppState, target: Option<crate::notify::Target>) -> Result<(Option<db::ThreadRow>, Option<crate::calendar::Event>)> {
+    use crate::notify::Target;
+    state.db.with(|c| {
+        Ok(match target {
+            Some(Target::Conversation(account_id, id)) => (db::conversation_row(c, account_id, &id)?, None),
+            Some(Target::Event(account_id, id)) => (None, crate::calendar::event_by_remote(c, account_id, &id)?),
+            // handoff.rs opens the chat window itself.
+            Some(Target::Chat) | None => (None, None),
+        })
+    })
 }
 
 #[derive(Serialize, Default)]
@@ -630,7 +694,7 @@ pub struct Shared {
 }
 
 /// Collects what arrived since the last call. The page calls it at startup and on each
-/// `peetmail-pending` event (PeetPlugin.kt). A sign-in redirect goes to the sign-in waiting
+/// `peetmail-pending` (PeetPlugin.kt) or `handoff` (handoff.rs) event. A sign-in redirect goes to the sign-in waiting
 /// for it instead.
 #[tauri::command]
 pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
@@ -660,17 +724,21 @@ pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
             }
             out
         });
-        let open = match got.open {
-            Some(o) => state.db.with(|c| db::conversation_row(c, o.account_id, &o.conversation_id))?,
-            None => None,
-        };
-        Ok(Pending { shared, open })
+        let (open, event) = opened(&state, got.open.and_then(|o| o.target()))?;
+        Ok(Pending { shared, mailto: vec![], open, event })
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = state;
-        Ok(Pending::default())
+        let got = crate::handoff::take();
+        let (open, event) = opened(&state, got.open)?;
+        Ok(Pending { shared: None, mailto: got.mailto, open, event })
     }
+}
+
+/// How the page writes times, for reminders to match: "2:00 pm" (true) or "14:00".
+#[tauri::command]
+pub fn set_clock(state: State<'_, AppState>, hour12: bool) -> Result<()> {
+    state.db.with(|c| db::set_setting(c, crate::reminders::KEY_HOUR12, if hour12 { "1" } else { "0" }))
 }
 
 /// Whether PeetMail may show notifications: "granted", "denied" or "prompt". `ask` shows
@@ -965,7 +1033,7 @@ pub struct SendOutcome {
 #[tauri::command]
 pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput) -> Result<SendOutcome> {
     let reference = match input.reference_message_id {
-        Some(id) => Some(state.db.with(|c| db::message_remote(c, id))?.ok_or_else(|| AppError::Other("original message not found".into()))?.1),
+        Some(id) => Some(state.db.with(|c| db::answered_message(c, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
         None => None,
     };
     if input.kind != DraftKind::New && reference.is_none() {

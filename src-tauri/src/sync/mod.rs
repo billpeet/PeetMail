@@ -26,6 +26,7 @@ const SYNCED: &[&str] = &[
     "week_starts_on",
     "undo_send_secs",
     "notify",
+    "notify_folders",
     "notify_chat",
 ];
 
@@ -41,6 +42,10 @@ const LOCAL: &[&str] = &[
     "layout",
     "list_width",
     "close_to_tray",
+    // Off where another calendar app already reminds you, which is about that device.
+    "event_reminders",
+    // How this system writes times (the page tells Rust).
+    "hour12",
     // How often a phone checks in the background is that phone's business.
     "check_mail",
     "privacy_notice_seen",
@@ -53,8 +58,12 @@ const LOCAL: &[&str] = &[
     "update_metered",
     "restarted_to_update",
     "fake_autostart",
-    // Message ids are this database's own (db::clear_search_cache).
+    "fake_default_mail",
+    // Row ids are this database's own (migration 0022).
     "message_id_floor",
+    "folder_id_floor",
+    // How often this database's mail was fetched afresh (db::save_delta_link).
+    "resyncs",
     // Changing the user's own OAuth app signs out the accounts that use it, so a change made
     // on one device mustn't arrive on another unannounced. Local until that's handled.
     "ms_client_id",
@@ -68,7 +77,8 @@ const LOCAL: &[&str] = &[
 ];
 
 /// Per-account bookkeeping. Account ids are this device's own, so these could never sync.
-const LOCAL_PREFIXES: &[&str] = &["gmail_history:", "gmail_snooze_label:", "gmail_all_folders:", "gmail_spam:", "notified_through_id:", "snooze_folder:", "settings_sync_link:", "account_dismissed:"];
+/// `db::delete_account` drops an account's.
+pub const LOCAL_PREFIXES: &[&str] = &["gmail_history:", "gmail_snooze_label:", "gmail_all_folders:", "gmail_spam:", "notified_through_id:", "snooze_folder:", "settings_sync_link:", "account_dismissed:"];
 
 pub fn scope(key: &str) -> Option<Scope> {
     if SYNCED.contains(&key) || SYNCED_PREFIXES.iter().any(|p| key.starts_with(p)) {

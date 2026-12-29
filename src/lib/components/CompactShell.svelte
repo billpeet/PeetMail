@@ -4,11 +4,11 @@
   // between mail, calendar, search and settings; the mailboxes in a drawer. Every control
   // calls what a keymap binding calls, so the keyboard (DeX, a Chromebook) still works.
   import { tick } from "svelte";
-  import { AlertCircle, Archive, CalendarDays, LoaderCircle, Mail as MailIcon, MailOpen, Menu, AlarmClock, Search, Settings as SettingsIcon, SquarePen, Trash2, X, CircleHelp } from "@lucide/svelte";
-  import { mail } from "#lib/mail.svelte.js";
+  import { AlertCircle, Archive, CalendarDays, LoaderCircle, Mail as MailIcon, Folder, FolderInput, MailOpen, Menu, AlarmClock, Search, Settings as SettingsIcon, SquarePen, Trash2, X, CircleHelp } from "@lucide/svelte";
+  import { mail, type MailView } from "#lib/mail.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
   import { count } from "#lib/format.js";
-  import { MAILBOXES, MAILBOX_TITLES } from "#lib/mailboxes.js";
+  import { MAILBOXES } from "#lib/mailboxes.js";
   import ThreadList from "./ThreadList.svelte";
   import Reader from "./Reader.svelte";
   import ScheduledList from "./ScheduledList.svelte";
@@ -22,7 +22,7 @@
   const inReader = $derived(mail.view === "reader");
   const searching = $derived(mail.search !== null);
   const special = $derived(!searching && (mail.mailbox === "scheduled" || mail.mailbox === "drafts"));
-  const title = $derived(inCalendar ? "Calendar" : MAILBOX_TITLES[mail.mailbox]);
+  const title = $derived(inCalendar ? "Calendar" : mail.title);
   const inboxUnread = $derived(mail.splits.some((s) => s.unread > 0));
 
   // The search box takes the keyboard as soon as search starts (bottom bar, `/`).
@@ -37,7 +37,7 @@
     mail.startSearch();
   }
 
-  function goTo(id: (typeof MAILBOXES)[number]["id"]) {
+  function goTo(id: MailView) {
     drawer = false;
     if (mail.search !== null) mail.endSearch();
     mail.showMail();
@@ -91,6 +91,7 @@
         <button data-testid="selection-archive" aria-label="Archive" onclick={() => mail.triage(mail.triageFor("archive"))} class="icon-btn size-11"><Archive size={20} /></button>
         <button data-testid="selection-trash" aria-label="Delete" onclick={() => mail.triage(mail.triageFor("trash"))} class="icon-btn size-11"><Trash2 size={20} /></button>
         <button data-testid="selection-read" aria-label="Toggle read" onclick={() => mail.toggleRead()} class="icon-btn size-11"><MailOpen size={20} /></button>
+        <button data-testid="selection-move" aria-label="Move to folder" onclick={() => mail.startMove()} class="icon-btn size-11"><FolderInput size={20} /></button>
         <button data-testid="selection-snooze" aria-label="Snooze" onclick={() => mail.startSnooze()} class="icon-btn size-11"><AlarmClock size={20} /></button>
       </header>
     {:else if searching && !inCalendar}
@@ -195,6 +196,17 @@
             {#if m.id === "scheduled" && mail.scheduled.length}<span class="text-xs text-ink-500">{mail.scheduled.length}</span>{/if}
           </button>
         {/each}
+        {#if mail.hasFolders}
+          {@const active = !inCalendar && !searching && mail.mailbox === "folder"}
+          <button
+            data-testid="drawer-folders"
+            data-active={active}
+            onclick={() => { drawer = false; mail.showMail(); mail.pickFolder(); }}
+            class={["flex min-h-12 w-full items-center gap-3 rounded-full px-4 text-left text-[15px]", active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
+          >
+            <Folder size={19} class={active ? "text-accent" : "text-ink-500"} /> Folders
+          </button>
+        {/if}
         <div class="mx-4 my-2 border-t border-ink-800"></div>
         <button data-testid="drawer-help" onclick={() => { drawer = false; mail.openHelp(); }} class="flex min-h-12 w-full items-center gap-3 rounded-full px-4 text-left text-[15px] text-ink-300">
           <CircleHelp size={19} class="text-ink-500" /> Help

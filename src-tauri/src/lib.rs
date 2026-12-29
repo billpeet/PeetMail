@@ -10,6 +10,7 @@ mod context;
 mod crash;
 mod datadir;
 mod db;
+mod default_mail;
 mod draft_files;
 mod draft_sync;
 mod drafts;
@@ -20,6 +21,8 @@ mod gmail;
 mod gmail_send;
 mod graph;
 mod graph_send;
+#[cfg(desktop)]
+mod handoff;
 mod health;
 #[cfg(target_os = "linux")]
 mod integration;
@@ -27,11 +30,13 @@ mod items;
 mod lifecycle;
 mod logging;
 mod mail;
+mod mail_folders;
 mod meeting_links;
 mod notify;
 mod outbox;
 mod query;
 mod recurrence;
+mod reminders;
 mod rooms;
 mod sanitize;
 mod scrub;
@@ -139,9 +144,13 @@ fn show_error_box(caption: &str, message: &str) {
     log::error!("{caption}: {message}");
 }
 
-/// Brings the main window back (tray click, second launch, tray menu).
+/// Brings the main window back (tray click, second launch, tray menu, a clicked notification).
 #[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
+    // A headless test's window stays hidden.
+    if testenv::flag("PEETMAIL_HEADLESS") {
+        return;
+    }
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -359,7 +368,7 @@ pub fn run() {
     #[cfg(desktop)]
     {
         if data_dir_override.is_none() {
-            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main_window(app)));
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| handoff::launched_again(app, &args)));
         }
         builder = builder
             .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
@@ -485,6 +494,17 @@ pub fn run() {
             let cache = if is_test || dev_data { dir.clone() } else { app.path().app_cache_dir().unwrap_or_else(|_| dir.clone()) };
             update::init(app.handle(), cache.join("updates"));
             health::start(app.handle());
+            #[cfg(desktop)]
+            {
+                // A restart to update keeps the old arguments (Linux): that link was dealt with.
+                if !update::after_update(app.handle()) {
+                    handoff::started_with(&std::env::args().collect::<Vec<_>>());
+                }
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                notify::register_buttons(app.handle())?;
+                app.notification().on_action(move |a| handoff::notification_action(&handle, a))?;
+            }
             create_main_window(app)?;
             telemetry::record_ms("app.startup", started.elapsed().as_secs_f64() * 1000.0, &[]);
             telemetry::start_sampling(app.handle().clone());
@@ -494,13 +514,20 @@ pub fn run() {
                 create_tray(app)?;
             }
 
-            // Snoozes wake on time: a cheap indexed check each second.
-            let snoozer = context::Core::from(app.handle());
+            // Snoozes wake on time: a cheap indexed check each second. Meeting reminders, set
+            // in whole minutes, are looked for less often.
+            let core = context::Core::from(app.handle());
             let chats = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut until_reminders = 0;
                 loop {
-                    background::wake_snoozes(&snoozer);
+                    background::wake_snoozes(&core);
                     chat::live::wake_snoozes(&chats);
+                    if until_reminders == 0 {
+                        reminders::remind(&core);
+                        until_reminders = 5;
+                    }
+                    until_reminders -= 1;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
@@ -574,6 +601,8 @@ pub fn run() {
             commands::create_event,
             commands::snooze_thread,
             commands::snooze_threads,
+            commands::move_threads,
+            commands::list_mail_folders,
             commands::unsnooze_thread,
             commands::list_snoozed,
             commands::list_snippets,
@@ -591,6 +620,11 @@ pub fn run() {
             commands::open_battery_settings,
             commands::open_external,
             commands::debug_panic,
+            commands::debug_launch,
+            commands::debug_notification_action,
+            commands::set_clock,
+            default_mail::default_mail_app,
+            default_mail::make_default_mail_app,
             commands::set_snippets,
             commands::set_signatures,
             commands::cancel_send,

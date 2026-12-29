@@ -31,12 +31,14 @@
   import ScheduledList from "#lib/components/ScheduledList.svelte";
   import DraftsList from "#lib/components/DraftsList.svelte";
   import SnoozePicker from "#lib/components/SnoozePicker.svelte";
+  import FolderPicker from "#lib/components/FolderPicker.svelte";
   import { isDesktop, platform } from "#lib/platform.js";
   import { layout } from "#lib/layout.svelte.js";
   import CompactShell from "#lib/components/CompactShell.svelte";
   import { onBackButtonPress } from "@tauri-apps/api/app";
   import { startAndroid } from "#lib/android.svelte.js";
-  import { MAILBOX_TITLES } from "#lib/mailboxes.js";
+  import { startHandoff } from "#lib/handoff.svelte.js";
+  import { defaultMail } from "#lib/defaultMail.svelte.js";
 
   // `base`: signed in, nothing modal open (global keys). `ready`: base, in the mail views
   // (every mail binding hangs off it, so mail keys don't act on a hidden conversation
@@ -151,6 +153,9 @@
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
     const stopAndroid = startAndroid();
+    const stopHandoff = startHandoff();
+    defaultMail.refresh();
+    api.setClock(!!new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12).catch(() => {});
     const mailReady = mail.init();
     api.outboxStatus().then((s) => mail.setOutbox(s));
     mail.refreshScheduled();
@@ -198,6 +203,7 @@
       { id: "go.snoozed", keys: "g h", label: "Snoozed", group: "Go to", when: base, run: () => mail.goTo("snoozed") },
       { id: "go.scheduled", keys: "g s", label: "Scheduled messages", group: "Go to", when: base, run: () => mail.goTo("scheduled") },
       { id: "go.drafts", keys: "g d", label: "Drafts", group: "Go to", when: base, run: () => mail.goTo("drafts") },
+      { id: "go.folder", keys: "g l", label: "Open folder", group: "Go to", when: base, run: () => mail.pickFolder() },
       { id: "go.calendar", keys: "g c", label: "Go to calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
@@ -227,6 +233,7 @@
       { id: "snoozed.wake", keys: "u", label: "Back to inbox now (in Snoozed)", group: "Triage", when: () => hasThread() && inSnoozed(), run: () => mail.unsnooze() },
       { id: "triage.flag", keys: "s", label: "Toggle flag", group: "Triage", when: hasThread, run: () => mail.toggleFlag() },
       { id: "triage.snooze", keys: "h", label: "Snooze", group: "Triage", when: hasThread, run: () => mail.startSnooze() },
+      { id: "triage.move", keys: "l", label: "Move to folder", group: "Triage", when: hasThread, run: () => mail.startMove() },
       { id: "triage.undo", keys: "z", label: "Undo", group: "Triage", when: ready, run: () => mail.undo() },
 
       { id: "compose.new", keys: "c", label: "Compose", group: "Write", when: base, run: () => mail.compose() },
@@ -249,6 +256,7 @@
       { id: "app.health.dismiss", keys: "", label: "Dismiss warnings", group: "App", when: () => health.visible.length > 0, run: () => health.dismiss() },
       { id: "app.feedback", keys: "", label: "Report a problem", group: "App", when: () => !mail.composerActive, run: () => mail.openHelp("report") },
       { id: "app.whatsnew", keys: "", label: "What's new", group: "App", when: () => !!mail.account, run: () => (mail.overlay = "changelog") },
+      { id: "app.defaultMail", keys: "", label: "Make PeetMail the default mail app", group: "App", when: () => base() && defaultMail.is === false, run: () => defaultMail.choose() },
       { id: "app.updates", keys: "", label: "Update settings", group: "App", when: base, run: () => mail.openSettings("updates") },
       ...(["stable", "canary"] as const).map(channel => ({
         id: "app.update." + channel, keys: "", label: channel === "stable" ? "Switch to Stable" : "Switch to Canary", group: "App",
@@ -280,6 +288,7 @@
       unlisten.forEach((p) => p.then((f) => f()));
       back?.then((l) => l.unregister());
       stopAndroid();
+      stopHandoff();
     };
   });
 
@@ -301,7 +310,7 @@
 </script>
 
 <!-- Files dropped outside the composer are ignored; without this WebView2 would open them in place of the app. -->
-<svelte:window {onmouseup} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} bind:innerWidth={viewport} />
+<svelte:window {onmouseup} onfocus={() => defaultMail.refresh()} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} bind:innerWidth={viewport} />
 
 <div class="flex h-full flex-col bg-ink-950 text-ink-100">
   {#if !mail.boot}
@@ -319,7 +328,7 @@
     <div class="flex min-w-0 flex-1 flex-col">
     <header data-testid="inbox" class="flex h-14 shrink-0 items-center gap-1 border-b border-ink-800 px-4 text-[15px]">
       {#if mail.search === null && mail.mailbox !== "inbox"}
-        <h2 data-testid="mailbox-title" data-mailbox={mail.mailbox} class="px-3 py-1.5 font-semibold text-ink-100">{MAILBOX_TITLES[mail.mailbox]}</h2>
+        <h2 data-testid="mailbox-title" data-mailbox={mail.mailbox} class="px-3 py-1.5 font-semibold text-ink-100" title={mail.shownFolder?.parentPath ? `In ${mail.shownFolder.parentPath}` : undefined}>{mail.title}</h2>
         <span data-testid="thread-count" class="ml-3 text-xs text-ink-500">
           {mail.mailbox === "drafts" ? count(mail.drafts.length, "draft") : mail.mailbox === "scheduled" ? count(mail.scheduled.length, "message") : count(mail.conversationCount, "conversation")}
         </span>
@@ -547,4 +556,6 @@
     {#snippet note()} · <kbd>g</kbd> <kbd>h</kbd> shows snoozed mail{/snippet}
   </SnoozePicker>
 {/if}
+{#if mail.overlay === "folders"}<FolderPicker mode="open" />{/if}
+{#if mail.overlay === "move"}<FolderPicker mode="move" />{/if}
 {#if platform === "linux"}<Installation />{/if}

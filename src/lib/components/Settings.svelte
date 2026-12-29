@@ -6,11 +6,12 @@
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
-  import { autostartLabel, isDesktop } from "#lib/platform.js";
+  import { autostartLabel, isDesktop, platform } from "#lib/platform.js";
   import { mail, type SettingsPage } from "#lib/mail.svelte.js";
+  import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { installation } from "#lib/installation.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
-  import { android, checkNotifications } from "#lib/android.svelte.js";
+  import { android, checkNotifications, reminderHint } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
@@ -44,6 +45,7 @@
 
   // Android: the permission may have changed in its settings since the last look.
   onMount(() => void checkNotifications(false));
+  onMount(() => void defaultMail.refresh());
   onMount(() =>
     keymap.register([
       {
@@ -207,12 +209,24 @@
             <option value="off">Off</option>
           </select>
         </SettingRow>
+        {#if (mail.boot?.preferences.notify ?? "focused") !== "off"}
+          <SettingRow label="Include mail filed in folders" hint="Also for new mail that a rule puts straight into one of your Outlook folders.">
+            <input type="checkbox" aria-label="Include mail filed in folders" data-testid="notify-folders" checked={mail.boot?.preferences.notifyFolders ?? false} onchange={(e) => mail.setPreference("notifyFolders", e.currentTarget.checked)} class="size-4 accent-accent" />
+          </SettingRow>
+        {/if}
+        <SettingRow label="Event reminders" hint={reminderHint(isDesktop(), mail.boot?.preferences.checkMail ?? "15")}>
+          <input type="checkbox" aria-label="Event reminders" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {
+            const on = e.currentTarget.checked;
+            mail.setPreference("eventReminders", on);
+            if (on) checkNotifications(true);
+          }} class="size-4 accent-accent" />
+        </SettingRow>
         {#if isDesktop()}
           <SettingRow label="Teams chat notifications" hint="For new messages, if you use a sync server, and for snoozed chats that come back. Only while the chat window isn't the one you're using.">
             <input type="checkbox" data-testid="notify-chat" checked={mail.boot?.preferences.notifyChat ?? true} onchange={(e) => mail.setPreference("notifyChat", e.currentTarget.checked)} class="size-4 accent-accent" />
           </SettingRow>
         {/if}
-        {#if !isDesktop() && android.notifications === "denied" && mail.boot?.preferences.notify !== "off"}
+        {#if !isDesktop() && android.notifications === "denied" && (mail.boot?.preferences.notify !== "off" || mail.boot?.preferences.eventReminders)}
           <SettingRow label="Blocked by Android" hint="Android won't show PeetMail's notifications until you allow them.">
             <button data-testid="notify-allow" onclick={() => api.openNotificationSettings()} class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100">Open settings</button>
           </SettingRow>
@@ -226,6 +240,15 @@
         <SettingRow label={autostartLabel().label} hint={autostartLabel().hint}>
           <input type="checkbox" data-testid="autostart" checked={autostart} onchange={(e) => setAutostart(e.currentTarget.checked)} class="size-4 accent-accent" />
         </SettingRow>
+        {#if defaultMail.is !== null}
+          <SettingRow label="Default mail app" hint="Email links on web pages and in other apps start a message in PeetMail.">
+            {#if defaultMail.is}
+              <span data-testid="default-mail-on" class="text-sm text-ink-300">PeetMail is the default</span>
+            {:else}
+              <button data-testid="default-mail" onclick={() => defaultMail.choose()} class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100">{platform === "windows" ? "Choose in Windows settings" : "Make default"}</button>
+            {/if}
+          </SettingRow>
+        {/if}
       </SettingsCard>
       {:else}
       <SettingsCard>

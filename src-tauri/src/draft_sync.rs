@@ -93,7 +93,7 @@ fn recipients(list: &str) -> Value {
 /// The Graph id of the message a reply or forward answers.
 fn reference_remote(state: &AppState, doc: &DraftDoc) -> Result<Option<String>> {
     let Some(id) = doc.reference_message_id.filter(|_| doc.kind != DraftKind::New && !doc.imported) else { return Ok(None) };
-    Ok(state.db.with(|c| db::message_remote(c, id))?.map(|(_, rid)| rid))
+    state.db.with(|c| db::answered_message(c, id, doc.conversation_id.as_deref()))
 }
 
 async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<(String, String)> {

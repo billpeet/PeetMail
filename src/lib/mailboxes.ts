@@ -4,7 +4,7 @@
 import { AlarmClock, CircleCheck, Clock, Inbox, Mails, PencilLine, Send, ShieldAlert, Trash2 } from "@lucide/svelte";
 import type { MailView } from "./mail.svelte";
 
-export type Mailbox = { id: MailView; label: string; key: string; Icon: typeof Inbox };
+export type Mailbox = { id: Exclude<MailView, "folder">; label: string; key: string; Icon: typeof Inbox };
 
 export const MAILBOXES: Mailbox[] = [
   { id: "inbox", label: "Inbox", key: "g i", Icon: Inbox },
@@ -18,5 +18,5 @@ export const MAILBOXES: Mailbox[] = [
   { id: "trash", label: "Trash", key: "g #", Icon: Trash2 },
 ];
 
-/** Names of the mailboxes, for headers. */
-export const MAILBOX_TITLES = Object.fromEntries(MAILBOXES.map((m) => [m.id, m.label])) as Record<MailView, string>;
+/** Names of the mailboxes, for headers (an open folder has its own: `mail.title`). */
+export const MAILBOX_TITLES = Object.fromEntries(MAILBOXES.map((m) => [m.id, m.label])) as Record<Mailbox["id"], string>;
