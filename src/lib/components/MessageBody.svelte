@@ -132,7 +132,9 @@
         quoteShown = on;
         show(on);
         fitWidth();
-        fit();
+        // The page is never shorter than its frame, so only the body says how much went.
+        height = Math.ceil(doc.body.getBoundingClientRect().height);
+        measured.set(id, height);
       };
       show(quoteShown);
     }
