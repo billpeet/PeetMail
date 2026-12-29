@@ -420,6 +420,26 @@ pub fn undo_group(conn: &mut Connection, group: &UndoGroup) -> Result<()> {
 }
 
 fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
+    // Leaving Snoozed: if it can't go back where it was (that folder's gone too), it's due.
+    let snoozed = db::folder_by_role(tx, entry.account_id, SNOOZED_ROLE)?.map(|f| f.id);
+    let leaving = |remote_id: &str| -> Result<bool> {
+        Ok(tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2 AND folder_id = ?3)",
+            params![entry.account_id, remote_id, snoozed],
+            |r| r.get(0),
+        )?)
+    };
+    let mut ops = Vec::with_capacity(entry.ops.len());
+    for (outbox_id, remote_id, inverse) in &entry.ops {
+        let mut inverse = inverse.clone();
+        if let Op::Move { destination, snoozed_until } = &mut inverse
+            && destination != SNOOZE_DEST
+            && leaving(remote_id)?
+        {
+            *snoozed_until = Some(now_iso());
+        }
+        ops.push((outbox_id, remote_id, inverse));
+    }
     for m in &entry.before {
         db::restore_state(tx, entry.account_id, m)?;
     }
@@ -442,9 +462,9 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
             params![entry.account_id, m.remote_id, now_iso()],
         )?;
     }
-    for (outbox_id, remote_id, inverse) in &entry.ops {
+    for (outbox_id, remote_id, inverse) in ops {
         if !outbox::cancel(tx, *outbox_id)? {
-            outbox::enqueue(tx, entry.account_id, Some(remote_id), inverse, std::time::Duration::ZERO)?;
+            outbox::enqueue(tx, entry.account_id, Some(remote_id), &inverse, std::time::Duration::ZERO)?;
         }
     }
     Ok(())
@@ -548,6 +568,33 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn undoing_a_snooze_whose_folder_has_gone_brings_the_mail_to_the_inbox() {
+        for folder_known in [true, false] {
+            let (db, a, inbox) = seed();
+            db.with(|c| {
+                let (folder, _) = snoozed(c, a, "2099-01-01T00:00:00Z");
+                c.execute("UPDATE messages SET folder_id = ?1", [folder])?;
+                c.execute("DELETE FROM snoozes", [])?;
+                let entry = snooze(c, a, "c1", "2099-01-01T00:00:00Z".parse().unwrap(), Some(folder))?;
+                c.execute("DELETE FROM outbox", [])?; // it went out
+                if !folder_known {
+                    c.execute("DELETE FROM folders WHERE id = ?1", [folder])?;
+                }
+                undo(c, &entry)?;
+                // The server doesn't have the folder: each move back fails.
+                for (id, op) in queued(c) {
+                    let Op::Move { destination, snoozed_until: Some(until) } = serde_json::from_str(&op)? else { panic!("{op}") };
+                    db::return_to_snoozed(c, a, &id, &destination, &until)?;
+                }
+                assert_eq!(wake(c, None)?.len(), 1);
+                assert_eq!(places(c), [inbox]);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 
     #[test]

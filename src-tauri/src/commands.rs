@@ -239,11 +239,7 @@ pub async fn remove_account(state: &AppState, account_id: i64) -> Result<()> {
     if let Some(email) = email {
         crate::chat::forget(state, &email);
     }
-    state.db.with(|c| {
-        db::delete_account(c, account_id)?;
-        // Account ids can be reused: a later account mustn't inherit this one's link state.
-        db::delete_setting(c, &crate::sync::store::link_key(account_id))
-    })?;
+    state.db.with(|c| db::delete_account(c, account_id))?;
     crate::crash::refresh_known(&state.db);
     crate::chat::live::wake();
     Ok(())
@@ -1037,7 +1033,7 @@ pub struct SendOutcome {
 #[tauri::command]
 pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput) -> Result<SendOutcome> {
     let reference = match input.reference_message_id {
-        Some(id) => Some(state.db.with(|c| db::message_remote(c, id))?.ok_or_else(|| AppError::Other("original message not found".into()))?.1),
+        Some(id) => Some(state.db.with(|c| db::answered_message(c, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
         None => None,
     };
     if input.kind != DraftKind::New && reference.is_none() {

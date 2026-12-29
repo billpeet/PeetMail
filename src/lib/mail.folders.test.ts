@@ -79,7 +79,7 @@ describe("an event over a message being written", () => {
   it("has the keyboard, so Ctrl+Enter can't send what's underneath", () => {
     mail.compose({ subject: "Unfinished" });
     expect(mail.composerActive).toBe(true);
-    for (const overlay of ["event", "editevent"] as const) {
+    for (const overlay of ["event", "editevent", "docs", "settings"] as const) {
       mail.overlay = overlay;
       expect(mail.composerActive).toBe(false);
     }

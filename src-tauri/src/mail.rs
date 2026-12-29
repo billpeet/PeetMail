@@ -246,6 +246,7 @@ fn folders_changed(app: &Core, account_id: i64) {
 async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<bool> {
     use crate::telemetry::{attr, traced, Key};
     let began = state.db.with(|c| db::resyncs(c))?;
+    let mut complete = true;
     for (role, name) in SYNCED_FOLDERS {
         let folder = match ensure_folder(state, account_id, role, name).await {
             Ok(f) => f,
@@ -255,7 +256,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
             }
             Err(e) => return Err(e),
         };
-        traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await?;
+        complete &= traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await?;
     }
 
     // Trouble listing them mustn't stop the rest; the next sync tries again.
@@ -270,13 +271,12 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     if found.changed {
         folders_changed(app, account_id);
     }
-    let mut complete = true;
     for (folder, total, unread) in &found.due {
         // Never the folder's name or id: those are the user's.
         match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder, began)).await {
             Ok(true) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
             // Its counts stay as they were, so the next sync asks again.
-            Ok(false) => {}
+            Ok(false) => complete = false,
             Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
             // One folder's trouble mustn't hold up the rest, or the calendar. Being throttled
             // or signed out isn't one folder's.

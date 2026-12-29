@@ -517,6 +517,14 @@ mod tests {
             assert!(db::store_custom_folders(c, a, &all)?.due.is_empty());
             let ch = db::store_custom_folders(c, a, &all[1..])?;
             assert_eq!((due(&ch), ch.gone.len()), (vec!["b", "c"], 1));
+            // Once, however long it takes to be rid of the folder.
+            sync(c, &ch);
+            c.execute("UPDATE folders SET gone_at = '2026-01-01T00:00:00Z' WHERE gone_at IS NOT NULL", [])?;
+            let ch = db::store_custom_folders(c, a, &all[1..])?;
+            assert_eq!((due(&ch), ch.gone.len()), (vec![], 1));
+            // It's back, then gone again.
+            assert!(db::store_custom_folders(c, a, &all)?.gone.is_empty());
+            assert_eq!(due(&db::store_custom_folders(c, a, &all[1..])?), ["b", "c"]);
             Ok(())
         })
         .unwrap();
@@ -571,6 +579,21 @@ mod tests {
         assert_eq!(listing(&json!({ "value": [] })).unwrap().len(), 0);
         assert!(listing(&json!({})).is_err());
         assert!(listing(&Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_change_to_a_message_says_which_folder_its_in() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox, _, fa) = setup(c);
+            // Filed in Outlook, which the sync skipped as it was being marked read here.
+            db::note_removed(c, inbox, "m")?;
+            db::forget_removed(c, a, "m")?;
+            db::upsert_message(c, a, fa, &MessageUpsert { remote_id: "m".into(), is_read: Some(true), ..Default::default() })?;
+            assert_eq!(place(c, "m"), Some(fa));
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// Emptying a big Deleted Items reports thousands at once: reading the whole folder for

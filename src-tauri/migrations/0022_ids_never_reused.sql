@@ -15,8 +15,31 @@ BEGIN
   ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER);
 END;
 
+-- What's saved from before may hold the id of a message that's gone already.
+INSERT INTO settings (key, value)
+SELECT 'message_id_floor', CAST(MAX(id) AS TEXT) FROM (
+  SELECT CASE WHEN json_valid(data) THEN CAST(json_extract(data, '$.referenceMessageId') AS INTEGER) END AS id FROM drafts
+  UNION ALL
+  SELECT CASE WHEN json_valid(op) THEN CAST(json_extract(op, '$.referenceMessageId') AS INTEGER) END FROM outbox
+) WHERE id IS NOT NULL HAVING MAX(id) IS NOT NULL
+ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE CAST(value AS INTEGER) < CAST(excluded.value AS INTEGER);
+
+-- Left behind by accounts that were removed, for a later one with the same id to pick up.
+-- (Now they go with their account: db::delete_account.)
+DELETE FROM settings
+WHERE (key LIKE 'gmail\_%:%' ESCAPE '\' OR key LIKE 'notified\_through\_id:%' ESCAPE '\' OR key LIKE 'snooze\_folder:%' ESCAPE '\')
+  AND CAST(substr(key, instr(key, ':') + 1) AS INTEGER) NOT IN (SELECT id FROM accounts);
+
+-- When a custom folder was first missing from the server's list (mail_folders.rs).
+ALTER TABLE folders ADD COLUMN gone_at TEXT;
+
 -- An answer given here to one bare occurrence is its own, not the series' (calendar::respond).
-UPDATE events SET response = NULL WHERE has_details = 0;
+-- Until now such an answer was also stored for answers to the whole series: only one that's
+-- still on its way to the server is known to be the occurrence's.
+UPDATE events SET response = NULL
+WHERE has_details = 0 AND NOT EXISTS (
+  SELECT 1 FROM outbox o WHERE o.account_id = events.account_id AND o.remote_id = events.remote_id AND o.status IN ('pending', 'inflight')
+);
 DROP VIEW event_view;
 CREATE VIEW event_view AS
 SELECT

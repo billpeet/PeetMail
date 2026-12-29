@@ -387,6 +387,11 @@ pub fn account_provider(conn: &Connection, account_id: i64) -> Result<String> {
 
 pub fn delete_account(conn: &Connection, account_id: i64) -> Result<()> {
     conn.execute("DELETE FROM accounts WHERE id = ?1", [account_id])?;
+    // Account ids can be reused: a later account mustn't inherit this one's labels, folders
+    // or place in the history.
+    for prefix in crate::sync::LOCAL_PREFIXES {
+        delete_setting(conn, &format!("{prefix}{account_id}"))?;
+    }
     Ok(())
 }
 
@@ -487,7 +492,17 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
     let mut out = FolderChanges::default();
     let mut stale = Vec::new();
     let kept: std::collections::HashSet<&str> = listed.iter().map(|l| l.remote_id.as_str()).collect();
-    out.gone = custom_folders(&tx, account_id)?.into_iter().filter(|f| !kept.contains(f.remote_id.as_str())).map(|f| f.id).collect();
+    for f in custom_folders(&tx, account_id)? {
+        if kept.contains(f.remote_id.as_str()) {
+            tx.execute("UPDATE folders SET gone_at = NULL WHERE id = ?1 AND gone_at IS NOT NULL", [f.id])?;
+        } else {
+            tx.execute("UPDATE folders SET gone_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1 AND gone_at IS NULL", [f.id])?;
+            out.gone.push(f.id);
+        }
+    }
+    // A deleted folder's mail may have been moved out first, to any of them, without changing
+    // its counts: each is synced once more before that mail is dropped.
+    let last_gone: Option<String> = tx.query_row("SELECT MAX(gone_at) FROM folders WHERE account_id = ?1", [account_id], |r| r.get(0))?;
     for l in listed {
         out.changed |= tx.execute(
             &format!(
@@ -498,14 +513,15 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
             ),
             params![account_id, l.remote_id, l.name, l.parent_path],
         )? > 0;
-        let (folder, seen, old): (Folder, (Option<i64>, Option<i64>), bool) = tx.query_row(
+        let (folder, seen, old, may_have_more): (Folder, (Option<i64>, Option<i64>), bool, bool) = tx.query_row(
             &format!(
                 "SELECT {FOLDER_COLS}, seen_total, seen_unread,
-                        COALESCE(last_synced_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3), 0)
+                        COALESCE(last_synced_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3), 0),
+                        COALESCE(last_synced_at <= ?4, 0)
                  FROM folders WHERE account_id = ?1 AND remote_id = ?2"
             ),
-            params![account_id, l.remote_id, format!("-{FOLDER_STALE_MINUTES} minutes")],
-            |r| Ok((folder_from_row(r)?, (r.get(7)?, r.get(8)?), r.get(9)?)),
+            params![account_id, l.remote_id, format!("-{FOLDER_STALE_MINUTES} minutes"), last_gone],
+            |r| Ok((folder_from_row(r)?, (r.get(7)?, r.get(8)?), r.get(9)?, r.get(10)?)),
         )?;
         let counts_moved = seen != (Some(l.total), Some(l.unread));
         let entry = (folder, l.total, l.unread);
@@ -514,9 +530,7 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
             if l.total > 0 {
                 out.due.push(entry);
             }
-        } else if counts_moved || entry.0.delta_link.is_none() || !out.gone.is_empty() {
-            // (A deleted folder's mail may have been moved out first, to any of them, without
-            // changing its counts.)
+        } else if counts_moved || entry.0.delta_link.is_none() || may_have_more {
             out.due.push(entry);
         } else if old {
             stale.push(entry);
@@ -669,9 +683,11 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
         ],
     )?;
     if m.received_at.is_none() {
-        // Partial update (delta often sends only changed props, e.g. isRead).
+        // Partial update (delta often sends only changed props, e.g. isRead). It says where the
+        // message is too, which may be news: its move can have been skipped while it was busy.
         conn.execute(
             "UPDATE messages SET
+               folder_id       = ?15,
                conversation_id = COALESCE(?3,  conversation_id),
                subject         = COALESCE(?4,  subject),
                from_name       = COALESCE(?5,  from_name),
@@ -687,7 +703,7 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
              WHERE account_id = ?1 AND remote_id = ?2",
             params![
                 account_id, m.remote_id, m.conversation_id, m.subject, m.from_name, m.from_address, m.to_json,
-                m.cc_json, m.preview, m.is_read, m.is_flagged, m.has_attachments, m.importance, m.inference
+                m.cc_json, m.preview, m.is_read, m.is_flagged, m.has_attachments, m.importance, m.inference, folder_id
             ],
         )?;
     }
@@ -853,11 +869,14 @@ pub fn finish_removals(
     Ok(n > 0)
 }
 
-/// Drops cached messages older than the configured window (not ones an open server search
-/// found: see `search_cache`).
+/// Drops cached messages older than the configured window. Not ones an open server search
+/// found (see `search_cache`), or with something on its way to the server: if that fails, the
+/// message has to be put back.
 pub fn prune_older_than(conn: &Connection, folder_id: i64, cutoff_iso: &str) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)",
+        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)
+           AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = messages.account_id AND o.remote_id = messages.remote_id
+                             AND o.status IN ('pending', 'inflight'))",
         params![folder_id, cutoff_iso],
     )?)
 }
@@ -1396,6 +1415,18 @@ pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &st
     )?)
 }
 
+/// The server id of the message a reply or forward answers. None if it's gone, or if the id
+/// means another conversation's message now (it could before 0022).
+pub fn answered_message(conn: &Connection, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2)",
+            params![message_id, conversation_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub fn message_remote(conn: &Connection, message_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row("SELECT account_id, remote_id FROM messages WHERE id = ?1", [message_id], |r| {
@@ -1543,6 +1574,78 @@ mod tests {
         }
         migrate(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn a_draft_from_before_ids_were_kept_apart_never_answers_another_message() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO folders (id, account_id, remote_id, role, name) VALUES (1, 1, 'INBOX', 'inbox', 'Inbox');
+               INSERT INTO messages (id, account_id, folder_id, remote_id, conversation_id, received_at) VALUES (4, 1, 1, 'kept', 'c-kept', '2026-10-01T10:00:00Z');
+               INSERT INTO drafts (account_id, data) VALUES (1, '{"kind":"forward","referenceMessageId":7,"conversationId":"c-gone"}'), (1, 'unreadable'), (1, '{"kind":"new","referenceMessageId":null}');
+               INSERT INTO outbox (account_id, remote_id, op) VALUES (1, 'gone', '{"type":"send","kind":"reply","body":"","referenceMessageId":9}'), (1, 'kept', '{"type":"setRead","value":true}');"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        upsert_message(&c, 1, 1, &MessageUpsert { remote_id: "other".into(), conversation_id: Some("c-other".into()), received_at: Some("2026-10-02T10:00:00Z".into()), ..Default::default() }).unwrap();
+        let id: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'other'", [], |r| r.get(0)).unwrap();
+        assert_eq!(id, 10);
+        // And one whose id was given away before the update.
+        assert_eq!(answered_message(&c, id, Some("c-gone")).unwrap(), None);
+        assert_eq!(answered_message(&c, id, Some("c-other")).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, id, None).unwrap().as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn an_occurrences_answer_on_its_way_survives_the_migration() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO events (account_id, remote_id, subject, start_at, end_at, response, event_type, has_details, series_master_id) VALUES
+                 (1, 's', 'Standup', '2026-10-01T03:00:00Z', '2026-10-01T03:15:00Z', 'accepted', 'seriesMaster', 1, NULL),
+                 (1, 'waiting', '', '2026-10-27T03:00:00Z', '2026-10-27T03:15:00Z', 'declined', 'occurrence', 0, 's'),
+                 (1, 'old', '', '2026-10-28T03:00:00Z', '2026-10-28T03:15:00Z', 'tentativelyAccepted', 'occurrence', 0, 's');
+               INSERT INTO outbox (account_id, remote_id, op) VALUES (1, 'waiting', '{"type":"respond","response":"decline"}');"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        let response = |id: &str| c.query_row("SELECT response FROM event_view WHERE remote_id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
+        assert_eq!((response("waiting").as_str(), response("old").as_str()), ("declined", "accepted"));
+    }
+
+    #[test]
+    fn a_new_account_never_gets_a_removed_ones_labels_and_folders() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 21).unwrap();
+        let a = upsert_account(&c, "google", "a@x.com", None, b"t").unwrap().id;
+        for (k, v) in [(format!("gmail_snooze_label:{a}"), "Label_7"), ("gmail_history:99".into(), "1"), ("snooze_folder:99".into(), "F")] {
+            c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![k, v]).unwrap();
+        }
+        migrate(&mut c).unwrap();
+        let left = |c: &Connection| -> Vec<String> {
+            let mut s = c.prepare("SELECT key FROM settings WHERE key LIKE 'gmail%' OR key LIKE 'snooze%'").unwrap();
+            s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(left(&c), [format!("gmail_snooze_label:{a}")]);
+        delete_account(&c, a).unwrap();
+        assert!(left(&c).is_empty());
+    }
+
+    #[test]
+    fn old_mail_with_a_change_on_its_way_isnt_pruned() {
+        let (db, a, f) = seed();
+        db.with(|c| {
+            upsert_message(c, a, f, &msg("old", "c-old", "2025-01-01T10:00:00Z", true))?;
+            crate::outbox::enqueue(c, a, Some("old"), &crate::outbox::Op::SetRead { value: true }, std::time::Duration::ZERO)?;
+            assert_eq!(prune_older_than(c, f, "2026-09-01T00:00:00Z")?, 0);
+            c.execute("DELETE FROM outbox", [])?;
+            assert_eq!(prune_older_than(c, f, "2026-09-01T00:00:00Z")?, 1);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
