@@ -12,6 +12,9 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
+- Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
+- New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.
 - PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
 - Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
 - Clicking a new-mail notification or a reminder opens its conversation. (On Windows that works while the notification is on screen, not later from the notification centre.)

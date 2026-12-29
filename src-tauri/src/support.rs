@@ -33,6 +33,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "cache_days",
     "body_cache_mb",
     "notify",
+    "notify_folders",
     "event_reminders",
     "close_to_tray",
     "check_mail",

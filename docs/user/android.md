@@ -37,7 +37,7 @@ Saved sign-ins are encrypted with a key kept in the phone's secure hardware (the
 ## Gestures
 
 - **Swipe a conversation right** to archive it, **left** to snooze it. Let go before the colour changes to cancel.
-- **Long press** a conversation to select it. Then tap others to add them, and use the bar at the top to archive, delete, mark or snooze them all at once.
+- **Long press** a conversation to select it. Then tap others to add them, and use the bar at the top to archive, delete, mark, move or snooze them all at once.
 
 ## Attachments
 

@@ -30,6 +30,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0018_account_items.sql"),
     include_str!("../migrations/0019_invite_recurrence_id.sql"),
     include_str!("../migrations/0020_event_reminders.sql"),
+    include_str!("../migrations/0021_custom_folders.sql"),
 ];
 
 pub struct Db {
@@ -429,6 +430,137 @@ pub fn insert_folder(conn: &Connection, account_id: i64, remote_id: &str, role: 
     Ok(folder_by_role(conn, account_id, role)?.expect("folder just inserted"))
 }
 
+/// A folder as the server lists it (mail_folders.rs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedFolder {
+    pub remote_id: String,
+    pub name: String,
+    pub parent_path: String,
+    pub total: i64,
+    pub unread: i64,
+}
+
+/// Adds a well-known folder that isn't synced (Drafts, Outbox...), so it's never taken for a
+/// custom one.
+pub fn note_system_folder(conn: &Connection, account_id: i64, remote_id: &str, role: &str) -> Result<()> {
+    conn.execute("DELETE FROM folders WHERE account_id = ?1 AND remote_id = ?2 AND role IS NULL", params![account_id, remote_id])?;
+    conn.execute(
+        "INSERT INTO folders (account_id, remote_id, role, name) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (account_id, remote_id) DO NOTHING",
+        params![account_id, remote_id, role],
+    )?;
+    Ok(())
+}
+
+/// An account's custom folders.
+pub fn custom_folders(conn: &Connection, account_id: i64) -> Result<Vec<Folder>> {
+    Ok(list_folders(conn, account_id)?.into_iter().filter(|f| f.role.is_none()).collect())
+}
+
+/// What storing the server's folder list came to.
+#[derive(Debug, Default)]
+pub struct FolderChanges {
+    /// Folders whose messages need a sync, with the counts to note once it's done.
+    pub due: Vec<(Folder, i64, i64)>,
+    /// Rows of folders that are gone from the server.
+    pub gone: Vec<i64>,
+    /// Folders were added or renamed.
+    pub changed: bool,
+}
+
+/// A folder is synced this often even when its counts stay the same: a flag set elsewhere, or
+/// one message in and another out, doesn't show in them.
+const FOLDER_STALE_MINUTES: i64 = 15;
+/// Most folders synced for that reason alone in one go, longest ago first.
+const FOLDER_STALE_BATCH: usize = 10;
+
+/// Stores an account's custom folders as the server lists them (all of them) and says which
+/// need their messages synced.
+pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[ListedFolder]) -> Result<FolderChanges> {
+    let tx = conn.transaction()?;
+    let mut out = FolderChanges::default();
+    let mut stale = Vec::new();
+    for l in listed {
+        out.changed |= tx.execute(
+            "INSERT INTO folders (account_id, remote_id, role, name, parent_path, added_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, parent_path = excluded.parent_path
+             WHERE name <> excluded.name OR parent_path <> excluded.parent_path",
+            params![account_id, l.remote_id, l.name, l.parent_path],
+        )? > 0;
+        let (folder, seen, old): (Folder, (Option<i64>, Option<i64>), bool) = tx.query_row(
+            &format!(
+                "SELECT {FOLDER_COLS}, seen_total, seen_unread,
+                        COALESCE(last_synced_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?3), 0)
+                 FROM folders WHERE account_id = ?1 AND remote_id = ?2"
+            ),
+            params![account_id, l.remote_id, format!("-{FOLDER_STALE_MINUTES} minutes")],
+            |r| Ok((folder_from_row(r)?, (r.get(7)?, r.get(8)?), r.get(9)?)),
+        )?;
+        let counts_moved = seen != (Some(l.total), Some(l.unread));
+        let entry = (folder, l.total, l.unread);
+        if entry.0.last_synced_at.is_none() {
+            // Never synced: an empty one has nothing to fetch yet.
+            if l.total > 0 {
+                out.due.push(entry);
+            }
+        } else if counts_moved || entry.0.delta_link.is_none() {
+            out.due.push(entry);
+        } else if old {
+            stale.push(entry);
+        }
+    }
+    stale.sort_by(|a, b| a.0.last_synced_at.cmp(&b.0.last_synced_at));
+    out.due.extend(stale.into_iter().take(FOLDER_STALE_BATCH));
+    let kept: std::collections::HashSet<&str> = listed.iter().map(|l| l.remote_id.as_str()).collect();
+    out.gone = custom_folders(&tx, account_id)?.into_iter().filter(|f| !kept.contains(f.remote_id.as_str())).map(|f| f.id).collect();
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Notes the server's counts a custom folder was synced at.
+pub fn set_seen_counts(conn: &Connection, folder_id: i64, total: i64, unread: i64) -> Result<()> {
+    conn.execute("UPDATE folders SET seen_total = ?2, seen_unread = ?3 WHERE id = ?1", params![folder_id, total, unread])?;
+    Ok(())
+}
+
+/// A folder mail can be moved to, or opened: the custom ones, and Inbox and Archive (Done).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailFolder {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+    /// The folders it's inside ("Inbox / Clients"), or empty.
+    pub parent_path: String,
+    /// "inbox" or "archive"; None for a custom folder.
+    pub role: Option<String>,
+    /// Conversations with unread mail in it.
+    pub unread: i64,
+}
+
+/// Every signed-in account's folders to move mail to, Inbox and Archive first, then by name.
+pub fn mail_folders(conn: &Connection) -> Result<Vec<MailFolder>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT f.id, f.account_id, f.name, f.parent_path, f.role,
+                (SELECT COUNT(DISTINCT m.conversation_id) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0)
+         FROM folders f JOIN accounts a ON a.id = f.account_id
+         WHERE a.token_blob IS NOT NULL AND (f.role IS NULL OR f.role IN ('inbox', 'archive'))
+         ORDER BY f.account_id, f.role IS NULL, f.role = 'archive',
+                  CASE f.parent_path WHEN '' THEN f.name ELSE f.parent_path || ' / ' || f.name END COLLATE NOCASE, f.id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(MailFolder { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, parent_path: r.get(3)?, role: r.get(4)?, unread: r.get(5)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A folder by its row id, if it belongs to this account.
+pub fn folder_by_id(conn: &Connection, account_id: i64, id: i64) -> Result<Option<Folder>> {
+    Ok(conn
+        .query_row(&format!("SELECT {FOLDER_COLS} FROM folders WHERE account_id = ?1 AND id = ?2"), [account_id, id], folder_from_row)
+        .optional()?)
+}
+
 pub fn set_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str>) -> Result<()> {
     conn.execute(
         "UPDATE folders SET delta_link = ?2, last_synced_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
@@ -439,6 +571,13 @@ pub fn set_delta_link(conn: &Connection, folder_id: i64, delta_link: Option<&str
 
 pub fn clear_delta_links(conn: &Connection) -> Result<()> {
     conn.execute("UPDATE folders SET delta_link = NULL", [])?;
+    Ok(())
+}
+
+/// Has the next sync fetch an account's mail afresh, for when what's here may no longer be
+/// what the server has.
+pub fn resync_account(conn: &Connection, account_id: i64) -> Result<()> {
+    conn.execute("UPDATE folders SET delta_link = NULL WHERE account_id = ?1", [account_id])?;
     Ok(())
 }
 
@@ -521,14 +660,34 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
     Ok(())
 }
 
-/// Handles a delta `@removed` for one folder. Only drops the row if it is still in that
-/// folder: a message we moved locally (archive) must survive the inbox's removal notice.
-pub fn delete_message_in_folder(conn: &Connection, account_id: i64, folder_id: i64, remote_id: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM messages WHERE account_id = ?1 AND folder_id = ?2 AND remote_id = ?3",
-        params![account_id, folder_id, remote_id],
-    )?;
+/// Notes a delta `@removed` for one folder, for `finish_removals` once the others have synced.
+pub fn note_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO removed_messages (folder_id, remote_id) VALUES (?1, ?2)", params![folder_id, remote_id])?;
     Ok(())
+}
+
+/// The message is in the folder after all (it came back).
+pub fn forget_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM removed_messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?;
+    Ok(())
+}
+
+/// Drops the messages an account's sync found removed, and folders that are gone with what's
+/// left in them. Only messages still in the folder they were removed from: one that moved (on
+/// the server, or here just now) stays. Returns whether anything went.
+pub fn finish_removals(conn: &mut Connection, account_id: i64, gone_folders: &[i64]) -> Result<bool> {
+    let tx = conn.transaction()?;
+    let mut n = tx.execute(
+        "DELETE FROM messages WHERE account_id = ?1
+           AND (folder_id, remote_id) IN (SELECT r.folder_id, r.remote_id FROM removed_messages r)",
+        [account_id],
+    )?;
+    tx.execute("DELETE FROM removed_messages WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1)", [account_id])?;
+    for id in gone_folders {
+        n += tx.execute("DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL", [id, &account_id])?;
+    }
+    tx.commit()?;
+    Ok(n > 0)
 }
 
 /// Drops cached messages older than the configured window (not ones an open server search
@@ -670,7 +829,7 @@ impl Mailbox {
     }
 
     /// The folder this view shows that other views keep out of conversations, if any.
-    fn hidden_role(self) -> Option<&'static str> {
+    pub fn hidden_role(self) -> Option<&'static str> {
         match self {
             Mailbox::Trash => Some("deleteditems"),
             Mailbox::Junk => Some(JUNK_ROLE),
@@ -903,6 +1062,18 @@ pub fn ensure_local_folder(conn: &Connection, account_id: i64, role: &str, name:
 
 /// Gives a placeholder folder its server id once sync finds it, keeping its row (and mail).
 pub fn resolve_placeholder(conn: &Connection, folder_id: i64, remote_id: &str, name: &str) -> Result<Folder> {
+    // Known as a custom folder until now (picked as the archive in Outlook): one row, not two.
+    let twin: Option<i64> = conn
+        .query_row(
+            "SELECT f.id FROM folders f JOIN folders p ON p.account_id = f.account_id WHERE p.id = ?1 AND f.remote_id = ?2 AND f.id <> p.id",
+            params![folder_id, remote_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(twin) = twin {
+        conn.execute("UPDATE messages SET folder_id = ?1 WHERE folder_id = ?2", [folder_id, twin])?;
+        conn.execute("DELETE FROM folders WHERE id = ?1", [twin])?;
+    }
     conn.execute(
         "UPDATE folders SET remote_id = ?2, name = ?3, delta_link = NULL WHERE id = ?1",
         params![folder_id, remote_id, name],

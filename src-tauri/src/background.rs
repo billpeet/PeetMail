@@ -229,7 +229,7 @@ mod tests {
                     subject: Some("Lunch".into()),
                     ..Default::default()
                 })?;
-                actions::snooze(c, a, "c1", chrono::Utc::now() + chrono::Duration::hours(3))?;
+                actions::snooze(c, a, "c1", chrono::Utc::now() + chrono::Duration::hours(3), None)?;
                 c.execute("UPDATE snoozes SET until = '2000-01-01T00:00:00.000Z'", [])?;
                 Ok(a)
             })

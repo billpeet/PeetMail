@@ -6,7 +6,7 @@
   import Attachments from "./Attachments.svelte";
   import InviteCard from "./InviteCard.svelte";
   import Composer from "./Composer.svelte";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
 
@@ -162,6 +162,7 @@
     {:else}
       {@render action("reader-spam", "Spam (!)", () => mail.act("spam"), ShieldAlert)}
     {/if}
+    {@render action("reader-move", "Move to folder (L)", () => mail.startMove(), FolderInput)}
     {@render action("reader-unread", "Mark as unread (U)", () => mail.act("markUnread"), Mail)}
     {@render action("reader-flag", flagged ? "Unflag (S)" : "Flag (S)", () => mail.toggleFlag(), Flag, flagged ? "text-amber-400" : "")}
     <span class="mx-1 h-5 w-px bg-ink-700"></span>
@@ -257,6 +258,7 @@
         <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 w-60 overflow-hidden rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-reply-all", "Reply all", () => mail.respond("replyAll"), ReplyAll)}
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
+          {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
           {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-amber-400" : "")}
           {@render menuItem("reader-unread", "Mark as unread", () => mail.act("markUnread"), Mail)}
           {#if notSpam}

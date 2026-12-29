@@ -71,6 +71,14 @@ export function signIdToken(claims: Record<string, unknown>) {
 }
 
 type Json = Record<string, any>;
+type FakeFolder = { id: string; displayName: string; isHidden: boolean; parentFolderId: string; isSearch?: boolean };
+const ROOT_FOLDER = "AAMkAGI2-root";
+/** Outlook's own folders that hold no mail to show, named as in a German mailbox: only the well-known name tells. */
+const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
+  drafts: { id: "AAMkAGI2-drafts", displayName: "Entwürfe" },
+  outbox: { id: "AAMkAGI2-outbox", displayName: "Postausgang" },
+  conversationhistory: { id: "AAMkAGI2-history", displayName: "Aufgezeichnete Unterhaltungen" },
+};
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
 type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string };
 /** An attachment upload session: the chunks received so far. */
@@ -155,8 +163,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     /** Messages being put together before sending, by id. */
     drafts: new Map<string, Draft>(),
     uploads: new Map<string, Upload>(),
-    /** Folders the app created (POST /me/mailFolders), by id. */
-    extraFolders: new Map<string, { id: string; displayName: string; isHidden: boolean }>(),
+    /** Folders beyond the well-known ones: created by the app (POST /me/mailFolders) or a test, by id. */
+    extraFolders: new Map<string, FakeFolder>(),
   };
 
   const defaults = { count, seed };
@@ -366,26 +374,23 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (p === "/me") return reply(200, { ...account, userPrincipalName: account.mail });
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
 
-    if (p === "/me/mailFolders" && method === "GET") {
-      // Hidden folders only show with includeHiddenFolders=true, like Graph.
-      const hidden = url.searchParams.get("includeHiddenFolders") === "true";
-      const builtIn = Object.entries(FOLDER_IDS).map(([name, id]) => ({ id, displayName: FOLDER_NAMES[name as FolderName], isHidden: false }));
-      return reply(200, { value: [...builtIn, ...state.extraFolders.values()].filter((f) => hidden || !f.isHidden) });
+    if (p === "/$batch" && method === "POST") {
+      // GETs of folders, which is all the app batches. Answers come back in any order.
+      const b = await readBody(req);
+      if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(folderGet(new URL(`${origin}${r.url}`)) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } }) }));
+      return reply(200, { responses: responses.reverse() });
+    }
+    if (method === "GET") {
+      const f = folderGet(new URL(`${origin}${p}${url.search}`));
+      if (f) return reply(f.status, f.body);
     }
     if (p === "/me/mailFolders" && method === "POST") {
       const b = await readBody(req);
-      const f = { id: `folder-${state.extraFolders.size + 1}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden };
+      const f = { id: `folder-${state.extraFolders.size + 1}`, displayName: String(b.displayName ?? ""), isHidden: !!b.isHidden, parentFolderId: ROOT_FOLDER };
       state.extraFolders.set(f.id, f);
       state.sent.push({ kind: "create-folder", ...f });
       return reply(201, f);
-    }
-    const folder = p.match(/^\/me\/mailFolders\/([^/]+)$/);
-    if (folder) {
-      const id = folderId(decodeURIComponent(folder[1]));
-      if (!id) return graphError(reply, 404, "ErrorFolderNotFound", "Folder not found");
-      if (state.extraFolders.has(id)) return reply(200, state.extraFolders.get(id)!);
-      const name = Object.entries(FOLDER_IDS).find(([, v]) => v === id)![0];
-      return reply(200, { id, displayName: FOLDER_NAMES[name as FolderName] });
     }
     const deltaMatch = p.match(/^\/me\/mailFolders\/([^/]+)\/messages\/delta$/);
     if (deltaMatch) {
@@ -660,6 +665,46 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
           : [m.subject, from, m.bodyPreview, m.body.content].join(" ").toLowerCase().includes(t.value);
         return hit !== t.not;
       });
+  }
+
+  /** Every folder, with its place in the tree and counts. */
+  function allFolders(): (FakeFolder & Json)[] {
+    const own = Object.entries(FOLDER_IDS).map(([name, id]) => ({ id: id as string, displayName: FOLDER_NAMES[name as FolderName] as string, isHidden: false, parentFolderId: ROOT_FOLDER }));
+    const system = Object.values(SYSTEM_FOLDERS).map((f) => ({ ...f, isHidden: false, parentFolderId: ROOT_FOLDER }));
+    const all: FakeFolder[] = [...own, ...system, ...state.extraFolders.values()];
+    return all.map(({ isSearch, ...f }) => {
+      const mail = [...state.messages.values()].filter((m) => m.parentFolderId === f.id);
+      return {
+        ...(isSearch ? { "@odata.type": "#microsoft.graph.mailSearchFolder" } : {}),
+        ...f,
+        childFolderCount: all.filter((c) => c.parentFolderId === f.id).length,
+        totalItemCount: mail.length,
+        unreadItemCount: mail.filter((m) => !m.isRead).length,
+      };
+    });
+  }
+
+  /** GET /me/mailFolders, /{id or name} and /{id}/childFolders; null for anything else. */
+  function folderGet(url: URL): { status: number; body: Json } | null {
+    const m = url.pathname.match(/^\/me\/mailFolders(?:\/([^/]+))?(\/childFolders)?$/);
+    if (!m) return null;
+    const name = m[1] ? decodeURIComponent(m[1]) : null;
+    const id = name === null ? ROOT_FOLDER : (folderId(name) ?? SYSTEM_FOLDERS[name]?.id);
+    const missing = { status: 404, body: { error: { code: "ErrorFolderNotFound", message: "Folder not found" } } };
+    if (!id) return missing;
+    if (name !== null && !m[2]) return { status: 200, body: allFolders().find((f) => f.id === id)! };
+    // Hidden folders only show with includeHiddenFolders=true, like Graph.
+    const hidden = url.searchParams.get("includeHiddenFolders") === "true";
+    const inside = allFolders().filter((f) => f.parentFolderId === id && (hidden || !f.isHidden));
+    const top = Number(url.searchParams.get("$top") ?? 10);
+    const skip = Number(url.searchParams.get("$skip") ?? 0);
+    const body: Json = { value: inside.slice(skip, skip + top) };
+    if (inside.length > skip + top) {
+      const next = new URL(`${origin}/v1.0${url.pathname}${url.search}`);
+      next.searchParams.set("$skip", String(skip + top));
+      body["@odata.nextLink"] = next.toString();
+    }
+    return { status: 200, body };
   }
 
   /** Accepts a well-known name or a folder id. */
@@ -979,7 +1024,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   /** Records a change. `folders` are the folders whose delta should see it (default: the message's current one). */
   function change(id: string, kind: ChangeKind, fields?: Json, folders?: string[]) {
     const current = state.messages.get(id)?.parentFolderId;
-    state.changes.push({ seq: ++state.seq, id, kind, fields, folders: folders ?? (current ? [current] : Object.values(FOLDER_IDS)) });
+    state.changes.push({ seq: ++state.seq, id, kind, fields, folders: folders ?? (current ? [current] : [...Object.values(FOLDER_IDS), ...state.extraFolders.keys()]) });
   }
 
   // ---------- control API ----------
@@ -996,7 +1041,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/reset {count?, seed?}",
             "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}]}",
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
-            "POST /_test/remove {id}",
+            "POST /_test/remove {id}   POST /_test/move {id, folder}",
+            "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
@@ -1026,9 +1072,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             // An ISO date, for mail from before the cache window.
             receivedAt: body.receivedAt ? Date.parse(body.receivedAt) : Date.now(),
             snippet: body.preview ?? "Just landed in your inbox.",
-            folder: body.folder,
+            folder: body.folder in FOLDER_IDS ? body.folder : undefined,
             to: body.to as Sender[] | undefined,
           });
+          // A folder made with /_test/folder: a rule filed the message as it arrived.
+          if (body.folder && !(body.folder in FOLDER_IDS)) msg.parentFolderId = folderId(body.folder) ?? msg.parentFolderId;
           if (body.cc) msg.ccRecipients = (body.cc as Sender[]).map(([name, address]) => ({ emailAddress: { name, address } }));
           if (body.inference) msg.inferenceClassification = body.inference;
           // A meeting request for an existing event (see POST /_test/event).
@@ -1066,6 +1114,23 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         msg.parentFolderId = dest;
         change(msg.id, "upsert", undefined, [from, dest]);
         return ok();
+      }
+      case "POST /_test/folder": {
+        // Create or change a folder: {id?, name, parent? (id or well-known name; deleteditems: deleted), hidden?, search?, gone? (deleted for good)}
+        if (body.gone) {
+          state.extraFolders.delete(body.id);
+          return ok();
+        }
+        const id = body.id ?? `folder-${state.extraFolders.size + 1}`;
+        const was = state.extraFolders.get(id);
+        state.extraFolders.set(id, {
+          id,
+          displayName: body.name ?? was?.displayName ?? "Folder",
+          isHidden: body.hidden ?? was?.isHidden ?? false,
+          parentFolderId: body.parent ? folderId(body.parent)! : (was?.parentFolderId ?? ROOT_FOLDER),
+          isSearch: body.search ?? was?.isSearch,
+        });
+        return ok({ id });
       }
       case "POST /_test/event": {
         // Create or update an event: {id, subject, start, end (ISO), allDay?, location?, response?,

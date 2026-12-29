@@ -269,6 +269,7 @@ test("a Google event can get a Meet link, and a calendar without Meet offers non
   await expect.poll(() => gmail.state.events.get("gcal-dentist")?.hangoutLink, { timeout: 10_000 }).toMatch(/^https:\/\/meet\.google\.com\//);
   const sent = gmail.state.sent.find((s) => s.kind === "update-event")!;
   expect(sent.body.conferenceData.createRequest.conferenceSolutionKey).toEqual({ type: "hangoutsMeet" });
+  await expect(page.getByTestId("event-editor")).toHaveCount(0); // it closes once the save returns, and takes keys until then
 
   // A Workspace calendar with Meet turned off: no toggle, once Google has said so.
   await gmail.control("config", { conferenceTypes: [] });

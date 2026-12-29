@@ -40,7 +40,10 @@ pub fn mode_allows(mode: &str, inference: Option<&str>) -> bool {
 /// times come to the second, so two messages in the same second would defeat a time
 /// watermark. Mail received before `not_before` is never announced, so re-downloading old
 /// mail (a wider cache window, a full resync) stays quiet.
-pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode: &str, not_before: &str) -> Result<Vec<NewMail>> {
+///
+/// `filed`: also mail that arrives in a custom folder (a rule filed it), from when PeetMail
+/// first saw the folder on.
+pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode: &str, filed: bool, not_before: &str) -> Result<Vec<NewMail>> {
     let key = format!("notified_through_id:{account_id}");
     let mark: Option<i64> = db::get_setting(conn, &key)?.and_then(|v| v.parse().ok());
     let newest: Option<i64> = conn.query_row("SELECT MAX(id) FROM messages WHERE account_id = ?1", [account_id], |r| r.get(0))?;
@@ -55,11 +58,12 @@ pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode:
     let mut stmt = conn.prepare(
         "SELECT m.conversation_id, COALESCE(NULLIF(m.from_name, ''), m.from_address, ''), m.subject, m.preview, m.inference
          FROM messages m JOIN folders f ON f.id = m.folder_id
-         WHERE m.account_id = ?1 AND f.role = 'inbox' AND m.id > ?2 AND m.is_read = 0
+         WHERE m.account_id = ?1 AND m.id > ?2 AND m.is_read = 0
+           AND (f.role = 'inbox' OR (?5 AND f.role IS NULL AND m.received_at >= f.added_at))
            AND lower(COALESCE(m.from_address, '')) <> lower(?3) AND m.received_at >= ?4
          ORDER BY m.received_at, m.id",
     )?;
-    let rows = stmt.query_map(params![account_id, mark, my_address, not_before], |r| {
+    let rows = stmt.query_map(params![account_id, mark, my_address, not_before, filed], |r| {
         Ok((
             NewMail { account_id, conversation_id: r.get(0)?, from: r.get(1)?, subject: r.get(2)?, preview: r.get(3)? },
             r.get::<_, Option<String>>(4)?,
@@ -222,12 +226,12 @@ pub fn show(app: &AppHandle, mut toasts: Vec<Toast>) {
 /// After a sync: announce new mail for every signed-in account.
 pub fn after_sync(app: &crate::context::Core) {
     let state = app.state();
-    let mode = state.preferences().map(|p| p.notify).unwrap_or_else(|_| "focused".into());
+    let (mode, filed) = state.preferences().map(|p| (p.notify, p.notify_folders)).unwrap_or_else(|_| ("focused".into(), false));
     let not_before = (chrono::Utc::now() - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let found = state.db.with(|c| {
         let mut all = Vec::new();
         for a in db::list_accounts(c)?.into_iter().filter(|a| a.signed_in) {
-            all.extend(take_new_mail(c, a.id, &a.email, &mode, &not_before)?);
+            all.extend(take_new_mail(c, a.id, &a.email, &mode, filed, &not_before)?);
         }
         Ok(all)
     });
@@ -268,33 +272,57 @@ mod tests {
             let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
             let sent = db::insert_folder(c, a, "SENT", "sentitems", "Sent")?.id;
             msg(c, a, inbox, "old", "2026-10-01T10:00:00Z", "Sam", "focused", false);
-            assert!(take_new_mail(c, a, "boris@x.com", "focused", ANY)?.is_empty(), "first sync sets the watermark only");
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.is_empty(), "first sync sets the watermark only");
 
             msg(c, a, inbox, "new", "2026-10-02T10:00:00Z", "Priya", "focused", false);
             msg(c, a, inbox, "other", "2026-10-02T10:01:00Z", "Shop", "other", false);
             msg(c, a, inbox, "read", "2026-10-02T10:02:00Z", "Jo", "focused", true);
             msg(c, a, inbox, "mine", "2026-10-02T10:03:00Z", "Boris", "focused", false);
             msg(c, a, sent, "sent", "2026-10-02T10:04:00Z", "Boris", "focused", false);
-            let got = take_new_mail(c, a, "boris@x.com", "focused", ANY)?;
+            let got = take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?;
             assert_eq!(got.iter().map(|m| m.conversation_id.as_str()).collect::<Vec<_>>(), vec!["c-new"]);
             assert_eq!(got[0].from, "Priya");
-            assert!(take_new_mail(c, a, "boris@x.com", "focused", ANY)?.is_empty(), "announced once");
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.is_empty(), "announced once");
 
             msg(c, a, inbox, "other2", "2026-10-03T10:00:00Z", "Shop", "other", false);
-            assert_eq!(take_new_mail(c, a, "boris@x.com", "all", ANY)?.len(), 1);
+            assert_eq!(take_new_mail(c, a, "boris@x.com", "all", false, ANY)?.len(), 1);
             msg(c, a, inbox, "quiet", "2026-10-04T10:00:00Z", "Sam", "focused", false);
-            assert!(take_new_mail(c, a, "boris@x.com", "off", ANY)?.is_empty());
+            assert!(take_new_mail(c, a, "boris@x.com", "off", false, ANY)?.is_empty());
             msg(c, a, inbox, "later", "2026-10-05T10:00:00Z", "Sam", "focused", false);
             // Turning them back on doesn't replay what arrived while they were off.
-            assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", ANY)?.len(), 1);
+            assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.len(), 1);
 
             // Same second as mail already announced: still new.
             msg(c, a, inbox, "same", "2026-10-05T10:00:00Z", "Jo", "focused", false);
-            assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", ANY)?.len(), 1);
+            assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.len(), 1);
 
             // Old mail stored late (a wider cache window) stays quiet.
             msg(c, a, inbox, "ancient", "2025-01-01T10:00:00Z", "Sam", "focused", false);
-            assert!(take_new_mail(c, a, "boris@x.com", "focused", "2026-10-04T00:00:00Z")?.is_empty());
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", false, "2026-10-04T00:00:00Z")?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn filed_mail_is_announced_when_asked_and_not_the_folders_backlog() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "boris@x.com", None, b"t")?.id;
+            let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+            msg(c, a, inbox, "old", "2026-10-01T10:00:00Z", "Sam", "focused", false);
+            take_new_mail(c, a, "boris@x.com", "focused", true, ANY)?;
+            let listed = db::ListedFolder { remote_id: "F".into(), name: "Clients".into(), parent_path: "".into(), total: 1, unread: 1 };
+            let folder = db::store_custom_folders(c, a, &[listed])?.due[0].0.id;
+            c.execute("UPDATE folders SET added_at = '2026-10-02T00:00:00Z' WHERE id = ?1", [folder])?;
+
+            // The folder's first sync brings mail from before PeetMail knew it.
+            msg(c, a, folder, "backlog", "2026-10-01T12:00:00Z", "Jo", "focused", false);
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", true, ANY)?.is_empty());
+            msg(c, a, folder, "ruled", "2026-10-02T12:00:00Z", "Priya", "focused", false);
+            assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", true, ANY)?.len(), 1);
+            msg(c, a, folder, "quiet", "2026-10-02T13:00:00Z", "Priya", "focused", false);
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.is_empty(), "off by default");
             Ok(())
         })
         .unwrap();

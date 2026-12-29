@@ -241,6 +241,11 @@ const SERIES_OF_TARGET: &str =
     "CASE WHEN ?5 THEN COALESCE((SELECT series_master_id FROM events WHERE account_id = ?1 AND remote_id = ?2), ?2) END";
 
 impl Op {
+    /// A move to a folder known by its id: one of the user's own, which can be deleted.
+    fn moves_to_custom_folder(&self) -> bool {
+        matches!(self, Op::Move { destination } if !matches!(destination.as_str(), "inbox" | "archive" | "deleteditems" | crate::db::JUNK_ROLE | crate::actions::SNOOZE_DEST))
+    }
+
     /// Changes to an existing event, kept in order across its whole series.
     fn is_event_change(&self) -> bool {
         matches!(self, Op::Respond { .. } | Op::UpdateEvent { .. } | Op::DeleteEvent { .. })
@@ -423,6 +428,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         // Either way a creation changes the calendar: the real event, or the placeholder removed.
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
+        let mut lost_move = false;
         state.db.with(|c| {
             let finished = result.is_ok() || result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS);
             if let (Op::Send(d), true) = (&row.op, finished) {
@@ -438,6 +444,12 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                         crate::drafts::delete(c, id, true)?;
                     }
                 }
+            }
+            // The folder it was moved to is gone (deleted elsewhere meanwhile), so on the server
+            // the message is still where it was; only a fresh sync shows it there again.
+            lost_move = result.is_err() && finished && row.op.moves_to_custom_folder();
+            if lost_move {
+                crate::db::resync_account(c, row.account_id)?;
             }
             match &result {
                 Ok(response) => {
@@ -479,7 +491,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
             Ok(())
         })?;
-        sent_any |= result.is_ok();
+        sent_any |= result.is_ok() || lost_move;
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
         }
@@ -621,7 +633,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
     mail::graph_call(state, row.account_id, method, &url, (!body.is_null()).then_some(&body), prefer).await
 }
 
-const SNOOZE_FOLDER_NAME: &str = "PeetMail Snoozed";
+pub const SNOOZE_FOLDER_NAME: &str = "PeetMail Snoozed";
 
 /// The server folder snoozed mail waits in: found by name, or created hidden (so other
 /// mail apps don't list it). Its id is cached in settings.
@@ -740,6 +752,16 @@ mod tests {
         assert!(s.contains(r#""type":"send""#));
         assert!(s.contains(r#""kind":"replyAll""#));
         assert_eq!(serde_json::from_str::<Op>(&s).unwrap(), op);
+    }
+
+    #[test]
+    fn only_moves_to_the_users_own_folders_can_lose_their_destination() {
+        let moves = |d: &str| Op::Move { destination: d.into() }.moves_to_custom_folder();
+        for known in ["inbox", "archive", "deleteditems", "junkemail", crate::actions::SNOOZE_DEST] {
+            assert!(!moves(known), "{known}");
+        }
+        assert!(moves("AAMkAGI2-clients"));
+        assert!(!Op::SetRead { value: true }.moves_to_custom_folder());
     }
 
     #[test]

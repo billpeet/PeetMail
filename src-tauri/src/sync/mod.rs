@@ -26,6 +26,7 @@ const SYNCED: &[&str] = &[
     "week_starts_on",
     "undo_send_secs",
     "notify",
+    "notify_folders",
 ];
 
 /// One setting per entry (see `items.rs`).

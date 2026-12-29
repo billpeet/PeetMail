@@ -29,6 +29,7 @@ mod items;
 mod lifecycle;
 mod logging;
 mod mail;
+mod mail_folders;
 mod meeting_links;
 mod notify;
 mod outbox;
@@ -560,6 +561,8 @@ pub fn run() {
             commands::create_event,
             commands::snooze_thread,
             commands::snooze_threads,
+            commands::move_threads,
+            commands::list_mail_folders,
             commands::unsnooze_thread,
             commands::list_snoozed,
             commands::list_snippets,

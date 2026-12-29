@@ -2,6 +2,7 @@
   // Command palette over the keymap registry: every action, searchable by name.
   import { onMount } from "svelte";
   import { displayKeys, keymap, type Binding } from "#lib/keys.svelte.js";
+  import { fuzzyScore } from "#lib/fuzzy.js";
   import { mail } from "#lib/mail.svelte.js";
 
   let query = $state("");
@@ -18,24 +19,9 @@
     return list.filter((b, i) => list.findIndex((o) => o.label === b.label) === i);
   })();
 
-  /** Subsequence match; tighter and earlier matches score higher. */
-  function score(label: string, q: string): number {
-    if (!q) return 1;
-    const l = label.toLowerCase();
-    let pos = -1;
-    let gaps = 0;
-    for (const ch of q.toLowerCase()) {
-      const next = l.indexOf(ch, pos + 1);
-      if (next < 0) return 0;
-      gaps += next - pos - 1;
-      pos = next;
-    }
-    return 100 - gaps - (l.startsWith(q.toLowerCase()) ? 0 : 10);
-  }
-
   const results = $derived(
     available
-      .map((b) => ({ b, s: score(`${b.label} ${b.group}`, query.trim()) }))
+      .map((b) => ({ b, s: fuzzyScore(`${b.label} ${b.group}`, query.trim()) }))
       .filter((r) => r.s > 0)
       .sort((a, z) => z.s - a.s)
       .map((r) => r.b),

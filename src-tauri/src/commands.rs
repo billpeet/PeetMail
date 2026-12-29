@@ -393,7 +393,7 @@ fn thread_refs(targets: Vec<ThreadRef>) -> Vec<(i64, String)> {
 }
 
 /// Applies a triage action to a conversation. Local state changes immediately; the
-/// server catches up through the outbox.
+/// server catches up through the outbox. `folder_id`: the custom folder it was taken in.
 #[tauri::command]
 pub fn thread_action(
     app: AppHandle,
@@ -402,8 +402,9 @@ pub fn thread_action(
     conversation_id: String,
     action: Action,
     undoable: Option<bool>,
+    folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
-    let entry = state.db.with(|c| actions::apply(c, account_id, &conversation_id, action))?;
+    let entry = state.db.with(|c| actions::apply_from(c, account_id, &conversation_id, action, folder_id))?;
     let changed = entry.before.len();
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
@@ -418,12 +419,33 @@ pub fn thread_action(
 /// Applies a triage action to several conversations at once (a selection), as one undo
 /// step. `changed` counts the conversations that changed.
 #[tauri::command]
-pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, action: Action) -> Result<ActionOutcome> {
+pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::apply_many(c, &targets, action))?;
+    let entries = state.db.with(|c| actions::apply_many(c, &targets, action, folder_id))?;
     let changed = entries.len();
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = actions::batch_label(&first.label, changed);
+    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    after_triage(&app, &state, accounts);
+    Ok(ActionOutcome { label: Some(label), changed })
+}
+
+/// Folders mail can be moved to or opened, of every signed-in account.
+#[tauri::command]
+pub fn list_mail_folders(state: State<'_, AppState>) -> Result<Vec<db::MailFolder>> {
+    state.db.with(|c| db::mail_folders(c))
+}
+
+/// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or
+/// Junk, when that's where they were picked.
+#[tauri::command]
+pub fn move_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    let targets = thread_refs(targets);
+    let (name, entries) = state.db.with(|c| actions::move_many(c, &targets, folder_id, from))?;
+    let changed = entries.len();
+    let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
+    let label = if changed == 1 { first.label.clone() } else { format!("Moved {changed} conversations to {name}") };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
     after_triage(&app, &state, accounts);
@@ -446,9 +468,10 @@ pub fn snooze_thread(
     account_id: i64,
     conversation_id: String,
     until: String,
+    folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
-    let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until))?;
+    let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until, folder_id))?;
     let changed = entry.snooze.is_some() as usize;
     if changed > 0 {
         push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
@@ -459,10 +482,10 @@ pub fn snooze_thread(
 
 /// Snoozes several conversations until `until`, as one undo step.
 #[tauri::command]
-pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String) -> Result<ActionOutcome> {
+pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
     let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::snooze_many(c, &targets, until))?;
+    let entries = state.db.with(|c| actions::snooze_many(c, &targets, until, folder_id))?;
     let changed = entries.len();
     let label = (changed > 0).then(|| actions::batch_label("Snoozed", changed));
     if let Some(label) = &label {

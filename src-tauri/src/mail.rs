@@ -1,5 +1,6 @@
 //! Mail sync against Microsoft Graph. Incremental via delta links, so steady-state
-//! polls are one cheap request per folder.
+//! polls are one cheap request per folder (custom folders: only those with changes, see
+//! mail_folders.rs).
 
 use chrono::{Duration, Utc};
 use reqwest::Method;
@@ -159,7 +160,7 @@ pub async fn prefetch_bodies(app: Core) {
     while tasks.join_next().await.is_some() {}
 }
 
-/// Folders kept in sync, inside the mail window. Sent is synced so threads show your
+/// Well-known folders kept in sync, inside the mail window (custom ones: mail_folders.rs). Sent is synced so threads show your
 /// replies; Archive, Deleted Items and Junk Email back the Done, Trash and Junk views.
 const SYNCED_FOLDERS: &[(&str, &str)] = &[
     ("inbox", "Inbox"),
@@ -196,23 +197,78 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         }
         return Ok(());
     }
-    for (role, name) in SYNCED_FOLDERS {
-        let folder = match ensure_folder(state, account.id, role, name).await {
-            Ok(f) => f,
-            Err(AppError::Graph { status: 404, .. }) if OPTIONAL_FOLDERS.contains(role) => {
-                log::info!("no {role} folder for account {}, not syncing it", account.id);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        let attrs = vec![crate::telemetry::attr(crate::telemetry::Key::Folder, *role)];
-        crate::telemetry::traced("sync.folder", attrs, sync_folder(app, state, account.id, &folder)).await?;
-    }
+    sync_mail(app, state, account.id).await?;
     // Calendar problems (e.g. a tenant that blocks calendar access) mustn't stop mail.
     if let Err(e) = traced("sync.calendar", vec![attr(Key::Provider, "microsoft")], crate::calendar::sync_account(app, state, account.id)).await {
         log::warn!("calendar sync failed for {}: {e}", account.email);
     }
     Ok(())
+}
+
+/// Syncs a Microsoft account's folders, then drops the mail found gone from all of them.
+async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
+    let mut gone = Vec::new();
+    let synced = sync_folders(app, state, account_id, &mut gone).await;
+    // Even when a folder failed: what the others found still counts.
+    if state.db.with(|c| db::finish_removals(c, account_id, &gone))? {
+        folders_changed(app, account_id);
+    }
+    synced
+}
+
+fn folders_changed(app: &Core, account_id: i64) {
+    let _ = app.emit(EVENT_MAIL_CHANGED, json!({ "accountId": account_id, "folderId": null }));
+}
+
+/// Syncs each folder's messages: the well-known ones, then the custom ones with changes.
+/// `gone` gets the rows of folders deleted on the server.
+async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<()> {
+    use crate::telemetry::{attr, traced, Key};
+    for (role, name) in SYNCED_FOLDERS {
+        let folder = match ensure_folder(state, account_id, role, name).await {
+            Ok(f) => f,
+            Err(AppError::Graph { status: 404, .. }) if OPTIONAL_FOLDERS.contains(role) => {
+                log::info!("no {role} folder for account {account_id}, not syncing it");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder)).await?;
+    }
+
+    // Trouble listing them mustn't stop the rest; the next sync tries again.
+    let found = match crate::mail_folders::refresh(state, account_id).await {
+        Ok(found) => found,
+        Err(e) => {
+            log::warn!("couldn't list the folders of account {account_id}: {e}");
+            return Ok(());
+        }
+    };
+    gone.extend(&found.gone);
+    if found.changed {
+        folders_changed(app, account_id);
+    }
+    for (folder, total, unread) in &found.due {
+        // Never the folder's name or id: those are the user's.
+        match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder)).await {
+            Ok(()) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
+            Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
+            Err(e) => return Err(e),
+        }
+    }
+    // The mail window moves on in the folders that weren't synced too.
+    let cutoff = mail_cutoff(state)?;
+    let pruned = state.db.with(|c| db::custom_folders(c, account_id)?.iter().try_fold(0, |n, f| Ok(n + db::prune_older_than(c, f.id, &cutoff)?)))?;
+    if pruned > 0 {
+        folders_changed(app, account_id);
+    }
+    Ok(())
+}
+
+/// The oldest date kept (the mail window).
+fn mail_cutoff(state: &AppState) -> Result<String> {
+    let limits = state.cache_limits()?;
+    Ok((Utc::now() - Duration::days(limits.cache_days)).format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
 /// The folder row for a well-known Graph folder, fetching its id on first use. A local
@@ -250,8 +306,7 @@ fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) 
 }
 
 async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Folder) -> Result<()> {
-    let limits = state.cache_limits()?;
-    let cutoff = (Utc::now() - Duration::days(limits.cache_days)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let cutoff = mail_cutoff(state)?;
 
     let full_sync = folder.delta_link.is_none();
     // Ask for the meeting type too; if Graph rejects that (400), drop it, then the date filter.
@@ -304,9 +359,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
                         continue;
                     }
                     if item.get("@removed").is_some() {
-                        db::delete_message_in_folder(&tx, account_id, folder.id, remote_id)?;
+                        db::note_removed(&tx, folder.id, remote_id)?;
                         continue;
                     }
+                    db::forget_removed(&tx, folder.id, remote_id)?;
                     let m = parse_message(item);
                     if filter_locally && m.received_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
                         continue;
@@ -417,7 +473,7 @@ pub async fn fetch_conversation(state: &AppState, account_id: i64, conversation_
 }
 
 /// Stores search results in the folders they're in: mail in Deleted Items and Junk is left
-/// out (like local search) and so are drafts; mail in folders PeetMail doesn't sync counts as archived.
+/// out (like local search) and so are drafts; mail in a folder not known yet counts as archived.
 fn keep_search_results(state: &AppState, account_id: i64, page: &Value, hit: bool, generation: u64) -> Result<usize> {
     let items = page["value"].as_array().cloned().unwrap_or_default();
     state.db.with(|c| {
@@ -436,8 +492,8 @@ fn keep_search_results(state: &AppState, account_id: i64, page: &Value, hit: boo
             let folder = folders.iter().find(|f| parent == Some(f.remote_id.as_str()));
             let folder_id = match folder {
                 Some(f) if matches!(f.role.as_deref(), Some("deleteditems" | db::JUNK_ROLE)) => continue,
-                Some(f) if f.role.is_some() => f.id,
-                _ => db::ensure_local_folder(&tx, account_id, "archive", "Archive")?.id,
+                Some(f) => f.id,
+                None => db::ensure_local_folder(&tx, account_id, "archive", "Archive")?.id,
             };
             db::keep_search_result(&tx, account_id, folder_id, &parse_message(v), hit)?;
             kept += 1;
