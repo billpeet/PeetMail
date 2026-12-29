@@ -83,7 +83,7 @@ export function findQuote(body: HTMLElement): Range | null {
   after.setStart(range.endContainer, range.endOffset);
   after.setEnd(body, body.childNodes.length);
   const own = [before.cloneContents(), after.cloneContents()];
-  if (own.every(isBlank) || own.some((part) => ANSWERS_INSIDE.test(linesIn(part).join("\n")))) return null;
+  if (own.every(isBlank) || own.some((part) => ANSWERS_INSIDE.test(linesIn(part).join(" ")))) return null;
   return range;
 }
 
@@ -114,13 +114,15 @@ function isWholeQuote(holder: HTMLElement): boolean {
   intro.setEndBefore(quote);
   const above = intro.cloneContents();
   if (/^\s*-{5,}/.test(above.textContent ?? "")) return false; // "---- Forwarded message ----"
-  const attribution = above.querySelectorAll(".gmail_attr");
-  attribution.forEach((a) => a.remove());
-  if (!isBlank(above)) {
-    // The introduction may have wrapped, but nothing comes before it.
-    const lines = linesIn(above);
-    if (attribution.length || !isIntro(lines.join(" ")) || (lines.length > 1 && (!OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l))))) return false;
-  }
+  // Gmail names its introduction, so that's known in any language; it ends in a colon in all.
+  const named = above.querySelector(".gmail_attr");
+  const lines = linesIn(named ?? above);
+  named?.remove();
+  if (named && !isBlank(above)) return false;
+  if (lines.length > 1 || !named) {
+    // It may have wrapped, but nothing comes before it.
+    if (lines.length && (!isIntro(lines.join(" ")) || (lines.length > 1 && (!OPENS.test(lines[0]) || lines.slice(1).some((l) => OPENS.test(l)))))) return false;
+  } else if (lines.length && !/[:：]$/.test(lines[0])) return false;
   const rest = holder.ownerDocument.createRange();
   rest.setStartAfter(quote);
   rest.setEnd(holder, holder.childNodes.length);

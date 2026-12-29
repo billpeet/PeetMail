@@ -7,7 +7,9 @@
 //!
 //! The draft is noted on the outbox row (`Handoff`) before each step, so a retry, also after
 //! a restart, knows what's on the server: it finishes or removes that draft, and never makes
-//! another while Graph may have sent the first.
+//! another while Graph may have sent the first. Once Graph has been asked to send a draft it's
+//! never written to again either: the same draft is sent, or, if it was changed elsewhere
+//! meanwhile, none.
 
 use std::collections::HashSet;
 
@@ -17,6 +19,7 @@ use reqwest::Method;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::draft_files::{self, DraftFile};
 use crate::draft_sync::{self, Deleted};
@@ -74,9 +77,11 @@ pub struct Handoff {
     internet_message_id: Option<String>,
     /// Made for this send alone (not a draft of yours sent through the server's copy).
     pub own: bool,
-    /// When Graph was asked to send it (UTC RFC 3339). From then on it may have gone, whatever
-    /// the answer: it's neither deleted nor made again until Graph says it's still a draft.
+    /// When Graph was first asked to send it (UTC RFC 3339). From then on it may have gone,
+    /// whatever the answer: it's neither changed, deleted nor made again.
     pub asked_at: Option<String>,
+    /// What it held at that time (`contents`).
+    asked_with: Option<String>,
     /// How often it was neither in Drafts nor among the sent mail.
     missing: u32,
 }
@@ -95,7 +100,11 @@ impl Handoff {
 
     /// What a send answers: the conversation it's in, and when it went.
     fn sent(&self) -> Value {
-        json!({ "conversationId": self.conversation, "sentAt": self.asked_at })
+        self.sent_at(self.asked_at.as_deref())
+    }
+
+    fn sent_at(&self, at: Option<&str>) -> Value {
+        json!({ "conversationId": self.conversation, "sentAt": at })
     }
 }
 
@@ -134,15 +143,19 @@ fn message_url(id: &str) -> String {
     format!("{}/me/messages/{id}", graph::base())
 }
 
-/// Asks Graph to send a finished draft, having noted that it was asked.
+/// Asks Graph to send a finished draft, having noted that it was asked and what it held.
 pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
-    let asked_before = h.asked_at.take();
-    h.asked_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let before = h.clone();
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    if h.asked_at.is_none() {
+        h.asked_with = Some(contents(state, account_id, &h.draft).await?);
+        h.asked_at = Some(now.clone());
+    }
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;
     // An empty JSON body rather than none, so the POST carries a Content-Length.
     // Once: after a 503 that sent it all the same, asking again would get another answer.
     match graph_call_once(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
-        Ok(_) => Ok(h.sent()),
+        Ok(_) => Ok(h.sent_at(Some(&now))),
         // No answer (or a server error, or no such draft any more): Graph may have sent it.
         Err(e) if outcome_unknown(&e) => match whereabouts(state, account_id, &h).await {
             Ok(Whereabouts::Sent) => Ok(h.sent()),
@@ -151,24 +164,54 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
         },
         Err(e) => {
             // Turned down, so this time it hasn't gone.
-            h.asked_at = asked_before;
-            state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+            state.db.with(|c| set_handoff(c, row, Some(&before)))?;
             Err(e)
         }
     }
 }
 
-/// An earlier attempt asked Graph to send it, and what came of that isn't known.
-async fn resume(state: &AppState, row: i64, account_id: i64, h: Handoff) -> Result<Value> {
-    match settled(state, row, account_id, h.clone()).await? {
-        Some(sent) => Ok(sent),
-        None => deliver(state, row, account_id, h).await,
+/// An earlier attempt asked Graph to send it, and what came of that isn't known. Still a
+/// draft: Graph may yet be about to send it, so it's asked again about this very draft.
+pub async fn resume(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Value> {
+    if let Some(sent) = settled(state, row, account_id, h.clone()).await? {
+        return Ok(sent);
     }
+    let now = contents(state, account_id, &h.draft).await?;
+    if h.asked_with.as_ref().is_some_and(|then| *then != now) {
+        // Someone's edits: not what you asked to send, and not PeetMail's to delete.
+        h.own = false;
+        state.db.with(|c| set_handoff(c, row, Some(&h)))?;
+        return Err(AppError::Graph { status: 409, message: "its draft was changed in Outlook before it had gone".into() });
+    }
+    deliver(state, row, account_id, h).await
+}
+
+/// A fingerprint of what a draft says, to whom, and its files.
+async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<String> {
+    let msg = message_url(draft);
+    let get = async |url: String| match graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await {
+        // Gone since it was last seen. The next attempt finds out where to.
+        Err(AppError::Graph { status: 404, .. }) => Err(AppError::Other("the draft is no longer there".into())),
+        other => other,
+    };
+    let message = get(format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients")).await?;
+    let files = get(format!("{msg}/attachments?$select=id,name,size")).await?;
+    Ok(fingerprint(&message, &files))
+}
+
+fn fingerprint(message: &Value, files: &Value) -> String {
+    let people = |k: &str| -> Vec<String> {
+        message[k].as_array().into_iter().flatten().map(|r| r["emailAddress"]["address"].as_str().unwrap_or_default().to_lowercase()).collect()
+    };
+    let mut files: Vec<String> = files["value"].as_array().into_iter().flatten().map(|f| json!([f["id"], f["name"], f["size"]]).to_string()).collect();
+    files.sort();
+    let all = json!([message["subject"], message["body"]["content"], people("toRecipients"), people("ccRecipients"), people("bccRecipients"), files]);
+    STANDARD.encode(Sha256::digest(all.to_string().as_bytes()))
 }
 
 /// What came of asking Graph to send it: what a send answers if it went, None if it's still a
 /// draft.
-pub async fn settled(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Option<Value>> {
+async fn settled(state: &AppState, row: i64, account_id: i64, mut h: Handoff) -> Result<Option<Value>> {
     match whereabouts(state, account_id, &h).await? {
         Whereabouts::Sent => Ok(Some(h.sent())),
         Whereabouts::Draft => Ok(None),
@@ -312,6 +355,22 @@ mod tests {
         assert_eq!(b["@odata.type"], "#microsoft.graph.fileAttachment");
         assert_eq!(b["contentBytes"], "aGk=");
         assert_eq!(b["name"], "a.txt");
+    }
+
+    #[test]
+    fn a_drafts_fingerprint_follows_what_would_be_sent() {
+        let message = |subject: &str, to: &str| json!({ "@odata.etag": subject.len(), "subject": subject, "body": { "content": "<p>Hi</p>" }, "toRecipients": [{ "emailAddress": { "name": to, "address": to } }] });
+        let files = |list: &[(&str, i64)]| json!({ "value": list.iter().map(|(id, size)| json!({ "id": id, "name": "plan.pdf", "size": size })).collect::<Vec<_>>() });
+        let was = fingerprint(&message("Plan", "sam@x.com"), &files(&[("a", 1), ("b", 2)]));
+        assert_eq!(was, fingerprint(&message("Plan", "Sam@x.com"), &files(&[("b", 2), ("a", 1)])), "the same, told differently");
+        for (m, f) in [
+            (message("Plans", "sam@x.com"), files(&[("a", 1), ("b", 2)])),
+            (message("Plan", "ann@x.com"), files(&[("a", 1), ("b", 2)])),
+            (message("Plan", "sam@x.com"), files(&[("a", 1)])),
+            (message("Plan", "sam@x.com"), files(&[("a", 1), ("c", 2)])), // replaced by one of the same name
+        ] {
+            assert_ne!(was, fingerprint(&m, &f));
+        }
     }
 
     #[test]

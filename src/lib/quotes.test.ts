@@ -93,6 +93,12 @@ describe("folding quoted text", () => {
     expect(fold(`<p>Ja</p><div id="divRplyFwdMsg">${de}</div><p>Freitag?</p>`)?.shown).toBe("Ja");
   });
 
+  it("Gmail's introduction, wrapped or in any language", () => {
+    for (const attr of ["On Mon, 2 Nov 2026 at 10:00, Sam Someone<br>&lt;sam@x.com&gt; wrote:<br>", "2026年11月2日(月) 10:00 Sam &lt;sam@x.com&gt;:<br>", "2026年11月2日 Sam 写道："]) {
+      expect(fold(`<p>Yes</p><div class="gmail_quote"><div class="gmail_attr">${attr}</div><blockquote>Friday?</blockquote></div>`)?.shown).toBe("Yes");
+    }
+  });
+
   it("only the text it's in, when more follows", () => {
     expect(fold(`<div class="PlainText">Yes<br>\nOn 2 Nov, Sam wrote:<br>\n&gt; Friday?</div><p>And one more thing</p>`)?.shown).toBe("YesAnd one more thing");
   });
@@ -115,6 +121,10 @@ describe("folding quoted text", () => {
     ["Outlook's empty marker", `<p>Hi</p><div id="appendonsend"></div>`],
     ["an answer that says it's in Outlook's quote", `<p>Hi Sam, answers below in red.</p><div id="divRplyFwdMsg">${OUTLOOK_HEAD}</div><p>Friday?</p><p style="color:red">Yes</p>`],
     ["comments the sender mentions", `<p>See my comments inline</p><div class="gmail_quote"><div>On 2 Nov, Sam wrote:</div><blockquote>Friday? Yes</blockquote></div>`],
+    ["an answer the sender speaks of over two lines", `<p>Hi Sam,<br>Responses in<br>red.</p><div id="divRplyFwdMsg">${OUTLOOK_HEAD}</div><p>Friday?</p><p style="color:red">Yes</p>`],
+    ["an answer under Gmail's introduction, in the same element", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote:<br>Yes, Friday</div><blockquote>Friday?</blockquote></div>`],
+    ["an answer above it", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">Yes, Friday<br>On 2 Nov, Sam wrote:</div><blockquote>Friday?</blockquote></div>`],
+    ["an answer after it, on its line", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote: Yes, Friday</div><blockquote>Friday?</blockquote></div>`],
     ["an answer before the quote, in its container", `<p>Hi</p><div class="gmail_quote"><div class="gmail_attr">On 2 Nov, Sam wrote:</div><div>Yes, Friday</div><blockquote>Friday?</blockquote></div>`],
     ["a Gmail forward with a quote in it", `<p>FYI</p><div class="gmail_quote"><div class="gmail_attr">---------- Forwarded message ---------<br>From: Sam</div><blockquote>Friday?</blockquote></div>`],
     ["an Apple Mail forward", `<p>FYI</p><blockquote type="cite">Begin forwarded message:<br>From: Sam<br>Friday?</blockquote>`],

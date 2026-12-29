@@ -5,6 +5,8 @@ let resolveRows: (rows: unknown[]) => void = () => {};
 const removed: number[] = [];
 const saved: { id: number | null; draft: Record<string, unknown> & { body: string } }[] = [];
 const deleted: number[] = [];
+/** A save doesn't answer until this has. */
+let slowSave: Promise<void> = Promise.resolve();
 const sentInputs: { draftId?: number | null }[] = [];
 let listDrafts: () => Promise<unknown[]> = () => Promise.resolve([]);
 vi.mock("./api", () => ({
@@ -14,7 +16,7 @@ vi.mock("./api", () => ({
     recentOpens: () => Promise.resolve([]),
     removeDraftFiles: (ids: number[]) => (removed.push(...ids), Promise.resolve()),
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
-    saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), Promise.resolve(id ?? 100 + saved.length)),
+    saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), slowSave.then(() => id ?? 100 + saved.length)),
     deleteDraft: (id: number) => (deleted.push(id), Promise.resolve()),
     listDrafts: () => listDrafts(),
     scheduledSends: () => Promise.resolve([]),
@@ -127,6 +129,39 @@ describe("drafts", () => {
     expect(saved).toEqual([]);
   });
 
+  it("thrown away while it's being saved for the first time, its conversation doesn't open it again", async () => {
+    reset();
+    const answer = { kind: "reply" as const, conversationId: "a", to: "p@x.com", body: "never mind" };
+    mail.threads = [row("a")];
+    mail.selected = 0;
+    mail.view = "reader";
+    mail.threadFor = "a";
+    let answerSave = () => {};
+    slowSave = new Promise((r) => (answerSave = r));
+    // The list has the draft from its save until it's deleted.
+    listDrafts = () => Promise.resolve(deleted.includes(101) ? [] : [{ id: 101, accountId: 1, updatedAt: "2026-10-28T00:00:00Z", draft: composer(answer) }]);
+    mail.composer = composer(answer);
+    mail.autosave(mail.composer!);
+    await settle();
+    const gone = mail.discardComposer();
+    answerSave();
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+      await mail.refreshDrafts(); // the backend says so after each save
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+    }
+    await gone;
+    await settle();
+    mail.followScreen();
+    expect(mail.composer).toBeNull();
+    expect(deleted).toEqual([101]);
+    slowSave = Promise.resolve();
+    listDrafts = () => Promise.resolve([]);
+    mail.view = "list";
+    mail.threadFor = null;
+  });
+
   it("sending hands the files to the outbox and removes the draft, without saving it again", async () => {
     reset();
     const c = composer({ to: "p@x.com", body: "go", draftId: 7, attachments: [file(5)] });
@@ -172,6 +207,19 @@ describe("drafts", () => {
       mail.threadFor = null;
     }
   });
+});
+
+it("a conversation from Recent Opens isn't in the mailbox behind it, so e and # do what they do in the inbox", () => {
+  const { mailbox } = mail;
+  for (const [box, action, there] of [["snoozed", "archive", "archiveSnoozed"], ["done", "archive", "moveToInbox"], ["trash", "trash", "moveToInbox"], ["junk", "spam", "notSpam"]] as const) {
+    mail.mailbox = box;
+    mail.pinned = null;
+    expect(mail.triageFor(action)).toBe(there);
+    mail.pinned = row("elsewhere");
+    expect(mail.triageFor(action)).toBe(action);
+  }
+  mail.pinned = null;
+  mail.mailbox = mailbox;
 });
 
 describe("sending", () => {

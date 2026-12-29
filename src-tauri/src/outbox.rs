@@ -685,13 +685,8 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
         }
         // An earlier attempt may have sent it: that comes first.
         Op::Send(_) if row.handoff.as_ref().is_some_and(|h| h.asked_at.is_some() && !h.own) => {
-            if let Some(sent) = crate::graph_send::settled(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await? {
-                return Ok(sent);
-            }
-            // Still a draft, which may have been changed in Outlook since: it goes as you
-            // wrote it here, or not at all.
-            let Op::Send(d) = &row.op else { unreachable!() };
-            return crate::draft_sync::send_server_copy(state, row.id, row.account_id, d).await;
+            let _lock = state.drafts_lock.lock().await;
+            return crate::graph_send::resume(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await;
         }
         // A draft started elsewhere goes through the server's copy, keeping its threading.
         Op::Send(d) if crate::draft_sync::server_copy_to_send(state, d)?.is_some() => {

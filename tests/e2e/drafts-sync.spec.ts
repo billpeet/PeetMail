@@ -170,7 +170,6 @@ test("a draft from Outlook that has to be sent again goes as it was written here
   await expect(draftRows(page)).toHaveCount(1);
   await page.keyboard.press("Enter");
   await page.getByTestId("compose-body").click();
-  // Turned down once, and changed in Outlook before the next go.
   await fake.control("config", { refuseSend: 1 });
   await page.keyboard.press("Control+Enter");
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
@@ -178,7 +177,41 @@ test("a draft from Outlook that has to be sent again goes as it was written here
   const sent = sentOfKind(fake, "new")[0];
   expect(addresses(sent.to)).toEqual(["priya@fabrikam.io"]);
   expect(sent.html).toContain("Hi Priya");
-  expect(sent.html).not.toContain("Changed in Outlook");
+  // Outlook may have been about to send it after all: the draft was left as it was.
+  const asked = fake.state.requests.findIndex((r) => r.path.endsWith("/send"));
+  expect(fake.state.requests.slice(asked + 1).filter((r) => /\/messages(\/draft-|$)/.test(r.path) && r.method !== "GET").map((r) => r.path.split("/").at(-1))).toEqual(["send"]);
+});
+
+test("a draft from Outlook that goes a while after Outlook reported a failure isn't sent again", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await page.getByTestId("compose-body").click();
+  await fake.control("config", { slowSend: 1 });
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  await page.waitForTimeout(4000);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+  expect(sentOfKind(fake, "draft-create")).toHaveLength(0);
+  expect(fake.state.drafts.size).toBe(0);
+});
+
+test("a draft from Outlook that was changed there before it had gone is back in Drafts, not sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await page.getByTestId("compose-body").click();
+  await fake.control("config", { refuseSend: 1, editRefused: true });
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
+  await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /changed in Outlook/);
+  expect(sentOfKind(fake, "new")).toHaveLength(0);
+  await expect(draftRows(page)).toHaveCount(1);
 });
 
 test.describe("undo send", () => {

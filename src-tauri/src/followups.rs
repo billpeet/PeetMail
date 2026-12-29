@@ -61,10 +61,10 @@ fn stamp(at: chrono::DateTime<chrono::Utc>) -> String {
     at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
-/// A time to the second, which is all that mail has: as text, "10:00:00Z" is later than
+/// Whether a stored time is later than `than`. As text, "10:00:00Z" is later than
 /// "10:00:00.900Z".
-fn second(at: &str) -> &str {
-    at.get(..19).unwrap_or(at)
+fn later(at: &str, than: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|t| t > than)
 }
 
 pub fn get(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<Option<Followup>> {
@@ -138,7 +138,8 @@ pub fn put_off(conn: &Connection, account_id: i64, conversation_id: &str, f: Fol
 
 /// A message went out. `response`: what the server said, which for a message with a reminder
 /// has its conversation. `times`: when it was meant to go, and when it did. Answering a
-/// conversation that had come up settles it. Returns whether any reminder changed.
+/// conversation that had come up settles it (not if the answer had gone before that, which can
+/// come out late). Returns whether any reminder changed.
 pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value, times: Times) -> Result<bool> {
     let answers: Option<String> = match d.reference_message_id.filter(|_| d.kind != DraftKind::New) {
         Some(id) => conn.query_row("SELECT conversation_id FROM messages WHERE id = ?1 AND account_id = ?2", params![id, account_id], |r| r.get(0)).optional()?,
@@ -146,7 +147,7 @@ pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value, tim
     };
     let mut changed = false;
     if let Some(c) = &answers
-        && get(conn, account_id, c)?.is_some_and(|f| f.fired_at.is_some()) {
+        && get(conn, account_id, c)?.and_then(|f| f.fired_at).is_some_and(|fired| !later(&fired, times.went)) {
         replace(conn, account_id, c, None)?;
         changed = true;
     }
@@ -157,7 +158,7 @@ pub fn sent(conn: &Connection, account_id: i64, d: &Draft, response: &Value, tim
         return Ok(changed);
     };
     // Known to have gone only now, and you've written there again since: that one's waiting.
-    if get(conn, account_id, &conversation_id)?.is_some_and(|f| second(&f.since) > second(&stamp(times.went))) {
+    if get(conn, account_id, &conversation_id)?.is_some_and(|f| later(&f.since, times.went)) {
         return Ok(changed);
     }
     // Only what comes after it is an answer to it, not what had come in before it went.
@@ -548,7 +549,10 @@ mod tests {
             assert!(!sent(c, a, &nudge, &Value::Null, went)?, "still waiting: keeps waiting");
             make_due(c);
             check(c)?;
-            assert!(sent(c, a, &nudge, &Value::Null, went)?);
+            assert!(!sent(c, a, &nudge, &Value::Null, went)?, "it had gone before that, and nobody answered it");
+            assert!(get(c, a, "q")?.unwrap().fired_at.is_some());
+            let now = chrono::Utc::now();
+            assert!(sent(c, a, &nudge, &Value::Null, Times { planned: now, went: now })?);
             assert_eq!(get(c, a, "q")?, None);
             assert!(sent(c, a, &Draft { remind_at: Some(at.into()), ..nudge }, &json!({ "conversationId": "q" }), went)?);
             assert_eq!(get(c, a, "q")?.unwrap().since, "2026-11-20T08:00:00.000Z");
@@ -742,7 +746,8 @@ mod tests {
             assert!(!send(c, "2026-11-20T10:00:00Z", "2026-12-01T08:00:00Z")?);
             let f = get(c, a, "x")?.unwrap();
             assert_eq!((f.until.as_str(), f.since.as_str()), ("2026-12-02T08:00:00.000Z", "2026-11-20T11:00:00.000Z"));
-            assert!(send(c, "2026-11-20T12:00:00Z", "2026-12-03T08:00:00Z")?, "a later one does replace it");
+            assert!(send(c, "2026-11-20T12:00:00.900Z", "2026-12-03T08:00:00Z")?, "a later one does replace it");
+            assert!(!send(c, "2026-11-20T12:00:00.100Z", "2026-12-04T08:00:00Z")?, "also within a second");
             Ok(())
         })
         .unwrap();

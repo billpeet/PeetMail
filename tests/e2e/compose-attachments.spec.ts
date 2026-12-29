@@ -261,6 +261,46 @@ test("a send that went out although Graph said it was busy isn't repeated", asyn
   expect(fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/send"))).toHaveLength(1);
 });
 
+test("a send that goes a while after Outlook reported a failure isn't repeated", async ({ inbox: page, fake }) => {
+  await fake.control("config", { slowSend: 1 });
+  await startNew(page, "priya@fabrikam.io", "Only once");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  await page.waitForTimeout(4000);
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+  expect(sentOfKind(fake, "draft-create")).toHaveLength(1);
+});
+
+test("a send whose copy was changed in Outlook before it had gone isn't sent, and leaves that copy", async ({ inbox: page, fake }) => {
+  await fake.control("config", { refuseSend: 1, editRefused: true });
+  await startNew(page, "priya@fabrikam.io", "Plan");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
+  await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /changed in Outlook/);
+  await page.waitForTimeout(2000);
+  expect(sentOfKind(fake, "new")).toHaveLength(0);
+  expect([...fake.state.drafts.values()].map((d) => d.html)).toContain("<p>Changed in Outlook</p>");
+});
+
+test("told to slow down, a send waits with its message instead of making another", async ({ inbox: page, fake }) => {
+  await fake.control("config", { throttleSend: 1 });
+  await startNew(page, "priya@fabrikam.io", "Plan");
+  await page.getByTestId("compose-file-input").setInputFiles([file("a.txt", "a")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").focus();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(fake.state.config.throttleSend).toBe(0);
+  expect(sentOfKind(fake, "draft-create")).toHaveLength(1);
+});
+
 test("sending twice before a forward's attachments are known still asks about the missing one", async ({ inbox: page, fake }) => {
   await row(page, "conv-plain").click();
   await page.keyboard.press("Enter");

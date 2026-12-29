@@ -544,7 +544,8 @@ class MailStore {
    * inbox; in Junk `e` and `!` mean "not spam".
    */
   triageFor(action: "archive" | "trash" | "spam"): Action {
-    if (this.search !== null) return action;
+    // Search results, and a conversation from Recent Opens, aren't in the mailbox behind them.
+    if (this.search !== null || this.pinned) return action;
     if (this.mailbox === "snoozed" && action === "archive") return "archiveSnoozed";
     if (this.mailbox === "junk") return action === "trash" ? "trash" : "notSpam";
     if (this.mailbox === "done" && action === "archive") return "moveToInbox";
@@ -911,7 +912,9 @@ class MailStore {
 
   /** `1` / the rail: back to mail from wherever you are (the calendar, the reader stays). */
   showMail() {
-    if (this.view === "calendar") this.view = "list";
+    if (this.view !== "calendar") return;
+    this.view = "list";
+    this.pinned = null;
   }
 
   /** q: shows the earlier messages that replies in the open conversation repeat, or folds them away. */
@@ -1255,7 +1258,7 @@ class MailStore {
     this.snoozeTargets = [];
     try {
       const batch = targets.length > 1;
-      const inSnoozed = this.#special === "snoozed";
+      const inSnoozed = this.#special === "snoozed" && !this.pinned;
       const out = batch
         ? await api.snoozeThreads(targets.map(ref), until.toISOString(), this.#viewedFolder, inSnoozed)
         : await api.snoozeThread(targets[0].accountId, targets[0].conversationId, until.toISOString(), this.#viewedFolder, inSnoozed);
@@ -1489,6 +1492,7 @@ class MailStore {
   async discardComposer() {
     const c = this.#composer;
     if (!c) return;
+    this.#discarding.add(c);
     this.#forgetDraft(c.draftId);
     this.#composer = null;
     await this.#queueDraftOp(async () => {
@@ -1496,6 +1500,7 @@ class MailStore {
       // Files added since the last save aren't in the draft yet.
       if (c.attachments.length) await api.removeDraftFiles(c.attachments.map((f) => f.id));
     }).catch(() => {});
+    this.#discarding.delete(c);
     this.refreshDrafts();
     this.showToast({ text: "Draft discarded" });
   }
@@ -1524,13 +1529,17 @@ class MailStore {
   }
 
   #draftsAsked = 0;
+  /** Composers being thrown away. A save on its way may still give one its draft, which the
+   * list has until it's deleted. */
+  #discarding = new Set<ComposerState>();
 
   async refreshDrafts() {
     const asked = ++this.#draftsAsked;
     try {
       const drafts = await api.listDrafts();
       if (asked !== this.#draftsAsked) return; // a newer list is on its way, or here
-      this.drafts = drafts;
+      const going = new Set([...this.#discarding].map((c) => c.draftId));
+      this.drafts = drafts.filter((d) => !going.has(d.id));
     } catch {
       return;
     }
