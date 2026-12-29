@@ -6,7 +6,6 @@
 import {
   chatApi,
   emptyDraft,
-  filterChats,
   isEmptyDraft,
   latestFirst,
   pendingBubble,
@@ -16,6 +15,7 @@ import {
   type ChatListing,
   type ChatMessage,
   type Draft,
+  type Hit,
   type Loaded,
   type Outgoing,
   type Pending,
@@ -24,6 +24,7 @@ import {
   type Sent,
   type View,
 } from "./chat";
+import { formatSendAt } from "./format";
 
 const ACCOUNT_KEY = "peetmail.chatAccount";
 /** Clicking in and out of the window doesn't ask Teams again within this. */
@@ -31,6 +32,8 @@ const REFOCUS_MS = 15_000;
 /** Going past a chat with j or k doesn't read it, or ask Teams about it. */
 const DWELL_MS = 700;
 const SAVE_DRAFT_MS = 400;
+/** Timers don't count time asleep, and can't be set further than weeks ahead. */
+const WAKE_CHECK_MS = 60_000;
 
 class ChatStore {
   accounts = $state<ChatAccount[] | null>(null);
@@ -42,14 +45,15 @@ class ChatStore {
   loading = $state(false);
   error = $state<string | null>(null);
   toast = $state<{ text: string; undo?: boolean; error?: boolean } | null>(null);
-  overlay = $state<"new" | "help" | "jump" | null>(null);
+  overlay = $state<"new" | "help" | "jump" | "snooze" | null>(null);
   view = $state<View>("inbox");
-  filter = $state("");
   /** The highlighted chat (j/k), and the open one. */
   cursorId = $state<string | null>(null);
   openId = $state<string | null>(null);
   loaded = $state.raw<Record<string, Loaded>>({});
   outbox = $state.raw<Pending[]>([]);
+  /** Where the open chat had been read to when it was opened: what's after it is new. */
+  newFrom = $state<number | null>(null);
   loadingOlder = $state(false);
   /** The message keys act on; null means the last one. */
   messageId = $state<string | null>(null);
@@ -63,15 +67,19 @@ class ChatStore {
   #refreshedAt = 0;
   #toastTimer: ReturnType<typeof setTimeout> | undefined;
   #dwellTimer: ReturnType<typeof setTimeout> | undefined;
+  #wakeTimer: ReturnType<typeof setTimeout> | undefined;
   #draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Queueing goes one at a time, so two quick messages arrive in the order they were written. */
   #queueing: Promise<void> = Promise.resolve();
 
   readonly account = $derived(this.accounts?.find((a) => a.id === this.accountId) ?? null);
   readonly inbox = $derived(this.chats.filter((c) => !c.done));
-  readonly done = $derived(this.chats.filter((c) => c.done));
-  /** Finding a chat looks in both halves. */
-  readonly visible = $derived(this.filter.trim() ? filterChats(this.chats, this.filter) : this.view === "done" ? this.done : this.inbox);
+  /** Snoozed ones first, soonest back on top. */
+  readonly done = $derived.by(() => {
+    const snoozed = this.chats.filter((c) => c.done && c.wakeAt !== null).sort((a, b) => a.wakeAt! - b.wakeAt!);
+    return [...snoozed, ...this.chats.filter((c) => c.done && c.wakeAt === null)];
+  });
+  readonly visible = $derived(this.view === "done" ? this.done : this.inbox);
   readonly open = $derived(this.chats.find((c) => c.id === this.openId) ?? null);
   readonly current = $derived(this.visible.find((c) => c.id === this.cursorId) ?? null);
   readonly thread = $derived(this.openId ? this.loaded[this.openId] : undefined);
@@ -102,7 +110,7 @@ class ChatStore {
     try {
       const { chats, drafts, outbox } = await chatApi.start(id);
       if (id !== this.accountId) return;
-      this.chats = chats;
+      this.#setChats(chats);
       this.drafts = drafts;
       this.outbox = outbox;
       this.cursorId = this.inbox[0]?.id ?? null;
@@ -136,7 +144,7 @@ class ChatStore {
     this.openId = this.cursorId = this.messageId = this.reactingTo = null;
     this.editing = null;
     this.error = null;
-    this.filter = "";
+    this.newFrom = null;
     this.view = "inbox";
     this.undoable = null;
     this.#refreshing = null;
@@ -146,6 +154,7 @@ class ChatStore {
   /** The window came to the front. */
   refocus() {
     if (!this.account?.connected) return;
+    this.#wake();
     if (Date.now() - this.#refreshedAt > REFOCUS_MS) this.refresh();
     else this.#readOpen();
   }
@@ -179,8 +188,23 @@ class ChatStore {
   }
 
   #take(list: ChatListing) {
-    this.chats = list.chats;
+    this.#setChats(list.chats);
     this.moreChats = list.next;
+  }
+
+  #setChats(chats: Chat[]) {
+    this.chats = latestFirst(chats);
+    this.#wake();
+  }
+
+  /** Brings back the snoozed chats that are due, here: Rust says the same when it's next asked. */
+  #wake() {
+    clearTimeout(this.#wakeTimer);
+    const now = Date.now();
+    const due = (c: Chat) => c.done && c.wakeAt !== null && c.wakeAt <= now;
+    if (this.chats.some(due)) this.chats = latestFirst(this.chats.map((c) => (due(c) ? { ...c, done: false } : c)));
+    const next = Math.min(...this.chats.flatMap((c) => (c.done && c.wakeAt !== null ? [c.wakeAt] : [])));
+    if (next < Infinity) this.#wakeTimer = setTimeout(() => this.#wake(), Math.min(next - now + 50, WAKE_CHECK_MS));
   }
 
   async loadMoreChats() {
@@ -207,8 +231,11 @@ class ChatStore {
     if (accountId === this.accountId) this.#setLoaded(chatId, fresh);
   }
 
-  /** Shows a chat from disk at once. `skim`: passing by with j or k, so it isn't read or asked about yet. */
-  async openChat(chatId: string, { skim = false } = {}) {
+  /**
+   * Shows a chat from disk at once. `skim`: passing by with j or k, so it isn't read or asked
+   * about yet. `at`: goes to that message.
+   */
+  async openChat(chatId: string, { skim = false, at = null }: { skim?: boolean; at?: string | null } = {}) {
     const id = this.accountId;
     if (id === null) return;
     clearTimeout(this.#dwellTimer);
@@ -217,7 +244,16 @@ class ChatStore {
       this.openId = chatId;
       this.messageId = this.reactingTo = null;
       this.editing = null;
+      this.newFrom = null;
+      this.#noteNew();
     }
+    if (at && !this.loaded[chatId]?.messages.some((m) => m.id === at)) {
+      const reaching = await chatApi.cached(id, chatId, at).catch(() => null);
+      if (id !== this.accountId) return;
+      if (reaching?.messages.length) this.#setLoaded(chatId, reaching);
+      if (this.openId !== chatId) return;
+    }
+    if (at) this.messageId = at;
     if (!this.loaded[chatId]) {
       const cached = await chatApi.cached(id, chatId).catch(() => null);
       if (id !== this.accountId) return;
@@ -245,6 +281,7 @@ class ChatStore {
     clearTimeout(this.#dwellTimer);
     this.openId = this.messageId = this.reactingTo = null;
     this.editing = null;
+    this.newFrom = null;
   }
 
   async loadOlder() {
@@ -268,13 +305,21 @@ class ChatStore {
   /** Marks the open chat read, if you're looking at it and its messages are on screen. */
   #readOpen() {
     const c = this.open;
-    if (c?.unread && this.loaded[c.id] && document.hasFocus()) this.#mark(c, false);
+    if (!c?.unread || !this.loaded[c.id] || !document.hasFocus()) return;
+    this.#noteNew();
+    this.#mark(c, false);
+  }
+
+  /** Remembers where the open chat was read to, before it's marked read. */
+  #noteNew() {
+    if (this.open?.unread) this.newFrom = this.open.readAt;
   }
 
   #mark(c: Chat, unread: boolean) {
-    this.#patchChat(c.id, { unread });
+    const last = Date.parse(c.lastAt);
+    this.#patchChat(c.id, { unread, readAt: unread ? last - 1 : last });
     chatApi.mark(this.accountId!, c.id, unread).catch((e) => {
-      this.#patchChat(c.id, { unread: !unread });
+      this.#patchChat(c.id, { unread: !unread, readAt: c.readAt });
       this.#fail(`Couldn't mark the chat ${unread ? "unread" : "read"}: ${e}`);
     });
   }
@@ -300,7 +345,6 @@ class ChatStore {
   // ---------- inbox and done ----------
 
   setView(view: View) {
-    this.filter = "";
     if (this.view === view) return;
     this.view = view;
     this.closeChat();
@@ -309,37 +353,49 @@ class ChatStore {
 
   /** e: the chat goes to Done until somebody writes in it; from Done, back to the inbox. */
   toggleDone(c = this.current) {
-    if (!c) return;
-    const done = !c.done;
+    if (c) this.#move(c, !c.done, null, c.done ? "Back in the inbox" : "Done");
+  }
+
+  /** h: Done until then, or until somebody writes in it. */
+  snooze(until: Date) {
+    this.overlay = null;
+    const c = this.current;
+    if (c) this.#move(c, true, until.getTime(), `Snoozed until ${formatSendAt(until.toISOString())}`);
+  }
+
+  /** Between the inbox and Done, the next chat taking its place. */
+  #move(c: Chat, done: boolean, wakeAt: number | null, said: string) {
     const list = this.visible;
     const at = list.findIndex((x) => x.id === c.id);
-    // Finding a chat shows both halves, so nothing leaves the list there.
-    const stays = !!this.filter.trim();
     const wasOpen = this.openId === c.id;
-    this.#setDone(c.id, done);
-    // Dealt with is read, in Teams too.
-    if (done && c.unread) this.#mark(c, false);
-    if (!stays) {
+    this.#put(c.id, done, wakeAt);
+    // Dealt with is read, in Teams too. A snoozed one comes back as it was.
+    const read = done && wakeAt === null && c.unread;
+    if (read) this.#mark(c, false);
+    if (!this.visible.some((x) => x.id === c.id)) {
       const next = list[at + 1] ?? list[at - 1] ?? null;
       if (this.cursorId === c.id) this.cursorId = next?.id ?? null;
       // Like mail: with a chat open, the next one takes its place.
       if (wasOpen && next) this.openChat(next.id, { skim: true });
       else if (wasOpen) this.closeChat();
     }
-    this.#undo(done ? "Done" : "Back in the inbox", () => {
-      this.#setDone(c.id, !done);
-      if (done && c.unread) this.#mark(c, true);
+    this.#undo(said, () => {
+      this.#put(c.id, c.done, c.wakeAt);
+      if (read) this.#mark(c, true);
       if (!this.visible.some((x) => x.id === c.id)) return;
       if (wasOpen) this.openChat(c.id);
       else this.cursorId = c.id;
     });
   }
 
-  #setDone(chatId: string, done: boolean) {
+  #put(chatId: string, done: boolean, wakeAt: number | null) {
     const accountId = this.accountId!;
-    this.#patchChat(chatId, { done });
-    chatApi.done(accountId, chatId, done).catch((e) => {
-      if (accountId === this.accountId) this.#patchChat(chatId, { done: !done });
+    const was = this.chats.find((c) => c.id === chatId);
+    const show = (change: Partial<Chat>) => this.#setChats(this.chats.map((c) => (c.id === chatId ? { ...c, ...change } : c)));
+    show({ done, wakeAt });
+    const told = done && wakeAt !== null ? chatApi.snooze(accountId, chatId, wakeAt) : chatApi.done(accountId, chatId, done);
+    told.catch((e) => {
+      if (accountId === this.accountId && was) show({ done: was.done, wakeAt: was.wakeAt });
       this.#fail(String(e));
     });
   }
@@ -377,7 +433,7 @@ class ChatStore {
     clearTimeout(this.#draftTimers.get(chatId));
     this.#draftTimers.delete(chatId);
     this.drafts[chatId] = emptyDraft();
-    this.messageId = null;
+    this.messageId = this.newFrom = null;
     const p: Pending = { id: crypto.randomUUID(), chatId, at: Date.now(), state: "queued", error: null, out };
     this.outbox = [...this.outbox, p];
     this.#queueing = this.#queueing.then(() => chatApi.send(id, chatId, p.id, out)).catch((e) => this.sent({ accountId: id, chatId, id: p.id, error: String(e) }));
@@ -495,11 +551,16 @@ class ChatStore {
   }
 
   /** Opens a chat wherever it is, with the list showing the half it's in. */
-  async goTo(chatId: string) {
+  async goTo(chatId: string, at: string | null = null) {
     this.overlay = null;
-    this.filter = "";
     this.view = this.chats.find((c) => c.id === chatId)?.done ? "done" : "inbox";
-    await this.openChat(chatId);
+    await this.openChat(chatId, { at });
+  }
+
+  /** Messages on this PC with these words. */
+  search(words: string): Promise<Hit[]> {
+    // One letter starts half the words there are.
+    return words.length > 1 ? chatApi.search(this.accountId!, words) : Promise.resolve([]);
   }
 
   // ---------- moving ----------

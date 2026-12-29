@@ -33,7 +33,7 @@ use crate::state::AppState;
 
 use html::{Image, Mention};
 use parse::{Chat, Message, Person, Quote};
-use store::{Before, Known, Start, Window, PAGE};
+use store::{Before, Hit, Known, Start, Window, PAGE};
 
 /// Reads, sends, edits, reacts and creates chats. Users can consent to it themselves, unless
 /// their organisation turned that off.
@@ -265,10 +265,21 @@ async fn fetch(state: &AppState, account_id: i64, me: &Me, chat_id: &str) -> Res
     state.chats.replace(&me.acct, chat_id, &page.items, parse::last_change(&v).as_deref(), page.next.is_none())
 }
 
-/// A chat as it's cached. No network.
+/// A chat as it's cached: its newest page, or far enough back to show the message `around`.
+/// No network.
 #[tauri::command]
-pub async fn chat_cached(state: State<'_, AppState>, account_id: i64, chat_id: String) -> Result<Window> {
-    state.chats.window(&acct_of(&state, account_id)?, &chat_id, None)
+pub async fn chat_cached(state: State<'_, AppState>, account_id: i64, chat_id: String, around: Option<String>) -> Result<Window> {
+    let acct = acct_of(&state, account_id)?;
+    match around {
+        Some(id) => state.chats.around(&acct, &chat_id, &id),
+        None => state.chats.window(&acct, &chat_id, None),
+    }
+}
+
+/// Messages on this PC with these words. No network.
+#[tauri::command]
+pub async fn chat_search(state: State<'_, AppState>, account_id: i64, query: String) -> Result<Vec<Hit>> {
+    state.chats.search(&acct_of(&state, account_id)?, &query, 20)
 }
 
 /// A chat brought up to date, from the oldest message on screen (`from`) on.
@@ -440,6 +451,12 @@ pub async fn chat_mark(state: State<'_, AppState>, account_id: i64, chat_id: Str
 #[tauri::command]
 pub async fn chat_done(state: State<'_, AppState>, account_id: i64, chat_id: String, done: bool) -> Result<()> {
     state.chats.set_done(&acct_of(&state, account_id)?, &chat_id, done)
+}
+
+/// Puts a chat away until `wake_at` (milliseconds since 1970), or until somebody writes in it.
+#[tauri::command]
+pub async fn chat_snooze(state: State<'_, AppState>, account_id: i64, chat_id: String, wake_at: i64) -> Result<()> {
+    state.chats.snooze(&acct_of(&state, account_id)?, &chat_id, wake_at)
 }
 
 /// People in the organisation whose name or address starts with `query`.

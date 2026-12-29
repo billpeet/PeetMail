@@ -620,6 +620,8 @@ pub fn run() {
             chat::chat_react,
             chat::chat_mark,
             chat::chat_done,
+            chat::chat_snooze,
+            chat::chat_search,
             chat::chat_people,
             chat::chat_create,
             chat::chat_image,

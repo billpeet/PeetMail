@@ -17,6 +17,7 @@ The window shows `chat.db`, and Teams only brings that up to date. It's a file o
 - **Chats and messages.** A chat's cached messages are always an unbroken run up to the newest, with the latest `lastModifiedDateTime` seen. The next fetch asks only for what changed after that, which covers new messages, edits, deletes and reactions. If a full page (50) comes back there may be more, so the run starts over from the newest page. Older messages load from disk, then from Teams.
 - **Ahead of time.** After a refresh, new messages for up to 12 inbox chats are fetched, three at a time, so opening one is instant. A refresh only ever follows something the user did.
 - **Limits.** Messages go by the same number of days as mail (`cache_days`), pictures at 200 MB, least recently seen first. Signing an account out removes its chats. Like mail, it isn't encrypted.
+- **Search.** Messages are indexed by their words and file names (FTS5) as they're cached, so searching covers what's on this PC and not all of Teams. The index holds no copy of the text, and words of deleted messages are wiped from it.
 - **Drafts and unsent messages.** A message goes to the outbox table first and is sent from there in order, with or without the window. One that was on its way when PeetMail closed comes back as failed: whether Teams has it isn't known, and sending it twice is worse.
 
 Raise `PARSER` in `store.rs` when `parse.rs` or `html.rs` start producing something different, so cached messages are fetched again.
@@ -24,6 +25,8 @@ Raise `PARSER` in `store.rs` when `parse.rs` or `html.rs` start producing someth
 ## Inbox and Done
 
 Teams has no such thing as a finished chat, so this is PeetMail's own, and only on this PC. A chat marked done stays done until somebody else writes in it. My own messages (from the phone too) and events like "Sam added Kim" don't bring it back. Answering doesn't finish a chat by itself; Ctrl+Enter sends and finishes.
+
+A snoozed chat is a done one with a time on it (`wake_at`): it's in Done until then, or until somebody writes. The window brings it back with a timer of its own, which asks Teams nothing. With the window closed nothing happens until it's next opened; there are no notifications for chat yet.
 
 A chat seen for the first time starts in Done if it's read and either I wrote last or it's more than a week old.
 

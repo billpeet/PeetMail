@@ -20,11 +20,10 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
   import { Bold, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
-  import { attachmentRoom, fileSize } from "#lib/format.js";
+  import { formatSendAt, attachmentRoom, fileSize } from "#lib/format.js";
   import { latestOnly, STALE } from "#lib/latest.js";
   import { narrow } from "#lib/contacts.js";
   import { parseSendTime } from "#lib/quickAdd.js";
-  import { formatSendAt } from "#lib/mail.svelte.js";
   import { expandSnippet, matchSnippets, snippetTrigger, type Snippet } from "#lib/snippets.js";
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";

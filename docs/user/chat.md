@@ -14,6 +14,14 @@ Chats work like your mail. **Inbox** holds the ones you haven't dealt with. Pres
 
 A chat you answer stays in the inbox until you press **e**. To do both at once, send with **Ctrl+Enter**. Marking a chat done also marks it read in Teams, but Done itself is only in PeetMail on this PC.
 
+Press **h** to snooze a chat instead. It waits in Done and comes back on top of the inbox at the time you pick, or sooner if somebody writes in it. PeetMail doesn't notify you when it does.
+
+## Finding things
+
+Press **/** or **Ctrl+K** and type. You get chats, people in your organisation, messages, and commands. Choosing a message opens its chat at that place. Search covers the messages kept on this PC: the chats you've opened, and those in your inbox. For anything older, search in Teams.
+
+A **New** line in a chat shows where you'd read to. Press **G** to go to the latest message.
+
 ## Keys
 
 | Keys | |
@@ -21,15 +29,17 @@ A chat you answer stays in the inbox until you press **e**. To do both at once, 
 | **j** / **k** | Next / previous chat |
 | **Enter** | Open the chat; again to start writing |
 | **e** | Done; in Done, back to the inbox |
+| **h** | Snooze |
 | **u** | Mark read / unread |
 | **z** | Undo |
 | **Tab**, or **g i** / **g e** | Switch between Inbox and Done |
-| **Ctrl+K** | Jump to a chat, anyone in your organisation, or a command |
-| **/** | Find a chat among those loaded |
+| **/** or **Ctrl+K** | Search, or run a command |
 | **c** | New chat, with one person or a group |
 | **Ctrl+R** | Check for new messages |
 | **r** | Write a message |
 | **K** / **J** | Select the message above / below |
+| **PageUp** / **PageDown** | Scroll |
+| **G** | Go to the latest message |
 | **q** | Reply with a quote |
 | **+**, then **1** to **6** | React |
 | **E** / **#** | Edit / delete your message |

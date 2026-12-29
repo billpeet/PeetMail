@@ -11,10 +11,11 @@
   import Jump from "#lib/components/chat/Jump.svelte";
   import ConnectChat from "#lib/components/chat/ConnectChat.svelte";
   import NewChat from "#lib/components/chat/NewChat.svelte";
+  import SnoozePicker from "#lib/components/SnoozePicker.svelte";
   import ShortcutList from "#lib/components/ShortcutList.svelte";
 
-  let filterInput: HTMLInputElement | undefined = $state();
   let input: HTMLTextAreaElement | undefined = $state();
+  let thread: ChatThread | undefined = $state();
 
   const base = () => !!chat.account?.connected && chat.overlay === null;
   const inChat = () => base() && !!chat.open;
@@ -47,19 +48,23 @@
       { id: "chat.up.arrow", keys: "ArrowUp", label: "Previous chat", group: "Chats", when: base, run: () => chat.moveCursor(-1) },
       { id: "chat.open", keys: "Enter", label: "Open chat; again to write", group: "Chats", when: base, run: enter },
       { id: "chat.done", keys: "e", label: "Done (in Done: back to Inbox)", group: "Chats", when: onChat, run: () => chat.toggleDone() },
+      { id: "chat.snooze", keys: "h", label: "Snooze", group: "Chats", when: onChat, run: () => (chat.overlay = "snooze") },
       { id: "chat.unread", keys: "u", label: "Toggle read", group: "Chats", when: onChat, run: () => chat.toggleUnread() },
       { id: "chat.undo", keys: "z", label: "Undo", group: "Chats", when: () => base() && !!chat.undoable, run: () => chat.undo() },
       { id: "chat.inbox", keys: "g i", label: "Go to inbox", group: "Chats", when: base, run: () => chat.setView("inbox") },
       { id: "chat.view.done", keys: "g e", label: "Go to Done", group: "Chats", when: base, run: () => chat.setView("done") },
       { id: "chat.view.next", keys: "Tab", label: "Switch between Inbox and Done", group: "Chats", when: base, run: () => chat.setView(chat.view === "inbox" ? "done" : "inbox") },
-      { id: "chat.jump", keys: "ctrl+k", label: "Jump to a chat, person or command", group: "Chats", when: base, run: jump },
+      { id: "chat.jump", keys: "ctrl+k", label: "Search, or run a command", group: "Chats", when: base, run: jump },
       { id: "chat.new", keys: "c", label: "New chat", group: "Chats", when: base, run: () => (chat.overlay = "new") },
-      { id: "chat.filter", keys: "/", label: "Find a chat", group: "Chats", when: base, run: () => filterInput?.focus() },
+      { id: "chat.search", keys: "/", label: "Search chats, people and messages", group: "Chats", when: base, run: jump },
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
 
       { id: "chat.write", keys: "r", label: "Write a message", group: "Messages", when: inChat, run: () => input?.focus() },
       { id: "chat.message.up", keys: "K", label: "Select the message above", group: "Messages", when: onMessage, run: () => chat.moveMessage(-1) },
       { id: "chat.message.down", keys: "J", label: "Select the message below", group: "Messages", when: onMessage, run: () => chat.moveMessage(1) },
+      { id: "chat.page.up", keys: "PageUp", label: "Scroll up", group: "Messages", when: inChat, run: () => thread?.page(-1) },
+      { id: "chat.page.down", keys: "PageDown", label: "Scroll down", group: "Messages", when: inChat, run: () => thread?.page(1) },
+      { id: "chat.latest", keys: "G", label: "Go to the latest message", group: "Messages", when: inChat, run: () => thread?.latest() },
       { id: "chat.quote", keys: "q", label: "Reply with a quote", group: "Messages", when: onMessage, run: () => (chat.quote(chat.target!), input?.focus()) },
       { id: "chat.react", keys: "+", label: "React", group: "Messages", when: onMessage, run: () => (chat.reactingTo = chat.target!.id) },
       ...REACTIONS.map((emoji, i) => ({
@@ -100,7 +105,7 @@
   {:else if !chat.account?.connected}
     <div class="flex-1"><ConnectChat /></div>
   {:else}
-    <ChatList bind:filterInput />
+    <ChatList onsearch={jump} />
     <main class="flex min-w-0 flex-1 flex-col">
       {#if chat.error}
         <div data-testid="chat-error" class="flex items-center gap-3 border-b border-red-900/60 bg-red-950/80 px-4 py-2 text-sm text-red-200">
@@ -109,15 +114,16 @@
         </div>
       {/if}
       {#if chat.open}
-        {#key chat.open.id}<ChatThread c={chat.open} bind:input />{/key}
+        {#key chat.open.id}<ChatThread c={chat.open} bind:input bind:this={thread} />{/key}
       {:else}
-        <div class="grid flex-1 place-items-center text-sm text-ink-500"><p><kbd>Enter</kbd> open · <kbd>e</kbd> done · <kbd>Ctrl</kbd> <kbd>K</kbd> jump to anyone · <kbd>?</kbd> all keys</p></div>
+        <div class="grid flex-1 place-items-center text-sm text-ink-500"><p><kbd>Enter</kbd> open · <kbd>e</kbd> done · <kbd>h</kbd> snooze · <kbd>/</kbd> search · <kbd>?</kbd> all keys</p></div>
       {/if}
     </main>
   {/if}
 </div>
 
 {#if chat.overlay === "jump"}<Jump active={runnable} onopen={write} />{/if}
+{#if chat.overlay === "snooze" && chat.current}<SnoozePicker target={chat.current.title} onchoose={(at) => chat.snooze(at)} onclose={() => (chat.overlay = null)} />{/if}
 {#if chat.overlay === "new"}<NewChat onopen={write} />{/if}
 {#if chat.overlay === "help"}
   <div data-testid="chat-help" role="presentation" onclick={(e) => e.target === e.currentTarget && (chat.overlay = null)} class="fixed inset-x-0 top-(--chrome-top) bottom-0 z-20 grid place-items-center bg-black/60">

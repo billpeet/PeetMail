@@ -1,12 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, emptyDraft, isEmptyDraft, latestFirst, pendingBubble, rows, toggleReaction, tone, type Chat, type ChatMessage, type Pending, type Person } from "./chat";
+import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, emptyDraft, isEmptyDraft, hitParts, latestFirst, pendingBubble, rows, toggleReaction, tone, type Chat, type ChatMessage, type Pending, type Person } from "./chat";
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 2, min)).toISOString();
 const msg = (id: string, min: number, extra: Partial<ChatMessage> = {}): ChatMessage => ({
   id, fromId: "sam", fromName: "Sam", mine: false, createdAt: at(min), edited: false, deleted: false, html: id, editText: null, event: null, quotes: [], attachments: [], reactions: [], ...extra,
 });
 const chat = (id: string, min: number, extra: Partial<Chat> = {}): Chat => ({
-  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
+  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, wakeAt: null, readAt: null, lastAt: at(min), unread: false, webUrl: null, ...extra,
 });
 const person = (name: string, id: string | null = name): Person => ({ id, name, email: null, guest: false });
 const ids = (m: { id: string }[]) => m.map((x) => x.id);
@@ -14,6 +14,21 @@ const ids = (m: { id: string }[]) => m.map((x) => x.id);
 it("sorts chats by time, not by text (Graph's fractions vary in length)", () => {
   const list = [chat("early", 0, { lastAt: "2026-12-01T10:00:00Z" }), chat("late", 0, { lastAt: "2026-12-01T10:00:00.5Z" })];
   expect(ids(latestFirst(list))).toEqual(["late", "early"]);
+});
+
+it("puts a chat back from a snooze on top, but not one still snoozed", () => {
+  const woke = { wakeAt: Date.parse(at(9)) };
+  expect(ids(latestFirst([chat("a", 5), chat("b", 1, woke)]))).toEqual(["b", "a"]);
+  expect(ids(latestFirst([chat("a", 5), chat("b", 1, { ...woke, done: true })]))).toEqual(["a", "b"]);
+});
+
+it("splits a search hit where it matched", () => {
+  expect(hitParts("The \u0001café\u0002 quote")).toEqual([
+    { text: "The ", hit: false },
+    { text: "café", hit: true },
+    { text: " quote", hit: false },
+  ]);
+  expect(hitParts("\u0001a\u0002\u0001b\u0002").map((p) => p.hit)).toEqual([true, true]);
 });
 
 it("shows a message in the outbox as mine, with its quote and what went wrong", () => {
@@ -53,6 +68,16 @@ describe("rows", () => {
     expect(out.filter((r) => r.kind === "day")).toHaveLength(2);
     expect(out.flatMap((r) => (r.kind === "message" && !r.first ? [r.m.id] : []))).toEqual(["2"]);
   });
+});
+
+it("draws the line above the first thing somebody else said since, and names them again", () => {
+  const list = [msg("1", 0), msg("2", 1), msg("3", 2, { mine: true, fromId: "me", fromName: "Me" }), msg("4", 3, { event: "Kim joined" }), msg("5", 4), msg("6", 5)];
+  const shape = (readAt: number | null) => rows(list, readAt).flatMap((r) => (r.kind === "message" ? [r.m.id] : r.kind === "new" ? ["new"] : []));
+  expect(shape(Date.parse(at(1)))).toEqual(["1", "2", "3", "4", "new", "5", "6"]);
+  expect(shape(Date.parse(at(5)))).not.toContain("new");
+  expect(shape(null)).not.toContain("new");
+  const split = rows([msg("1", 0), msg("2", 1)], Date.parse(at(0))).at(-1)!;
+  expect(split).toMatchObject({ kind: "message", first: true });
 });
 
 it("labels days from the reader's own today", () => {

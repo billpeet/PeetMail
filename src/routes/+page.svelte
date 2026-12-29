@@ -541,5 +541,10 @@
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}
 {#if mail.overlay === "editevent" && calendar.editing}<EventEditor />{/if}
-{#if mail.overlay === "snooze"}<SnoozePicker />{/if}
+{#if mail.overlay === "snooze"}
+  {@const targets = mail.snoozeTargets}
+  <SnoozePicker target={targets.length > 1 ? `${targets.length} conversations` : targets[0]?.subject || "(no subject)"} onchoose={(at) => mail.snooze(at)} onclose={() => (mail.overlay = null)}>
+    {#snippet note()} · <kbd>g</kbd> <kbd>h</kbd> shows snoozed mail{/snippet}
+  </SnoozePicker>
+{/if}
 {#if platform === "linux"}<Installation />{/if}

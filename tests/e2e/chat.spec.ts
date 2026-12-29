@@ -417,7 +417,7 @@ test("quote, react, edit, delete and undo with keys", async ({ inbox: _, app, fa
   await expect(bubble(w, "Nice. The latest plan").and(w.locator("[data-mine=false]"))).toHaveAttribute("data-selected", "true");
   // Only the messages scroll: the rest of the window stays put.
   await expect(input).toBeInViewport({ ratio: 1 });
-  await expect(w.getByTestId("chat-filter")).toBeInViewport({ ratio: 1 });
+  await expect(w.getByTestId("chat-search")).toBeInViewport({ ratio: 1 });
 
   // Edit: the quoting one can't be edited here without losing its quote, a plain one can.
   await input.fill("Lookng good");
@@ -522,6 +522,111 @@ test("pictures stay put: a refresh doesn't rebuild them, coming back shows them 
   expect(seen).not.toContain(false);
 });
 
+test("h snoozes a chat until its time, or until somebody writes in it", async ({ inbox: _, app, fake }, testInfo) => {
+  let w = await connected(app);
+  await waitForQuiet(fake);
+  await w.keyboard.press("j");
+  await w.keyboard.press("h");
+  await expect(w.getByTestId("snooze-target")).toHaveText("Launch crew");
+  await snap(w, testInfo, "chat-snooze");
+  await w.locator("[data-testid=snooze-preset][data-id=tomorrow]").click();
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveCount(0);
+  await expect(w.getByTestId("chat-toast")).toContainText("Snoozed until tomorrow");
+  await w.keyboard.press("z");
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveAttribute("aria-selected", "true");
+
+  await w.keyboard.press("h");
+  await w.locator("[data-testid=snooze-preset][data-id=tomorrow]").click();
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveCount(0);
+  await w.keyboard.press("Tab");
+  await expect(chatRow(w, LAUNCH_CHAT).getByTestId("chat-snoozed-until")).toContainText("Until tomorrow");
+  await snap(w, testInfo, "chat-snoozed");
+  await closeWindow(w, app);
+
+  // Still snoozed in a new window, then on top when it's due.
+  w = await openWindow(app);
+  await expect(w.getByTestId("chat-row")).toHaveCount(2);
+  await waitForQuiet(fake);
+  await w.clock.install();
+  await w.keyboard.press("Control+r"); // the timer it had is on the real clock
+  await waitForQuiet(fake);
+  await w.clock.fastForward("36:00:00");
+  await expect(w.getByTestId("chat-row").first()).toHaveAttribute("data-chat-id", LAUNCH_CHAT);
+
+  // Somebody writing brings one back early.
+  await w.keyboard.press("k");
+  await w.keyboard.press("k");
+  await w.keyboard.press("h");
+  await expect(w.getByTestId("snooze-target")).toHaveText("Launch crew");
+  await w.locator("[data-testid=snooze-preset][data-id=nextweek]").click();
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveCount(0);
+  fake.chats.receive(LAUNCH_CHAT, "<p>It's urgent</p>", "Priya Nair");
+  await w.keyboard.press("Control+r");
+  await expect(w.getByTestId("chat-row").first()).toHaveAttribute("data-chat-id", LAUNCH_CHAT);
+});
+
+test("searching finds what was said, and opens the chat there, however far back it is", async ({ inbox: _, app, fake }, testInfo) => {
+  let w = await connected(app);
+  await open(w, SAM_CHAT);
+  await w.getByTestId("chat-messages").evaluate((el) => (el.scrollTop = -el.scrollHeight));
+  await expect(w.getByTestId("chat-body")).toHaveCount(64);
+  await waitForQuiet(fake);
+  await closeWindow(w, app);
+
+  w = await openWindow(app);
+  await waitForQuiet(fake);
+  const hits = w.locator("[data-testid=chat-jump-item][data-kind=message]");
+  await w.keyboard.press("/");
+  await w.keyboard.type("quote sign");
+  await expect(hits).toHaveCount(1);
+  await expect(hits.locator("mark")).toHaveText(["signage", "quote"]);
+  await snap(w, testInfo, "chat-search");
+  await w.keyboard.press("Enter");
+  await expect(bubble(w, "signage quote")).toHaveAttribute("data-selected", "true");
+  await expect(w.getByTestId("chat-input")).not.toBeFocused();
+
+  const before = fake.state.requests.length;
+  await w.keyboard.press("Control+k");
+  await w.keyboard.type("history 7");
+  await expect(hits).toHaveCount(1);
+  await w.keyboard.press("Enter");
+  const old = w.getByTestId("chat-message").filter({ has: w.getByText("History 7", { exact: true }) });
+  await expect(old).toHaveAttribute("data-selected", "true");
+  await expect(old).toBeInViewport({ ratio: 1 });
+  await waitForQuiet(fake);
+  await expect(old).toBeInViewport({ ratio: 1 });
+  expect(fake.requestsSince(before).filter((r) => /createdDateTime/.test(r.query))).toEqual([]);
+});
+
+test("a line shows what's new since you last looked; a long gap opens at it, and G goes to the end", async ({ inbox: _, app, fake }, testInfo) => {
+  const w = await connected(app);
+  await waitForQuiet(fake);
+  const line = w.getByTestId("chat-new-line");
+  await open(w, SAM_CHAT);
+  await expect(line).toBeInViewport();
+  const nextTo = await line.evaluate((el) => el.nextElementSibling?.textContent);
+  expect(nextTo).toContain("Can you look before lunch?");
+  await w.getByTestId("chat-input").fill("Will do");
+  await w.getByTestId("chat-input").press("Enter");
+  await expect(line).toHaveCount(0);
+
+  for (let i = 1; i <= 25; i++) fake.chats.receive(LAUNCH_CHAT, `<p>Update ${i}</p>`, "Priya Nair");
+  await w.getByTestId("chat-input").press("Escape");
+  await w.keyboard.press("Control+r");
+  await expect(chatRow(w, LAUNCH_CHAT)).toHaveAttribute("data-unread", "true");
+  await waitForQuiet(fake); // fetched ahead
+  await open(w, LAUNCH_CHAT);
+  await expect(line).toBeInViewport();
+  await expect(bubble(w, "Update 25")).not.toBeInViewport();
+  await snap(w, testInfo, "chat-new-line");
+  await expect(w.getByTestId("chat-latest")).toBeVisible();
+  await w.keyboard.press("G");
+  await expect(bubble(w, "Update 25")).toBeInViewport({ ratio: 1 });
+  await expect(w.getByTestId("chat-latest")).toHaveCount(0);
+  await w.keyboard.press("PageUp");
+  await expect(w.getByTestId("chat-latest")).toBeVisible();
+});
+
 test("a pasted picture is sent with the message", async ({ inbox: _, app, fake }) => {
   const w = await connected(app);
   await open(w, SAM_CHAT);
@@ -587,7 +692,7 @@ test("finding a chat, and loading older ones", async ({ inbox: _, app, fake }) =
 
   await w.keyboard.press("/");
   await w.keyboard.type("weekly");
-  await expect(w.getByTestId("chat-row")).toHaveCount(1);
+  await expect(w.getByTestId("chat-jump-item").first()).toContainText("Weekly sync");
   await w.keyboard.press("Enter");
   await expect(w.getByTestId("chat-title")).toHaveText("Weekly sync");
   await expect(w.getByTestId("chat-view-inbox")).toHaveAttribute("aria-selected", "true");
@@ -619,6 +724,7 @@ test("the ? overlay lists the chat keys, and a failed load can be tried again", 
   const w = await connected(app);
   await w.keyboard.press("?");
   await expect(w.getByTestId("chat-help")).toContainText("Reply with a quote");
+  await expect(w.getByTestId("chat-help")).toContainText("Go to the latest message");
   await snap(w, testInfo, "chat-help");
   await w.keyboard.press("Escape");
   await expect(w.getByTestId("chat-help")).toHaveCount(0);

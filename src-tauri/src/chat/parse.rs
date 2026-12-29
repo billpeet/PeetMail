@@ -39,6 +39,12 @@ pub struct Chat {
     /// Put away until somebody writes in it again. PeetMail's own idea (store.rs): Teams
     /// knows nothing of it.
     pub done: bool,
+    /// Snoozed: done only until then. Stays after it's due, to say when it came back.
+    #[serde(default)]
+    pub wake_at: Option<i64>,
+    /// Read through this message.
+    #[serde(default)]
+    pub read_at: Option<i64>,
     pub web_url: Option<String>,
 }
 
@@ -187,6 +193,8 @@ pub fn chat(v: &Value, me: &str) -> Option<Chat> {
         preview_mine,
         preview_event: is_event,
         done: false,
+        wake_at: None,
+        read_at: time(&v["viewpoint"]["lastMessageReadDateTime"]).map(|t| t.timestamp_millis()),
         last_at: string(&last["createdDateTime"]).or_else(|| string(&v["lastUpdatedDateTime"])).or_else(|| string(&v["createdDateTime"]))?,
         unread,
         web_url: string(&v["webUrl"]),
@@ -273,6 +281,16 @@ pub fn message(v: &Value, me: &str) -> Option<Message> {
 fn my_mentions(v: &Value, me: &str) -> Vec<String> {
     let mine = |m: &&Value| m["mentioned"]["user"]["id"].as_str() == Some(me);
     v["mentions"].as_array().into_iter().flatten().filter(mine).map(|m| m["id"].to_string()).collect()
+}
+
+/// What searching finds a message by: its words and the names of its files.
+pub fn search_text(m: &Message) -> String {
+    if m.deleted {
+        return String::new();
+    }
+    let words = crate::sanitize::html_to_text(&m.html);
+    let all = std::iter::once(words.as_str()).chain(m.attachments.iter().map(|a| a.name.as_str()));
+    all.flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ")
 }
 
 /// Older reactions have names; newer ones are the emoji itself.

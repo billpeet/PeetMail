@@ -63,3 +63,13 @@ export function attachmentRoom(attached: number[], adding: number[]): string | n
   if (total <= MAX_ATTACHMENTS_BYTES) return null;
   return `That would make ${fileSize(total)} of attachments; a message can carry ${fileSize(MAX_ATTACHMENTS_BYTES)} at most.`;
 }
+
+/** "Tue 27 Oct, 8:00 am" (today's sends drop the date). */
+export function formatSendAt(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  if (d.toDateString() === now.toDateString()) return `today, ${time}`;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  if (d.toDateString() === tomorrow.toDateString()) return `tomorrow, ${time}`;
+  return `${d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}, ${time}`;
+}

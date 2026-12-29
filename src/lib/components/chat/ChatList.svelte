@@ -1,26 +1,11 @@
 <script lang="ts">
-  import { CheckCheck, MessageSquarePlus, RefreshCw } from "@lucide/svelte";
+  import { AlarmClock, CheckCheck, MessageSquarePlus, RefreshCw, Search } from "@lucide/svelte";
   import { chat } from "#lib/chat.svelte.js";
   import { isEmptyDraft, type Chat, type View } from "#lib/chat.js";
-  import { listDate } from "#lib/format.js";
+  import { formatSendAt, listDate } from "#lib/format.js";
   import Avatar from "./Avatar.svelte";
 
-  let { filterInput = $bindable() }: { filterInput?: HTMLInputElement } = $props();
-
-  function keys(e: KeyboardEvent) {
-    if (e.key === "Enter" || e.key === "ArrowDown") {
-      e.preventDefault();
-      filterInput?.blur();
-      const first = chat.visible[0];
-      if (!first) return;
-      chat.cursorId = first.id;
-      if (e.key === "Enter") chat.goTo(first.id);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      chat.filter = "";
-      filterInput?.blur();
-    }
-  }
+  let { onsearch }: { onsearch: () => void } = $props();
 
   const views: { view: View; label: string; hint: string }[] = [
     { view: "inbox", label: "Inbox", hint: "Inbox (G I)" },
@@ -42,24 +27,16 @@
 
 <aside class="flex w-72 shrink-0 flex-col border-r border-ink-800">
   <div class="flex h-12 shrink-0 items-center gap-1 border-b border-ink-800 px-3">
-    <input
-      data-testid="chat-filter"
-      bind:this={filterInput}
-      bind:value={chat.filter}
-      onkeydown={keys}
-      placeholder="Find a chat (/)"
-      aria-label="Find a chat"
-      spellcheck="false"
-      autocomplete="off"
-      class="min-w-0 flex-1 bg-transparent text-sm text-ink-100 outline-none select-text"
-    />
+    <button data-testid="chat-search" title="Search chats, people and messages (/ or Ctrl+K)" onclick={onsearch} class="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-ink-900 px-2.5 py-1.5 text-left text-sm text-ink-500 hover:text-ink-100">
+      <Search size={14} class="shrink-0" /><span class="flex-1">Search</span><kbd>/</kbd>
+    </button>
     <button data-testid="chat-refresh" title="Check for new messages (Ctrl+R)" aria-label="Check for new messages" onclick={() => chat.refresh()} class="icon-btn"
       ><RefreshCw size={15} class={chat.loading ? "animate-spin" : ""} /></button
     >
     <button data-testid="chat-new" title="New chat (C)" aria-label="New chat" onclick={() => (chat.overlay = "new")} class="icon-btn"><MessageSquarePlus size={17} /></button>
   </div>
 
-  <div role="tablist" aria-label="Chats to show" class={["flex h-10 shrink-0 items-stretch gap-4 border-b border-ink-800 px-3 text-sm", chat.filter.trim() && "opacity-40"]}>
+  <div role="tablist" aria-label="Chats to show" class="flex h-10 shrink-0 items-stretch gap-4 border-b border-ink-800 px-3 text-sm">
     {#each views as v (v.view)}
       {@const on = chat.view === v.view}
       <button
@@ -98,10 +75,15 @@
         <span class="min-w-0 flex-1">
           <span class="flex items-baseline gap-2">
             <span class={["min-w-0 flex-1 truncate text-sm", c.unread ? "font-semibold text-ink-100" : "text-ink-300"]}>{c.title}</span>
+            {#if c.wakeAt !== null}
+              {@const when = formatSendAt(new Date(c.wakeAt).toISOString())}
+              <AlarmClock size={12} class="shrink-0 self-center text-tone-3" aria-label={c.done ? `Snoozed until ${when}` : "Back from a snooze"} />
+            {/if}
             <span class={["shrink-0 text-xs", c.unread ? "font-medium text-accent" : "text-ink-500"]}>{listDate(c.lastAt)}</span>
           </span>
           <span class="flex items-center gap-2">
             <span class={["min-w-0 flex-1 truncate text-xs", c.unread ? "text-ink-100" : "text-ink-500"]}>
+              {#if c.done && c.wakeAt !== null}<span data-testid="chat-snoozed-until" class="font-medium text-tone-3">Until {formatSendAt(new Date(c.wakeAt).toISOString())}</span> · {/if}
               {#if waiting}<span class={["font-medium", waiting.color]}>{waiting.text}</span> · {/if}{c.previewMine ? "You: " : c.kind !== "oneOnOne" && c.previewFrom ? `${c.previewFrom.split(" ")[0]}: ` : ""}{c.preview}
             </span>
             {#if c.unread}<span class="size-2 shrink-0 rounded-full bg-accent"><span class="sr-only">Unread</span></span>{/if}
@@ -111,8 +93,7 @@
     {:else}
       {#if chat.listed && !chat.error}
         <div data-testid="chat-list-empty" class="px-4 py-10 text-center text-sm text-ink-500">
-          {#if chat.filter}No chat here matches.
-          {:else if chat.view === "done"}Nothing in Done. Press <kbd>e</kbd> on a chat to put it here.
+          {#if chat.view === "done"}Nothing in Done. Press <kbd>e</kbd> on a chat to put it here.
           {:else if chat.chats.length}<CheckCheck size={28} class="mx-auto mb-3 text-tone-5" /><p class="text-ink-300">All caught up</p>
           {:else}No chats yet. Press <kbd>c</kbd> to start one.{/if}
         </div>

@@ -104,7 +104,7 @@ fn parse(input: &str) -> Vec<Clause> {
 }
 
 /// FTS5 MATCH expression for free text: each word becomes a quoted prefix query.
-fn fts_match(text: &str) -> String {
+pub fn fts_match(text: &str) -> String {
     text.split_whitespace()
         .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
         .collect::<Vec<_>>()

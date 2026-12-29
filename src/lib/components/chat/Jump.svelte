@@ -1,9 +1,11 @@
 <script lang="ts">
-  // Ctrl+K: any chat, anyone in the organisation, or any command, from one box. Chats come
-  // from disk as you type; people without one are looked up a moment later.
+  // / or Ctrl+K: any chat, anyone in the organisation, anything said, or any command, from one
+  // box. Chats and messages come from disk as you type; people without a chat are looked up
+  // a moment later.
   import { onMount } from "svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { chatApi, filterChats, type Chat, type Person } from "#lib/chat.js";
+  import { chatApi, filterChats, hitParts, type Chat, type Hit, type Person } from "#lib/chat.js";
+  import { listDate } from "#lib/format.js";
   import { score } from "#lib/fuzzy.js";
   import { displayKeys, type Binding } from "#lib/keys.svelte.js";
   import { latestOnly, STALE } from "#lib/latest.js";
@@ -15,6 +17,7 @@
   let query = $state("");
   let active = $state(0);
   let people = $state.raw<Person[]>([]);
+  let hits = $state.raw<Hit[]>([]);
   let error = $state<string | null>(null);
   let busy = $state(false);
   let input: HTMLInputElement | undefined = $state();
@@ -23,7 +26,7 @@
   // An action with two keys shows once.
   const commands = $derived(runnable.filter((b, i) => b.id !== "chat.jump" && runnable.findIndex((o) => o.label === b.label) === i));
 
-  type Item = { key: string; kind: "chat"; c: Chat } | { key: string; kind: "person"; p: Person } | { key: string; kind: "command"; b: Binding };
+  type Item = { key: string; kind: "chat"; c: Chat } | { key: string; kind: "person"; p: Person } | { key: string; kind: "message"; h: Hit; c: Chat } | { key: string; kind: "command"; b: Binding };
 
   const q = $derived(query.trim());
   const items = $derived.by<Item[]>(() => {
@@ -33,6 +36,10 @@
     return [
       ...chats.slice(0, 6).map((c) => ({ key: c.id, kind: "chat" as const, c })),
       ...people.filter((p) => !direct.has(p.id)).slice(0, 5).map((p) => ({ key: `p-${p.id}`, kind: "person" as const, p })),
+      ...hits.flatMap((h) => {
+        const c = chat.chats.find((x) => x.id === h.chatId);
+        return c ? [{ key: `m-${h.chatId}-${h.id}`, kind: "message" as const, h, c }] : [];
+      }),
       ...commands
         .map((b) => ({ b, s: score(b.label, q) }))
         .filter((r) => r.s > 50 || !q)
@@ -43,12 +50,15 @@
   });
 
   const search = latestOnly(chatApi.people);
+  const find = latestOnly((words: string) => chat.search(words));
   function oninput() {
     active = 0;
     error = null;
     people = [];
     clearTimeout(timer);
     search.cancel();
+    // The last hits stay until the new ones are here: a moment, and the list doesn't blink.
+    find(q).then((r) => r !== STALE && (hits = r), (e) => (error = String(e)));
     if (q.length > 1) timer = setTimeout(look, 250);
   }
   async function look() {
@@ -68,6 +78,9 @@
     } else if (item.kind === "chat") {
       chat.goTo(item.c.id);
       onopen();
+    } else if (item.kind === "message") {
+      // Not into the message box: q, + and Shift+K act on the message found.
+      chat.goTo(item.c.id, item.h.id);
     } else {
       busy = true;
       try {
@@ -102,15 +115,15 @@
 </script>
 
 <div data-testid="chat-jump" role="presentation" onclick={(e) => e.target === e.currentTarget && (chat.overlay = null)} class="fixed inset-x-0 top-(--chrome-top) bottom-0 z-30 flex justify-center bg-black/50 pt-[12vh]">
-  <div role="dialog" aria-label="Jump to" class="h-fit w-[520px] overflow-hidden rounded-xl border border-ink-700 bg-ink-900 shadow-2xl">
+  <div role="dialog" aria-label="Search" class="h-fit w-[520px] overflow-hidden rounded-xl border border-ink-700 bg-ink-900 shadow-2xl">
     <input
       data-testid="chat-jump-input"
       bind:this={input}
       bind:value={query}
       {oninput}
       {onkeydown}
-      placeholder="Jump to a chat, a person or a command"
-      aria-label="Jump to"
+      placeholder="Search chats, people and messages, or run a command"
+      aria-label="Search"
       spellcheck="false"
       autocomplete="off"
       class="w-full border-b border-ink-800 bg-transparent px-4 py-3 text-sm text-ink-100 outline-none select-text"
@@ -133,6 +146,15 @@
             {:else if item.kind === "person"}
               <Avatar id={item.p.id} name={item.p.name} size={26} /><span class="min-w-0 flex-1 truncate">{item.p.name} <span class="ml-1 text-xs text-ink-500">{item.p.email ?? ""}</span></span>
               <span class="text-xs text-ink-500">New chat</span>
+            {:else if item.kind === "message"}
+              <span class="self-start pt-0.5"><Avatar chat={item.c} size={26} /></span>
+              <span class="min-w-0 flex-1">
+                <span class="flex items-baseline gap-2 text-xs text-ink-500">
+                  <span class="min-w-0 flex-1 truncate">{item.h.mine ? "You" : item.h.fromName}{item.c.kind === "oneOnOne" && !item.h.mine ? "" : ` in ${item.c.title}`}</span>
+                  <span class="shrink-0">{listDate(item.h.at)}</span>
+                </span>
+                <span class="line-clamp-2">{#each hitParts(item.h.text) as p}{#if p.hit}<mark class="bg-transparent font-semibold text-tone-3">{p.text}</mark>{:else}{p.text}{/if}{/each}</span>
+              </span>
             {:else}
               <span class="min-w-0 flex-1 truncate">{item.b.label}</span>
               <span class="flex gap-1">

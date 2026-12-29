@@ -14,11 +14,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::parse::{millis, Chat, Message};
+use super::parse::{millis, search_text, Chat, Message};
 use super::Outgoing;
 use crate::error::Result;
 
-const MIGRATIONS: &[&str] = &[include_str!("../../migrations/chat/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../../migrations/chat/0001_init.sql"), include_str!("../../migrations/chat/0002_snooze_search.sql")];
 
 /// Bump when parse.rs or html.rs change what they make of a message: cached ones are
 /// fetched again rather than shown as an older version understood (or sanitized) them.
@@ -67,6 +67,24 @@ pub struct Window {
     pub more: bool,
 }
 
+/// Marks what matched in a hit's text.
+const HIT: (&str, &str) = ("\u{1}", "\u{2}");
+/// Messages shown before one that was searched for.
+const CONTEXT: i64 = 15;
+
+/// A message found by its words.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hit {
+    pub chat_id: String,
+    pub id: String,
+    pub at: String,
+    pub from_name: String,
+    pub mine: bool,
+    /// The words around the match, which is between U+0001 and U+0002.
+    pub text: String,
+}
+
 /// How a chat's cached messages can be brought up to date.
 #[derive(Debug, PartialEq)]
 pub enum Known {
@@ -94,6 +112,9 @@ fn prepare(c: &mut Connection) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = c.transaction()?;
         tx.execute_batch(sql)?;
+        if i == 1 {
+            index_text(&tx)?;
+        }
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
         tx.commit()?;
     }
@@ -110,19 +131,35 @@ fn prepare(c: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+/// Messages cached before there was a search.
+fn index_text(c: &Connection) -> Result<()> {
+    let rows = c.prepare("SELECT rowid, json FROM messages")?.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (rowid, json) in rows {
+        if let Ok(m) = serde_json::from_str::<Message>(&json) {
+            c.execute("UPDATE messages SET text = ?2 WHERE rowid = ?1", params![rowid, search_text(&m)])?;
+        }
+    }
+    Ok(())
+}
+
 fn in_memory() -> Connection {
     let mut c = Connection::open_in_memory().expect("an in-memory database");
     prepare(&mut c).expect("the chat schema");
     c
 }
 
-const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at";
+const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at, wake_at";
 
-/// Done holds until somebody else writes. What I write, here or elsewhere, doesn't undo it.
+/// Done holds until somebody else writes, or a snooze is over. What I write, here or
+/// elsewhere, doesn't undo it.
 fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Chat>> {
     let (json, done_at, theirs_at, read_at, last_at): (String, Option<i64>, Option<i64>, Option<i64>, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
     Ok(serde_json::from_str::<Chat>(&json).ok().map(|mut c| {
-        c.done = done_at.is_some_and(|d| theirs_at.is_none_or(|t| t <= d));
+        let wake_at: Option<i64> = r.get(5).unwrap_or_default();
+        c.done = done_at.is_some_and(|d| theirs_at.is_none_or(|t| t <= d)) && wake_at.is_none_or(|w| w > super::now());
+        // Somebody wrote before it was due: that's what brought it back.
+        c.wake_at = wake_at.filter(|w| c.done || *w <= super::now());
+        c.read_at = c.read_at.max(read_at);
         c.unread = c.unread && read_at.is_none_or(|r| last_at > r);
         c
     }))
@@ -143,10 +180,10 @@ fn save_chat(c: &Connection, acct: &str, chat: &Chat, now: i64) -> Result<()> {
 }
 
 fn save_messages(c: &Connection, acct: &str, chat_id: &str, messages: &[Message]) -> Result<()> {
-    let mut put = c.prepare_cached("INSERT INTO messages (acct, chat_id, id, at, json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO UPDATE SET at = excluded.at, json = excluded.json")?;
+    let mut put = c.prepare_cached("INSERT INTO messages (acct, chat_id, id, at, json, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO UPDATE SET at = excluded.at, json = excluded.json, text = excluded.text")?;
     for m in messages {
         if let Some(at) = millis(&m.created_at) {
-            put.execute(params![acct, chat_id, m.id, at, serde_json::to_string(m)?])?;
+            put.execute(params![acct, chat_id, m.id, at, serde_json::to_string(m)?, search_text(m)])?;
         }
     }
     Ok(())
@@ -286,14 +323,31 @@ impl Store {
 
     /// Done through the last message shown, so one that has arrived since still brings it back.
     pub fn set_done(&self, acct: &str, id: &str, done: bool) -> Result<()> {
+        self.put_away(acct, id, done, None)
+    }
+
+    /// Done until `wake_at`.
+    pub fn snooze(&self, acct: &str, id: &str, wake_at: i64) -> Result<()> {
+        self.put_away(acct, id, true, Some(wake_at))
+    }
+
+    fn put_away(&self, acct: &str, id: &str, done: bool, wake_at: Option<i64>) -> Result<()> {
         self.with(|c| {
-            c.execute(&format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END WHERE acct = ?1 AND id = ?2"), params![acct, id, done])?;
+            c.execute(
+                &format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END, wake_at = ?4 WHERE acct = ?1 AND id = ?2"),
+                params![acct, id, done, wake_at],
+            )?;
             Ok(())
         })
     }
 
     pub fn set_unread(&self, acct: &str, id: &str, unread: bool) -> Result<()> {
-        self.edit_chat(acct, id, |c| c.unread = unread)?;
+        self.edit_chat(acct, id, |c| {
+            c.unread = unread;
+            if unread {
+                c.read_at = millis(&c.last_at).map(|at| at - 1);
+            }
+        })?;
         self.with(|c| {
             c.execute(&format!("UPDATE chats SET read_at = CASE WHEN ?3 THEN NULL ELSE {LAST_SEEN} END WHERE acct = ?1 AND id = ?2"), params![acct, id, unread])?;
             Ok(())
@@ -321,6 +375,40 @@ impl Store {
             None => message_rows(c, "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3", params![acct, chat_id, PAGE as i64]),
         })?;
         self.finish(acct, chat_id, messages)
+    }
+
+    /// From a little before a message to the newest.
+    pub fn around(&self, acct: &str, chat_id: &str, id: &str) -> Result<Window> {
+        let from: Option<i64> = self.with(|c| {
+            Ok(c.query_row(
+                "SELECT MIN(at) FROM (SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2
+                   AND at <= (SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3) ORDER BY at DESC LIMIT ?4)",
+                params![acct, chat_id, id, CONTEXT + 1],
+                |r| r.get(0),
+            )?)
+        })?;
+        let from = from.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.to_rfc3339());
+        self.window(acct, chat_id, from.as_deref())
+    }
+
+    /// Messages with all these words (or words starting with them), newest first.
+    pub fn search(&self, acct: &str, words: &str, limit: usize) -> Result<Vec<Hit>> {
+        let query = crate::query::fts_match(words);
+        if query.is_empty() {
+            return Ok(vec![]);
+        }
+        self.with(|c| {
+            let mut q = c.prepare_cached(
+                "SELECT m.json, m.chat_id, snippet(messages_fts, 0, ?4, ?5, '…', 14) FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
+                 WHERE messages_fts MATCH ?1 AND m.acct = ?2 ORDER BY m.at DESC LIMIT ?3",
+            )?;
+            let rows = q.query_map(params![query, acct, limit as i64, HIT.0, HIT.1], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let hit = |(json, chat_id, text): (String, String, String)| {
+                let m: Message = serde_json::from_str(&json).ok()?;
+                Some(Hit { chat_id, id: m.id, at: m.created_at, from_name: m.from_name, mine: m.mine, text })
+            };
+            Ok(rows.into_iter().filter_map(hit).collect())
+        })
     }
 
     /// The page before a message, from what's cached.
@@ -400,7 +488,7 @@ impl Store {
             let json: Option<String> = c.query_row("SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat_id, id], |r| r.get(0)).optional()?;
             let Some(mut m) = json.and_then(|j| serde_json::from_str::<Message>(&j).ok()) else { return Ok(()) };
             change(&mut m);
-            c.execute("UPDATE messages SET json = ?4 WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", params![acct, chat_id, id, serde_json::to_string(&m)?])?;
+            c.execute("UPDATE messages SET json = ?4, text = ?5 WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", params![acct, chat_id, id, serde_json::to_string(&m)?, search_text(&m)])?;
             Ok(())
         })
     }
@@ -409,10 +497,10 @@ impl Store {
     pub fn stale(&self, acct: &str, limit: usize) -> Result<Vec<String>> {
         self.with(|c| {
             let mut q = c.prepare_cached(
-                "SELECT id FROM chats WHERE acct = ?1 AND (done_at IS NULL OR COALESCE(theirs_at, 0) > done_at) AND (checked_at IS NULL OR checked_at < last_at)
+                "SELECT id FROM chats WHERE acct = ?1 AND (done_at IS NULL OR COALESCE(theirs_at, 0) > done_at OR wake_at <= ?3) AND (checked_at IS NULL OR checked_at < last_at)
                  ORDER BY last_at DESC LIMIT ?2",
             )?;
-            let ids = q.query_map(params![acct, limit as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            let ids = q.query_map(params![acct, limit as i64, super::now()], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             Ok(ids)
         })
     }
@@ -573,6 +661,8 @@ mod tests {
             last_at: at(last),
             unread,
             done: false,
+            wake_at: None,
+            read_at: None,
             web_url: None,
         }
     }
@@ -642,6 +732,93 @@ mod tests {
         s.set_done(ME, "a", true).unwrap();
         s.save_list(ME, &[chat("a", NOW + 9, false, true)], &[], NOW).unwrap();
         assert!(done(&s, "a"));
+    }
+
+    #[test]
+    fn a_snoozed_chat_is_done_until_its_time_or_somebody_writes() {
+        let s = store();
+        let now = super::super::now();
+        let get = |s: &Store| s.chat(ME, "a").unwrap().unwrap();
+        s.save_list(ME, &[chat("a", NOW, false, true)], &[], NOW).unwrap();
+        s.snooze(ME, "a", now + DAY).unwrap();
+        assert_eq!((get(&s).done, get(&s).wake_at), (true, Some(now + DAY)));
+        assert!(s.stale(ME, 10).unwrap().is_empty());
+        // Its time comes. It says when, to be put on top.
+        s.snooze(ME, "a", now - 1).unwrap();
+        assert_eq!((get(&s).done, get(&s).wake_at), (false, Some(now - 1)));
+        assert_eq!(s.stale(ME, 10).unwrap(), ["a"]);
+        s.set_done(ME, "a", true).unwrap();
+        assert_eq!((get(&s).done, get(&s).wake_at), (true, None));
+        // Somebody writes first.
+        s.snooze(ME, "a", now + DAY).unwrap();
+        s.save_list(ME, &[chat("a", NOW + 1, false, true)], &[], NOW).unwrap();
+        assert_eq!((get(&s).done, get(&s).wake_at), (false, None));
+    }
+
+    #[test]
+    fn where_reading_stopped_is_the_latest_known_here_or_at_teams() {
+        let s = store();
+        let read_at = |s: &Store| s.chat(ME, "a").unwrap().unwrap().read_at;
+        s.save_list(ME, &[Chat { read_at: Some(NOW - 5), ..chat("a", NOW, false, true) }], &[], NOW).unwrap();
+        assert_eq!(read_at(&s), Some(NOW - 5));
+        s.set_unread(ME, "a", false).unwrap();
+        assert_eq!(read_at(&s), Some(NOW));
+        s.set_unread(ME, "a", true).unwrap();
+        assert_eq!(read_at(&s), Some(NOW - 1));
+    }
+
+    fn says(id: i64, html: &str) -> Message {
+        Message { html: html.into(), ..msg(id) }
+    }
+
+    #[test]
+    fn messages_are_found_by_their_words_and_only_while_they_say_them() {
+        let s = store();
+        for acct in [ME, "other@contoso.com"] {
+            s.save_list(acct, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        }
+        let file = Message { attachments: vec![super::super::parse::Attachment { name: "Floor plan.pdf".into(), url: None }], ..says(3, "") };
+        s.replace(ME, "a", &[says(1, "<p>The <b>café</b> quote &amp; plan</p>"), says(2, "<p>Quoted again</p>"), file], Some("w"), true).unwrap();
+        let find = |q: &str| s.search(ME, q, 10).unwrap().iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert_eq!(find("quot"), ["2", "1"]);
+        assert_eq!(find("plan CAFE"), ["1"]);
+        assert_eq!(find("floor"), ["3"]);
+        assert!(find("b").is_empty() && find("amp").is_empty() && find("  ").is_empty(), "markup isn't text");
+        assert!(find("\"quote OR (").is_empty(), "query syntax is just text");
+        assert_eq!(s.search(ME, "cafe", 1).unwrap()[0].text, "The \u{1}café\u{2} quote & plan");
+        assert!(s.search("other@contoso.com", "quote", 10).unwrap().is_empty());
+
+        s.save_changes(ME, "a", &[says(1, "<p>Edited</p>")], Some("w2")).unwrap();
+        s.edit_message(ME, "a", "2", |m| m.deleted = true).unwrap();
+        assert!(find("quot").is_empty());
+        assert_eq!(find("edited"), ["1"]);
+        s.forget(ME).unwrap();
+        assert!(find("edited").is_empty());
+    }
+
+    #[test]
+    fn a_found_message_opens_with_some_before_it() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+        s.replace(ME, "a", &msgs(1..101), Some("w"), true).unwrap();
+        let w = s.around(ME, "a", "30").unwrap();
+        assert_eq!((ids(&w)[0], *ids(&w).last().unwrap(), w.more), (15, 100, true));
+        assert_eq!(ids(&s.around(ME, "a", "3").unwrap())[0], 1);
+        // Gone since it was found: the chat opens as it would.
+        assert_eq!(ids(&s.around(ME, "a", "999").unwrap()).len(), PAGE);
+    }
+
+    #[test]
+    fn messages_from_before_there_was_a_search_are_found() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATIONS[0]).unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = 1; PRAGMA application_id = {PARSER};")).unwrap();
+        c.execute("INSERT INTO messages (acct, chat_id, id, at, json) VALUES (?1, 'a', '1', 1, ?2)", [ME, &serde_json::to_string(&says(1, "<p>Old words</p>")).unwrap()]).unwrap();
+        prepare(&mut c).unwrap();
+        let s = Store { path: None, conn: OnceLock::from(Mutex::new(c)) };
+        assert_eq!(s.search(ME, "words", 10).unwrap().len(), 1);
+        s.forget(ME).unwrap();
+        assert!(s.search(ME, "words", 10).unwrap().is_empty());
     }
 
     #[test]

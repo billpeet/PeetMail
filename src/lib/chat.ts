@@ -19,6 +19,10 @@ export type Chat = {
   unread: boolean;
   /** Put away until somebody writes in it (Rust works this out: store.rs). */
   done: boolean;
+  /** Snoozed until then, or since then (milliseconds). */
+  wakeAt: number | null;
+  /** Read through this message (milliseconds). */
+  readAt: number | null;
   webUrl: string | null;
 };
 export type Quote = { messageId: string; from: string; preview: string };
@@ -56,7 +60,10 @@ export type ChatListing = { chats: Chat[]; next: string | null };
 /** How a send went (Rust's `chat-sent` event). */
 export type Sent = { accountId: number; chatId: string; id: string; message?: ChatMessage; error?: string };
 
-/** `start`, `cached`, `done` and `draft` are local; the rest talk to Teams. */
+/** A message found by its words. In `text` what matched is between U+0001 and U+0002. */
+export type Hit = { chatId: string; id: string; at: string; fromName: string; mine: boolean; text: string };
+
+/** `start`, `cached`, `search`, `done`, `snooze` and `draft` are local; the rest talk to Teams. */
 export const chatApi = {
   open: () => invoke<void>("open_chat"),
   accounts: () => invoke<ChatAccount[]>("chat_accounts"),
@@ -64,7 +71,9 @@ export const chatApi = {
   start: (accountId: number) => invoke<Start>("chat_start", { accountId }),
   refresh: (accountId: number) => invoke<ChatListing>("chat_refresh", { accountId }),
   more: (accountId: number, next: string) => invoke<ChatListing>("chat_list_more", { accountId, next }),
-  cached: (accountId: number, chatId: string) => invoke<Loaded>("chat_cached", { accountId, chatId }),
+  /** `around`: far enough back to show that message. */
+  cached: (accountId: number, chatId: string, around: string | null = null) => invoke<Loaded>("chat_cached", { accountId, chatId, around }),
+  search: (accountId: number, query: string) => invoke<Hit[]>("chat_search", { accountId, query }),
   sync: (accountId: number, chatId: string, from: string | null) => invoke<Loaded>("chat_sync", { accountId, chatId, from }),
   older: (accountId: number, chatId: string, before: { id: string; at: string }) => invoke<Loaded>("chat_older", { accountId, chatId, before }),
   send: (accountId: number, chatId: string, id: string, message: Outgoing) => invoke<void>("chat_send", { accountId, chatId, id, message }),
@@ -78,6 +87,7 @@ export const chatApi = {
     invoke<void>("chat_react", { accountId, chatId, messageId, emoji, on }),
   mark: (accountId: number, chatId: string, unread: boolean) => invoke<void>("chat_mark", { accountId, chatId, unread }),
   done: (accountId: number, chatId: string, done: boolean) => invoke<void>("chat_done", { accountId, chatId, done }),
+  snooze: (accountId: number, chatId: string, wakeAt: number) => invoke<void>("chat_snooze", { accountId, chatId, wakeAt }),
   people: (accountId: number, query: string) => invoke<Person[]>("chat_people", { accountId, query }),
   create: (accountId: number, people: Person[], topic: string | null) => invoke<Chat>("chat_create", { accountId, people, topic }),
   image: (accountId: number, url: string) => invoke<string>("chat_image", { accountId, url }),
@@ -89,7 +99,17 @@ export const REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 /** The two halves of the list. */
 export type View = "inbox" | "done";
 
-export const latestFirst = (chats: Chat[]) => [...chats].sort((a, b) => Date.parse(b.lastAt) - Date.parse(a.lastAt));
+/** When a chat last wanted attention: its last message, or the end of a snooze. */
+const stirred = (c: Chat) => Math.max(Date.parse(c.lastAt), c.done ? 0 : (c.wakeAt ?? 0));
+export const latestFirst = (chats: Chat[]) => [...chats].sort((a, b) => stirred(b) - stirred(a));
+
+/** A hit's text in parts, those that matched marked. */
+export function hitParts(text: string): { text: string; hit: boolean }[] {
+  return text
+    .split(/(\u0001[^\u0002]*\u0002)/)
+    .filter(Boolean)
+    .map((t) => (t[0] === "\u0001" ? { text: t.slice(1, -1), hit: true } : { text: t, hit: false }));
+}
 
 /** A message in the outbox, as a bubble. */
 export function pendingBubble(p: Pending): ChatMessage {
@@ -131,18 +151,21 @@ export function toggleReaction(list: Reaction[], emoji: string): { list: Reactio
   return { list: count ? list.map((r) => (r === had ? { ...r, count, mine: on } : r)) : list.filter((r) => r !== had), on };
 }
 
-export type Row = { kind: "day"; key: string; at: string } | { kind: "message"; key: string; m: ChatMessage; first: boolean };
+export type Row = { kind: "day"; key: string; at: string } | { kind: "new"; key: "new" } | { kind: "message"; key: string; m: ChatMessage; first: boolean };
 
 const GROUP_MS = 5 * 60_000;
 
-/** Messages as rows: a line where the day changes, and a name only where a run of one person's messages starts. */
-export function rows(messages: ChatMessage[]): Row[] {
+/** Messages as rows: a line where the day changes, one above the first message from somebody
+ * else after `readAt`, and a name only where a run of one person's messages starts. */
+export function rows(messages: ChatMessage[], readAt: number | null = null): Row[] {
   const out: Row[] = [];
   let prev: ChatMessage | null = null;
+  const fresh = readAt === null ? undefined : messages.find((m) => !m.mine && !m.event && Date.parse(m.createdAt) > readAt);
   for (const m of messages) {
     const newDay = !prev || new Date(prev.createdAt).toDateString() !== new Date(m.createdAt).toDateString();
     if (newDay) out.push({ kind: "day", key: `day-${m.id}`, at: m.createdAt });
-    const first = newDay || !!m.event || !!prev!.event || prev!.fromId !== m.fromId || prev!.fromName !== m.fromName || Date.parse(m.createdAt) - Date.parse(prev!.createdAt) > GROUP_MS;
+    if (m === fresh) out.push({ kind: "new", key: "new" });
+    const first = newDay || m === fresh || !!m.event || !!prev!.event || prev!.fromId !== m.fromId || prev!.fromName !== m.fromName || Date.parse(m.createdAt) - Date.parse(prev!.createdAt) > GROUP_MS;
     out.push({ kind: "message", key: m.id, m, first });
     prev = m;
   }
