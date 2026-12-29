@@ -26,6 +26,8 @@ Unreleased into that version's section when cutting a stable release.
 - A message the mail server refuses shows up in Drafts straight away, even with Drafts already open.
 - A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
 
+- The earlier messages a reply repeats are folded away, so a long conversation is only what each person wrote. Press `q`, or click **•••** in a message, to show them.
+- If a message you're sending mentions an attachment and has none, PeetMail asks before it goes. Press **Ctrl+Enter** again to send it anyway.
 - Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 

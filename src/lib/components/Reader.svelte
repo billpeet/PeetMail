@@ -6,9 +6,10 @@
   import Attachments from "./Attachments.svelte";
   import InviteCard from "./InviteCard.svelte";
   import Composer from "./Composer.svelte";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
+  import { isForward } from "#lib/quotes.js";
 
   /** Shown as the reading pane beside the list (preview layout), not full width. */
   const inPane = $derived(mail.previewing && mail.view === "list");
@@ -46,6 +47,7 @@
   }
 
   const images = $derived(mail.imagesFor !== null && mail.imagesFor === mail.threadFor);
+  const quotes = $derived(mail.quotesFor !== null && mail.quotesFor === mail.threadFor);
 
   // Newest and unread messages start expanded; the rest collapse to one line.
   // Initialise once per conversation, after its messages have loaded, so background
@@ -181,7 +183,7 @@
     {#if mail.invite}<InviteCard invite={mail.invite} />{/if}
 
     <div class="space-y-2">
-      {#each mail.thread as m (m.id)}
+      {#each mail.thread as m, i (m.id)}
         {@const open = expanded.has(m.id)}
         <article data-testid="message" data-message-id={m.id} data-expanded={open} class="overflow-hidden rounded-lg border border-ink-700 bg-ink-900">
           <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => toggle(m.id)}>
@@ -215,7 +217,7 @@
             <span class="shrink-0 text-xs text-ink-500">{longDate(m.receivedAt)}</span>
           </button>
           {#if open}
-            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><MessageBody messageId={m.id} {images} /></div>
+            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} {images} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
             {#if m.hasAttachments}<Attachments messageId={m.id} />{/if}
           {/if}
         </article>
@@ -267,6 +269,7 @@
           {:else}
             {@render menuItem("reader-spam", "Spam", () => mail.act("spam"), ShieldAlert)}
           {/if}
+          {@render menuItem("reader-quotes", quotes ? "Hide quoted text" : "Show quoted text", () => mail.toggleQuotes(), TextQuote)}
           {#if !images}{@render menuItem("reader-images", "Load images", () => (mail.imagesFor = mail.threadFor), Image)}{/if}
         </div>
       {/if}

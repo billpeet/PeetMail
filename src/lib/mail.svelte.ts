@@ -277,6 +277,8 @@ class MailStore {
   #inviteFailed = new Set<number>();
   /** Remote images allowed for the open conversation. */
   imagesFor = $state<string | null>(null);
+  /** The open conversation's quoted text shows (q), rather than being folded away. */
+  quotesFor = $state<string | null>(null);
 
   #composer = $state<ComposerState | null>(null);
   /** The open composer. Closing it, or opening another, keeps what's in it as a draft
@@ -891,6 +893,11 @@ class MailStore {
   /** `1` / the rail: back to mail from wherever you are (the calendar, the reader stays). */
   showMail() {
     if (this.view === "calendar") this.view = "list";
+  }
+
+  /** q: shows the earlier messages that replies in the open conversation repeat, or folds them away. */
+  toggleQuotes() {
+    this.quotesFor = this.quotesFor === this.threadFor ? null : this.threadFor;
   }
 
   back() {

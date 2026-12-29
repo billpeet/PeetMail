@@ -135,3 +135,50 @@ test("bodies are prefetched after sync, so opening needs no network", async ({ i
   await expect(messageBody(page).locator("body")).toContainText("Just landed in your inbox.");
   expect(bodyRequests(fake, ids[0], before)).toEqual([]);
 });
+
+test("what a reply quotes is folded away, and q or its button shows it", async ({ inbox: page, fake }, testInfo) => {
+  const head = "<b>From:</b> Sam Carter<br><b>Sent:</b> Monday<br><b>To:</b> Boris<br><b>Subject:</b> Venue";
+  const outlook = `<p>Friday works for me.</p><div id="appendonsend"></div><hr style="display:inline-block;width:98%"><div id="divRplyFwdMsg" dir="ltr">${head}</div><p>Which day suits you?</p>`;
+  // The first one repeats a message that isn't here, so it shows whole.
+  await fake.control("deliver", { subject: "RE: Venue", conversationId: "conv-venue", receivedAt: new Date(Date.now() - 3_600_000).toISOString(), body: `<p>Which day suits you?</p><blockquote type="cite">We need a venue.</blockquote>` });
+  await fake.control("deliver", { subject: "RE: Venue", conversationId: "conv-venue", body: outlook });
+  await syncNow(page, fake);
+  await row(page, "conv-venue").click();
+  await page.keyboard.press("Enter");
+  const bodies = page.getByTestId("message-body");
+  await expect(bodies).toHaveCount(2);
+  const [first, reply] = [bodies.first().contentFrame(), bodies.last().contentFrame()];
+  await expect(first.getByText("We need a venue.")).toBeVisible();
+  await expect(first.getByTestId("quote-toggle")).toHaveCount(0);
+  await expect(reply.getByText("Friday works for me.")).toBeVisible();
+  await expect(reply.getByText("Which day suits you?")).toBeHidden();
+  await expect(bodies.last()).toHaveAttribute("data-ready", "true");
+  const height = () => bodies.last().evaluate((el) => el.clientHeight);
+  const folded = await height();
+  await snap(page, testInfo, "quote-folded");
+
+  await page.keyboard.press("q");
+  await expect(reply.getByText("Which day suits you?")).toBeVisible();
+  await expect.poll(height).toBeGreaterThan(folded);
+  await snap(page, testInfo, "quote-shown");
+  await page.keyboard.press("q");
+  await expect(reply.getByText("Which day suits you?")).toBeHidden();
+  await expect.poll(height).toBe(folded);
+
+  await reply.getByTestId("quote-toggle").click();
+  await expect(reply.getByText("Which day suits you?")).toBeVisible();
+  // The keys still work after the click, and search still finds what's folded.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("/");
+  await page.keyboard.type("which day suits");
+  await expect(row(page, "conv-venue")).toBeVisible();
+});
+
+test("a forward shows what it brings along", async ({ inbox: page, fake }) => {
+  await fake.control("deliver", { subject: "Venue", conversationId: "conv-fw", receivedAt: new Date(Date.now() - 3_600_000).toISOString() });
+  await fake.control("deliver", { subject: "FW: Venue", conversationId: "conv-fw", body: `<p>FYI</p><div id="divRplyFwdMsg"><b>From:</b> Ana</div><p>The hall is free.</p>` });
+  await syncNow(page, fake);
+  await row(page, "conv-fw").click();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("message-body").last().contentFrame().getByText("The hall is free.")).toBeVisible();
+});

@@ -28,6 +28,7 @@
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
   import { layout } from "#lib/layout.svelte.js";
+  import { mentionsAttachment, ownText } from "#lib/forgotten.js";
 
   let { inline = false }: { inline?: boolean } = $props();
 
@@ -69,10 +70,11 @@
   let dragging = $state(false);
   /** The original's attachments, when forwarding. */
   let forwarded = $state<Attachment[]>([]);
+  let forwardedKnown = c.kind !== "forward" || c.referenceMessageId === null;
   const keptForwarded = $derived(forwarded.filter((a) => !c.droppedAttachments.includes(a.name)));
 
   if (c.kind === "forward" && c.referenceMessageId !== null) {
-    api.listAttachments(c.referenceMessageId).then((a) => (forwarded = a), () => {});
+    api.listAttachments(c.referenceMessageId).then((a) => ((forwarded = a), (forwardedKnown = true)), () => {});
   }
 
   async function addFiles(files: File[]) {
@@ -138,6 +140,35 @@
     return true;
   }
 
+  // ----- sending, and "you forgot the attachment" -----
+  /** Asking whether to send without the attachment the text mentions; `at`: the time it's scheduled for. */
+  let forgot = $state<{ at?: Date } | null>(null);
+  const AGAIN_MS = 500;
+  let sendPressed = 0;
+
+  function forgotAttachment(): boolean {
+    if (c.attachments.length || attaching || keptForwarded.length || !forwardedKnown || !editor) return false;
+    return mentionsAttachment(`${c.kind === "new" ? subject : ""}\n${ownText(editor.getJSON())}`);
+  }
+
+  /** Every way of sending comes here. The second time, it goes without the attachment. */
+  function send(at?: Date) {
+    // Ctrl+Enter held down or pressed twice in a hurry isn't an answer to a question not seen yet.
+    const now = Date.now();
+    const hurried = now - sendPressed < AGAIN_MS;
+    sendPressed = now;
+    if (forgot) {
+      if (!hurried) mail.send(at ?? forgot.at);
+    } else if (forgotAttachment()) forgot = { at };
+    else mail.send(at);
+  }
+
+  // Attaching something, or changing the text, answers it too.
+  $effect(() => {
+    void [html, subject, c.attachments.length, attaching];
+    forgot = null;
+  });
+
   // ----- send later -----
   /** Text of the send-later picker; null while it's closed. */
   let later = $state<string | null>(null);
@@ -171,7 +202,7 @@
   function laterKeys(e: KeyboardEvent) {
     if (e.key !== "Enter" || e.ctrlKey) return;
     e.preventDefault();
-    if (laterParsed?.ok) mail.send(laterParsed.at);
+    if (laterParsed?.ok) send(laterParsed.at);
   }
 
   // ----- snippets: ";name" in the body, or Ctrl+; -----
@@ -540,11 +571,12 @@
       if (inline) root?.scrollIntoView({ block: "nearest" });
     }
     return keymap.register([
-      { id: "compose.send", keys: "ctrl+Enter", label: "Send", group: "Compose", when: () => mail.composerActive, run: () => mail.send() },
+      { id: "compose.send", keys: "ctrl+Enter", label: "Send", group: "Compose", when: () => mail.composerActive, run: () => send() },
+      { id: "compose.forgot.close", keys: "Escape", label: "Don't send yet (attachment missing)", group: "Compose", when: () => mail.composerActive && forgot !== null, run: () => (forgot = null) },
       { id: "compose.later", keys: "ctrl+shift+Enter", label: "Send later", group: "Compose", when: () => mail.composerActive, run: () => (later === null ? openLater() : closeLater()) },
-      { id: "compose.later.close", keys: "Escape", label: "Close send later", group: "Compose", when: () => mail.composerActive && later !== null, run: closeLater },
+      { id: "compose.later.close", keys: "Escape", label: "Close send later", group: "Compose", when: () => mail.composerActive && later !== null && forgot === null, run: closeLater },
       { id: "compose.snippet", keys: "ctrl+;", label: "Insert snippet", group: "Compose", when: () => mail.composerActive && later === null, run: openSnippets },
-      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !suggestions.length && later === null && linkUrl === null && !snipOpen, run: close },
+      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !suggestions.length && later === null && linkUrl === null && !snipOpen && forgot === null, run: close },
       { id: "compose.discard", keys: "ctrl+shift+d", label: "Discard draft", group: "Compose", when: () => mail.composerActive, run: () => mail.discardComposer() },
       { id: "compose.cc", keys: "ctrl+shift+c", label: "Show Cc", group: "Compose", when: () => mail.composerActive, run: () => (showCc = true) },
       { id: "compose.bcc", keys: "ctrl+shift+b", label: "Show Bcc", group: "Compose", when: () => mail.composerActive, run: revealBcc },
@@ -782,7 +814,7 @@
             <button
               data-testid="compose-later-preset"
               type="button"
-              onclick={() => mail.send(p.at)}
+              onclick={() => send(p.at)}
               class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:border-accent hover:text-ink-100"
             >
               {p.label} <span class="text-ink-500">{formatSendAt(p.at.toISOString())}</span>
@@ -812,6 +844,17 @@
         />
         <button data-testid="compose-link-apply" class="rounded-md border border-ink-700 px-2 py-0.5 text-xs text-ink-300 hover:text-ink-100">Set</button>
       </form>
+    {/if}
+
+    {#if forgot}
+      <div data-testid="compose-forgot" role="alert" class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-amber-400/40 bg-amber-400/10 px-4 py-2.5 text-sm text-ink-100">
+        <Paperclip size={15} class="shrink-0 text-amber-400" />
+        <span class="min-w-0 flex-1">You mention an attachment, but nothing is attached.</span>
+        <button data-testid="compose-forgot-attach" onclick={pickFiles} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">Attach files</button>
+        <button data-testid="compose-forgot-send" onclick={() => send()} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">
+          {forgot.at ? "Schedule anyway" : "Send anyway"}{#if !layout.compact} <kbd>Ctrl</kbd> <kbd>Enter</kbd>{/if}
+        </button>
+      </div>
     {/if}
 
     <!-- A phone: the formatting tools on one row, the buttons that send on the next. -->
@@ -870,7 +913,7 @@
         >
           Send later
         </button>
-        <button data-testid="compose-send" title="Send (Ctrl+Enter)" onclick={() => mail.send()} class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950">
+        <button data-testid="compose-send" title="Send (Ctrl+Enter)" onclick={() => send()} class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950">
           Send
         </button>
       </span>

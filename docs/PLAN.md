@@ -110,6 +110,7 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | In quick add: next / previous calendar | ✓ |
 | `g s` | Scheduled, a list view (`Enter` edit, `#` cancel) | ✓ |
 | `i` | Load remote images in the open conversation | ✓ |
+| `q` | Show / hide quoted text in the open conversation | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
 | `g c` | Calendar (week view, first day set in Settings; ←/→ change week, `t` this week, Esc back) | ✓ |
@@ -258,7 +259,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
   - Making a folder from the picker, and `folder:` in search and splits.
 - **Unsubscribe** with one key, from the `List-Unsubscribe` header (one-click POST per RFC 8058, else mailto or the link).
 - **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
-- **Hide quoted text.** Fold the earlier messages each reply repeats behind a "…" (Outlook's, Gmail's and our own quote markup; the text stays searchable).
+- [x] **Hide quoted text.** `quotes.ts` finds the earlier messages a reply repeats, in the reader's frame, and folds them behind a "•••" button; `q` shows them in the whole conversation (`reader.quotes`). It knows Gmail's, Apple Mail's, Thunderbird's and our own quote elements, Outlook's header block (by id, which `sanitize.rs` keeps, or by its line's style, for bodies cached before and for desktop Outlook), and plain-text `>` lines. When unsure it folds nothing: answers between quoted parts, a message with nothing of its own, forwards, and the oldest message here (what it repeats isn't in the conversation). The body in the cache is unchanged, so search still finds the text.
 - **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.
 - **Opening links from the keyboard.** A hint mode that labels the links in the open message, or a palette list of them.
 - **Where to go after archiving:** next, previous, or back to the list (Settings > Mail). Today it always moves to the next conversation.
@@ -281,7 +282,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Shared mailboxes and send-as aliases** (M365 delegates, Gmail send-as addresses) in the From picker. Their configuration syncs between devices (`docs/SYNC.md`, stage 5).
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.
 - **Read receipts**: ask for one when sending, and answer or ignore requests.
-- **"You forgot the attachment"**: ask before sending a message that mentions one and has none.
+- [x] **"You forgot the attachment"**: sending a message that mentions one and has none asks first, in the composer (`forgotten.ts`; English; the signature, quotes and "your attachment" don't count). `ctrl+Enter` again sends it anyway, Esc goes back to writing. Scheduling asks too.
 - **Attachments**: a preview without opening another app, and "save all".
 - **Always load images from this sender**, so newsletters you trust don't need `i` each time.
 - **Print / save as PDF** for a conversation.
