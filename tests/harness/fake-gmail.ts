@@ -293,6 +293,9 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     /** false: the token lacks calendar access (an account that signed in before the scope). */
     grantCalendar: true,
     requests: [] as { method: string; path: string; query: string; status: number }[],
+    vacation: { enableAutoReply: false, responseSubject: "Away from my desk" } as Json,
+    /** What the latest sign-in asked for. */
+    scopes: [] as string[],
     /** Writes the app made (modify, trash, label creation). */
     sent: [] as Json[],
     /** draft id -> its message id (which changes on every update, like Gmail's). */
@@ -366,6 +369,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       if (q.get("code_challenge_method") !== "S256") return reply(400, "<h1>PKCE required</h1>");
       if (q.get("access_type") !== "offline") return reply(400, "<h1>expected access_type=offline</h1>");
       const code = randomBytes(12).toString("base64url");
+      state.scopes = (q.get("scope") ?? "").split(" ");
       state.codes.set(code, { challenge: q.get("code_challenge") ?? "", redirectUri: q.get("redirect_uri") ?? "" });
       const back = new URL(q.get("redirect_uri") ?? "");
       back.searchParams.set("code", code);
@@ -427,6 +431,15 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     }
     state.usage.push({ at: now, cost: c });
 
+    if (rest === "/settings/vacation") {
+      if (!state.scopes.some((x) => x.endsWith("/gmail.settings.basic"))) return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", errors: [{ reason: "insufficientPermissions" }], status: "PERMISSION_DENIED" } });
+      if (method === "PUT") {
+        // A PUT replaces the lot, like Google's.
+        state.vacation = await readBody(req);
+        state.sent.push({ kind: "vacation", body: state.vacation });
+      }
+      return reply(200, state.vacation);
+    }
     if (rest === "/profile") return reply(200, { emailAddress: GMAIL_ACCOUNT.email, messagesTotal: state.messages.size, historyId: String(state.historyId) });
 
     if (rest === "/messages" && method === "GET") {

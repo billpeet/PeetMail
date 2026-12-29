@@ -2,7 +2,7 @@
   // Settings: one page per area, chosen in the sidebar. Most settings apply as soon as
   // they change; the offline cache has a Save button, because widening it resyncs.
   import { onMount } from "svelte";
-  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
+  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
@@ -15,6 +15,7 @@
   import AccountsSection from "./AccountsSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
+  import OutOfOffice from "./OutOfOffice.svelte";
   import SettingRow from "./SettingRow.svelte";
   import SettingsCard from "./SettingsCard.svelte";
   import SidebarDialog, { type SidebarPage } from "./SidebarDialog.svelte";
@@ -29,6 +30,7 @@
   const pages: SidebarPage[] = $derived([
     { id: "accounts", label: "Accounts", icon: Users },
     { id: "mail", label: "Mail", icon: Mail },
+    { id: "away", label: "Out of office", icon: Plane },
     { id: "calendar", label: "Calendar", icon: CalendarDays },
     { id: "notifications", label: "Notifications & startup", icon: Bell },
     { id: "storage", label: "Storage", icon: HardDrive },
@@ -182,6 +184,17 @@
             {/each}
           </select>
         </SettingRow>
+      </SettingsCard>
+    {:else if page === "away"}
+      {@render heading("Out of office", "Automatic replies while you're away. Outlook or Gmail sends them, so they go out with PeetMail closed.")}
+      <SettingsCard>
+        {#each mail.accounts as a (a.id)}
+          <SettingRow>
+            {#snippet block()}<OutOfOffice account={a} />{/snippet}
+          </SettingRow>
+        {:else}
+          <SettingRow label="Add an account first." />
+        {/each}
       </SettingsCard>
     {:else if page === "calendar"}
       {@render heading("Calendar", "How weeks are shown.")}

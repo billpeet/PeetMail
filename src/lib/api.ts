@@ -309,6 +309,32 @@ export type ServerSearchOutcome = {
   failed: string[];
 };
 
+/** Who gets out-of-office replies: only your organisation, your contacts too, or everyone. */
+export type Audience = "none" | "contacts" | "all";
+
+/** Out-of-office replies as the mail server has them. */
+export type OutOfOffice = {
+  on: boolean;
+  /** UTC. Without them it's on until it's turned off. */
+  start: string | null;
+  end: string | null;
+  message: string;
+  /** What people outside your organisation get, when it's something else (Outlook). */
+  externalMessage: string | null;
+  external: Audience;
+};
+
+/** A null message stays as it is on the server. */
+export type OutOfOfficeChange = {
+  on: boolean;
+  start: string | null;
+  end: string | null;
+  message: string | null;
+  same: boolean;
+  externalMessage: string | null;
+  external: Audience;
+};
+
 export const api = {
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   setClientId: (clientId: string) => invoke<void>("set_client_id", { clientId }),
@@ -359,6 +385,10 @@ export const api = {
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */
   meetingProvider: (accountId: number) => invoke<string | null>("meeting_provider", { accountId }),
   /** Sign a known account in again in place (new tokens, optionally extra permissions); keeps its mail. */
+  outOfOffice: (accountId: number) => invoke<{ access: boolean; settings: OutOfOffice | null }>("out_of_office", { accountId }),
+  /** Asks for the permission it needs, in the browser. */
+  connectOutOfOffice: (accountId: number) => invoke<void>("connect_out_of_office", { accountId }),
+  setOutOfOffice: (accountId: number, change: OutOfOfficeChange) => invoke<OutOfOffice>("set_out_of_office", { accountId, change }),
   reconnectAccount: (accountId: number, addScopes?: string[]) => invoke<Account>("reconnect_account", { accountId, addScopes: addScopes ?? null }),
   createEvent: (accountId: number, event: NewEvent) => invoke<CalendarEvent>("create_event", { accountId, event }),
   eventDetail: (accountId: number, remoteId: string) => invoke<EventDetail>("event_detail", { accountId, remoteId }),

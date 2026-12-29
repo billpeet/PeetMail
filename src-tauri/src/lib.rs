@@ -34,6 +34,7 @@ mod mail;
 mod mail_folders;
 mod meeting_links;
 mod notify;
+mod out_of_office;
 mod outbox;
 mod query;
 mod recurrence;
@@ -600,6 +601,9 @@ pub fn run() {
             commands::list_rooms,
             commands::meeting_provider,
             commands::reconnect_account,
+            commands::out_of_office,
+            commands::connect_out_of_office,
+            commands::set_out_of_office,
             commands::update_event,
             commands::delete_calendar_event,
             commands::create_event,

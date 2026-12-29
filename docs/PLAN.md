@@ -280,7 +280,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 ### Tier 3: Outlook and workplace features
 
-- **Out-of-office replies** (Graph `automaticRepliesSetting`, the Gmail vacation responder), with a footer indicator while on.
+- [x] **Out-of-office replies** (`out_of_office.rs`, Settings → Out of office): Graph's `automaticRepliesSetting` and Gmail's vacation responder, with a note in the footer while on (checked every half hour). Each needs a permission asked for on first use (`MailboxSettings.ReadWrite`, `gmail.settings.basic`; PeetMail's own Google app has to list the second on its consent screen). Messages you don't edit go back exactly as the server had them. Not done: Android has no footer, so it only shows in Settings.
 - **Categories and importance**, shown on rows and settable from the keyboard; `categories:` and `is:important` in the query language.
 - **Shared mailboxes and send-as aliases** (M365 delegates, Gmail send-as addresses) in the From picker. Their configuration syncs between devices (`docs/SYNC.md`, stage 5).
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.

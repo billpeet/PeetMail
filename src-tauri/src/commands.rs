@@ -212,6 +212,25 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     Ok(Account { signed_in: true, ..account })
 }
 
+/// An account's out-of-office replies on its server, if it lets PeetMail see them.
+#[tauri::command]
+pub async fn out_of_office(state: State<'_, AppState>, account_id: i64) -> Result<crate::out_of_office::Status> {
+    crate::out_of_office::get(&state, account_id).await
+}
+
+/// Asks the user to let PeetMail see and change them, in the browser.
+#[tauri::command]
+pub async fn connect_out_of_office(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<()> {
+    let scope = crate::out_of_office::scope_for(&state, account_id)?;
+    reconnect_account(app, state, account_id, Some(vec![scope.to_string()])).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_out_of_office(state: State<'_, AppState>, account_id: i64, change: crate::out_of_office::Change) -> Result<crate::out_of_office::Settings> {
+    crate::out_of_office::set(&state, account_id, &change).await
+}
+
 /// Signs an account out of this PC, removing its cached mail. `everywhere` (settings sync)
 /// also takes it off the synced list of accounts, so the other PCs sign it out too; otherwise
 /// this PC just stops offering it.

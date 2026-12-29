@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.
 - Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
 - The calendar shows your events on any date. Before, weeks more than about four months ahead (or a month back) looked empty even when they weren't. If they can't be loaded, it says so.
 - Sent shows who each message went to instead of your own name.

@@ -105,6 +105,12 @@ Some people answer inside the quoted text. PeetMail leaves a message whole when 
 
 Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to; you see what it says first), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
+## Out of office
+
+Under **Settings → Out of office**, turn on replies for an account and write what they say. Leave the dates empty to start now, or choose when they start and end. With Outlook you can write another message for people outside your organisation. The first time, PeetMail asks for permission in your browser.
+
+Outlook or Gmail sends the replies, so they go out with your PC off, and what you set in either place shows in both. While they're on, **Out of office** shows at the bottom of the window; click it to turn them off.
+
 ## Your mail on this PC
 
 PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.

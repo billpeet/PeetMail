@@ -200,6 +200,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
+    /** mailboxSettings.automaticRepliesSetting. */
+    automaticReplies: {
+      status: "disabled", externalAudience: "all", internalReplyMessage: "", externalReplyMessage: "",
+      scheduledStartDateTime: { dateTime: "2026-01-01T00:00:00.0000000", timeZone: "UTC" }, scheduledEndDateTime: { dateTime: "2026-01-02T00:00:00.0000000", timeZone: "UTC" },
+    } as Json,
     eventSeq: 0,
     eventChanges: [] as { seq: number; id: string; removed: boolean }[],
     /** Writes the app made: sends, replies, moves, patches. */
@@ -446,6 +451,16 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (/^\/subscriptions(\/|$)/.test(p)) {
       const r = await chats.handleSubscriptions(method, p.split("/")[2], method === "POST" || method === "PATCH" ? await readBody(req) : {}, granted);
       return reply(r.status, r.body ?? "");
+    }
+    if (p === "/me/mailboxSettings" || p === "/me/mailboxSettings/automaticRepliesSetting") {
+      if (!granted.includes("mailboxsettings.readwrite")) return graphError(reply, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+      if (method === "GET") return reply(200, p.endsWith("Setting") ? state.automaticReplies : { automaticRepliesSetting: state.automaticReplies });
+      if (method !== "PATCH" || p.endsWith("Setting")) return graphError(reply, 405, "BadRequest", "Only PATCH /me/mailboxSettings changes them");
+      const set = (await readBody(req)).automaticRepliesSetting as Json;
+      if (set.status === "scheduled" && !(set.scheduledStartDateTime?.dateTime < set.scheduledEndDateTime?.dateTime)) return graphError(reply, 400, "ErrorInvalidParameter", "The scheduled time isn't valid");
+      Object.assign(state.automaticReplies, set);
+      state.sent.push({ kind: "automatic-replies", ...set });
+      return reply(200, { automaticRepliesSetting: state.automaticReplies });
     }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
     // Unlike delta: every event in full, occurrences included, and no series masters.
