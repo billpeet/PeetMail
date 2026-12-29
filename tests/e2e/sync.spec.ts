@@ -116,6 +116,18 @@ test("a full resync drops mail deleted meanwhile, but not mail the server just d
   await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS - 1} conversations`);
 });
 
+test("a deleted message the server can't look up during a full resync goes at the next sync", async ({ inbox: page, fake }) => {
+  const deleted = page.locator(`[data-testid=thread-row][data-conversation-id="${fake.state.messages.get("msg-plain")!.conversationId}"]`);
+  await expect(deleted).toBeVisible();
+  await fake.control("remove", { id: "msg-plain" });
+  await fake.control("config", { expireDelta: true, throttleBatched: 3 }); // every try
+  await syncNow(page, fake);
+  expect(fake.state.config.throttleBatched).toBe(0);
+  await expect(deleted).toBeVisible();
+  await syncNow(page, fake);
+  await expect(deleted).toHaveCount(0);
+});
+
 test("a revoked access token is refreshed and the request retried", async ({ inbox: page, fake }) => {
   await fake.control("expire-tokens");
   await fake.control("deliver", { subject: "Fresh token" });

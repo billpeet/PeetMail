@@ -104,7 +104,7 @@ async fn note_system_folders(state: &AppState, account_id: i64) -> Result<()> {
             match body["id"].as_str() {
                 Some(id) if *status == 200 => db::note_system_folder(c, account_id, id, role)?,
                 // It may well have one: unknown, it would be taken for a custom folder for good.
-                _ if is_transient(*status) => return Err(AppError::Graph { status: *status, message: "couldn't look up the system folders".into() }),
+                _ if *status == 200 || is_transient(*status) => return Err(AppError::Graph { status: *status, message: "couldn't look up the system folders".into() }),
                 _ => {}
             }
         }
@@ -147,7 +147,7 @@ async fn children(state: &AppState, account_id: i64, parents: &[(String, String)
                 // An incomplete list would look like folders had been deleted.
                 _ => return Err(AppError::Graph { status, message: "couldn't list folders".into() }),
             }
-            let mut inside = body["value"].as_array().cloned().unwrap_or_default();
+            let mut inside = listing(&body)?;
             if let Some(next) = body["@odata.nextLink"].as_str() {
                 inside.extend(all_pages(state, account_id, next.to_string()).await?);
             }
@@ -158,12 +158,18 @@ async fn children(state: &AppState, account_id: i64, parents: &[(String, String)
     Ok((folders, paths))
 }
 
+/// The folders in an answer. One without a list isn't an empty list: folders missing from it
+/// would be taken for deleted.
+fn listing(answer: &Value) -> Result<Vec<Value>> {
+    answer["value"].as_array().cloned().ok_or_else(|| AppError::Other("the server's folder list was unreadable".into()))
+}
+
 async fn all_pages(state: &AppState, account_id: i64, first: String) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     let mut next = Some(first);
     while let Some(url) = next {
         let page = crate::mail::graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
-        out.extend(page["value"].as_array().cloned().unwrap_or_default());
+        out.extend(listing(&page)?);
         next = page["@odata.nextLink"].as_str().map(String::from);
     }
     Ok(out)
@@ -498,6 +504,73 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn when_a_folder_goes_the_others_are_all_synced_as_its_mail_may_be_there() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let all = [folder("a", 1, 0), folder("b", 1, 0), folder("c", 1, 0)];
+            let ch = db::store_custom_folders(c, a, &all)?;
+            sync(c, &ch);
+            assert!(db::store_custom_folders(c, a, &all)?.due.is_empty());
+            let ch = db::store_custom_folders(c, a, &all[1..])?;
+            assert_eq!((due(&ch), ch.gone.len()), (vec!["b", "c"], 1));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_folder_thats_gone_waits_while_the_server_cant_say_where_its_mail_is() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, _, archive, fa) = setup(c);
+            put(c, a, fa, "filed");
+            db::note_removed(c, fa, "filed")?;
+            let gone = db::store_custom_folders(c, a, &[])?.gone;
+            db::finish_removals(c, a, &gone, &HashMap::from([("filed".into(), Whereabouts::Unknown)]), true)?;
+            assert_eq!(place(c, "filed"), Some(fa));
+            db::finish_removals(c, a, &gone, &HashMap::from([("filed".into(), Whereabouts::In("ARC".into()))]), true)?;
+            assert_eq!(place(c, "filed"), Some(archive));
+            assert!(db::folder_by_id(c, a, fa)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_deleted_messages_or_folders_id_never_comes_back_as_another() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox, _, fa) = setup(c);
+            let id = |c: &Connection, m: &str| c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [m], |r| r.get::<_, i64>(0)).unwrap();
+            put(c, a, fa, "forwarded");
+            let forwarded = id(c, "forwarded");
+            let gone = db::store_custom_folders(c, a, &[])?.gone;
+            db::finish_removals(c, a, &gone, &HashMap::new(), true)?;
+            assert_eq!(place(c, "forwarded"), None, "went with its folder");
+            put(c, a, inbox, "confidential");
+            assert!(id(c, "confidential") > forwarded);
+
+            let b = db::upsert_account(c, "microsoft", "c@y.com", None, b"t")?.id;
+            assert!(db::insert_folder(c, b, "INBOX", "inbox", "Inbox")?.id > fa);
+            let top = id(c, "confidential");
+            c.execute("DELETE FROM accounts WHERE id = ?1", [a])?;
+            let inbox = db::folder_by_role(c, b, "inbox")?.unwrap().id;
+            put(c, b, inbox, "after");
+            assert!(id(c, "after") > top, "nor when its account is removed");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_answer_without_a_folder_list_isnt_an_empty_one() {
+        assert_eq!(listing(&json!({ "value": [] })).unwrap().len(), 0);
+        assert!(listing(&json!({})).is_err());
+        assert!(listing(&Value::Null).is_err());
     }
 
     /// Emptying a big Deleted Items reports thousands at once: reading the whole folder for

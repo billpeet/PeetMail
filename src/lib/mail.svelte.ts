@@ -355,10 +355,12 @@ class MailStore {
    */
   /**
    * The composer has the keyboard: a dialog always; one under its conversation only while
-   * focus is in it, so j/k, e and Esc still work in the reader around a draft.
+   * focus is in it, so j/k, e and Esc still work in the reader around a draft. An event over
+   * it (from a clicked reminder) takes the keyboard: Ctrl+Enter saves the event, and mustn't
+   * send what's underneath.
    */
   get composerActive(): boolean {
-    return !!this.composer && (!this.composerInline || this.composerFocused);
+    return !!this.composer && this.overlay !== "event" && this.overlay !== "editevent" && (!this.composerInline || this.composerFocused);
   }
 
   /**

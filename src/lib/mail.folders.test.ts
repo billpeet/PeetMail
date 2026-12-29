@@ -75,6 +75,20 @@ describe("moving to a folder", () => {
   });
 });
 
+describe("an event over a message being written", () => {
+  it("has the keyboard, so Ctrl+Enter can't send what's underneath", () => {
+    mail.compose({ subject: "Unfinished" });
+    expect(mail.composerActive).toBe(true);
+    for (const overlay of ["event", "editevent"] as const) {
+      mail.overlay = overlay;
+      expect(mail.composerActive).toBe(false);
+    }
+    mail.overlay = null;
+    expect(mail.composerActive).toBe(true);
+    mail.composer = null;
+  });
+});
+
 describe("an open folder", () => {
   it("lists just that folder, under its name, and nothing else once left", async () => {
     await mail.openFolder(mail.folders[2]);

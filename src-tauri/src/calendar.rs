@@ -748,10 +748,12 @@ pub fn uuid_like() -> String {
 }
 
 /// Records an RSVP locally and queues it. Answering a series master answers every
-/// occurrence too (until the server says otherwise).
+/// occurrence too (until the server says otherwise): bare ones follow it (event_view), unless
+/// they were answered on their own.
 pub fn respond(conn: &Connection, account_id: i64, event_remote_id: &str, response: crate::outbox::Rsvp) -> Result<()> {
     conn.execute(
-        "UPDATE events SET response = ?3 WHERE account_id = ?1 AND (remote_id = ?2 OR series_master_id = ?2)",
+        "UPDATE events SET response = CASE WHEN remote_id = ?2 OR has_details THEN ?3 END
+         WHERE account_id = ?1 AND (remote_id = ?2 OR series_master_id = ?2)",
         params![account_id, event_remote_id, response.status()],
     )?;
     crate::outbox::enqueue(

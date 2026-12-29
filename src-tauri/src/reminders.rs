@@ -130,7 +130,7 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         let (Some(start), Some(end)) = (instant(&clock.zone, &r.start_at, r.all_day), instant(&clock.zone, &r.end_at, r.all_day)) else { continue };
         // Over, or too far in to be news. An all-day event counts through its first day.
         let late = match end - start {
-            _ if r.all_day => Duration::days(1),
+            _ if r.all_day => r.start_at.parse::<NaiveDate>().ok().and_then(|d| d.succ_opt()).map_or_else(|| Duration::days(1), |next| midnight(&clock.zone, next) - start),
             // One with no length (a deadline) is worth a mention just after too.
             none if none <= Duration::zero() => Duration::minutes(5),
             length => length.min(Duration::minutes(LATE_MINUTES)),
@@ -139,18 +139,34 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
             continue;
         }
         let done = r.reminded_at.filter(|_| r.reminded_start.as_deref() == Some(r.start_at.as_str()));
-        let due = minutes.iter().filter_map(|m| Duration::try_minutes(*m)).map(|m| start - m).any(|at| at <= through && done.as_deref().is_none_or(|d| stamp(at).as_str() > d));
-        if !due {
-            continue;
-        }
+        // The latest of its reminders that's due and hasn't been shown.
+        let due = minutes.iter().filter_map(|m| Duration::try_minutes(*m)).map(|m| start - m).filter(|at| *at <= through && done.as_deref().is_none_or(|d| stamp(*at).as_str() > d)).max();
+        let Some(due) = due else { continue };
         tx.execute("UPDATE events SET reminded_start = ?2, reminded_at = ?3 WHERE id = ?1", params![r.id, r.start_at, stamp(through)])?;
         let Some(event) = calendar::event_by_remote(&tx, r.account_id, &r.remote_id)? else { continue };
-        if !out.iter().any(|e| same_meeting(e, &event)) {
+        if !reminded_elsewhere(&tx, &event, &stamp(due))? {
             out.push(event);
         }
     }
     tx.commit()?;
     Ok(out)
+}
+
+/// Whether the same meeting in another account has reminded about `event` already, now or
+/// in an earlier check (the accounts sync separately), for a reminder due at `due`.
+fn reminded_elsewhere(conn: &Connection, event: &Event, due: &str) -> Result<bool> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT account_id, remote_id FROM event_view
+         WHERE account_id <> ?1 AND start_at = ?2 AND reminded_start = ?2 AND reminded_at >= ?3",
+    )?;
+    let rows = stmt.query_map(params![event.account_id, event.start_at, due], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (account_id, remote_id) = row?;
+        if calendar::event_by_remote(conn, account_id, &remote_id)?.is_some_and(|e| same_meeting(&e, event)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether two events are one meeting that's in two of your accounts. Events don't keep a
@@ -421,7 +437,7 @@ mod tests {
             assert_eq!(due(c, "2026-10-27T02:45:00Z"), ["e"]);
             assert!(due(c, "2026-10-27T02:45:05Z").is_empty());
             // Another team's, or one that doesn't say whose it is, is its own.
-            upsert_event(c, a, &by("ours", Some("sam@x.com"))).unwrap();
+            upsert_event(c, a, &by("ours", Some("lee@x.com"))).unwrap();
             upsert_event(c, b, &by("theirs", Some("jo@y.com"))).unwrap();
             upsert_event(c, b, &by("whose", None)).unwrap();
             assert_eq!(due(c, "2026-10-27T02:45:30Z"), ["ours", "theirs", "whose"]);
@@ -430,6 +446,100 @@ mod tests {
                 upsert_event(c, a, &EventUpsert { subject: "Interview".into(), ..event(id, START, END, at(&[15])) }).unwrap();
             }
             assert_eq!(due(c, "2026-10-27T02:46:00Z"), ["x", "y"]);
+        });
+    }
+
+    #[test]
+    fn a_meeting_that_reaches_the_second_calendar_late_doesnt_remind_again() {
+        with_account(|c, a| {
+            let b = db::upsert_account(c, "google", "b@gmail.com", None, b"t").unwrap().id;
+            let copy = |minutes: &[i64]| EventUpsert { subject: "Stand-up".into(), organizer_address: Some("sam@x.com".into()), ..event("e", START, END, at(minutes)) };
+            upsert_event(c, a, &copy(&[15])).unwrap();
+            assert_eq!(due(c, "2026-10-27T02:50:00Z"), ["e"]);
+            upsert_event(c, b, &copy(&[15, 5])).unwrap();
+            assert!(due(c, "2026-10-27T02:51:00Z").is_empty(), "it was announced a minute ago");
+            assert_eq!(due(c, "2026-10-27T02:55:00Z"), ["e"], "a reminder only this calendar has");
+        });
+    }
+
+    #[test]
+    fn one_occurrence_declined_here_stays_quiet_before_the_server_hears() {
+        with_account(|c, a| {
+            upsert_event(c, a, &EventUpsert { event_type: "seriesMaster".into(), response: Some("accepted".into()), ..event("series", "2026-01-05T03:00:00Z", "2026-01-05T03:30:00Z", at(&[15])) }).unwrap();
+            for (id, start, end) in [("one", START, END), ("next", "2026-10-28T03:00:00Z", "2026-10-28T03:30:00Z")] {
+                let bare = EventUpsert { has_details: false, reminders: None, response: None, series_master_id: Some("series".into()), event_type: "occurrence".into(), ..event(id, start, end, at(&[])) };
+                upsert_event(c, a, &bare).unwrap();
+            }
+            calendar::respond(c, a, "one", crate::outbox::Rsvp::Decline).unwrap();
+            let response = |c: &Connection, id: &str| calendar::event_by_remote(c, a, id).unwrap().unwrap().response;
+            assert_eq!((response(c, "one").as_deref(), response(c, "next").as_deref()), (Some("declined"), Some("accepted")));
+            assert!(due(c, "2026-10-27T02:50:00Z").is_empty());
+            assert_eq!(due(c, "2026-10-28T02:50:00Z"), ["next"]);
+            // Answering the series answers them all, and they follow it from then on.
+            calendar::respond(c, a, "series", crate::outbox::Rsvp::Tentative).unwrap();
+            assert_eq!(response(c, "one"), response(c, "next"));
+            c.execute("UPDATE events SET response = 'declined' WHERE remote_id = 'series'", []).unwrap();
+            assert_eq!(response(c, "one").as_deref(), Some("declined"));
+        });
+    }
+
+    /// London in 2026: an hour ahead from 01:00 UTC on 29 March to 01:00 UTC on 25 October.
+    #[derive(Clone, Copy)]
+    struct London;
+
+    impl London {
+        fn at(hours: i32) -> FixedOffset {
+            FixedOffset::east_opt(hours * 3600).unwrap()
+        }
+
+        fn is_summer(utc: &chrono::NaiveDateTime) -> bool {
+            (stamp("2026-03-29T01:00:00Z".parse().unwrap())..stamp("2026-10-25T01:00:00Z".parse().unwrap())).contains(&stamp(utc.and_utc()))
+        }
+    }
+
+    impl TimeZone for London {
+        type Offset = FixedOffset;
+
+        fn from_offset(_: &FixedOffset) -> Self {
+            London
+        }
+
+        fn offset_from_local_date(&self, _: &NaiveDate) -> chrono::LocalResult<FixedOffset> {
+            unimplemented!("deprecated")
+        }
+
+        fn offset_from_local_datetime(&self, local: &chrono::NaiveDateTime) -> chrono::LocalResult<FixedOffset> {
+            let fits = |hours: i64| London::is_summer(&(*local - Duration::hours(hours))) == (hours == 1);
+            match (fits(1), fits(0)) {
+                (true, true) => chrono::LocalResult::Ambiguous(London::at(1), London::at(0)),
+                (true, false) => chrono::LocalResult::Single(London::at(1)),
+                (false, true) => chrono::LocalResult::Single(London::at(0)),
+                (false, false) => chrono::LocalResult::None,
+            }
+        }
+
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            unimplemented!("deprecated")
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &chrono::NaiveDateTime) -> FixedOffset {
+            London::at(London::is_summer(utc) as i32)
+        }
+    }
+
+    #[test]
+    fn an_all_day_event_counts_until_midnight_when_the_clocks_change() {
+        // Clocks go forward in London on 29 March 2026 (23 hours) and back on 25 October (25).
+        with_account(|c, a| {
+            for (id, start, end, last, over) in [
+                ("short", "2026-03-29", "2026-03-30", "2026-03-29T22:59:00Z", "2026-03-29T23:00:00Z"),
+                ("long", "2026-10-25", "2026-10-26", "2026-10-25T23:59:00Z", "2026-10-26T00:00:00Z"),
+            ] {
+                upsert_event(c, a, &event(id, start, end, at(&[60]))).unwrap();
+                let clock = |now: &str| Clock { now: now.parse().unwrap(), zone: London, hour12: false };
+                assert!(take_due(c, &clock(over), Duration::zero()).unwrap().is_empty(), "{id}");
+                assert_eq!(take_due(c, &clock(last), Duration::zero()).unwrap().len(), 1, "{id}");
+            }
         });
     }
 

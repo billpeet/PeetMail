@@ -120,7 +120,7 @@ export type FakeConfig = {
   dropWrites: number;
   /** The message delta of the folder with this id returns 400 ("": none). */
   failDelta: string;
-  /** The next N requests inside a `$batch` are throttled, each on its own (the batch succeeds). */
+  /** The next N message lookups inside a `$batch` are throttled, each on its own (the batch succeeds). */
   throttleBatched: number;
   /** Messages a fresh message delta leaves out, though they're there (Graph lists 5,000 at most). */
   unlisted: string[];
@@ -403,8 +403,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       // GETs of folders, which is all the app batches. Answers come back in any order.
       const b = await readBody(req);
       if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
-      const throttled = () => state.config.throttleBatched > 0 && state.config.throttleBatched-- && { status: 429, headers: { "Retry-After": "1" }, body: { error: { code: "TooManyRequests", message: "Too many" } } };
-      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(throttled() || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
+      const throttled = (url: string) => url.includes("/me/messages/") && state.config.throttleBatched > 0 && state.config.throttleBatched-- && { status: 429, headers: { "Retry-After": "1" }, body: { error: { code: "TooManyRequests", message: "Too many" } } };
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(throttled(String(r.url)) || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
       return reply(200, { responses: responses.reverse() });
     }
     if (method === "GET") {

@@ -407,8 +407,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             continue;
         }
         // A fresh listing doesn't say what has gone since the last one.
-        if full_sync || restarted {
-            note_unlisted(state, account_id, folder, &cutoff, &listed).await?;
+        if (full_sync || restarted) && !note_unlisted(state, account_id, folder, &cutoff, &listed).await? {
+            // Without a link, the next sync lists it afresh and asks about the rest again.
+            log::warn!("folder {}: couldn't tell where some messages are", folder.id);
+            break;
         }
         let delta = page["@odata.deltaLink"].as_str();
         state.db.with(|c| db::save_delta_link(c, folder.id, delta, began))?;
@@ -427,24 +429,26 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
 }
 
 /// Notes the messages here that a fresh listing of their folder left out, unless the server
-/// says they're still in it.
-async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, listed: &HashSet<String>) -> Result<()> {
+/// says they're still in it. Returns false if it couldn't tell for some.
+async fn note_unlisted(state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, listed: &HashSet<String>) -> Result<bool> {
     let ids = state.db.with(|c| db::unlisted_messages(c, account_id, folder.id, cutoff, listed))?;
     if ids.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     log::info!("folder {}: looking up {} messages a fresh listing left out", folder.id, ids.len());
     let found = crate::mail_folders::locate(state, account_id, &ids).await?;
+    let mut sure = true;
     state.db.with(|c| {
         for (id, at) in &found {
             match at {
                 db::Whereabouts::In(at) if at == &folder.remote_id => {}
-                db::Whereabouts::Unknown => {}
+                db::Whereabouts::Unknown => sure = false,
                 _ => db::note_removed(c, folder.id, id)?,
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(sure)
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {

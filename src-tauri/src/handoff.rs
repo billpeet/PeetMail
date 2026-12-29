@@ -139,12 +139,17 @@ mod tests {
 
     #[test]
     fn a_notification_says_which_conversation_or_event_it_was_about() {
-        let tap = |extra| serde_json::from_value::<ActionPerformed>(json!({
+        let tap = |extra: serde_json::Value| serde_json::from_value::<ActionPerformed>(json!({
             "actionId": "tap", "inputValue": null, "notification": { "id": 7, "title": "Priya", "extra": extra },
         })).unwrap();
         assert_eq!(target(&tap(json!({ "accountId": 2, "conversationId": "c1" }))), Some(Target::Conversation(2, "c1".into())));
         assert_eq!(target(&tap(json!({ "accountId": 2, "eventId": "e1" }))), Some(Target::Event(2, "e1".into())));
         assert_eq!(target(&tap(json!({ "chat": true }))), Some(Target::Chat));
         assert_eq!(target(&tap(json!({}))), None, "a summary is about several");
+        // And what notify.rs puts in one comes back as it was.
+        for t in [Target::Conversation(2, "c1".into()), Target::Event(3, "e1".into()), Target::Chat] {
+            let extra: serde_json::Map<_, _> = t.extra().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+            assert_eq!(target(&tap(extra.into())), Some(t));
+        }
     }
 }

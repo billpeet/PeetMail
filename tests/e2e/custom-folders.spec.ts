@@ -3,7 +3,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { test, expect, openSettings, row, selectedRow, snap, syncNow, waitForSyncIdle } from "./fixtures";
+import { test, expect, openSettings, row, selectedRow, selectWithKeys, snap, syncNow, waitForSyncIdle } from "./fixtures";
 
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
 type App = Parameters<Parameters<typeof test>[2]>[0]["app"];
@@ -145,6 +145,27 @@ test("a conversation filed in a folder that's just been deleted comes back to th
   await fake.control("folder", { id: clients, gone: true }); // before the move goes out
   await expect(page.getByTestId("toast")).toContainText("Couldn't sync a change", { timeout: 10_000 });
   await expect(row(page, "conv-plain")).toBeVisible({ timeout: 10_000 });
+});
+
+test("snoozed mail filed in a folder that's just been deleted goes back to Snoozed", async ({ inbox: page, fake }) => {
+  const { clients } = await makeFolders(page, fake);
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("h");
+  await page.getByTestId("snooze-preset").and(page.locator("[data-id=tomorrow]")).click();
+  await expect(row(page, "conv-plain")).toHaveCount(0);
+  await expect.poll(() => folderOf(fake, "msg-plain"), { timeout: 10_000 }).not.toBe("AAMkAGI2-inbox");
+  await page.keyboard.press("g");
+  await page.keyboard.press("h");
+  await expect(row(page, "conv-plain")).toBeVisible();
+  await row(page, "conv-plain").click();
+  await moveTo(page, "clients");
+  await fake.control("folder", { id: clients, gone: true }); // before the move goes out
+  await expect(page.getByTestId("toast")).toContainText("Couldn't sync a change", { timeout: 10_000 });
+  await syncNow(page, fake);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("g");
+  await page.keyboard.press("h");
+  await expect(row(page, "conv-plain")).toBeVisible();
 });
 
 test("undoing that at once, before the move goes out, puts it back", async ({ inbox: page, fake }) => {

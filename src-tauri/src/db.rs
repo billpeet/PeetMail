@@ -31,6 +31,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0019_invite_recurrence_id.sql"),
     include_str!("../migrations/0020_event_reminders.sql"),
     include_str!("../migrations/0021_custom_folders.sql"),
+    include_str!("../migrations/0022_ids_never_reused.sql"),
 ];
 
 pub struct Db {
@@ -421,10 +422,16 @@ pub fn folder_by_role(conn: &Connection, account_id: i64, role: &str) -> Result<
         .optional()?)
 }
 
+/// SQL for a new folder's row id: above every one so far, deleted ones included (0022).
+const NEW_FOLDER_ID: &str = "(SELECT MAX(COALESCE((SELECT MAX(id) FROM folders), 0),
+    COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'folder_id_floor'), 0)) + 1)";
+
 pub fn insert_folder(conn: &Connection, account_id: i64, remote_id: &str, role: &str, name: &str) -> Result<Folder> {
     conn.execute(
-        "INSERT INTO folders (account_id, remote_id, role, name) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (account_id, remote_id) DO UPDATE SET role = excluded.role, name = excluded.name",
+        &format!(
+            "INSERT INTO folders (id, account_id, remote_id, role, name) VALUES ({NEW_FOLDER_ID}, ?1, ?2, ?3, ?4)
+             ON CONFLICT (account_id, remote_id) DO UPDATE SET role = excluded.role, name = excluded.name"
+        ),
         params![account_id, remote_id, role, name],
     )?;
     Ok(folder_by_role(conn, account_id, role)?.expect("folder just inserted"))
@@ -445,7 +452,7 @@ pub struct ListedFolder {
 pub fn note_system_folder(conn: &Connection, account_id: i64, remote_id: &str, role: &str) -> Result<()> {
     conn.execute("DELETE FROM folders WHERE account_id = ?1 AND remote_id = ?2 AND role IS NULL", params![account_id, remote_id])?;
     conn.execute(
-        "INSERT INTO folders (account_id, remote_id, role, name) VALUES (?1, ?2, ?3, ?3) ON CONFLICT (account_id, remote_id) DO NOTHING",
+        &format!("INSERT INTO folders (id, account_id, remote_id, role, name) VALUES ({NEW_FOLDER_ID}, ?1, ?2, ?3, ?3) ON CONFLICT (account_id, remote_id) DO NOTHING"),
         params![account_id, remote_id, role],
     )?;
     Ok(())
@@ -479,12 +486,16 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
     let tx = conn.transaction()?;
     let mut out = FolderChanges::default();
     let mut stale = Vec::new();
+    let kept: std::collections::HashSet<&str> = listed.iter().map(|l| l.remote_id.as_str()).collect();
+    out.gone = custom_folders(&tx, account_id)?.into_iter().filter(|f| !kept.contains(f.remote_id.as_str())).map(|f| f.id).collect();
     for l in listed {
         out.changed |= tx.execute(
-            "INSERT INTO folders (account_id, remote_id, role, name, parent_path, added_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-             ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, parent_path = excluded.parent_path
-             WHERE name <> excluded.name OR parent_path <> excluded.parent_path",
+            &format!(
+                "INSERT INTO folders (id, account_id, remote_id, role, name, parent_path, added_at)
+                 VALUES ({NEW_FOLDER_ID}, ?1, ?2, NULL, ?3, ?4, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                 ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, parent_path = excluded.parent_path
+                 WHERE name <> excluded.name OR parent_path <> excluded.parent_path"
+            ),
             params![account_id, l.remote_id, l.name, l.parent_path],
         )? > 0;
         let (folder, seen, old): (Folder, (Option<i64>, Option<i64>), bool) = tx.query_row(
@@ -503,7 +514,9 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
             if l.total > 0 {
                 out.due.push(entry);
             }
-        } else if counts_moved || entry.0.delta_link.is_none() {
+        } else if counts_moved || entry.0.delta_link.is_none() || !out.gone.is_empty() {
+            // (A deleted folder's mail may have been moved out first, to any of them, without
+            // changing its counts.)
             out.due.push(entry);
         } else if old {
             stale.push(entry);
@@ -511,8 +524,6 @@ pub fn store_custom_folders(conn: &mut Connection, account_id: i64, listed: &[Li
     }
     stale.sort_by(|a, b| a.0.last_synced_at.cmp(&b.0.last_synced_at));
     out.due.extend(stale.into_iter().take(FOLDER_STALE_BATCH));
-    let kept: std::collections::HashSet<&str> = listed.iter().map(|l| l.remote_id.as_str()).collect();
-    out.gone = custom_folders(&tx, account_id)?.into_iter().filter(|f| !kept.contains(f.remote_id.as_str())).map(|f| f.id).collect();
     tx.commit()?;
     Ok(out)
 }
@@ -618,11 +629,8 @@ pub fn resync_account(conn: &Connection, account_id: i64) -> Result<()> {
 
 // ---------- messages ----------
 
-/// Setting: the highest message id handed out before rows were deleted from the top
-/// (`clear_search_cache`). New rows get ids above it, so an id that drafts, scheduled sends
-/// or undo still hold never comes back as a different message.
-const KEY_MESSAGE_ID_FLOOR: &str = "message_id_floor";
-
+/// A new row's id is above every one so far, deleted ones included (`message_id_floor`, 0022):
+/// an id that drafts, scheduled sends or undo still hold never comes back as another message.
 pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpsert) -> Result<()> {
     // A new row needs received_at. A partial update for a message we never cached is skipped.
     conn.execute(
@@ -718,6 +726,26 @@ pub fn unlisted_messages(conn: &Connection, account_id: i64, folder_id: i64, cut
     Ok(ids.into_iter().filter(|id| !listed.contains(id) && !busy.contains(id)).collect())
 }
 
+/// A move out of Snoozed to the folder `destination` (a server id) that didn't happen: the
+/// message is still in the server's snooze folder, which isn't synced, so it goes back to
+/// Snoozed here, due `until`. Not if it has been moved again since.
+pub fn return_to_snoozed(conn: &Connection, account_id: i64, remote_id: &str, destination: &str, until: &str) -> Result<()> {
+    let snoozed = ensure_local_folder(conn, account_id, crate::actions::SNOOZED_ROLE, "Snoozed")?.id;
+    let back = conn.execute(
+        "UPDATE messages SET folder_id = ?3 WHERE account_id = ?1 AND remote_id = ?2
+           AND folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND remote_id = ?4)",
+        params![account_id, remote_id, snoozed, destination],
+    )?;
+    if back > 0 {
+        conn.execute(
+            "INSERT OR IGNORE INTO snoozes (account_id, conversation_id, until)
+             SELECT account_id, conversation_id, ?3 FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id, until],
+        )?;
+    }
+    Ok(())
+}
+
 /// The message turned up, in the folder it had left or another: that settles where it is, for
 /// every folder that said it was gone.
 pub fn forget_removed(conn: &Connection, account_id: i64, remote_id: &str) -> Result<()> {
@@ -759,8 +787,8 @@ pub enum Whereabouts {
 /// `unsettled_removals`) goes to its new folder, one that's gone is dropped, and one that
 /// can't be told yet, or was changed here meanwhile, waits for the next sync. Then drops
 /// folders that are gone, with what's left in them: once every folder has synced, as mail may
-/// have moved from there to one that hasn't, and not with mail just moved there, whose move
-/// can still be undone. Returns whether anything changed.
+/// have moved from there to one that hasn't, and not with mail that's waiting to be settled or
+/// was just moved there, whose move can still be undone. Returns whether anything changed.
 pub fn finish_removals(
     conn: &mut Connection,
     account_id: i64,
@@ -812,7 +840,8 @@ pub fn finish_removals(
             let rows = stmt.query_map([id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        if held.iter().any(|m| !complete || busy.contains(m)) {
+        let unsettled: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM removed_messages WHERE folder_id = ?1)", [id], |r| r.get(0))?;
+        if unsettled || held.iter().any(|m| !complete || busy.contains(m)) {
             continue;
         }
         n += tx.execute(
@@ -899,12 +928,6 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
 /// Ends a server search: what it added leaves the cache again (snoozed mail stays, its
 /// snooze needs it) and the rest goes back to normal pruning. Returns how many messages went.
 pub fn clear_search_cache(conn: &Connection) -> Result<usize> {
-    // These are usually the newest rows: keep their ids from being handed out again.
-    let top: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
-    let floor: i64 = get_setting(conn, KEY_MESSAGE_ID_FLOOR)?.and_then(|v| v.parse().ok()).unwrap_or(0);
-    if top > floor {
-        set_setting(conn, KEY_MESSAGE_ID_FLOOR, &top.to_string())?;
-    }
     let n = conn.execute(
         "DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1)
            AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')",
@@ -1166,8 +1189,9 @@ pub fn surface(conn: &Connection, message_id: i64, at: &str) -> Result<()> {
 pub fn restore_state(conn: &Connection, account_id: i64, s: &MessageState) -> Result<()> {
     let folder_gone = folder_by_id(conn, account_id, s.folder_id)?.is_none();
     let restored = conn.execute(
-        "UPDATE messages SET folder_id = COALESCE((SELECT id FROM folders WHERE id = ?2), folder_id), is_read = ?3, is_flagged = ?4 WHERE id = ?1",
-        params![s.id, s.folder_id, s.is_read, s.is_flagged],
+        "UPDATE messages SET folder_id = COALESCE((SELECT id FROM folders WHERE id = ?3 AND account_id = ?1), folder_id), is_read = ?4, is_flagged = ?5
+         WHERE account_id = ?1 AND remote_id = ?2",
+        params![account_id, s.remote_id, s.folder_id, s.is_read, s.is_flagged],
     )?;
     if folder_gone || restored == 0 {
         resync_account(conn, account_id)?;

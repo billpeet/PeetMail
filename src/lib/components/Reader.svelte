@@ -186,7 +186,8 @@
         <article data-testid="message" data-message-id={m.id} data-expanded={open} class="overflow-hidden rounded-lg border border-ink-700 bg-ink-900">
           <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => toggle(m.id)}>
             {#snippet sender()}
-              <span class={["font-medium text-ink-100", open ? "max-w-full truncate" : "shrink-0"]}>{senderName(m.fromName, m.fromAddress)}</span>
+              <!-- With no name, this is the address. -->
+              <span data-testid="message-from" class={["font-medium text-ink-100", !open ? "shrink-0" : m.fromName?.trim() && m.fromName.trim().toLowerCase() !== m.fromAddress?.toLowerCase() ? "max-w-full truncate" : "min-w-0 break-all"]}>{senderName(m.fromName, m.fromAddress)}</span>
               <!-- The name is whatever the sender typed; the address says who it's really from.
                    It wraps rather than being cut short: the end is the part that matters. -->
               {#if open && m.fromName?.trim() && m.fromAddress && m.fromName.trim().toLowerCase() !== m.fromAddress.toLowerCase()}

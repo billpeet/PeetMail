@@ -89,6 +89,18 @@ pub enum Target {
     Chat,
 }
 
+impl Target {
+    /// What a notification carries about it, for handoff.rs and PeetPlugin.kt to read back when
+    /// it's clicked.
+    pub fn extra(&self) -> Vec<(&'static str, serde_json::Value)> {
+        match self {
+            Target::Conversation(account_id, id) => vec![("accountId", (*account_id).into()), ("conversationId", id.as_str().into())],
+            Target::Event(account_id, id) => vec![("accountId", (*account_id).into()), ("eventId", id.as_str().into())],
+            Target::Chat => vec![("chat", true.into())],
+        }
+    }
+}
+
 /// One toast, and what it's about, if it's about one thing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
@@ -216,12 +228,8 @@ pub fn deliver(app: &AppHandle, toasts: Vec<Toast>) {
     use tauri_plugin_notification::NotificationExt;
     for t in toasts {
         let mut n = app.notification().builder().title(t.title).body(t.body);
-        // handoff.rs and PeetPlugin.kt read these back when the notification is clicked.
-        match t.open {
-            Some(Target::Conversation(account_id, id)) => n = n.extra("accountId", account_id).extra("conversationId", id),
-            Some(Target::Event(account_id, id)) => n = n.extra("accountId", account_id).extra("eventId", id),
-            Some(Target::Chat) => n = n.extra("chat", true),
-            None => {}
+        for (key, value) in t.open.iter().flat_map(Target::extra) {
+            n = n.extra(key, value);
         }
         // On a phone the event opens on a tap, with its Join button.
         #[cfg(desktop)]

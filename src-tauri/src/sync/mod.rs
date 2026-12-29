@@ -59,8 +59,9 @@ const LOCAL: &[&str] = &[
     "restarted_to_update",
     "fake_autostart",
     "fake_default_mail",
-    // Message ids are this database's own (db::clear_search_cache).
+    // Row ids are this database's own (migration 0022).
     "message_id_floor",
+    "folder_id_floor",
     // How often this database's mail was fetched afresh (db::save_delta_link).
     "resyncs",
     // Changing the user's own OAuth app signs out the accounts that use it, so a change made

@@ -20,6 +20,9 @@ Unreleased into that version's section when cutting a stable release.
 - Clicking a new-mail notification or a reminder opens its conversation, and clicking a Teams chat one opens the chat window. (On Windows that works while the notification is on screen, not later from the notification centre.)
 - PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
 - Email links inside messages and events start a message in PeetMail instead of opening another mail app.
+- A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
+- Scheduling a reply no longer stops PeetMail noticing when you move or delete the original in Outlook or Gmail.
+- Declining one meeting of a recurring series shows as declined straight away.
 
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 

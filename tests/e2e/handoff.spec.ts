@@ -90,6 +90,23 @@ test("clicking a notification opens its conversation, from wherever you are", as
   await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", "conv-thread-1");
 });
 
+test("saving an event opened from a reminder doesn't send the message underneath", async ({ inbox: page, fake }) => {
+  await page.keyboard.press("c");
+  await page.getByTestId("compose-to").fill("sam@contoso.com");
+  await page.getByTestId("compose-subject").fill("Half written");
+  await clickNotification(page, { accountId: 1, eventId: "evt-lunch" });
+  await expect(page.getByTestId("event-details")).toBeVisible();
+  await page.getByTestId("event-edit").click();
+  await page.getByTestId("editor-title").fill("Lunch with Sam and Jo");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("event-editor")).toHaveCount(0);
+  await expect.poll(() => fake.state.events.get("evt-lunch")?.subject, { timeout: 10_000 }).toBe("Lunch with Sam and Jo");
+  await expect(page.getByTestId("composer")).toBeVisible();
+  await expect(page.getByTestId("compose-subject")).toHaveValue("Half written");
+  await page.waitForTimeout(6000); // longer than a send can be undone for
+  expect(fake.state.sent.filter((s) => s.kind === "send")).toEqual([]);
+});
+
 test("clicking a Teams chat notification opens the chat window", async ({ inbox: page, app }) => {
   await clickNotification(page, { chat: true });
   await expect.poll(() => chatPages(app).length, { timeout: 20_000 }).toBe(1);
@@ -122,4 +139,13 @@ test("an open message shows the address it came from, all of it, beside a name t
   // Wrapped, not cut short: the end is what gives it away.
   expect(await shown.evaluate((el) => el.scrollWidth <= el.parentElement!.clientWidth + 1)).toBe(true);
   await expect(page.getByTestId("message-recipients")).toHaveAttribute("title", /Kim <kim@contoso\.com>/);
+
+  // With no name, the address is all there is.
+  await page.keyboard.press("Escape");
+  await fake.control("deliver", { from: ["", address], subject: "Another", conversationId: "conv-nameless" });
+  await syncNow(page, fake);
+  await row(page, "conv-nameless").click();
+  const from = page.getByTestId("message-from");
+  await expect(from).toHaveText(address);
+  expect(await from.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollWidth <= el.parentElement!.clientWidth + 1)).toBe(true);
 });

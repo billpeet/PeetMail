@@ -115,12 +115,23 @@ fn viewed_folder(tx: &Connection, account_id: i64, view: Option<i64>) -> Result<
 /// destination), and gives what undoes it.
 fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin: &Origins, target: (i64, &str), label: String) -> Result<UndoEntry> {
     let targets: Vec<MessageState> = all.iter().filter(|m| m.folder_id != target.0 && origin.contains_key(&m.folder_id)).cloned().collect();
-    let remote = Op::Move { destination: target.1.into() };
     let mut ops = Vec::with_capacity(targets.len());
     for m in &targets {
+        // If this can't be done, it has to come back to Snoozed.
+        let snoozed_until: Option<String> = if origin[&m.folder_id] == SNOOZE_DEST {
+            tx.query_row(
+                "SELECT until FROM snoozes s JOIN messages m USING (account_id, conversation_id) WHERE m.id = ?1",
+                [m.id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let remote = Op::Move { destination: target.1.into(), snoozed_until };
         db::set_folder(tx, m.id, target.0)?;
         let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &remote, GRACE)?;
-        ops.push((id, m.remote_id.clone(), Op::Move { destination: origin[&m.folder_id].clone() }));
+        ops.push((id, m.remote_id.clone(), Op::move_to(&origin[&m.folder_id])));
     }
     Ok(UndoEntry { label, account_id, before: targets, ops, snooze: None })
 }
@@ -193,8 +204,8 @@ fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chr
     let mut ops = Vec::with_capacity(targets.len());
     for m in &targets {
         db::set_folder(tx, m.id, snoozed)?;
-        let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &Op::Move { destination: SNOOZE_DEST.into() }, GRACE)?;
-        ops.push((id, m.remote_id.clone(), Op::Move { destination: origin[&m.folder_id].clone() }));
+        let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &Op::move_to(SNOOZE_DEST), GRACE)?;
+        ops.push((id, m.remote_id.clone(), Op::move_to(&origin[&m.folder_id])));
     }
     tx.execute(
         "INSERT INTO snoozes (account_id, conversation_id, until) VALUES (?1, ?2, ?3)
@@ -229,7 +240,7 @@ pub fn wake(conn: &mut Connection, only: Option<(i64, &str)>) -> Result<Vec<(i64
         let msgs = db::conversation_states(&tx, account_id, &conversation_id, Some(snoozed.id))?;
         for m in &msgs {
             db::set_folder(&tx, m.id, inbox.id)?;
-            outbox::enqueue(&tx, account_id, Some(&m.remote_id), &Op::Move { destination: "inbox".into() }, std::time::Duration::ZERO)?;
+            outbox::enqueue(&tx, account_id, Some(&m.remote_id), &Op::move_to("inbox"), std::time::Duration::ZERO)?;
         }
         if let Some(newest) = msgs.last() {
             db::surface(&tx, newest.id, &now)?;
@@ -421,6 +432,16 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
             None => tx.execute("DELETE FROM snoozes WHERE account_id = ?1 AND conversation_id = ?2", params![entry.account_id, conversation_id])?,
         };
     }
+    // Back in Snoozed after its snooze ran out (which left it where it had been moved to): it's
+    // due, so the next `wake` brings it to the inbox.
+    for m in &entry.before {
+        tx.execute(
+            "INSERT OR IGNORE INTO snoozes (account_id, conversation_id, until)
+             SELECT m.account_id, m.conversation_id, ?3 FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.account_id = ?1 AND m.remote_id = ?2 AND f.role = 'snoozed'",
+            params![entry.account_id, m.remote_id, now_iso()],
+        )?;
+    }
     for (outbox_id, remote_id, inverse) in &entry.ops {
         if !outbox::cancel(tx, *outbox_id)? {
             outbox::enqueue(tx, entry.account_id, Some(remote_id), inverse, std::time::Duration::ZERO)?;
@@ -458,6 +479,89 @@ mod tests {
     fn queued(c: &Connection) -> Vec<(String, String)> {
         let mut s = c.prepare("SELECT remote_id, op FROM outbox ORDER BY id").unwrap();
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    /// "c1" snoozed until `until`, with the server up to date, and a custom folder "F".
+    fn snoozed(c: &mut Connection, a: i64, until: &str) -> (i64, i64) {
+        let listed = db::ListedFolder { remote_id: "F".into(), name: "Clients".into(), parent_path: String::new(), total: 1, unread: 0 };
+        let folder = db::store_custom_folders(c, a, &[listed]).unwrap().due[0].0.id;
+        snooze(c, a, "c1", until.parse().unwrap(), None).unwrap();
+        c.execute("DELETE FROM outbox", []).unwrap();
+        (folder, db::folder_by_role(c, a, SNOOZED_ROLE).unwrap().unwrap().id)
+    }
+
+    fn places(c: &Connection) -> Vec<i64> {
+        let mut s = c.prepare("SELECT DISTINCT folder_id FROM messages").unwrap();
+        s.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn undoing_a_move_out_of_snoozed_once_the_snooze_ran_out_brings_it_to_the_inbox() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let (folder, snoozed) = snoozed(c, a, "2026-01-01T00:00:00Z");
+            let (_, entries) = move_many(c, &[(a, "c1".into())], folder, None)?;
+            c.execute("DELETE FROM outbox", [])?; // it went out
+            assert!(wake(c, None)?.is_empty(), "nothing's in Snoozed");
+            undo(c, &entries[0])?;
+            assert_eq!(places(c), [snoozed]);
+            assert_eq!(wake(c, None)?, [(a, "c1".to_string())]);
+            assert_eq!(places(c), [inbox]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undoing_a_move_out_of_snoozed_keeps_the_time_it_was_due() {
+        let (db, a, _) = seed();
+        db.with(|c| {
+            let (folder, snoozed) = snoozed(c, a, "2099-01-01T00:00:00Z");
+            let (_, entries) = move_many(c, &[(a, "c1".into())], folder, None)?;
+            undo(c, &entries[0])?;
+            assert_eq!(places(c), [snoozed]);
+            assert!(wake(c, None)?.is_empty());
+            assert!(list_snoozed(c)?[0].until.starts_with("2099"));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_move_out_of_snoozed_that_fails_puts_it_back_with_its_time() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let (folder, snoozed) = snoozed(c, a, "2026-01-01T00:00:00Z");
+            move_many(c, &[(a, "c1".into())], folder, None)?;
+            wake(c, None)?; // its time comes while the move waits
+            let ops: Vec<(String, Op)> = queued(c).into_iter().map(|(id, op)| (id, serde_json::from_str(&op).unwrap())).collect();
+            for (id, op) in &ops {
+                let Op::Move { destination, snoozed_until: Some(until) } = op else { panic!("{op:?}") };
+                db::return_to_snoozed(c, a, id, destination, until)?;
+            }
+            assert_eq!(places(c), [snoozed]);
+            assert_eq!(wake(c, None)?.len(), 1);
+            assert_eq!(places(c), [inbox]);
+            // Moved on since: it stays where it is.
+            db::return_to_snoozed(c, a, "m1", "F", "2026-01-01T00:00:00Z")?;
+            assert_eq!(places(c), [inbox]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undo_never_puts_mail_in_another_accounts_folder() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let b = db::upsert_account(c, "microsoft", "c@y.com", None, b"t")?.id;
+            let theirs = db::insert_folder(c, b, "INBOX", "inbox", "Inbox")?.id;
+            let before = db::conversation_states(c, a, "c1", None)?.into_iter().map(|m| MessageState { folder_id: theirs, ..m }).collect();
+            undo(c, &UndoEntry { label: String::new(), account_id: a, before, ops: vec![], snooze: None })?;
+            assert_eq!(places(c), [inbox]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
