@@ -55,6 +55,11 @@ test("Google Calendar events sync in: invitations, series instances, all-day, in
   expect(by["gcal-holiday"]).toMatchObject({ isAllDay: true });
   await page.keyboard.press("2");
   await snap(page, testInfo, "google-calendar-week");
+
+  // One from before the window shows when its days are opened (the week view asks like this).
+  const failed = await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("fetch_events", { from: "2015-01-01T00:00:00Z", to: "2100-01-01T00:00:00Z" }));
+  expect(failed).toEqual([]);
+  expect((await gEvents(page)).map((e) => e.remoteId)).toContain("gcal-old");
 });
 
 test("later syncs use the sync token: new and cancelled events; an expired token means a full resync", async ({ inbox: page, gmail }) => {

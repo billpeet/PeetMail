@@ -1512,6 +1512,28 @@ pub fn list_events(
     state.db.with(|c| crate::calendar::list_events(c, &from, &to, &from_date, &to_date))
 }
 
+/// Fetches the days of a range that are outside the synced calendar window, from every account
+/// that has a calendar. Returns the addresses of those that couldn't be asked: their events are
+/// missing, which mustn't look like a free day.
+#[tauri::command]
+pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String) -> Result<Vec<String>> {
+    let utc = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .map_err(|_| AppError::Other("That isn't a date".into()))
+    };
+    let (from, to) = (utc(&from)?, utc(&to)?);
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    let mut failed = Vec::new();
+    for a in accounts.iter().filter(|a| a.signed_in) {
+        if let Err(e) = crate::calendar::fetch_range(&state, a, &from, &to).await {
+            log::warn!("days outside the synced calendar failed for account {}: {e}", a.id);
+            failed.push(a.email.clone());
+        }
+    }
+    Ok(failed)
+}
+
 /// Creates an event (quick add). It shows at once; the outbox creates it on the server.
 #[tauri::command]
 pub fn create_event(

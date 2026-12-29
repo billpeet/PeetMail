@@ -113,6 +113,8 @@ On KDE Plasma, the down chevron minimises the window. The up chevron maximises i
 
 Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. Click a notification to open its conversation. Mail that a rule puts straight into a folder isn't announced unless you turn on **Include mail filed in folders**. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
 
+Your calendar from a month back to about four months ahead is kept on your PC, so it works offline. Go further and PeetMail fetches the days as you open them, and says so if it can't.
+
 PeetMail reminds you about calendar events at the time set on each one, even while you're using it. Click the reminder to open the event, or **Join** to go straight to an online meeting. Open an event to see its reminder, and press **e** there to change it. If your PC was asleep when a reminder was due, it shows when you're back, unless the event is over or started more than an hour ago. If Outlook or another app reminds you too, turn off **Event reminders** under **Settings → Notifications & startup**.
 
 To write in PeetMail when you click an email address on a web page or in another app, make it your **Default mail app** under **Settings → Notifications & startup**. Windows has you choose it in its own settings: find **MAILTO** in the list there and pick PeetMail. On Linux, PeetMail has to be installed first (**Settings → Updates**); a portable AppImage can't be the default. The link only fills in a new message: nothing is sent until you send it.

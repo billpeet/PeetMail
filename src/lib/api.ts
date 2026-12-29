@@ -352,6 +352,8 @@ export const api = {
   /** Timed events by UTC instants [from, to); all-day events by local dates [fromDate, toDate). */
   listEvents: (from: string, to: string, fromDate: string, toDate: string) =>
     invoke<CalendarEvent[]>("list_events", { from, to, fromDate, toDate }),
+  /** Fetches the days of a range outside the synced calendar. Resolves with the accounts that couldn't be asked. */
+  fetchEvents: (from: string, to: string) => invoke<string[]>("fetch_events", { from, to }),
   inviteEvent: (messageId: number) => invoke<Invite | null>("invite_event", { messageId }),
   listRooms: (accountId: number) => invoke<RoomList>("list_rooms", { accountId }),
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */

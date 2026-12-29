@@ -4,6 +4,7 @@
   import { onMount, tick } from "svelte";
   import { ChevronLeft, ChevronRight, Plus } from "@lucide/svelte";
   import { mail } from "#lib/mail.svelte.js";
+  import BeyondNotice from "./BeyondNotice.svelte";
   import JoinChip from "./JoinChip.svelte";
   import { calendar, eventTimes } from "#lib/calendar.svelte.js";
   import { layoutDay } from "#lib/eventLayout.js";
@@ -84,6 +85,8 @@
     <button data-testid="day-today" onclick={() => calendar.today()} disabled={calendar.isToday} class="rounded-md px-2 py-1 text-xs text-ink-300 hover:bg-ink-800 hover:text-ink-100 disabled:opacity-40">Today</button>
     <button data-testid="day-next" title="Next day" aria-label="Next day" onclick={() => calendar.shiftDay(1)} class="icon-btn size-7"><ChevronRight size={16} /></button>
   </div>
+
+  <BeyondNotice beyond={calendar.dayBeyond} onretry={() => calendar.load()} />
 
   {#if allDay.length}
     <div class="space-y-1 border-b border-ink-800 px-4 pb-2">

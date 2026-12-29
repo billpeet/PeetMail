@@ -1,6 +1,17 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("./api", () => ({ api: { listEvents: () => Promise.resolve([]) } }));
+const server = vi.hoisted(() => ({ asked: [] as string[], fail: false, events: [] as unknown[] }));
+vi.mock("./api", () => ({
+  api: {
+    listEvents: () => Promise.resolve(server.events),
+    fetchEvents: async (from: string) => {
+      server.asked.push(from);
+      if (server.fail) return ["boris@example.com"];
+      server.events = [{ id: 1, accountId: 1 }];
+      return [];
+    },
+  },
+}));
 vi.mock("./accounts.svelte", () => ({ visibility: { isHidden: () => false } }));
 
 const { calendar, startOfDay, startOfWeek, addDays } = await import("./calendar.svelte");
@@ -67,5 +78,44 @@ describe("a new day", () => {
     expect(calendar.day).toEqual(meetingDay);
     await calendar.clearContext();
     expect(calendar.day).toEqual(tomorrow);
+  });
+});
+
+describe("days outside the synced calendar", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    Object.assign(server, { asked: [], fail: false, events: [] });
+    calendar.dayBeyond = { loading: false, failed: [] };
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it("are fetched when shown, and near ones aren't", async () => {
+    await calendar.goToDay(addDays(today, 60));
+    await vi.runAllTimersAsync();
+    expect(server.asked).toEqual([]);
+    await calendar.goToDay(addDays(today, 200));
+    expect(calendar.dayEvents).toEqual([]);
+    await vi.runAllTimersAsync();
+    expect(server.asked).toEqual([addDays(today, 200).toISOString()]);
+    expect(calendar.dayEvents).toHaveLength(1);
+    await calendar.goToDay(addDays(today, -40));
+    await vi.runAllTimersAsync();
+    expect(server.asked).toHaveLength(2);
+  });
+
+  it("that are only passed through aren't asked about", async () => {
+    await calendar.goToDay(addDays(today, 200));
+    await calendar.goToDay(addDays(today, 201));
+    await vi.runAllTimersAsync();
+    expect(server.asked).toEqual([addDays(today, 201).toISOString()]);
+  });
+
+  it("say so when they couldn't be fetched, until another day shows", async () => {
+    server.fail = true;
+    await calendar.goToDay(addDays(today, 200));
+    await vi.runAllTimersAsync();
+    expect(calendar.dayBeyond.failed).toEqual(["boris@example.com"]);
+    await calendar.goToDay(today);
+    expect(calendar.dayBeyond.failed).toEqual([]);
   });
 });

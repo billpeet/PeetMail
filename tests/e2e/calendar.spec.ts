@@ -263,3 +263,41 @@ test("after midnight, the week view highlights the new today (and moves on a wee
   await expect(todayCol).toContainText(String(nextMorning.getDate()));
   await expect(page.getByTestId("week-today")).toBeDisabled();
 });
+
+test("weeks outside the synced calendar are fetched when shown, and say so when they can't be", async ({ inbox: page, fake }, testInfo) => {
+  // 30 weeks ahead: past the 120 days the sync covers.
+  const far = localAt(210, 10);
+  await fake.control("event", { id: "evt-far", subject: "Harbour cruise", start: far.toISOString(), end: localAt(210, 12).toISOString() });
+  await syncNow(page, fake);
+  await fake.control("config", { failCalendarView: true });
+  await page.getByTestId("rail-calendar").click();
+  const cruise = page.locator('[data-testid=week-event][data-remote-id="evt-far"]');
+  const before = fake.state.requests.length;
+  for (let i = 0; i < 30; i++) await page.keyboard.press("ArrowRight");
+  const notice = page.getByTestId("calendar-beyond");
+  await expect(notice).toHaveAttribute("data-state", "failed");
+  await expect(notice).toContainText("some may be missing");
+  await expect(cruise).toHaveCount(0);
+  await snap(page, testInfo, "week-not-loaded");
+  // Only where it stopped was asked about, not every week on the way.
+  expect(fake.requestsSince(before).filter((r) => r.path === "/v1.0/me/calendarView").length).toBeLessThan(5);
+
+  await fake.control("config", { failCalendarView: false });
+  await page.getByTestId("calendar-beyond-retry").click();
+  await expect(cruise).toContainText("Harbour cruise");
+  await expect(notice).toHaveCount(0);
+
+  // It opens like any other, and one deleted elsewhere is gone the next time.
+  await cruise.click();
+  await expect(page.getByTestId("event-title")).toHaveText("Harbour cruise");
+  await page.keyboard.press("Escape");
+  await fake.control("event-remove", { id: "evt-far" });
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowLeft");
+  await expect(cruise).toHaveCount(0);
+
+  // Near today nothing is asked.
+  await page.keyboard.press("t");
+  await expect(page.locator("[data-testid=week-day][data-today=true]")).toHaveCount(1);
+  await expect(notice).toHaveCount(0);
+});

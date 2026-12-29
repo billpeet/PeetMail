@@ -416,6 +416,7 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
                             delete_event(&tx, account_id, id)?;
                         } else if let Some(e) = parse_event(item) {
                             seen.insert(e.remote_id.clone());
+                            forget_outside(&tx, account_id, id)?;
                             upsert_event(&tx, account_id, &e)?;
                         }
                     }
@@ -443,6 +444,78 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
         }
         return Ok(());
     }
+}
+
+// ---------- outside the window ----------
+
+/// Shows the days of `[from, to)` (UTC instants) that aren't in the synced window, for an
+/// account whose calendar has synced: the calendar can be opened on any day. Returns false,
+/// asking nothing, when the window covers them.
+pub async fn fetch_range(state: &AppState, account: &crate::db::Account, from: &str, to: &str) -> Result<bool> {
+    let Some(window) = state.db.with(|c| sync_state(c, account.id))? else { return Ok(false) };
+    if window.window_start.as_str() <= from && to <= window.window_end.as_str() {
+        return Ok(false);
+    }
+    let events = if account.provider == "google" {
+        crate::gcal::list_range(state, account.id, from, to).await?
+    } else {
+        let base = format!("{}/me/calendarView", graph::base());
+        let mut url = Url::parse_with_params(&base, &[("startDateTime", from), ("endDateTime", to), ("$top", "100")]).expect("valid url").to_string();
+        let mut events = Vec::new();
+        loop {
+            let page = mail::graph_call(state, account.id, reqwest::Method::GET, &url, None, &[PREFER_IMMUTABLE, PREFER_UTC]).await?;
+            events.extend(page["value"].as_array().into_iter().flatten().filter_map(parse_event));
+            match page["@odata.nextLink"].as_str() {
+                Some(next) => url = next.to_string(),
+                None => break events,
+            }
+        }
+    };
+    state.db.with(|c| {
+        let tx = c.transaction()?;
+        store_range(&tx, account.id, from, to, &events)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+/// Keeps what the server has in `[from, to)`, apart from what's in the synced window (that's
+/// delta's to say) or has a change on its way to the server.
+fn store_range(conn: &Connection, account_id: i64, from: &str, to: &str, events: &[EventUpsert]) -> Result<()> {
+    // Read again: a sync can have moved the window while the server was answering.
+    let Some(window) = sync_state(conn, account_id)? else { return Ok(()) };
+    let busy = crate::outbox::busy_remote_ids(conn, account_id)?;
+    // All-day events have dates, not times: a bare date sorts just before that day's midnight.
+    let in_window = |start: &str, end: &str| start < window.window_end.as_str() && end > window.window_start.as_str();
+    let mut stmt = conn.prepare(
+        "SELECT remote_id, start_at, end_at FROM events
+         WHERE account_id = ?1 AND start_at < ?3 AND end_at > ?2 AND event_type <> 'seriesMaster' AND remote_id NOT LIKE 'local:%'",
+    )?;
+    let had = stmt
+        .query_map(params![account_id, from, to], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, start, end) in &had {
+        if !in_window(start, end) && !busy.contains(id) {
+            delete_event(conn, account_id, id)?;
+        }
+    }
+    for e in events {
+        if e.event_type == "seriesMaster" || in_window(&e.start_at, &e.end_at) || busy.contains(&e.remote_id) {
+            continue;
+        }
+        upsert_event(conn, account_id, e)?;
+        conn.execute("UPDATE events SET outside = 1 WHERE account_id = ?1 AND remote_id = ?2", params![account_id, e.remote_id])?;
+    }
+    Ok(())
+}
+
+/// Before the synced copy of an event is stored: drops the one fetched while it was outside
+/// the window. Its details would otherwise outlive a change to its series, since delta sends
+/// occurrences without any.
+pub(crate) fn forget_outside(conn: &Connection, account_id: i64, remote_id: &str) -> Result<()> {
+    conn.execute("DELETE FROM events WHERE account_id = ?1 AND remote_id = ?2 AND outside = 1", params![account_id, remote_id])?;
+    Ok(())
 }
 
 /// After a full listing: anything it didn't mention is gone (or now outside the window).
@@ -1065,6 +1138,71 @@ mod tests {
             c.execute("DELETE FROM outbox WHERE status = 'inflight'", [])?; // the drain's own cleanup
             assert!(window(c)?.is_empty(), "the created event isn't shown again");
             assert_eq!(queued(c)?, vec![("srv-1".to_string(), "deleteEvent".to_string(), "pending".to_string())]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn days_outside_the_window_are_replaced_by_what_the_server_has() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "microsoft", "a@x.com", None, b"t")?.id;
+            save_sync_state(c, a, &SyncState { delta_link: Some("d".into()), window_start: "2026-10-01T00:00:00Z".into(), window_end: "2027-02-28T00:00:00Z".into() })?;
+            let event = |id: &str, start: &str, end: &str| parse_event(&timed(id, start, end)).unwrap();
+            let ids = |c: &Connection| -> Vec<String> {
+                list_events(c, "2027-01-01T00:00:00Z", "2027-12-31T00:00:00Z", "2027-01-01", "2027-12-31").unwrap().into_iter().map(|e| e.remote_id).collect()
+            };
+            upsert_event(c, a, &event("synced", "2027-02-27T09:00:00.0000000", "2027-02-27T10:00:00.0000000"))?;
+            let week = ("2027-02-25T00:00:00Z", "2027-03-04T00:00:00Z");
+            store_range(c, a, week.0, week.1, &[
+                event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000"),
+                event("moved", "2027-03-03T09:00:00.0000000", "2027-03-03T10:00:00.0000000"),
+                event("unlisted", "2027-02-26T09:00:00.0000000", "2027-02-26T10:00:00.0000000"),
+            ])?;
+            assert_eq!(ids(c), ["synced", "far", "moved"], "what's in the window is delta's to say");
+
+            // Looked at again: one is gone. What another week showed stays.
+            store_range(c, a, "2027-06-01T00:00:00Z", "2027-06-08T00:00:00Z", &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
+            store_range(c, a, week.0, week.1, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
+            assert_eq!(ids(c), ["synced", "far", "june"]);
+
+            // One you've just deleted, or answered, isn't touched while that's on its way.
+            let far = event_by_remote(c, a, "far")?.unwrap();
+            respond(c, a, &far.remote_id, crate::outbox::Rsvp::Decline)?;
+            store_range(c, a, week.0, week.1, &[event("far", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000")])?;
+            assert_eq!(event_by_remote(c, a, "far")?.unwrap().response.as_deref(), Some("declined"));
+            remove(c, a, "june", false, None)?;
+            store_range(c, a, "2027-06-01T00:00:00Z", "2027-06-08T00:00:00Z", &[event("june", "2027-06-02T09:00:00.0000000", "2027-06-02T10:00:00.0000000")])?;
+            assert_eq!(ids(c), ["synced", "far"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn an_occurrence_the_window_reaches_takes_its_series_details_again() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "microsoft", "a@x.com", None, b"t")?.id;
+            save_sync_state(c, a, &SyncState { delta_link: None, window_start: "2026-10-01T00:00:00Z".into(), window_end: "2027-02-28T00:00:00Z".into() })?;
+            let mut full = timed("occ", "2027-03-02T09:00:00.0000000", "2027-03-02T10:00:00.0000000");
+            full["type"] = json!("occurrence");
+            full["seriesMasterId"] = json!("series");
+            store_range(c, a, "2027-03-01T00:00:00Z", "2027-03-08T00:00:00Z", &[parse_event(&full).unwrap()])?;
+            let mut master = timed("series", "2026-10-06T09:00:00.0000000", "2026-10-06T10:00:00.0000000");
+            master["type"] = json!("seriesMaster");
+            master["subject"] = json!("Renamed since");
+            upsert_event(c, a, &parse_event(&master).unwrap())?;
+            // Delta's form: no details, which come from the series.
+            let bare = json!({ "id": "occ", "type": "occurrence", "seriesMasterId": "series", "start": full["start"], "end": full["end"] });
+            forget_outside(c, a, "occ")?;
+            upsert_event(c, a, &parse_event(&bare).unwrap())?;
+            assert_eq!(event_by_remote(c, a, "occ")?.unwrap().subject, "Renamed since");
+            // Only what came from outside the window goes: details synced in full stay.
+            upsert_event(c, a, &parse_event(&full).unwrap())?;
+            forget_outside(c, a, "occ")?;
+            assert!(event_by_remote(c, a, "occ")?.is_some());
             Ok(())
         })
         .unwrap();

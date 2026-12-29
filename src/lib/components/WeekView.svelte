@@ -7,6 +7,7 @@
   import { layoutDay } from "#lib/eventLayout.js";
   import { eventTone, TONE_CLASSES } from "#lib/eventTone.js";
   import { mail } from "#lib/mail.svelte.js";
+  import BeyondNotice from "./BeyondNotice.svelte";
   import JoinChip from "./JoinChip.svelte";
   import type { CalendarEvent } from "#lib/api.js";
 
@@ -88,6 +89,7 @@
       <button data-testid="week-next" title="Next week (→)" aria-label="Next week" onclick={() => calendar.shiftWeek(1)} class="icon-btn"><ChevronRight size={17} /></button>
     </span>
   </header>
+  <BeyondNotice beyond={calendar.weekBeyond} onretry={() => calendar.loadWeek()} />
 
   <!-- Day headers + all-day row share the grid's columns. Both reserve the scrollbar's
        width (scrollbar-gutter), so header and body columns line up. -->

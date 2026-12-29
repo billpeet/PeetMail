@@ -132,6 +132,8 @@ export type FakeConfig = {
   tidyWhileListing: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
+  /** Listing days outside the synced window (/me/calendarView) fails. */
+  failCalendarView: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
   omitODataType: boolean;
   /** Message delta rejects the derived-type select (eventMessage/meetingMessageType) with 400. */
@@ -195,7 +197,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -446,6 +448,18 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(r.status, r.body ?? "");
     }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
+    // Unlike delta: every event in full, occurrences included, and no series masters.
+    if (p === "/me/calendarView" && method === "GET") {
+      const from = url.searchParams.get("startDateTime") ?? "", to = url.searchParams.get("endDateTime") ?? "";
+      if (!from || !to) return graphError(reply, 400, "ErrorInvalidParameter", "startDateTime and endDateTime are required");
+      if (state.config.failCalendarView) return graphError(reply, 500, "InternalServerError", "Calendar view failed (test)");
+      const top = 1; // Pages can be any size.
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const inside = [...state.events.values()].filter((e) => e.type !== "seriesMaster" && eventInstant(e.start, e.isAllDay) < to && eventInstant(e.end, e.isAllDay) > from);
+      const next = new URL(url);
+      next.searchParams.set("$skip", String(skip + top));
+      return reply(200, { value: inside.slice(skip, skip + top).map(fullForm), ...(skip + top < inside.length ? { "@odata.nextLink": `${origin}/v1.0${p}${next.search}` } : {}) });
+    }
 
     if (p === "/$batch" && method === "POST") {
       // GETs of folders, which is all the app batches. Answers come back in any order.
@@ -1055,6 +1069,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return page(s, sid, Number(offset));
     }
     let items: Json[];
+    const windowed = q.get("window") ?? `${q.get("startDateTime")}_${q.get("endDateTime")}`;
     if (q.has("$deltatoken")) {
       if (state.config.expireCalendarDelta) {
         state.config.expireCalendarDelta = false;
@@ -1063,7 +1078,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const since = Number(q.get("$deltatoken"));
       const latest = new Map<string, boolean>();
       for (const c of state.eventChanges) if (c.seq > since) latest.set(c.id, c.removed);
-      items = [...latest].map(([id, removed]) => (removed || !state.events.has(id) ? { id, "@removed": { reason: "deleted" } } : deltaForm(state.events.get(id)!)));
+      // Only about the window asked for at the start: an event outside it is as good as gone.
+      const [from, to] = (q.get("window") ?? "_").split("_");
+      const outside = (e: GraphEvent) => e.type !== "seriesMaster" && !(eventInstant(e.start, e.isAllDay) < to && eventInstant(e.end, e.isAllDay) > from);
+      items = [...latest].map(([id, removed]) => (removed || !state.events.has(id) || outside(state.events.get(id)!) ? { id, "@removed": { reason: "deleted" } } : deltaForm(state.events.get(id)!)));
     } else {
       const from = q.get("startDateTime") ?? "";
       const to = q.get("endDateTime") ?? "";
@@ -1077,7 +1095,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         .map(deltaForm);
     }
     const sid = b64url(randomBytes(6));
-    const s: Session = { items, pageSize, deltaLink: `${base}?$deltatoken=${state.eventSeq}` };
+    const s: Session = { items, pageSize, deltaLink: `${base}?$deltatoken=${state.eventSeq}&window=${windowed}` };
     state.sessions.set(sid, s);
     return page(s, sid, 0);
 
