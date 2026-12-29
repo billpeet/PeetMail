@@ -35,9 +35,10 @@ export async function closeWindow(w: Page, app: App) {
   await expect.poll(() => chatPages(app).length).toBe(0);
 }
 
-/** Graph stops answering until the returned function is called. */
-export function hold(fake: Fake): () => void {
+/** Graph stops answering (`only`: requests for these paths) until the returned function is called. */
+export function hold(fake: Fake, only: RegExp | null = null): () => void {
   let go = () => {};
+  fake.state.config.holdOnly = only;
   fake.state.config.hold = new Promise<void>((done) => (go = done));
   return () => {
     fake.state.config.hold = null;

@@ -290,6 +290,27 @@ test("Ctrl+K goes to a chat, a person or a command, from the message box too", a
   await expect(w.getByTestId("chat-jump")).toHaveCount(0);
 });
 
+test("a new chat is ready to write in before its messages load, and doesn't take the cursor back later", async ({ inbox: _, app, fake }) => {
+  const w = await connected(app);
+  await waitForQuiet(fake);
+  const release = hold(fake, /messages/);
+  await w.keyboard.press("Control+k");
+  await w.keyboard.type("kim");
+  await expect(w.locator("[data-testid=chat-jump-item][data-kind=person]")).toContainText("Kim Lind");
+  await w.keyboard.press("ArrowDown");
+  await w.keyboard.press("Enter");
+  await expect(w.getByTestId("chat-title")).toHaveText("Kim Lind");
+  await expect(w.getByTestId("chat-input")).toBeFocused();
+
+  await w.keyboard.press("Control+k");
+  await w.keyboard.type("go to ");
+  release();
+  await waitForQuiet(fake);
+  await w.keyboard.type("done");
+  await expect(w.getByTestId("chat-jump-input")).toHaveValue("go to done");
+  await expect(w.getByTestId("chat-input")).toHaveValue("");
+});
+
 test("sending: links, lines and quick messages arrive in order", async ({ inbox: _, app, fake }) => {
   const w = await connected(app);
   await open(w, SAM_CHAT);

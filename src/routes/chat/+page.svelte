@@ -22,7 +22,7 @@
   const onChat = () => base() && !!chat.current;
   const onMessage = () => inChat() && !!chat.target;
 
-  const write = () => requestAnimationFrame(() => input?.focus());
+  const write = () => requestAnimationFrame(() => chat.overlay === null && input?.focus());
 
   let runnable = $state.raw<Binding[]>([]);
   function jump() {

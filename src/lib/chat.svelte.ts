@@ -596,7 +596,9 @@ class ChatStore {
     const made = await chatApi.create(id, people, topic);
     if (id !== this.accountId) return;
     if (!this.chats.some((c) => c.id === made.id)) this.chats = latestFirst([made, ...this.chats]);
-    await this.goTo(made.id);
+    // It's open now, and its messages follow. Waiting for them here would put the cursor in the
+    // message box late, out of whatever is being typed in by then.
+    void this.goTo(made.id);
   }
 
   /** Opens a chat wherever it is, with the list showing the half it's in. */

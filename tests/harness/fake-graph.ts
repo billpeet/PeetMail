@@ -106,6 +106,8 @@ export type FakeConfig = {
   failWrites: number;
   /** Graph answers nothing until this settles (from tests, not over /_test/config). */
   hold?: Promise<void> | null;
+  /** Only requests whose path matches wait for it. */
+  holdOnly?: RegExp | null;
   /** The next N writes get their connection cut with no response, like a dropped socket. */
   dropWrites: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
@@ -235,7 +237,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     if (p.startsWith("/upload/")) return uploadChunk(req, url, reply);
     if (p.startsWith("/v1.0/") || p.startsWith("/beta/")) {
-      if (state.config.hold) await state.config.hold;
+      if (state.config.hold && (!state.config.holdOnly || state.config.holdOnly.test(req.url ?? ""))) await state.config.hold;
       if (state.config.latencyMs) await new Promise((r) => setTimeout(r, state.config.latencyMs));
       return graph(req, url, reply);
     }
