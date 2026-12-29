@@ -5,6 +5,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { freePort, ROOT } from "./app.ts";
@@ -36,8 +37,42 @@ export type SyncServer = {
   /** The server's SQLite file (with its WAL), as bytes: for the plaintext canary. */
   databaseBytes: () => Buffer;
   log: () => string;
+  /** Stops it and starts it again on the same database, running `down` in between. */
+  restart: (down?: () => Promise<void> | void) => Promise<void>;
   close: () => Promise<void>;
 };
+
+/**
+ * A way to the server that can lose the live connections and keep them out (`cut`), while
+ * everything else, Microsoft's calls included, gets through.
+ */
+export async function flakyRoute(server: SyncServer) {
+  const live = new Set<Socket>();
+  let down = false;
+  const proxy = createServer((near) => {
+    const far = connect(Number(new URL(server.url).port), "127.0.0.1");
+    const end = () => (near.destroy(), far.destroy(), live.delete(near));
+    near.on("data", (chunk) => {
+      if (chunk.includes("GET /v1/live")) {
+        if (down) return end();
+        live.add(near);
+      }
+      far.write(chunk);
+    });
+    far.pipe(near);
+    for (const s of [near, far]) s.on("error", end).on("close", end);
+  });
+  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+  return {
+    url: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+    cut() {
+      down = true;
+      for (const s of live) s.destroy();
+    },
+    restore: () => void (down = false),
+    close: () => new Promise<void>((r) => (proxy.close(() => r()), live.forEach((s) => s.destroy()))),
+  };
+}
 
 /** Starts a server that trusts tokens from the fake Graph at `authorityUrl` (…/oauth). */
 export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { authorityUrl: string; allowRegister?: string }): Promise<SyncServer> {
@@ -46,7 +81,7 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
   const port = await freePort();
   const dbPath = join(dir, "sync.db");
   let output = "";
-  const proc: ChildProcess = spawn(process.execPath, [BUILD], {
+  const run = () => spawn(process.execPath, [BUILD], {
     cwd: SERVER,
     env: {
       ...process.env,
@@ -61,25 +96,38 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  proc.stdout?.on("data", (d) => (output += d));
-  proc.stderr?.on("data", (d) => (output += d));
   const url = `http://127.0.0.1:${port}`;
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    if (proc.exitCode !== null) throw new Error(`sync server exited: ${output}`);
-    try {
-      if ((await fetch(`${url}/v1/health`)).ok) break;
-    } catch {}
-    if (Date.now() > deadline) throw new Error(`sync server didn't start: ${output}`);
-    await new Promise((r) => setTimeout(r, 100));
+  let proc: ChildProcess;
+  async function start() {
+    proc = run();
+    proc.stdout?.on("data", (d) => (output += d));
+    proc.stderr?.on("data", (d) => (output += d));
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      if (proc.exitCode !== null) throw new Error(`sync server exited: ${output}`);
+      try {
+        if ((await fetch(`${url}/v1/health`)).ok) break;
+      } catch {}
+      if (Date.now() > deadline) throw new Error(`sync server didn't start: ${output}`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
   }
+  async function stop() {
+    proc.kill();
+    await new Promise((r) => (proc.exitCode !== null || proc.signalCode !== null ? r(null) : proc.once("exit", r)));
+  }
+  await start();
   return {
     url,
     databaseBytes: () => Buffer.concat([dbPath, `${dbPath}-wal`].filter(existsSync).map((f) => readFileSync(f))),
     log: () => output,
+    restart: async (down) => {
+      await stop();
+      await down?.();
+      await start();
+    },
     close: async () => {
-      proc.kill();
-      await new Promise((r) => (proc.exitCode !== null ? r(null) : proc.once("exit", r)));
+      await stop();
       await rm(dir, { recursive: true, force: true }).catch(() => {});
     },
   };

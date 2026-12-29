@@ -2,7 +2,8 @@
 // nothing waits on the network; Teams brings that up to date behind it.
 //
 // Never reload on a timer (src-tauri/src/chat/mod.rs says why). `refresh` runs because the
-// user did something: opened the window, came back to it, opened a chat, pressed Ctrl+R.
+// user did something: opened the window, came back to it, opened a chat, pressed Ctrl+R. With a
+// sync server, Rust also says when something has arrived (`arrived`).
 import {
   chatApi,
   emptyDraft,
@@ -16,6 +17,8 @@ import {
   type ChatMessage,
   type Draft,
   type Hit,
+  type LiveChange,
+  type LiveStatus,
   type Loaded,
   type Outgoing,
   type Pending,
@@ -42,6 +45,7 @@ class ChatStore {
   /** There's something to show: chats from disk, or the first answer from Teams. */
   listed = $state(false);
   moreChats = $state<string | null>(null);
+  live = $state.raw<LiveStatus>({ state: "off", detail: null });
   loading = $state(false);
   error = $state<string | null>(null);
   toast = $state<{ text: string; undo?: boolean; error?: boolean } | null>(null);
@@ -71,6 +75,8 @@ class ChatStore {
   #draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Queueing goes one at a time, so two quick messages arrive in the order they were written. */
   #queueing: Promise<void> = Promise.resolve();
+  /** So does reading what arrived back from disk: the last read is the latest. */
+  #arriving: Promise<void> = Promise.resolve();
 
   readonly account = $derived(this.accounts?.find((a) => a.id === this.accountId) ?? null);
   readonly inbox = $derived(this.chats.filter((c) => !c.done));
@@ -107,6 +113,7 @@ class ChatStore {
   /** What's on disk, then what's new. */
   async #begin() {
     const id = this.accountId!;
+    chatApi.live(id).then((s) => this.liveStatus({ accountId: id, ...s }), () => {});
     try {
       const { chats, drafts, outbox } = await chatApi.start(id);
       if (id !== this.accountId) return;
@@ -138,6 +145,7 @@ class ChatStore {
     this.chats = [];
     this.listed = false;
     this.moreChats = null;
+    this.live = { state: "off", detail: null };
     this.loaded = {};
     this.drafts = {};
     this.outbox = [];
@@ -222,6 +230,28 @@ class ChatStore {
     }
   }
 
+  liveStatus({ accountId, state, detail }: LiveStatus & { accountId: number }) {
+    if (accountId === this.accountId) this.live = { state, detail };
+  }
+
+  /** Something arrived, and is on disk. */
+  arrived({ accountId, chats, changed }: LiveChange) {
+    if (accountId !== this.accountId) return;
+    const now = new Map(chats.map((c) => [c.id, c]));
+    this.#setChats([...chats, ...this.chats.filter((c) => !now.has(c.id))]);
+    this.listed = true;
+    this.#arriving = this.#arriving.then(async () => {
+      for (const id of changed) {
+        const have = this.loaded[id];
+        if (accountId !== this.accountId || !have) continue;
+        const fresh = await chatApi.cached(accountId, id, { from: have.messages[0]?.createdAt }).catch(() => null);
+        if (fresh && accountId === this.accountId) this.#setLoaded(id, fresh);
+      }
+      // Watching it arrive: no line to say it's new.
+      if (accountId === this.accountId) this.#readOpen(true);
+    });
+  }
+
   #setLoaded(chatId: string, l: Loaded) {
     this.loaded = { ...this.loaded, [chatId]: l };
   }
@@ -248,7 +278,7 @@ class ChatStore {
       this.#noteNew();
     }
     if (at && !this.loaded[chatId]?.messages.some((m) => m.id === at)) {
-      const reaching = await chatApi.cached(id, chatId, at).catch(() => null);
+      const reaching = await chatApi.cached(id, chatId, { around: at }).catch(() => null);
       if (id !== this.accountId) return;
       if (reaching?.messages.length) this.#setLoaded(chatId, reaching);
       if (this.openId !== chatId) return;
@@ -303,10 +333,10 @@ class ChatStore {
   }
 
   /** Marks the open chat read, if you're looking at it and its messages are on screen. */
-  #readOpen() {
+  #readOpen(watching = false) {
     const c = this.open;
     if (!c?.unread || !this.loaded[c.id] || !document.hasFocus()) return;
-    this.#noteNew();
+    if (!watching) this.#noteNew();
     this.#mark(c, false);
   }
 
@@ -331,6 +361,20 @@ class ChatStore {
     // Still open, it would be read again the next time you come back to the window.
     if (unread && this.openId === c.id) this.closeChat();
     this.#mark(c, unread);
+  }
+
+  /** m: no notifications from this chat, or again. */
+  toggleMute(c = this.current) {
+    if (!c) return;
+    const put = (muted: boolean) => {
+      this.#patchChat(c.id, { muted });
+      chatApi.mute(this.accountId!, c.id, muted).catch((e) => {
+        this.#patchChat(c.id, { muted: !muted });
+        this.#fail(String(e));
+      });
+    };
+    put(!c.muted);
+    this.#undo(c.muted ? "Notifications on" : "Muted. You'll only hear when someone names you", () => put(c.muted));
   }
 
   #patchChat(chatId: string, change: Partial<Chat>) {

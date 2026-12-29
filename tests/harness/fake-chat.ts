@@ -9,6 +9,8 @@ type Json = Record<string, any>;
 type Who = { id: string; name: string; mail: string; guest?: boolean };
 type Message = Json & { id: string; createdDateTime: string };
 type Chat = { id: string; chatType: "oneOnOne" | "group" | "meeting"; topic: string | null; created: string; hidden: boolean; readAt: string; members: Who[]; messages: Message[] };
+/** What Graph calls when a chat changes. */
+type Subscription = { id: string; resource: string; changeType: string; notificationUrl: string; lifecycleNotificationUrl: string | null; clientState: string | null; expirationDateTime: string; paused: boolean };
 type Answer = { status: number; body?: Json; bytes?: Buffer };
 
 export const CHAT_TENANT = "f0f0f0f0-0000-4000-8000-000000000001";
@@ -30,6 +32,11 @@ export class FakeChats {
   chats = new Map<string, Chat>();
   images = new Map<string, Buffer>();
   readonly people = [SAM, PRIYA, JO, KIM];
+  subscriptions = new Map<string, Subscription>();
+  /** What Teams says to anyone who subscribes, instead of letting them. */
+  refuse: string | null = null;
+  /** Calls to webhooks go one after another, as they happened. */
+  #calls: Promise<unknown> = Promise.resolve();
   #lastId = 0;
   readonly me: Who;
   readonly base: string;
@@ -43,6 +50,8 @@ export class FakeChats {
   reset() {
     this.chats.clear();
     this.images.clear();
+    this.subscriptions.clear();
+    this.refuse = null;
     this.#lastId = 0;
     const now = Date.now();
     const at = (minutes: number) => now - minutes * 60_000;
@@ -98,7 +107,85 @@ export class FakeChats {
     if (!c || !who) throw new Error(`no chat ${chatId}, or nobody called ${from}`);
     const m = this.#add(c, who, html);
     if (who === this.me) c.readAt = m.createdDateTime;
+    this.#tell(c.id, m.id, "created");
     return m;
+  }
+
+  /** As `receive`, but Graph announces it before it has it to give. */
+  receiveLate(chatId: string, html: string, from = "Sam Carter") {
+    const c = this.chats.get(chatId)!;
+    const who = this.people.find((p) => p.name === from)!;
+    const at = (this.#lastId = Math.max(Date.now(), this.#lastId + 1));
+    this.#tell(chatId, String(at), "created");
+    setTimeout(() => this.#add(c, who, html, at), 800);
+  }
+
+  // ---------- subscriptions ----------
+
+  #live = () => [...this.subscriptions.values()].filter((s) => Date.parse(s.expirationDateTime) > Date.now());
+
+  #post(url: string, body: Json) {
+    this.#calls = this.#calls.then(() => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).catch(() => {});
+  }
+
+  #tell(chatId: string, messageId: string, changeType: "created" | "updated" | "deleted") {
+    const resource = `chats('${chatId}')/messages('${messageId}')`;
+    for (const s of this.#live()) {
+      // What happens while it waits for a new token is lost.
+      if (s.paused || !s.changeType.split(",").includes(changeType)) continue;
+      const base = { subscriptionId: s.id, clientState: s.clientState, tenantId: CHAT_TENANT, subscriptionExpirationDateTime: s.expirationDateTime };
+      this.#post(s.notificationUrl, { value: [{ ...base, changeType, resource, resourceData: { id: messageId, "@odata.type": "#Microsoft.Graph.chatMessage", "@odata.id": resource } }] });
+    }
+  }
+
+  /** Microsoft wants the subscriptions looked at: a new token, or they're gone. */
+  lifecycle(lifecycleEvent: "reauthorizationRequired" | "subscriptionRemoved") {
+    for (const s of this.#live()) {
+      if (lifecycleEvent === "subscriptionRemoved") this.subscriptions.delete(s.id);
+      else s.paused = true;
+      if (s.lifecycleNotificationUrl) this.#post(s.lifecycleNotificationUrl, { value: [{ subscriptionId: s.id, clientState: s.clientState, tenantId: CHAT_TENANT, subscriptionExpirationDateTime: s.expirationDateTime, lifecycleEvent }] });
+    }
+  }
+
+  /** https://learn.microsoft.com/en-us/graph/api/resources/subscription */
+  async handleSubscriptions(method: string, id: string | undefined, b: Json, granted: string[]): Promise<Answer> {
+    if (!granted.includes("chat.readwrite")) return error(403, "Forbidden", "Missing scope permissions on the request.");
+    // The secret isn't given back.
+    const shape = ({ paused: _, ...s }: Subscription) => ({ ...s, clientState: null, resource: s.resource.replace(/^\//, "") });
+    if (!id && method === "GET") return { status: 200, body: { value: this.#live().map(shape) } };
+    if (id && method === "GET") return error(400, "BadRequest", "Not served");
+    const expiry = (): string | Answer => {
+      const minutes = (Date.parse(b.expirationDateTime) - Date.now()) / 60_000;
+      if (!(minutes > 0)) return error(400, "ValidationError", "Subscription expiration must be in the future.");
+      if (minutes > 4320) return error(400, "ValidationError", "Subscription expiration can only be 4320 minutes in the future.");
+      return new Date(Date.now() + Math.max(45, minutes) * 60_000).toISOString();
+    };
+    if (id) {
+      const s = this.#live().find((x) => x.id === id);
+      if (!s) return error(404, "ResourceNotFound", "The object was not found.");
+      if (method === "DELETE") return (this.subscriptions.delete(id), { status: 204 });
+      const until = expiry();
+      if (typeof until !== "string") return until;
+      Object.assign(s, { expirationDateTime: until, paused: false });
+      return { status: 200, body: shape(s) };
+    }
+    if (this.refuse) return error(403, "Forbidden", this.refuse);
+    if (String(b.resource).replace(/^\//, "") !== `users/${this.me.id}/chats/getAllMessages`) return error(403, "Forbidden", "Only your own chats.");
+    const until = expiry();
+    if (typeof until !== "string") return until;
+    if (Date.parse(b.expirationDateTime) - Date.now() > 3_600_000 && !b.lifecycleNotificationUrl) return error(400, "ValidationError", "lifecycleNotificationUrl is required for subscriptions longer than an hour.");
+    for (const url of new Set([b.notificationUrl, b.lifecycleNotificationUrl].filter(Boolean))) {
+      // Real Graph takes only https, and could never reach this machine.
+      if (!/^http:\/\/127\.0\.0\.1:/.test(url)) return error(400, "ValidationError", "The notification URL must be https.");
+      const token = `Validation: Testing client application reachability <${randomUUID()}>`;
+      const said = await fetch(`${url}?${new URLSearchParams({ validationToken: token })}`, { method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" } }).catch(() => null);
+      if (said?.status !== 200 || !said.headers.get("content-type")?.startsWith("text/plain") || (await said.text()) !== token) return error(400, "ValidationError", "Subscription validation request failed.");
+    }
+    const same = this.#live().find((s) => s.changeType === b.changeType && s.resource === b.resource);
+    if (same) return error(409, "ExtensionError", `Subscription Id ${same.id} already exists for the requested combination`);
+    const s: Subscription = { id: randomUUID(), resource: b.resource, changeType: b.changeType, notificationUrl: b.notificationUrl, lifecycleNotificationUrl: b.lifecycleNotificationUrl ?? null, clientState: b.clientState ?? null, expirationDateTime: until, paused: false };
+    this.subscriptions.set(s.id, s);
+    return { status: 201, body: { ...shape(s), clientState: s.clientState } };
   }
 
   /** Someone changes a message elsewhere: an edit, a reaction. */
@@ -115,6 +202,7 @@ export class FakeChats {
   /** Edits, deletes and reactions all count as a change. */
   #touch(m: Message) {
     m.lastModifiedDateTime = new Date(Math.max(Date.now(), Date.parse(m.lastModifiedDateTime) + 1)).toISOString();
+    this.#tell(m.chatId, m.id, m.deletedDateTime ? "deleted" : "updated");
   }
 
   messages(chatId: string): Message[] {
@@ -299,6 +387,7 @@ export class FakeChats {
     m.body.content = html;
     m.mentions = b.mentions ?? [];
     c.readAt = m.createdDateTime;
+    this.#tell(c.id, m.id, "created");
     return { status: 201, body: m };
   }
 

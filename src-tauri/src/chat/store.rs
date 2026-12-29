@@ -18,7 +18,11 @@ use super::parse::{millis, search_text, Chat, Message};
 use super::Outgoing;
 use crate::error::Result;
 
-const MIGRATIONS: &[&str] = &[include_str!("../../migrations/chat/0001_init.sql"), include_str!("../../migrations/chat/0002_snooze_search.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../migrations/chat/0001_init.sql"),
+    include_str!("../../migrations/chat/0002_snooze_search.sql"),
+    include_str!("../../migrations/chat/0003_live.sql"),
+];
 
 /// Bump when parse.rs or html.rs change what they make of a message: cached ones are
 /// fetched again rather than shown as an older version understood (or sanitized) them.
@@ -148,7 +152,7 @@ fn in_memory() -> Connection {
     c
 }
 
-const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at, wake_at";
+const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at, wake_at, muted";
 
 /// Done holds until somebody else writes, or a snooze is over. What I write, here or
 /// elsewhere, doesn't undo it.
@@ -161,6 +165,7 @@ fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Chat>> {
         c.wake_at = wake_at.filter(|w| c.done || *w <= super::now());
         c.read_at = c.read_at.max(read_at);
         c.unread = c.unread && read_at.is_none_or(|r| last_at > r);
+        c.muted = r.get(6).unwrap_or_default();
         c
     }))
 }
@@ -234,6 +239,11 @@ impl Store {
         f(&mut conn.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Nobody has opened chat here: there's no file, and no need to make one to find it empty.
+    fn unused(&self) -> bool {
+        self.conn.get().is_none() && self.path.as_deref().is_some_and(|p| !p.exists())
+    }
+
     pub fn my_id(&self, acct: &str) -> Result<Option<String>> {
         self.with(|c| Ok(c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?))
     }
@@ -247,8 +257,7 @@ impl Store {
 
     /// The account was signed out: nothing of its chats stays.
     pub fn forget(&self, acct: &str) -> Result<()> {
-        // Don't create the file just to find it empty.
-        if self.conn.get().is_none() && self.path.as_deref().is_some_and(|p| !p.exists()) {
+        if self.unused() {
             return Ok(());
         }
         self.with(|c| {
@@ -334,10 +343,53 @@ impl Store {
     fn put_away(&self, acct: &str, id: &str, done: bool, wake_at: Option<i64>) -> Result<()> {
         self.with(|c| {
             c.execute(
-                &format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END, wake_at = ?4 WHERE acct = ?1 AND id = ?2"),
+                &format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END, wake_at = ?4, woke = 0 WHERE acct = ?1 AND id = ?2"),
                 params![acct, id, done, wake_at],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn set_muted(&self, acct: &str, id: &str, muted: bool) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE chats SET muted = ?3 WHERE acct = ?1 AND id = ?2", params![acct, id, muted])?;
+            Ok(())
+        })
+    }
+
+    /// Chats somebody has written in since the last call, and since `since`, that are still
+    /// unread: worth a notification. Muted ones count only when a message names me.
+    pub fn tell(&self, acct: &str, since: i64) -> Result<Vec<Chat>> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let new = "acct = ?1 AND theirs_at > MAX(?2, COALESCE(told_at, 0))";
+            let chats = tx
+                .prepare_cached(&format!(
+                    "SELECT {CHAT_COLS} FROM chats WHERE {new} AND (NOT muted OR EXISTS (SELECT 1 FROM messages m
+                       WHERE m.acct = ?1 AND m.chat_id = chats.id AND m.at > MAX(?2, COALESCE(told_at, 0)) AND m.json LIKE '%<at data-me%'))
+                     ORDER BY theirs_at"
+                ))?
+                .query_map(params![acct, since], chat_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.execute(&format!("UPDATE chats SET told_at = theirs_at WHERE {new}"), params![acct, since])?;
+            tx.commit()?;
+            Ok(chats.into_iter().flatten().filter(|c| c.unread).collect())
+        })
+    }
+
+    /// Snoozed chats whose time has come since the last call, unless somebody wrote sooner.
+    pub fn woken(&self, now: i64) -> Result<Vec<Chat>> {
+        if self.unused() {
+            return Ok(vec![]);
+        }
+        self.with(|c| {
+            let due = "woke = 0 AND wake_at <= ?1";
+            let chats = c
+                .prepare_cached(&format!("SELECT {CHAT_COLS} FROM chats WHERE {due} AND COALESCE(theirs_at, 0) <= done_at ORDER BY wake_at"))?
+                .query_map([now], chat_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            c.prepare_cached(&format!("UPDATE chats SET woke = 1 WHERE {due}"))?.execute([now])?;
+            Ok(chats.into_iter().flatten().collect())
         })
     }
 
@@ -480,6 +532,31 @@ impl Store {
             let tx = c.transaction()?;
             save_messages(&tx, acct, chat_id, messages)?;
             commit_if_listed(tx.execute("UPDATE chats SET complete = ?3 WHERE acct = ?1 AND id = ?2", params![acct, chat_id, complete])?, tx)
+        })
+    }
+
+    /// Which of these messages aren't here.
+    pub fn missing(&self, acct: &str, chat_id: &str, ids: &[String]) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut q = c.prepare_cached("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3)")?;
+            let mut out = Vec::new();
+            for id in ids {
+                if !q.query_row([acct, chat_id, id], |r| r.get::<_, bool>(0))? {
+                    out.push(id.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// A chat's messages go further than its row in the list: Teams hadn't caught up there.
+    pub fn list_is_behind(&self, acct: &str, chat_id: &str) -> Result<bool> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chats c JOIN messages m ON m.acct = c.acct AND m.chat_id = c.id WHERE c.acct = ?1 AND c.id = ?2 AND m.at > c.last_at)",
+                [acct, chat_id],
+                |r| r.get(0),
+            )?)
         })
     }
 
@@ -663,6 +740,7 @@ mod tests {
             done: false,
             wake_at: None,
             read_at: None,
+            muted: false,
             web_url: None,
         }
     }
@@ -753,6 +831,71 @@ mod tests {
         s.snooze(ME, "a", now + DAY).unwrap();
         s.save_list(ME, &[chat("a", NOW + 1, false, true)], &[], NOW).unwrap();
         assert_eq!((get(&s).done, get(&s).wake_at), (false, None));
+    }
+
+    #[test]
+    fn each_message_from_somebody_else_is_told_once_while_unread() {
+        let s = store();
+        let told = |since| s.tell(ME, since).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        s.save_list(ME, &[chat("a", NOW, false, true), chat("b", NOW, false, true)], &[], NOW).unwrap();
+        assert!(told(NOW).is_empty(), "what was there before isn't news");
+        // Theirs, mine, one read on my phone already, and one in a chat I had put away.
+        s.set_done(ME, "b", true).unwrap();
+        s.save_list(ME, &[chat("a", NOW + 1, false, true), chat("mine", NOW + 1, true, false), chat("read", NOW + 1, false, false), chat("b", NOW + 2, false, true)], &[], NOW).unwrap();
+        assert_eq!(told(NOW), ["a", "b"]);
+        assert!(told(NOW).is_empty());
+        s.save_list(ME, &[chat("a", NOW + 3, false, true)], &[], NOW).unwrap();
+        assert_eq!(told(NOW), ["a"]);
+    }
+
+    #[test]
+    fn a_muted_chat_is_quiet_unless_it_names_me() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW, false, true)], &[], NOW).unwrap();
+        s.set_muted(ME, "a", true).unwrap();
+        assert!(s.chat(ME, "a").unwrap().unwrap().muted);
+        s.save_list(ME, &[chat("a", NOW + 1, false, true)], &[], NOW).unwrap();
+        assert!(s.chat(ME, "a").unwrap().unwrap().muted, "Teams' list doesn't undo it");
+        s.replace(ME, "a", &[Message { html: "written out: &lt;at data-me&gt;".into(), ..msg(1) }], Some("w"), true).unwrap();
+        assert!(s.tell(ME, NOW).unwrap().is_empty());
+        s.save_list(ME, &[chat("a", NOW + 2, false, true)], &[], NOW).unwrap();
+        s.save_changes(ME, "a", &[Message { html: "<at data-me=\"\">Me</at> look".into(), ..msg(2) }], None).unwrap();
+        assert_eq!(s.tell(ME, NOW).unwrap().len(), 1);
+        // Named before: that has been told.
+        s.save_list(ME, &[chat("a", NOW + 3, false, true)], &[], NOW).unwrap();
+        s.save_changes(ME, "a", &[msg(3)], None).unwrap();
+        assert!(s.tell(ME, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_snooze_reminds_once_unless_somebody_wrote_first() {
+        let s = store();
+        let woken = |at| s.woken(at).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        s.save_list(ME, &[chat("a", NOW, false, true), chat("b", NOW, false, true)], &[], NOW).unwrap();
+        s.snooze(ME, "a", NOW + 100).unwrap();
+        s.snooze(ME, "b", NOW + 100).unwrap();
+        s.save_list(ME, &[chat("b", NOW + 50, false, true)], &[], NOW).unwrap();
+        assert!(woken(NOW + 99).is_empty());
+        assert_eq!(woken(NOW + 100), ["a"]);
+        assert!(woken(NOW + 200).is_empty());
+        s.snooze(ME, "a", NOW + 300).unwrap();
+        assert_eq!(woken(NOW + 300), ["a"]);
+        // Never opened: looking doesn't make the file.
+        let dir = std::env::temp_dir().join(format!("peetmail-chat-unused-{}", std::process::id()));
+        let unused = Store::beside(Some(&dir.join("peetmail.db")));
+        assert!(unused.woken(NOW).unwrap().is_empty());
+        assert!(!dir.join("chat.db").exists());
+    }
+
+    #[test]
+    fn what_teams_hasnt_caught_up_with_is_noticed() {
+        let s = store();
+        s.save_list(ME, &[chat("a", NOW + 1, false, true)], &[], NOW).unwrap();
+        s.replace(ME, "a", &[msg(1)], Some("w"), true).unwrap();
+        assert_eq!(s.missing(ME, "a", &["1".into(), "2".into()]).unwrap(), ["2"]);
+        assert!(!s.list_is_behind(ME, "a").unwrap());
+        s.save_changes(ME, "a", &[msg(2)], None).unwrap();
+        assert!(s.list_is_behind(ME, "a").unwrap());
     }
 
     #[test]

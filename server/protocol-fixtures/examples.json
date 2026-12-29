@@ -1,6 +1,6 @@
 {
   "$comment": "One example of each sync request and response (docs/SYNC.md → Protocol). The server's tests check that it accepts these requests and answers in these shapes; the Rust client's tests check that it reads and writes them. Change both sides with this file.",
-  "health.response": { "ok": true, "protocol": 1, "version": "0.1.0" },
+  "health.response": { "ok": true, "protocol": 1, "version": "0.1.0", "features": ["live"] },
   "session.request": { "provider": "microsoft", "idToken": "eyJhbGciOiJSUzI1NiJ9.e30.c2ln", "deviceName": "Desk PC" },
   "users.request": {
     "provider": "microsoft",
@@ -39,5 +39,13 @@
     { "id": 1, "name": "Desk PC", "createdAt": "2026-11-05T00:00:00.000Z", "lastSeenAt": "2026-11-05T00:00:00.000Z", "current": true }
   ],
   "key.request": { "wrappedKey": "EBESExQVFhcYGRobHB0eHw", "kdfParams": { "alg": "argon2id", "m": 65536, "t": 3, "p": 1, "salt": "bmV3c2FsdA" } },
+  "hooks.request": { "name": "Vb3nQ0sTzYk1" },
+  "hook.response": { "id": "4wq0R3sJm1xVt8Zc", "secret": "nT6yBq2LhE9uKd5W" },
+  "live.events": [
+    { "type": "gap" },
+    { "type": "ready" },
+    { "type": "change", "hook": "Vb3nQ0sTzYk1", "changeType": "created", "resource": "chats('19:sam@unq.gbl.spaces')/messages('1796083200000')" },
+    { "type": "renew", "hook": "Vb3nQ0sTzYk1" }
+  ],
   "error.response": { "error": "no_user", "message": "This mail account isn't linked to a sync account on this server." }
 }

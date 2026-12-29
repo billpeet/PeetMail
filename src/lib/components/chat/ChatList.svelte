@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlarmClock, CheckCheck, MessageSquarePlus, RefreshCw, Search } from "@lucide/svelte";
+  import { AlarmClock, BellOff, CheckCheck, MessageSquarePlus, RefreshCw, Search } from "@lucide/svelte";
   import { chat } from "#lib/chat.svelte.js";
   import { isEmptyDraft, type Chat, type View } from "#lib/chat.js";
   import { formatSendAt, listDate } from "#lib/format.js";
@@ -11,6 +11,16 @@
     { view: "inbox", label: "Inbox", hint: "Inbox (G I)" },
     { view: "done", label: "Done", hint: "Done (G E)" },
   ];
+  /** Whether messages arrive by themselves; nothing to say without a sync server. */
+  const live = $derived(
+    {
+      off: null,
+      leaving: null,
+      connecting: { dot: "bg-ink-500", text: "Connecting to your sync server…" },
+      live: { dot: "bg-tone-5", text: "New messages show as they arrive" },
+      problem: { dot: "bg-tone-3", text: `New messages don't show by themselves right now. ${chat.live.detail ?? ""}` },
+    }[chat.live.state],
+  );
   const unread = $derived(chat.inbox.filter((c) => c.unread).length);
   /** What's waiting in a chat from this side: something unsent, or unfinished. */
   function mine(c: Chat): { text: string; color: string } | null {
@@ -30,8 +40,14 @@
     <button data-testid="chat-search" title="Search chats, people and messages (/ or Ctrl+K)" onclick={onsearch} class="flex min-w-0 flex-1 items-center gap-2 rounded-md bg-ink-900 px-2.5 py-1.5 text-left text-sm text-ink-500 hover:text-ink-100">
       <Search size={14} class="shrink-0" /><span class="flex-1">Search</span><kbd>/</kbd>
     </button>
-    <button data-testid="chat-refresh" title="Check for new messages (Ctrl+R)" aria-label="Check for new messages" onclick={() => chat.refresh()} class="icon-btn"
-      ><RefreshCw size={15} class={chat.loading ? "animate-spin" : ""} /></button
+    <button
+      data-testid="chat-refresh"
+      data-live={chat.live.state}
+      title={[live?.text, "Check for new messages (Ctrl+R)"].filter(Boolean).join("\n")}
+      aria-label="Check for new messages"
+      onclick={() => chat.refresh()}
+      class="icon-btn relative"
+      ><RefreshCw size={15} class={chat.loading ? "animate-spin" : ""} />{#if live}<span class={["absolute right-0.5 bottom-0.5 size-2 rounded-full border border-ink-950", live.dot]}></span>{/if}</button
     >
     <button data-testid="chat-new" title="New chat (C)" aria-label="New chat" onclick={() => (chat.overlay = "new")} class="icon-btn"><MessageSquarePlus size={17} /></button>
   </div>
@@ -79,6 +95,7 @@
               {@const when = formatSendAt(new Date(c.wakeAt).toISOString())}
               <AlarmClock size={12} class="shrink-0 self-center text-tone-3" aria-label={c.done ? `Snoozed until ${when}` : "Back from a snooze"} />
             {/if}
+            {#if c.muted}<BellOff size={12} class="shrink-0 self-center text-ink-500" aria-label="Muted" />{/if}
             <span class={["shrink-0 text-xs", c.unread ? "font-medium text-accent" : "text-ink-500"]}>{listDate(c.lastAt)}</span>
           </span>
           <span class="flex items-center gap-2">
@@ -106,6 +123,9 @@
     {/if}
   </div>
 
+  {#if chat.live.state === "problem" && live}
+    <p data-testid="chat-live-problem" class="border-t border-ink-800 px-3 py-2 text-xs text-ink-500 select-text">{live.text}</p>
+  {/if}
   {#if (chat.accounts?.length ?? 0) > 1}
     <select
       data-testid="chat-account"

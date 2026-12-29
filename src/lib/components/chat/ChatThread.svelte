@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlarmClock, ArrowDown, Check, ExternalLink, Undo2 } from "@lucide/svelte";
+  import { AlarmClock, ArrowDown, Bell, BellOff, Check, ExternalLink, Undo2 } from "@lucide/svelte";
   import { tick } from "svelte";
   import { api } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
@@ -41,6 +41,13 @@
   });
 
   let back = $state(false);
+  /** The last message there was at the bottom of the scroll. */
+  let seen = $state<string | null>(null);
+  const last = $derived(chat.messages.at(-1));
+  $effect(() => {
+    if (!back) seen = last?.id ?? null;
+  });
+  const below = $derived(back && !!last && !last.mine && last.id !== seen);
   export function latest() {
     chat.messageId = null;
     if (scroller) scroller.scrollTop = 0;
@@ -69,7 +76,10 @@
     <Avatar chat={c} size={28} />
     <h1 data-testid="chat-title" class="truncate text-[15px] font-semibold text-ink-100">{c.title}</h1>
     {#if c.kind !== "oneOnOne"}<span title={people} class="shrink-0 text-xs text-ink-500">{count(c.members.length + 1, "person", "people")}</span>{/if}
-    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => ((chat.cursorId = c.id), (chat.overlay = "snooze"))} class="icon-btn ml-auto"><AlarmClock size={16} /></button>
+    <button data-testid="chat-mute" title={c.muted ? "Muted. Hear from it again (M)" : "Mute (M)"} aria-label="Mute" aria-pressed={c.muted} onclick={() => chat.toggleMute(c)} class="icon-btn ml-auto">
+      {#if c.muted}<BellOff size={16} />{:else}<Bell size={16} />{/if}
+    </button>
+    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => ((chat.cursorId = c.id), (chat.overlay = "snooze"))} class="icon-btn"><AlarmClock size={16} /></button>
     <button data-testid="chat-toggle-done" title={c.done ? "Back to the inbox (E)" : "Done (E)"} aria-label={c.done ? "Back to the inbox" : "Done"} onclick={() => chat.toggleDone(c)} class="icon-btn">
       {#if c.done}<Undo2 size={16} />{:else}<Check size={17} />{/if}
     </button>
@@ -108,7 +118,7 @@
 
   <div class="relative">
     {#if back}
-      <button data-testid="chat-latest" title="Go to the latest message (G)" aria-label="Go to the latest message" onclick={latest} class="absolute right-5 bottom-full mb-3 grid size-9 place-items-center rounded-full border border-ink-700 bg-ink-800 text-ink-100 shadow-lg hover:bg-ink-700"><ArrowDown size={16} /></button>
+      <button data-testid="chat-latest" data-below={below} title="Go to the latest message (G)" aria-label={below ? "Go to the new messages" : "Go to the latest message"} onclick={latest} class="absolute right-5 bottom-full mb-3 grid size-9 place-items-center rounded-full border border-ink-700 bg-ink-800 text-ink-100 shadow-lg hover:bg-ink-700"><ArrowDown size={16} />{#if below}<span class="absolute -top-0.5 -right-0.5 size-3 rounded-full border-2 border-ink-950 bg-accent"></span>{/if}</button>
     {/if}
     <ChatComposer {c} bind:input />
   </div>

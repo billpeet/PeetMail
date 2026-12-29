@@ -1,63 +1,12 @@
 // Teams chat (experimental), in its own window: docs/CHAT.md. The fake Teams is
 // tests/harness/fake-chat.ts.
 import { test, expect, openSettings, snap, waitForQuiet } from "./fixtures";
-import { isChat, waitForKeyboard } from "../harness/app.ts";
+import { bubble, chatPages, chatRequests, chatRow, closeWindow, connected, hold, open, openWindow, toasts } from "./chatWindow";
 import { JO, LAUNCH_CHAT, SAM_CHAT, TRIO_CHAT, HIDDEN_CHAT } from "../harness/fake-chat.ts";
 import { PIXEL_PNG } from "../harness/fixtures.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-
-type Fixtures = Parameters<Parameters<typeof test>[2]>[0];
-type App = Fixtures["app"];
-type Fake = Fixtures["fake"];
-
-const chatPages = (app: App) => app.browser.contexts().flatMap((c) => c.pages()).filter(isChat);
-
-/** Opens the chat window from the main one (key 3). */
-async function openWindow(app: App): Promise<Page> {
-  await app.page.keyboard.press("3");
-  await expect.poll(() => chatPages(app).length, { timeout: 20_000 }).toBe(1);
-  const w = chatPages(app)[0];
-  await w.setViewportSize({ width: 1000, height: 720 });
-  await expect(w.getByTestId("chat")).toBeVisible({ timeout: 15_000 });
-  await waitForKeyboard(w);
-  return w;
-}
-
-/** Opens it and gives it access to the account's chats. */
-async function connected(app: App): Promise<Page> {
-  const w = await openWindow(app);
-  await w.getByTestId("chat-connect-button").click();
-  await expect(w.getByTestId("chat-list")).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  return w;
-}
-
-async function closeWindow(w: Page, app: App) {
-  await w.keyboard.press("Control+w").catch(() => {});
-  await expect.poll(() => chatPages(app).length).toBe(0);
-}
-
-/** Graph stops answering until the returned function is called. */
-function hold(fake: Fake): () => void {
-  let go = () => {};
-  fake.state.config.hold = new Promise<void>((done) => (go = done));
-  return () => {
-    fake.state.config.hold = null;
-    go();
-  };
-}
-
-const chatRow = (w: Page, id: string) => w.locator(`[data-testid=chat-row][data-chat-id="${id}"]`);
-const bubble = (w: Page, text: string) => w.getByTestId("chat-message").filter({ hasText: text });
-
-async function open(w: Page, id: string) {
-  await chatRow(w, id).click();
-  await expect(w.getByTestId("chat-thread")).toHaveAttribute("data-chat-id", id);
-  await expect(w.getByTestId("chat-messages")).toHaveAttribute("data-loaded", "true");
-}
-
-const chatRequests = (fake: Fake, since: number) => fake.requestsSince(since).filter((r) => /\/chats|\/users/.test(r.path));
 
 test("connecting asks for the chat permission once; then chats are listed, latest first", async ({ inbox: page, app, fake }, testInfo) => {
   const w = await openWindow(app);
@@ -563,6 +512,26 @@ test("h snoozes a chat until its time, or until somebody writes in it", async ({
   fake.chats.receive(LAUNCH_CHAT, "<p>It's urgent</p>", "Priya Nair");
   await w.keyboard.press("Control+r");
   await expect(w.getByTestId("chat-row").first()).toHaveAttribute("data-chat-id", LAUNCH_CHAT);
+});
+
+test("a snoozed chat that's due is announced, with the window closed", async ({ inbox: page, app, fake }) => {
+  const w = await connected(app);
+  const id = await w.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("chat_accounts")).then((a: any) => a[0].id);
+  const snooze = (chatId: string, wakeAt: number) => page.evaluate((args) => (window as any).__TAURI_INTERNALS__.invoke("chat_snooze", args), { accountId: id, chatId, wakeAt });
+  await closeWindow(w, app);
+  const before = fake.state.requests.length;
+  await snooze(LAUNCH_CHAT, Date.now() + 1500);
+  await expect.poll(() => toasts(app)).toEqual([{ title: "Reminder: Launch crew", body: "Back in your chat inbox" }]);
+  await page.waitForTimeout(1500);
+  expect(await toasts(app)).toHaveLength(1);
+  // It took no asking.
+  expect(chatRequests(fake, before)).toEqual([]);
+
+  await openSettings(page, "notifications");
+  await page.getByTestId("notify-chat").uncheck();
+  await snooze(LAUNCH_CHAT, Date.now() + 200);
+  await page.waitForTimeout(2000);
+  expect(await toasts(app)).toHaveLength(1);
 });
 
 test("searching finds what was said, and opens the chat there, however far back it is", async ({ inbox: _, app, fake }, testInfo) => {

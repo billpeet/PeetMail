@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { REACTIONS, type Sent } from "#lib/chat.js";
+  import { REACTIONS, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -39,7 +39,11 @@
   onMount(() => {
     document.body.dataset.view = "chat";
     // Listening first: a message still going out from before may land while this loads.
-    const listening = listen<Sent>("chat-sent", (e) => chat.sent(e.payload));
+    const listening = Promise.all([
+      listen<Sent>("chat-sent", (e) => chat.sent(e.payload)),
+      listen<LiveChange>("chat-live", (e) => chat.arrived(e.payload)),
+      listen<LiveStatus & { accountId: number }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
+    ]);
     listening.finally(() => chat.init());
     const unregister = keymap.register([
       { id: "chat.down", keys: "j", label: "Next chat", group: "Chats", when: base, run: () => chat.moveCursor(1) },
@@ -50,6 +54,7 @@
       { id: "chat.done", keys: "e", label: "Done (in Done: back to Inbox)", group: "Chats", when: onChat, run: () => chat.toggleDone() },
       { id: "chat.snooze", keys: "h", label: "Snooze", group: "Chats", when: onChat, run: () => (chat.overlay = "snooze") },
       { id: "chat.unread", keys: "u", label: "Toggle read", group: "Chats", when: onChat, run: () => chat.toggleUnread() },
+      { id: "chat.mute", keys: "m", label: "Mute, or hear from it again", group: "Chats", when: onChat, run: () => chat.toggleMute() },
       { id: "chat.undo", keys: "z", label: "Undo", group: "Chats", when: () => base() && !!chat.undoable, run: () => chat.undo() },
       { id: "chat.inbox", keys: "g i", label: "Go to inbox", group: "Chats", when: base, run: () => chat.setView("inbox") },
       { id: "chat.view.done", keys: "g e", label: "Go to Done", group: "Chats", when: base, run: () => chat.setView("done") },
@@ -92,7 +97,7 @@
     ]);
     return () => {
       unregister();
-      listening.then((stop) => stop());
+      listening.then((stops) => stops.forEach((stop) => stop()));
     };
   });
 </script>

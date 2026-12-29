@@ -48,6 +48,7 @@ pub const KEY_RIGHT_PANE_TAB: &str = "right_pane_tab";
 pub const KEY_WEEK_STARTS_ON: &str = "week_starts_on";
 pub const KEY_UNDO_SEND_SECS: &str = "undo_send_secs";
 pub const KEY_NOTIFY: &str = "notify";
+pub const KEY_NOTIFY_CHAT: &str = "notify_chat";
 pub const KEY_CLOSE_TO_TRAY: &str = "close_to_tray";
 pub const KEY_CHECK_MAIL: &str = "check_mail";
 pub const DEFAULT_UNDO_SEND_SECS: i64 = 10;
@@ -81,6 +82,8 @@ pub struct AppState {
     pub settings_sync: std::sync::Mutex<crate::sync::engine::Memory>,
     /// Serializes settings sync runs (timer, "sync now", turning it on).
     pub settings_sync_lock: tokio::sync::Mutex<()>,
+    /// Whether each account's chat messages arrive by themselves (chat/live.rs).
+    pub chat_live: crate::chat::live::Statuses,
     /// Held while drafts are pushed to or pulled from a server, so a pull never sees a
     /// server draft whose id a push hasn't stored yet (and takes it for a new one).
     pub drafts_lock: tokio::sync::Mutex<()>,
@@ -115,6 +118,8 @@ pub struct Preferences {
     /// Phones: how often to check for mail with PeetMail closed: "15" (minutes, the
     /// default), "60", or "open" (only while it's open). See background.rs.
     pub check_mail: String,
+    /// Notifications for Teams chats (default on).
+    pub notify_chat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +166,7 @@ impl AppState {
             transient_drafts: Default::default(),
             settings_sync: Default::default(),
             settings_sync_lock: Default::default(),
+            chat_live: Default::default(),
         }
     }
 
@@ -259,6 +265,7 @@ impl AppState {
                     Some("open") => "open".into(),
                     _ => "15".into(),
                 },
+                notify_chat: db::get_setting(c, KEY_NOTIFY_CHAT)?.as_deref() != Some("0"),
             })
         })
     }
@@ -276,6 +283,7 @@ impl AppState {
             db::set_setting(c, KEY_UNDO_SEND_SECS, &p.undo_send_secs.clamp(0, 60).to_string())?;
             db::set_setting(c, KEY_NOTIFY, match p.notify.as_str() { "off" => "off", "all" => "all", _ => "focused" })?;
             db::set_setting(c, KEY_CLOSE_TO_TRAY, flag(p.close_to_tray))?;
+            db::set_setting(c, KEY_NOTIFY_CHAT, flag(p.notify_chat))?;
             db::set_setting(c, KEY_CHECK_MAIL, match p.check_mail.as_str() { "60" => "60", "open" => "open", _ => "15" })
         })
     }

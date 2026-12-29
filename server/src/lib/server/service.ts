@@ -1,15 +1,17 @@
 // What each call does (docs/SYNC.md → Protocol), independent of HTTP so it can be tested
 // directly. The server never sees what an item holds: it stores ciphertext under opaque ids and
 // does compare-and-swap on versions. Merging is the client's job.
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { and, asc, count, eq, gt, isNull } from "drizzle-orm";
 import {
   LIMITS,
   type Device,
+  type Hook,
   type Item,
   type KeyRequest,
   type LinkedAccount,
   type LinkRequest,
+  type Notice,
   type Provider,
   type Pull,
   type Push,
@@ -22,8 +24,9 @@ import {
 import type { Config, RegisterRule } from "./config.js";
 import type { Db } from "./db.js";
 import { SyncError } from "./errors.js";
+import { createLive } from "./live.js";
 import type { Identity, Verifier } from "./oidc.js";
-import { devices, identities, items, users } from "./schema.js";
+import { devices, hooks, identities, items, users } from "./schema.js";
 
 /** A signed-in device. */
 export type Auth = { userId: number; deviceId: number };
@@ -53,6 +56,8 @@ export function mayRegister(identity: Identity, rules: RegisterRule[]): boolean 
 }
 
 export function createService(db: Db, verify: Verifier, config: Config, now: () => number = Date.now) {
+  const live = createLive();
+
   function newDevice(userId: number, name: string) {
     const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
     const at = nowIso(now());
@@ -220,6 +225,7 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
         .where(and(eq(devices.id, id), eq(devices.userId, auth.userId), isNull(devices.revokedAt)))
         .run();
       if (!done.changes) throw new SyncError(404, "not_found", "No such device.");
+      live.close((s) => s.deviceId === id);
     },
 
     /** A new passphrase: the same master key, wrapped again. */
@@ -230,7 +236,57 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
     /** Deletes the sync account: identities, devices and items go with it. */
     deleteUser(auth: Auth): void {
       db.delete(users).where(eq(users.id, auth.userId)).run();
+      live.forget(auth.userId);
       console.log(`deleted sync account ${auth.userId}`);
+    },
+
+    /** The hook with this name: the same one for each of the user's devices. */
+    hook(auth: Auth, name: string): Hook {
+      return db.transaction((tx) => {
+        const mine = tx.select().from(hooks).where(eq(hooks.userId, auth.userId)).all();
+        const have = mine.find((h) => h.name === name);
+        if (have) return { id: have.id, secret: have.secret };
+        if (mine.length >= LIMITS.userHooks) throw new SyncError(413, "too_many_hooks", `A sync account can have at most ${LIMITS.userHooks} hooks.`);
+        const made = { id: randomBytes(32).toString("base64url"), secret: randomBytes(32).toString("base64url") };
+        tx.insert(hooks).values({ ...made, userId: auth.userId, name, createdAt: nowIso(now()) }).run();
+        return made;
+      });
+    },
+
+    /** A device is done with a hook. Any other that still wants it hears, and makes a new one. */
+    removeHook(auth: Auth, id: string): void {
+      const gone = db
+        .delete(hooks)
+        .where(and(eq(hooks.id, id), eq(hooks.userId, auth.userId)))
+        .returning()
+        .get();
+      if (!gone) throw new SyncError(404, "not_found", "No such hook.");
+      live.say(auth.userId, { type: "renew", hook: gone.name });
+    },
+
+    /** Whether a hook exists: Microsoft checks before it takes one. */
+    hasHook(id: string): boolean {
+      return !!db.select({ id: hooks.id }).from(hooks).where(eq(hooks.id, id)).get();
+    },
+
+    /** Microsoft called a hook. Nothing of it is stored, only passed on. */
+    notify(id: string, notices: Notice[]): void {
+      const hook = db.select().from(hooks).where(eq(hooks.id, id)).get();
+      if (!hook) throw new SyncError(404, "not_found", "No such hook.");
+      for (const n of notices) {
+        if (typeof n.clientState !== "string" || !same(n.clientState, hook.secret)) continue;
+        live.say(hook.userId, n.lifecycle ? { type: "renew", hook: hook.name } : { type: "change", hook: hook.name, changeType: n.changeType, resource: n.resource });
+      }
+    },
+
+    /** What happens from now on, after what this device missed since `lastId`. */
+    listen(auth: Auth, lastId: string | null): ReadableStream<Uint8Array> {
+      return live.listen(auth, lastId);
+    },
+
+    /** The server is stopping: open streams would hold it up. */
+    stopListening(): void {
+      live.close(() => true);
     },
 
     /** How many users, for the startup log. */
@@ -241,6 +297,8 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
 }
 
 export type Service = ReturnType<typeof createService>;
+
+const same = (a: string, b: string) => timingSafeEqual(createHash("sha256").update(a).digest(), createHash("sha256").update(b).digest());
 
 function linkedAccount(r: typeof identities.$inferSelect): LinkedAccount {
   return { id: r.id, provider: r.kind as Provider, email: r.emailHint, linkedAt: r.linkedAt };

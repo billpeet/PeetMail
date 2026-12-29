@@ -4,7 +4,7 @@ An experiment: a Teams chat client over Microsoft Graph, in its own window (`/ch
 
 ## Shape
 
-- `src-tauri/src/chat/`: Graph calls and commands (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), what's kept on disk (`store.rs`).
+- `src-tauri/src/chat/`: Graph calls and commands (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), what's kept on disk (`store.rs`), messages as they arrive (`live.rs`).
 - `src/lib/chat.ts` (types, commands, pure list logic), `src/lib/chat.svelte.ts` (the window's state), `src/lib/components/chat/`, `src/routes/chat/`.
 - It shares accounts and tokens with mail and nothing else. Moving it into the main window means mounting the same components; splitting it out means taking `auth` along.
 
@@ -26,7 +26,7 @@ Raise `PARSER` in `store.rs` when `parse.rs` or `html.rs` start producing someth
 
 Teams has no such thing as a finished chat, so this is PeetMail's own, and only on this PC. A chat marked done stays done until somebody else writes in it. My own messages (from the phone too) and events like "Sam added Kim" don't bring it back. Answering doesn't finish a chat by itself; Ctrl+Enter sends and finishes.
 
-A snoozed chat is a done one with a time on it (`wake_at`): it's in Done until then, or until somebody writes. The window brings it back with a timer of its own, which asks Teams nothing. With the window closed nothing happens until it's next opened; there are no notifications for chat yet.
+A snoozed chat is a done one with a time on it (`wake_at`): it's in Done until then, or until somebody writes. The window brings it back with a timer of its own, and Rust gives a reminder when it's due, with the window open or not. Neither asks Teams anything.
 
 A chat seen for the first time starts in Done if it's read and either I wrote last or it's more than a week old.
 
@@ -34,20 +34,38 @@ A chat seen for the first time starts in Done if it's read and either I wrote la
 
 [Microsoft's rule](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview): an app that polls Teams to see whether something changed may do so once a day. More than that breaks the API's terms, and can get the app throttled or suspended. PeetMail's app registration is the one mail signs in with, so a suspension would take mail down too.
 
-So nothing runs on a timer. The window loads when the user opens it, comes back to it (at most every 15 seconds), opens a chat or presses Ctrl+R. An E2E test fails if a chat request goes out while the user does nothing.
+So nothing runs on a timer. The window loads when the user opens it, comes back to it (at most every 15 seconds), opens a chat or presses Ctrl+R. With a sync server it also fetches what Microsoft says has changed (below). E2E tests fail if a chat request goes out while neither happens.
 
 Delta queries don't get around this: Graph has none for chats with delegated permissions.
 
-## Live messages: the next step, if this goes further
+## Live messages
 
-Graph pushes changes through a subscription (`/users/{id}/chats/getAllMessages`, delegated `Chat.ReadWrite`), delivered to a public HTTPS webhook. A desktop app can't be one, but the self-hosted sync server (`docs/SYNC.md`) already has a public address and a login per user:
+Graph announces changes through a subscription, by calling a public HTTPS address. A desktop app can't have one, but the self-hosted sync server (`docs/SYNC.md`) does. So with settings sync on, messages arrive by themselves (`src-tauri/src/chat/live.rs`); without it nothing changes.
 
-1. PeetMail creates the subscription with the server's webhook as `notificationUrl`, and renews it while it runs (an hour at most unless a lifecycle notification URL is given too).
-2. Microsoft calls the server. Without resource data the call names only the chat and message; with it, the content is encrypted to a key the client makes, so the server couldn't read it either.
-3. The server passes it to that user's devices over an open connection (SSE or a WebSocket), and PeetMail fetches the message, which isn't polling.
+1. PeetMail asks the server for a **hook**: a random address and a secret. It has one per mail account, and all my devices get the same one, because Graph refuses a second subscription to the same thing. The server knows the hook by an HMAC, not by the account.
+2. PeetMail subscribes `/users/{id}/chats/getAllMessages` to it (`Chat.ReadWrite`, which it has already).
+3. When something changes, Microsoft calls the hook with the names of the chat and the message. The server checks the secret and passes it on to my devices over an open connection (`GET /v1/live`, server-sent events).
+4. PeetMail fetches the top of the list of chats and what changed in that one, saves both to `chat.db`, and tells the window (`chat-live`).
 
-That gives live messages and notifications to people who run a sync server, and leaves everyone else with what there is now.
+A fetch only ever follows an announcement, or having missed some. A message sent from here is announced too, but not fetched again.
+
+**Missing nothing.** Each event has an id, and it counts as heard once PeetMail has dealt with it. After a lost connection the server repeats what came since (it remembers the last 500, in memory). If it can't, it says `gap`, and PeetMail looks at the list once. The same goes for a subscription that had to be made anew. A reconnect where nothing was missed asks Teams nothing.
+
+**Keeping it going.** Subscriptions last three days and are renewed at half that by whichever device is running. Microsoft also calls the hook when it wants one renewed sooner, or has dropped it. A device that signs out, or turns settings sync off, ends the subscription and the hook. The others hear of it and make new ones.
+
+**What the server learns:** which chats have activity and when. Teams' id for a one-on-one chat contains both people's ids. None of it is written to disk or logged. What messages say never goes there: Graph can include the text, encrypted, but we don't ask for it.
+
+**Notifications** come from Rust, so they work with the window closed. A chat is announced once per batch, if it's unread, somebody else wrote, and the chat window isn't in front. What came while PeetMail was closed isn't announced. A muted chat is announced only when a message names me. Teams has its own mute, which apps can't read.
+
+### Not yet known
+
+The tests cover all of this against a fake Graph that follows Microsoft's documentation. Where the documentation contradicts itself or says nothing, only a real tenant can tell:
+
+- One page gives chat subscriptions three days, another 60 minutes. We ask for three days.
+- Whether announcements without message content work for all of a user's chats at once. The examples only show them for single chats.
+- Whether reactions, and my own messages, are announced.
+- Whether Microsoft charges for these, or needs particular licences. The current pages don't mention either.
 
 ## Left out
 
-Channels, calls, presence, profile photos, file upload (needs `Files.ReadWrite`), typing indicators (Graph has none), chats with people outside the organisation by address, notifications, and Android.
+Channels, calls, presence, profile photos, file upload (needs `Files.ReadWrite`), typing indicators (Graph has none), chats with people outside the organisation by address, and Android.

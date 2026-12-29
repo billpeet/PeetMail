@@ -469,14 +469,17 @@ pub fn run() {
 
             // Snoozes wake on time: a cheap indexed check each second.
             let snoozer = context::Core::from(app.handle());
+            let chats = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     background::wake_snoozes(&snoozer);
+                    chat::live::wake_snoozes(&chats);
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
 
             sync::engine::start(app.handle(), sync_interval);
+            chat::live::start(app.handle());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -621,6 +624,8 @@ pub fn run() {
             chat::chat_mark,
             chat::chat_done,
             chat::chat_snooze,
+            chat::live::chat_live,
+            chat::live::chat_mute,
             chat::chat_search,
             chat::chat_people,
             chat::chat_create,

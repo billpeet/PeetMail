@@ -377,6 +377,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       if (r.bytes) return reply.bytes(200, r.bytes, "image/png");
       return reply(r.status, r.body ?? "");
     }
+    if (/^\/subscriptions(\/|$)/.test(p)) {
+      const r = await chats.handleSubscriptions(method, p.split("/")[2], method === "POST" || method === "PATCH" ? await readBody(req) : {}, granted);
+      return reply(r.status, r.body ?? "");
+    }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
 
     if (p === "/me/mailFolders" && method === "GET") {

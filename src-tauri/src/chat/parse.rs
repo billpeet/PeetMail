@@ -45,6 +45,9 @@ pub struct Chat {
     /// Read through this message.
     #[serde(default)]
     pub read_at: Option<i64>,
+    /// No notifications. PeetMail's own, like `done`.
+    #[serde(default)]
+    pub muted: bool,
     pub web_url: Option<String>,
 }
 
@@ -195,6 +198,7 @@ pub fn chat(v: &Value, me: &str) -> Option<Chat> {
         done: false,
         wake_at: None,
         read_at: time(&v["viewpoint"]["lastMessageReadDateTime"]).map(|t| t.timestamp_millis()),
+        muted: false,
         last_at: string(&last["createdDateTime"]).or_else(|| string(&v["lastUpdatedDateTime"])).or_else(|| string(&v["createdDateTime"]))?,
         unread,
         web_url: string(&v["webUrl"]),

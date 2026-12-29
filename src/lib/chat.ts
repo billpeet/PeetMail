@@ -23,6 +23,8 @@ export type Chat = {
   wakeAt: number | null;
   /** Read through this message (milliseconds). */
   readAt: number | null;
+  /** No notifications, unless a message names me. */
+  muted: boolean;
   webUrl: string | null;
 };
 export type Quote = { messageId: string; from: string; preview: string };
@@ -60,10 +62,15 @@ export type ChatListing = { chats: Chat[]; next: string | null };
 /** How a send went (Rust's `chat-sent` event). */
 export type Sent = { accountId: number; chatId: string; id: string; message?: ChatMessage; error?: string };
 
+/** Whether messages arrive by themselves (Rust's `chat-live-status` event). */
+export type LiveStatus = { state: "off" | "connecting" | "live" | "problem" | "leaving"; detail: string | null };
+/** Something arrived (`chat-live`): the chats as they are now, and those whose messages changed. */
+export type LiveChange = { accountId: number; chats: Chat[]; changed: string[] };
+
 /** A message found by its words. In `text` what matched is between U+0001 and U+0002. */
 export type Hit = { chatId: string; id: string; at: string; fromName: string; mine: boolean; text: string };
 
-/** `start`, `cached`, `search`, `done`, `snooze` and `draft` are local; the rest talk to Teams. */
+/** `start`, `cached`, `search`, `live`, `done`, `snooze`, `mute` and `draft` are local; the rest talk to Teams. */
 export const chatApi = {
   open: () => invoke<void>("open_chat"),
   accounts: () => invoke<ChatAccount[]>("chat_accounts"),
@@ -71,8 +78,9 @@ export const chatApi = {
   start: (accountId: number) => invoke<Start>("chat_start", { accountId }),
   refresh: (accountId: number) => invoke<ChatListing>("chat_refresh", { accountId }),
   more: (accountId: number, next: string) => invoke<ChatListing>("chat_list_more", { accountId, next }),
-  /** `around`: far enough back to show that message. */
-  cached: (accountId: number, chatId: string, around: string | null = null) => invoke<Loaded>("chat_cached", { accountId, chatId, around }),
+  live: (accountId: number) => invoke<LiveStatus>("chat_live", { accountId }),
+  /** `around`: far enough back to show that message. `from`: everything since that time. */
+  cached: (accountId: number, chatId: string, back: { around?: string; from?: string } = {}) => invoke<Loaded>("chat_cached", { accountId, chatId, ...back }),
   search: (accountId: number, query: string) => invoke<Hit[]>("chat_search", { accountId, query }),
   sync: (accountId: number, chatId: string, from: string | null) => invoke<Loaded>("chat_sync", { accountId, chatId, from }),
   older: (accountId: number, chatId: string, before: { id: string; at: string }) => invoke<Loaded>("chat_older", { accountId, chatId, before }),
@@ -88,6 +96,7 @@ export const chatApi = {
   mark: (accountId: number, chatId: string, unread: boolean) => invoke<void>("chat_mark", { accountId, chatId, unread }),
   done: (accountId: number, chatId: string, done: boolean) => invoke<void>("chat_done", { accountId, chatId, done }),
   snooze: (accountId: number, chatId: string, wakeAt: number) => invoke<void>("chat_snooze", { accountId, chatId, wakeAt }),
+  mute: (accountId: number, chatId: string, muted: boolean) => invoke<void>("chat_mute", { accountId, chatId, muted }),
   people: (accountId: number, query: string) => invoke<Person[]>("chat_people", { accountId, query }),
   create: (accountId: number, people: Person[], topic: string | null) => invoke<Chat>("chat_create", { accountId, people, topic }),
   image: (accountId: number, url: string) => invoke<string>("chat_image", { accountId, url }),

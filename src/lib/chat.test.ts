@@ -6,7 +6,7 @@ const msg = (id: string, min: number, extra: Partial<ChatMessage> = {}): ChatMes
   id, fromId: "sam", fromName: "Sam", mine: false, createdAt: at(min), edited: false, deleted: false, html: id, editText: null, event: null, quotes: [], attachments: [], reactions: [], ...extra,
 });
 const chat = (id: string, min: number, extra: Partial<Chat> = {}): Chat => ({
-  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, wakeAt: null, readAt: null, lastAt: at(min), unread: false, webUrl: null, ...extra,
+  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, wakeAt: null, readAt: null, muted: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
 });
 const person = (name: string, id: string | null = name): Person => ({ id, name, email: null, guest: false });
 const ids = (m: { id: string }[]) => m.map((x) => x.id);

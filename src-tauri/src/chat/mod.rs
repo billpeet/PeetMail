@@ -8,10 +8,11 @@
 //! **No polling.** Microsoft allows checking a Teams resource for changes once a day; more
 //! than that breaks the API's terms and can get PeetMail's app registration suspended, which
 //! mail sign-in uses too. So nothing here runs on a timer. The window reloads when the user
-//! does something: opens it, comes back to it, opens a chat or presses Ctrl+R. Hearing about
-//! messages as they arrive takes a Graph subscription with a public webhook (docs/CHAT.md).
+//! does something: opens it, comes back to it, opens a chat or presses Ctrl+R. With a sync
+//! server PeetMail is told when something arrives, and fetches just that (live.rs).
 
 mod html;
+pub mod live;
 mod parse;
 pub mod store;
 
@@ -52,6 +53,8 @@ const AHEAD: usize = 12;
 const AHEAD_AT_ONCE: usize = 3;
 /// The first look at an account's chats goes back this far; later ones to what's known.
 const FIRST_LOOK_MS: i64 = 7 * 86_400_000;
+/// What's asked of the list of chats: who's in them and their last message, latest first.
+const CHATS_QUERY: &str = "$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc";
 /// Pages of chats one refresh reads at most (25 chats each).
 const LIST_PAGES: usize = 10;
 
@@ -95,6 +98,7 @@ fn acct(email: &str) -> String {
 }
 
 /// Whose chats: the store's key, and my object id in the account's directory.
+#[derive(Clone)]
 struct Me {
     acct: String,
     id: String,
@@ -137,13 +141,29 @@ pub struct ChatAccount {
     connected: bool,
 }
 
+/// Whether an account has been given access to chats.
+async fn has_access(state: &AppState, account_id: i64) -> Result<bool> {
+    Ok(state.stored_scopes(account_id).await?.is_some_and(|s| auth::has_scope(&s, SCOPE_CHAT)))
+}
+
+/// The accounts that have been.
+async fn connected(state: &AppState) -> Result<Vec<i64>> {
+    let mut out = Vec::new();
+    for a in state.db.with(|c| db::list_accounts(c))? {
+        if a.provider == "microsoft" && a.signed_in && has_access(state, a.id).await? {
+            out.push(a.id);
+        }
+    }
+    Ok(out)
+}
+
 /// The Microsoft accounts signed in here. Local: no network.
 #[tauri::command]
 pub async fn chat_accounts(state: State<'_, AppState>) -> Result<Vec<ChatAccount>> {
     let mut out = Vec::new();
     for a in state.db.with(|c| db::list_accounts(c))? {
         if a.provider == "microsoft" && a.signed_in {
-            let connected = state.stored_scopes(a.id).await?.is_some_and(|s| auth::has_scope(&s, SCOPE_CHAT));
+            let connected = has_access(&state, a.id).await?;
             out.push(ChatAccount { id: a.id, email: a.email, connected });
         }
     }
@@ -197,14 +217,19 @@ async fn list_pages(state: &AppState, account_id: i64, me: &Me, first: String, e
     Ok(next)
 }
 
+/// Everything in the list since the latest that's known. Returns where older chats are.
+async fn refresh_list(state: &AppState, account_id: i64, me: &Me) -> Result<Option<String>> {
+    let known = state.chats.newest(&me.acct)?.unwrap_or_else(|| now() - FIRST_LOOK_MS);
+    let first = format!("{}/me/chats?{CHATS_QUERY}&$top=50", graph::base());
+    list_pages(state, account_id, me, first, |page| page.last().and_then(|c| parse::millis(&c.last_at)).is_some_and(|at| at <= known)).await
+}
+
 /// Brings the list of chats up to date, then fetches what's new in the inbox's ahead of
 /// their being opened.
 #[tauri::command]
 pub async fn chat_refresh(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<ChatList> {
     let me = me(&state, account_id).await?;
-    let known = state.chats.newest(&me.acct)?.unwrap_or_else(|| now() - FIRST_LOOK_MS);
-    let first = format!("{}/me/chats?$expand=members,lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc&$top=50", graph::base());
-    let next = list_pages(&state, account_id, &me, first, |page| page.last().and_then(|c| parse::millis(&c.last_at)).is_some_and(|at| at <= known)).await?;
+    let next = refresh_list(&state, account_id, &me).await?;
     let cutoff = now() - state.cache_limits()?.cache_days * 86_400_000;
     state.chats.prune(cutoff)?;
     let chats = state.chats.chats(&me.acct)?;
@@ -252,28 +277,55 @@ fn messages_url(chat_id: &str, query: &str) -> Result<String> {
 /// Brings a chat's cached messages up to date: what changed since last time (new, edited,
 /// deleted, reacted to), or its newest page when that isn't known or is too much.
 async fn fetch(state: &AppState, account_id: i64, me: &Me, chat_id: &str) -> Result<()> {
+    keep(state, me, chat_id, download(state, account_id, me, chat_id).await?)
+}
+
+/// What `fetch` got from Teams, before it's in the store.
+struct Fetched {
+    page: parse::Page<Message>,
+    last_change: Option<String>,
+    /// Only what changed, rather than the newest page.
+    changes: bool,
+}
+
+async fn download(state: &AppState, account_id: i64, me: &Me, chat_id: &str) -> Result<Fetched> {
+    let read = |v: &Value, changes| Fetched { page: parse::page(v, |m| parse::message(m, &me.id)), last_change: parse::last_change(v), changes };
     if let Known::UpTo(mark) = state.chats.known(&me.acct, chat_id)? {
         let v = get(state, account_id, &messages_url(chat_id, &format!("$orderby=lastModifiedDateTime desc&$filter=lastModifiedDateTime gt {mark}"))?).await?;
         // A full page may not be all of it.
         if v["value"].as_array().map_or(0, Vec::len) < PAGE {
-            let page = parse::page(&v, |m| parse::message(m, &me.id));
-            return state.chats.save_changes(&me.acct, chat_id, &page.items, parse::last_change(&v).as_deref());
+            return Ok(read(&v, true));
         }
     }
     let v = get(state, account_id, &messages_url(chat_id, "$orderby=createdDateTime desc")?).await?;
-    let page = parse::page(&v, |m| parse::message(m, &me.id));
-    state.chats.replace(&me.acct, chat_id, &page.items, parse::last_change(&v).as_deref(), page.next.is_none())
+    Ok(read(&v, false))
 }
 
-/// A chat as it's cached: its newest page, or far enough back to show the message `around`.
-/// No network.
+/// Only into a chat the store has.
+fn keep(state: &AppState, me: &Me, chat_id: &str, got: Fetched) -> Result<()> {
+    let (messages, mark) = (&got.page.items, got.last_change.as_deref());
+    if got.changes {
+        state.chats.save_changes(&me.acct, chat_id, messages, mark)
+    } else {
+        state.chats.replace(&me.acct, chat_id, messages, mark, got.page.next.is_none())
+    }
+}
+
+/// A chat as it's cached: its newest page, far enough back to show the message `around`, or
+/// everything since the oldest message on screen (`from`). No network.
 #[tauri::command]
-pub async fn chat_cached(state: State<'_, AppState>, account_id: i64, chat_id: String, around: Option<String>) -> Result<Window> {
+pub async fn chat_cached(state: State<'_, AppState>, account_id: i64, chat_id: String, around: Option<String>, from: Option<String>) -> Result<Window> {
     let acct = acct_of(&state, account_id)?;
     match around {
         Some(id) => state.chats.around(&acct, &chat_id, &id),
-        None => state.chats.window(&acct, &chat_id, None),
+        None => on_screen(&state, &acct, &chat_id, from),
     }
+}
+
+fn on_screen(state: &AppState, acct: &str, chat_id: &str, from: Option<String>) -> Result<Window> {
+    let window = state.chats.window(acct, chat_id, from.as_deref())?;
+    // More than a page: the cache started over, and what was on screen may lie before it.
+    if window.messages.is_empty() { state.chats.window(acct, chat_id, None) } else { Ok(window) }
 }
 
 /// Messages on this PC with these words. No network.
@@ -287,9 +339,7 @@ pub async fn chat_search(state: State<'_, AppState>, account_id: i64, query: Str
 pub async fn chat_sync(state: State<'_, AppState>, account_id: i64, chat_id: String, from: Option<String>) -> Result<Window> {
     let me = me(&state, account_id).await?;
     fetch(&state, account_id, &me, &chat_id).await?;
-    let window = state.chats.window(&me.acct, &chat_id, from.as_deref())?;
-    // More than a page: the cache started over, and what was on screen may lie before it.
-    if window.messages.is_empty() { state.chats.window(&me.acct, &chat_id, None) } else { Ok(window) }
+    on_screen(&state, &me.acct, &chat_id, from)
 }
 
 /// The page before a message: from the cache, else from Teams.
@@ -355,10 +405,12 @@ pub async fn chat_draft(state: State<'_, AppState>, account_id: i64, chat_id: St
     state.chats.set_draft(&acct_of(&state, account_id)?, &chat_id, draft.as_ref())
 }
 
+/// Held while messages are on their way out.
+static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Sends what's queued, one at a time so messages arrive in the order they were written.
 async fn drain(app: AppHandle, account_id: i64) {
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = ONE.lock().await;
+    let _turn = SENDING.lock().await;
     let state = app.state::<AppState>();
     let Ok(acct) = acct_of(&state, account_id) else { return };
     loop {

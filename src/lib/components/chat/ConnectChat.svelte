@@ -1,11 +1,16 @@
 <script lang="ts">
-  import { api } from "#lib/api.js";
+  import { onMount } from "svelte";
+  import { api, settingsSyncApi } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
 
   let busy = $state(false);
   let error = $state<string | null>(null);
   /** What Microsoft says when the organisation doesn't let people approve apps themselves. */
   const needsAdmin = $derived(!!error && /AADSTS(90094|900941|65001|90093)|access_denied|admin/i.test(error));
+
+  /** The sync server that will pass on new messages, if there is one. */
+  let server = $state<string | null>(null);
+  onMount(() => void settingsSyncApi.status().then((s) => (server = s.server), () => {}));
 
   async function connect() {
     busy = true;
@@ -27,6 +32,7 @@
     {#if chat.account}
       <p>PeetMail needs your permission to read and send your Teams chats, and to look up people in your organisation. You sign in on Microsoft's page, and your mail stays as it is.</p>
       <p class="text-ink-500">This works with work and school accounts. It's an early version: channels, calls and files stay in Teams.</p>
+      {#if server}<p data-testid="chat-connect-server" class="text-ink-500">New messages show as they arrive, with the help of your sync server ({server.replace(/^https?:\/\//, "")}). It hears which chats have something new, never what it says.</p>{/if}
       {#if (chat.accounts?.length ?? 0) > 1}
         <select data-testid="chat-connect-account" aria-label="Account" value={chat.accountId} onchange={(e) => ((error = null), chat.switchAccount(Number(e.currentTarget.value)))} disabled={busy} class="w-full rounded-md border border-ink-700 bg-ink-900 px-2 py-1.5">
           {#each chat.accounts ?? [] as a (a.id)}<option value={a.id}>{a.email}</option>{/each}
