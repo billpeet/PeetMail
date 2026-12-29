@@ -20,13 +20,13 @@ How PeetMail goes from "runs from source on one PC" to "installed and auto-updat
 | Question | Decision |
 |---|---|
 | Repo and releases | Public GitHub repo, MIT. Releases on the same repo, so the updater reads `latest.json` from public release assets with no token. |
-| Code signing | Unsigned for now. Users click through SmartScreen once per download; updates are still verified by the updater key. Revisit Azure Trusted Signing if the group grows. |
+| Code signing | Optional Microsoft Artifact Signing for Windows, configured in [RELEASING.md](RELEASING.md). Updater signatures remain mandatory on both platforms. |
 | Telemetry backend | Self-hosted LGTM behind the OTLP gateway PolyCode already uses (see Stage 4). |
 | Users | Small internal group, mostly in one Entra tenant, also using personal Outlook.com and Gmail accounts. |
 | Consent | Crash reports and telemetry on by default, with a first-run notice and an opt-out in Settings. |
 | Identity | Identifier `com.peetsoftware.peetmail`, publisher "Peet Software". |
 | Release channels | Canary (a build of every push to `master`) and Stable (tagged releases only). |
-| Linux packaging | One AppImage for every distribution, self-updating through the same channels. See Stage 7. |
+| Linux packaging | One AppImage for every distribution, portable or installed per user, self-updating through the same channels. See Stage 7. |
 | Sentry | Project `peetmail` in the `peet-software` org. DSN in the repo variable `PEETMAIL_SENTRY_DSN`; uploads use the `SENTRY_AUTH_TOKEN` secret. |
 | OTLP token | Gateway `https://otlp.biap.cc` (Traefik basic auth in front of Alloy on futura). PeetMail has its own user, `peetmail`; its header is the `PEETMAIL_OTLP_HEADERS` secret and the URL the `PEETMAIL_OTLP_ENDPOINT` variable. The route only reaches Alloy's OTLP receiver, so the credential can write and nothing else. |
 

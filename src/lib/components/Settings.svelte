@@ -8,6 +8,7 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { autostartLabel, isDesktop } from "#lib/platform.js";
   import { mail, type SettingsPage } from "#lib/mail.svelte.js";
+  import { installation } from "#lib/installation.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
   import { android, checkNotifications } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
@@ -255,30 +256,70 @@
       </form>
     {:else if page === "updates" && updates.status}
       {@const u = updates.status}
-      {@render heading("Updates", "PeetMail downloads new versions in the background and asks before restarting.")}
+      {@const switching = u.channel !== u.installedChannel}
+      {@render heading("Updates", "Choose when to restart. Your mail and sign-ins stay on this device.")}
       <SettingsCard>
-        <SettingRow label="Version" hint={updateText(u)}>
+        <SettingRow label={`PeetMail · ${u.installedChannel === "stable" ? "Stable" : "Canary"}`} hint={updateText(u)}>
           <span class="flex items-center gap-3">
             <span data-testid="app-version" class="text-sm text-ink-300 tabular-nums">{u.currentVersion}</span>
             {#if u.state === "ready"}
-              <button data-testid="update-install" type="button" onclick={() => updates.install()} class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950">Restart to update</button>
+              <button data-testid="update-install" type="button" disabled={updates.installing} onclick={() => updates.install()} class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950">
+                {switching ? "Restart to switch" : "Restart to update"}
+              </button>
+            {:else if updates.cancellable}
+              <button type="button" data-testid="update-stop" class={button} onclick={() => updates.cancel()}>Cancel</button>
             {:else}
-              <button data-testid="update-check" type="button" disabled={u.state === "disabled" || updates.busy} onclick={() => updates.check()} class={button}>Check now</button>
+              <button data-testid="update-check" type="button" disabled={u.state === "disabled" || updates.busy} onclick={() => updates.check()} class={button}>
+                {u.state === "error" ? "Retry" : u.state === "available" ? "Download" : "Check now"}
+              </button>
             {/if}
           </span>
+          {#snippet block()}
+            {#if u.state === "downloading"}
+              <progress aria-label="Update download" class="block h-1.5 w-full overflow-hidden rounded-full bg-ink-800 [&::-webkit-progress-bar]:bg-ink-800 [&::-webkit-progress-value]:bg-accent" value={u.total ? u.downloaded : undefined} max={u.total || 1}></progress>
+            {:else if u.lastCheck}
+              <p class="text-xs text-ink-500">Last checked {new Date(u.lastCheck).toLocaleString()}</p>
+            {/if}
+          {/snippet}
         </SettingRow>
-        <SettingRow label="Channel" hint="Canary gets every change as soon as it builds, so it can be rough. Moving back to Stable takes effect at the next stable release.">
-          <select data-testid="update-channel" value={u.channel} disabled={u.state === "disabled"} onchange={(e) => updates.setChannel(e.currentTarget.value as UpdateChannel)} class={select}>
-            <option value="stable">Stable</option>
-            <option value="canary">Canary</option>
-          </select>
-        </SettingRow>
+        {#if installation.mode === "elsewhere"}
+          <SettingRow label="Portable copy" hint="PeetMail is already installed. Quit and open it from your applications menu to update the installed copy." />
+        {:else if installation.mode}
+          {@const installed = installation.mode === "installed"}
+          <SettingRow label={installed ? "Desktop installation" : "Portable AppImage"}
+            hint={installed ? "Installed in your home folder. Removing the app keeps your data." : "Add PeetMail to your applications menu and keep updates in one place."}>
+            <button type="button" data-testid="desktop-installation" class={button} onclick={() => installation.show()}>{installed ? "Remove…" : "Install…"}</button>
+          </SettingRow>
+        {/if}
         <SettingRow label="What's new" hint="Everything that's changed, newest first.">
           <button data-testid="settings-whats-new" type="button" onclick={() => (mail.overlay = "changelog")} class={button}>Show</button>
         </SettingRow>
       </SettingsCard>
-      <!-- The status (shown as the Version row's hint) as one element, for tests and screen readers. -->
-      <p data-testid="update-status" data-state={u.state} class="sr-only">{updateText(u)}</p>
+      {#if u.state !== "disabled"}
+        <SettingsCard title="Update channel">
+          <SettingRow label={switching ? (u.channel === "stable" ? "Switching to Stable" : "Switching to Canary") : "Channel"}
+            hint={u.channel === "stable" ? "Tested releases, recommended for everyday use." : "New features and fixes as soon as they build. Some changes may be unstable."}>
+            <select aria-label="Update channel" data-testid="update-channel" value={u.channel} disabled={updates.installing} onchange={(e) => updates.setChannel(e.currentTarget.value as UpdateChannel)} class={select}>
+              <option value="stable">Stable</option>
+              <option value="canary">Canary</option>
+            </select>
+          </SettingRow>
+          {#if switching}
+            <SettingRow hint="You can keep working until you restart." label={u.state === "waiting" ? "Waiting for a compatible release" : "Switch pending"}>
+              <button type="button" data-testid="update-cancel" disabled={updates.installing} class={button} onclick={() => updates.setChannel(u.installedChannel)}>Cancel switch</button>
+            </SettingRow>
+          {/if}
+        </SettingsCard>
+        <SettingsCard title="Downloads">
+          <SettingRow label="Download updates automatically" hint="Check now also lets you download an update manually.">
+            <input type="checkbox" class="size-4 accent-accent" aria-label="Download updates automatically" data-testid="update-automatic" checked={u.automatic} onchange={(e) => updates.preferences(e.currentTarget.checked, u.metered)} />
+          </SettingRow>
+          <SettingRow label="Download automatically on metered connections">
+            <input type="checkbox" class="size-4 accent-accent disabled:opacity-50" aria-label="Download automatically on metered connections" data-testid="update-metered" disabled={!u.automatic} checked={u.metered} onchange={(e) => updates.preferences(u.automatic, e.currentTarget.checked)} />
+          </SettingRow>
+        </SettingsCard>
+      {/if}
+      <p data-testid="update-status" data-state={u.state} class="sr-only" role="status">{updateText(u)}</p>
     {:else if page === "privacy" && privacy}
       {@render heading("Privacy", "What PeetMail sends to help find and fix problems. Mail, addresses, names, search words and sign-in details are never included.")}
       <SettingsCard>

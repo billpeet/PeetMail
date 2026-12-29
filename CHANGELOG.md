@@ -12,6 +12,13 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- On Windows, opening the installer for the first time now installs PeetMail for your account and starts it automatically.
+- On Linux, add PeetMail to your applications menu or keep using the portable AppImage. Manage the installation under Settings → Updates.
+
+- Switch between Stable and Canary in Settings → Updates. You can return to an older Stable release when it supports your mailbox data, or wait for the next compatible release.
+- Desktop updates show download progress, survive a restart and let you choose whether to download automatically or on metered connections.
+- Updates install quietly on Windows. After restarting, PeetMail returns to the mailbox and conversation you were reading and tells you if the installation failed.
+
 - PeetMail runs on Android phones (Android 17 and newer): download `PeetMail_<version>_arm64.apk` from the releases page. It checks for mail and sends what's waiting with the app closed. See Help (**F1**) → PeetMail on Android.
 - On Android, PeetMail no longer closes itself a few times before opening when it had just checked for mail in the background.
 - Invitations to recurring meetings now show the RSVP card, with the next meeting and how the series repeats. Answering covers the whole series, and **Show in calendar** opens the series, so deleting or editing it there says it means every meeting.

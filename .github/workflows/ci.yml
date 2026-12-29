@@ -80,6 +80,34 @@ jobs:
       - name: E2E (Playwright against the fake servers)
         run: pnpm test:e2e
 
+      # Bundle the test-only executable after WebView2 has finished with it.
+      # The hosted runner is disposable. Never install over an existing copy.
+      - name: Smoke-test the Windows installer
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'PeetMail/peetmail.exe'
+          $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'PeetMail.lnk'
+          if ((Test-Path $exe) -or (Test-Path $link)) { throw "Expected a clean Windows runner" }
+          node scripts/windows-package.ts
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm tauri bundle --debug --bundles nsis --config src-tauri/target/windows-package/bundle.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $setup = Join-Path $env:CARGO_TARGET_DIR "debug/bundle/nsis/PeetMail_${version}_x64-setup.exe"
+          $env:PEETMAIL_HEADLESS = '1'
+          $env:PEETMAIL_DATA_DIR = Join-Path $env:RUNNER_TEMP 'first-install'
+          $process = Start-Process -FilePath $setup -PassThru
+          if (!$process.WaitForExit(90000) -or $process.ExitCode -ne 0) { throw "First install did not complete unattended" }
+          if (!(Test-Path $exe) -or !(Test-Path $link)) { throw "Missing app or Start menu shortcut" }
+          for ($i = 0; $i -lt 30; $i++) {
+            $app = Get-Process -Name peetmail -ErrorAction SilentlyContinue | Where-Object Path -eq $exe
+            if ($app) { break }
+            Start-Sleep -Seconds 1
+          }
+          if (!$app) { throw "Installed app did not launch" }
+          Stop-Process -InputObject $app
+
       - name: Upload E2E results
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

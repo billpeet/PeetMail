@@ -23,6 +23,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 tokio = { version = "1.54.1", features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }
@@ -57,15 +58,19 @@ tauri-plugin-single-instance = "2"
 # No `zip` feature: our update artifacts are the NSIS setup exe and the AppImage themselves
 # (createUpdaterArtifacts v2), so the zip/tar extraction code (and its advisories) isn't needed.
 tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
+minisign-verify = "0.3"
 sentry = { version = "0.49", default-features = false, features = ["minidump"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Registry", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = ["Networking_Connectivity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Saved sign-ins: a key in the desktop keyring (Secret Service) encrypts them (secure.rs).
 # zbus 5 is already in the tree (notifications, single-instance); ring is a dependency above.
 secret-service = { version = "5.2", features = ["rt-async-io-crypto-rust"] }
+zbus = "5"
+tempfile = "3"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
@@ -103,6 +108,5 @@ debug = "line-tables-only"
 opt-level = 2
 
 [dev-dependencies]
-semver = "1"
 # Paused-clock tests (auth.rs retries).
 tokio = { version = "1.54.1", features = ["test-util"] }

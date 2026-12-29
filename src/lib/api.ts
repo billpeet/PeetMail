@@ -338,6 +338,8 @@ export const api = {
   unsnoozeThread: (accountId: number, conversationId: string) => invoke<void>("unsnooze_thread", { accountId, conversationId }),
   listSnoozed: () => invoke<SnoozedThread[]>("list_snoozed"),
   listSnippets: () => invoke<Snippet[]>("list_snippets"),
+  desktopInstallation: () => invoke<"portable" | "installed" | "elsewhere" | null>("desktop_installation"),
+  changeDesktopInstallation: (remove: boolean) => invoke<void>("change_desktop_installation", { remove }),
   getAutostart: () => invoke<boolean>("get_autostart"),
   setAutostart: (enabled: boolean) => invoke<void>("set_autostart", { enabled }),
   quitApp: () => invoke<void>("quit_app"),
@@ -392,6 +394,8 @@ export const api = {
   updateStatus: () => invoke<UpdateStatus>("update_status"),
   checkForUpdates: () => invoke<UpdateStatus>("check_for_updates"),
   installUpdate: () => invoke<void>("install_update"),
+  cancelUpdate: () => invoke<UpdateStatus>("cancel_update"),
+  updatePreferences: (automatic: boolean, metered: boolean) => invoke<UpdateStatus>("update_preferences", { automatic, metered }),
   setUpdateChannel: (channel: UpdateChannel) => invoke<UpdateStatus>("set_update_channel", { channel }),
   downloadAttachment: (messageId: number, attachmentId: string, name: string) =>
     invoke<string>("download_attachment", { messageId, attachmentId, name }),
@@ -535,8 +539,14 @@ export type UpdateChannel = "stable" | "canary";
 export type UpdateStatus = {
   /** Increases with every change; a lower one is stale. */
   seq: number;
-  state: "disabled" | "idle" | "checking" | "downloading" | "ready" | "upToDate" | "error";
+  state: "disabled" | "idle" | "checking" | "available" | "waiting" | "downloading" | "verifying" | "installing" | "ready" | "upToDate" | "error";
   channel: UpdateChannel;
+  installedChannel: UpdateChannel;
+  automatic: boolean;
+  metered: boolean;
+  restarted: boolean;
+  downloaded: number;
+  total: number | null;
   currentVersion: string;
   /** The version found (downloading or ready). */
   version: string | null;

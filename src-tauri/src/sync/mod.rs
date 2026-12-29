@@ -48,6 +48,8 @@ const LOCAL: &[&str] = &[
     "usage_data",
     "install_id",
     "update_channel",
+    "update_automatic",
+    "update_metered",
     "restarted_to_update",
     "fake_autostart",
     // Message ids are this database's own (db::clear_search_cache).

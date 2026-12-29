@@ -635,7 +635,7 @@ class MailStore {
     if (seq !== this.#listSeq) return;
     // The selection as it is now, not when the refresh started: j/k pressed while it was in
     // flight (a sync landing mid-navigation) must not be undone.
-    const keep = this.current?.conversationId;
+    const keep = this.current;
     this.recent = recent;
     this.splits = splits;
     if (this.splitIndex >= splits.length) this.splitIndex = 0;
@@ -643,7 +643,7 @@ class MailStore {
     rows = this.#mergeDrafts(rows, this.#exhausted);
     this.threads = rows;
     this.checked = selection.prune(this.checked, rows);
-    const idx = keep ? rows.findIndex((t) => t.conversationId === keep) : -1;
+    const idx = keep ? rows.findIndex((t) => t.accountId === keep.accountId && t.conversationId === keep.conversationId) : -1;
     this.selected = idx >= 0 ? idx : Math.min(this.selected, Math.max(0, rows.length - 1));
     this.#schedulePrefetch();
     const cur = this.current;
@@ -1268,9 +1268,9 @@ class MailStore {
     }
     // The Inbox's draft rows follow, the selection staying where it was.
     if (this.#draftRowsHere || this.threads.some((t) => t.draftId !== undefined)) {
-      const keep = this.current?.conversationId;
+      const keep = this.current;
       this.threads = this.#mergeDrafts(this.threads, this.#exhausted);
-      const idx = keep ? this.threads.findIndex((t) => t.conversationId === keep) : -1;
+      const idx = keep ? this.threads.findIndex((t) => t.accountId === keep.accountId && t.conversationId === keep.conversationId) : -1;
       this.selected = idx >= 0 ? idx : Math.min(this.selected, Math.max(0, this.threads.length - 1));
     }
   }

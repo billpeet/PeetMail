@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-// The store imports the Tauri API and the mail store; neither is reached by these tests.
-vi.mock("./api", () => ({ api: {}, onUpdateStatus: () => Promise.resolve(() => {}) }));
+vi.mock("./api", () => ({ api: { updateStatus: vi.fn(), installUpdate: vi.fn() }, onUpdateStatus: () => Promise.resolve(() => {}) }));
 vi.mock("./mail.svelte", () => ({ mail: {} }));
 
 const { updateText, updates } = await import("./updates.svelte");
@@ -11,6 +10,12 @@ const status = (s: Partial<Status>): Status => ({
   seq: 1,
   state: "idle",
   channel: "stable",
+  installedChannel: "stable",
+  automatic: true,
+  metered: false,
+  restarted: false,
+  downloaded: 0,
+  total: null,
   currentVersion: "0.2.0",
   version: null,
   notes: null,
@@ -41,4 +46,55 @@ describe("updates store", () => {
     updates.apply(status({ seq: 6, state: "upToDate" }));
     expect(updates.status?.state).toBe("upToDate");
   });
+});
+
+describe("desktop update progress", () => {
+  it("handles downloads with or without a content length and the handoff", () => {
+    expect(updateText(status({ state: "downloading", version: "1.0", downloaded: 5, total: 8 }))).toContain("62%");
+    expect(updateText(status({ state: "downloading", downloaded: 1048576 }))).toContain("1.0 MB");
+    expect(updateText(status({ state: "available", version: "1.0" }))).toContain("1.0 is available");
+    expect(updateText(status({ state: "waiting" }))).toContain("mailbox data");
+    expect(updateText(status({ state: "verifying" }))).toContain("Verifying");
+    expect(updateText(status({ state: "installing" }))).toContain("Installing");
+  });
+});
+
+it("restores the right account's conversation and scroll position only for an update restart", async () => {
+  const { api } = await import("./api");
+  const { mail } = await import("./mail.svelte");
+  const session = new Map<string, string>();
+  const reader = { scrollTop: 180 };
+  vi.stubGlobal("document", { querySelector: (selector: string) => selector.includes("reader") ? reader : null });
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => session.get(k),
+    setItem: (k: string, v: string) => session.set(k, v),
+    removeItem: (k: string) => session.delete(k),
+  });
+  const row = { accountId: 2, conversationId: "shared" };
+  Object.assign(mail, {
+    account: { id: 1 }, search: null, current: row, view: "reader", mailbox: "sent", selected: 0,
+    threads: [{ ...row, accountId: 1 }, row], goTo: vi.fn(), refresh: vi.fn(),
+  });
+  try {
+    updates.apply(status({ seq: 10, state: "ready" }));
+    await updates.install();
+    expect(api.installUpdate).toHaveBeenCalledOnce();
+    reader.scrollTop = 0;
+    mail.view = "list";
+    vi.mocked(api.updateStatus).mockResolvedValue(status({ seq: 11, restarted: true }));
+    await updates.init(Promise.resolve());
+    await vi.waitFor(() => expect(reader.scrollTop).toBe(180));
+    expect(mail.goTo).toHaveBeenCalledWith("sent");
+    expect(mail.selected).toBe(1);
+    expect(mail.view).toBe("reader");
+    expect(session.size).toBe(0);
+    updates.apply(status({ seq: 12, state: "ready" }));
+    await updates.install();
+    vi.mocked(api.updateStatus).mockResolvedValue(status({ seq: 13, restarted: false }));
+    await updates.init(Promise.resolve());
+    expect(mail.goTo).toHaveBeenCalledOnce();
+    expect(session.size).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

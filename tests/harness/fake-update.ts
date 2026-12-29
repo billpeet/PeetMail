@@ -20,6 +20,8 @@ export const SIGNED_VERSION = "9.9.0";
 export type Release = {
   version: string;
   notes?: string;
+  /** 0.1.0 fixture, with the same binary signed for that older version. */
+  compatibility?: "valid" | "tampered";
   /** Serve the payload with one byte changed, so its signature no longer matches. */
   tampered?: boolean;
   /** Answer the manifest request this much later (to catch the app mid-check). */
@@ -43,7 +45,12 @@ export async function startFakeUpdates() {
       // The updater reads 204 as "no update".
       if (!release) return void res.writeHead(204).end();
       const url = `${origin}/${release.tampered ? "tampered" : "payload"}.bin`;
-      const body = JSON.stringify(manifest({ version: release.version, windows: { url, signature }, linux: { url, signature }, notes: release.notes }));
+      const artifact = { url, signature: release.version === "0.1.0" ? readFileSync(join(DIR, "older.sig"), "utf8") : signature };
+      const compatibility = release.compatibility && {
+        payload: readFileSync(join(DIR, "compatibility.json"), "utf8") + (release.compatibility === "tampered" ? " " : ""),
+        signature: readFileSync(join(DIR, "compatibility.json.sig"), "utf8"),
+      };
+      const body = JSON.stringify(manifest({ version: release.version, windows: artifact, linux: artifact, notes: release.notes, compatibility }));
       return void setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(body), release.delayMs ?? 0);
     }
     if (path === "/payload.bin" || path === "/tampered.bin") {

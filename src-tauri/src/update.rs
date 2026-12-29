@@ -5,7 +5,7 @@
 //! - **canary**: a build of every push to `master`, read from the fixed `canary` pre-release
 //!   (`releases/download/canary/latest.json`), which CI repoints after each build.
 //!
-//! Updates are checked in the background, downloaded and signature-checked straight away,
+//! Updates are checked in the background, staged according to local download preferences,
 //! and installed only when the user asks (footer button or `Ctrl+Shift+U`). Builds without
 //! a repo compiled in (local and dev builds) never check.
 //!
@@ -17,17 +17,23 @@
 //! Stage 6). Until then updates there are off, with the reason shown in Settings.
 
 use std::sync::Mutex;
+#[cfg(desktop)]
 use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(desktop)]
-use tauri_plugin_updater::{Update, UpdaterExt};
+mod desktop;
+#[cfg(target_os = "linux")]
+pub use desktop::change_installation;
+#[cfg(desktop)]
+pub use desktop::{cancel, check, install};
+#[cfg(any(desktop, test))]
 use url::Url;
 
 use crate::db;
 use crate::error::{AppError, Result};
-use crate::outbox;
+
 use crate::state::AppState;
 use crate::testenv;
 
@@ -36,11 +42,11 @@ const KEY_CHANNEL: &str = "update_channel";
 pub const CHANNELS: [&str; 2] = ["stable", "canary"];
 
 /// First check this long after start (sync gets the network first), then every few hours.
+#[cfg(desktop)]
 const FIRST_CHECK_SECS: u64 = 60;
+#[cfg(desktop)]
 const CHECK_EVERY_SECS: u64 = 6 * 60 * 60;
 
-/// What the UI shows. `state` is one of disabled, idle, checking, downloading, ready,
-/// upToDate, error.
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -48,6 +54,12 @@ pub struct UpdateStatus {
     pub seq: u64,
     pub state: &'static str,
     pub channel: String,
+    pub installed_channel: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub automatic: bool,
+    pub metered: bool,
+    pub restarted: bool,
     pub current_version: String,
     /// The version found (downloading or ready).
     pub version: Option<String>,
@@ -57,21 +69,16 @@ pub struct UpdateStatus {
     pub last_check: Option<String>,
 }
 
-struct Ready {
-    update: Update,
-    bytes: Vec<u8>,
-    channel: String,
-}
-
 #[derive(Default)]
 pub struct Updates {
     status: Mutex<UpdateStatus>,
-    ready: Mutex<Option<Ready>>,
-    checking: tokio::sync::Mutex<()>,
+    #[cfg(desktop)]
+    worker: desktop::Worker,
 }
 
 /// The channel this binary was built for (set by CI); `None` for local builds.
 fn build_channel() -> Option<&'static str> {
+    if testenv::flag("PEETMAIL_TEST_CANARY") { return Some("canary"); }
     option_env!("PEETMAIL_CHANNEL").filter(|c| CHANNELS.contains(c))
 }
 
@@ -82,6 +89,7 @@ pub fn resolve_channel(saved: Option<&str>, build: Option<&str>) -> &'static str
 }
 
 /// Where a channel's manifest lives. `test_base` (debug builds only) replaces GitHub.
+#[cfg(any(desktop, test))]
 pub fn feed_url(channel: &str, repo: Option<&str>, test_base: Option<&str>) -> Option<Url> {
     let url = if let Some(base) = test_base {
         format!("{}/{channel}/latest.json", base.trim_end_matches('/'))
@@ -136,44 +144,21 @@ fn folder_writable(_: &std::path::Path) -> bool {
     true
 }
 
-/// Stands in for the plugin's `Update` on Android, where nothing is ever found
-/// (`not_installable` turns checks off before they'd get here).
-#[cfg(mobile)]
-struct Update {
-    version: String,
-    body: Option<String>,
-}
-
-#[cfg(mobile)]
-impl Update {
-    fn install(&self, _bytes: &[u8]) -> std::result::Result<(), String> {
-        Err("not available on this device".into())
-    }
-}
-
 /// Set just before restarting into an update, read (and cleared) by the next start.
 const KEY_RESTART_TO_UPDATE: &str = "restarted_to_update";
 
 /// Whether this start is the restart after installing an update.
 #[cfg_attr(mobile, allow(dead_code))] // the restart after an update is desktop only
-pub fn take_restart_flag(app: &AppHandle) -> bool {
-    let Some(state) = app.try_state::<AppState>() else { return false };
-    state
-        .db
-        .with(|c| {
-            let set = db::get_setting(c, KEY_RESTART_TO_UPDATE)?.as_deref() == Some("1");
-            if set {
-                db::set_setting(c, KEY_RESTART_TO_UPDATE, "0")?;
-            }
-            Ok(set)
-        })
-        .unwrap_or(false)
+pub fn after_update(app: &AppHandle) -> bool {
+    status(app).restarted
 }
 
+#[cfg(desktop)]
 fn feed(channel: &str) -> Option<Url> {
     feed_url(channel, option_env!("PEETMAIL_UPDATE_REPO"), testenv::get("PEETMAIL_UPDATE_URL").as_deref())
 }
 
+#[cfg(desktop)]
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
@@ -193,208 +178,92 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
     app.state::<Updates>().status.lock().unwrap().clone()
 }
 
-/// Sets up the state and the background checks. Call once from setup.
-pub fn init(app: &AppHandle) {
-    app.manage(Updates::default());
-    let channel = channel(app);
-    let has_feed = feed(&channel).is_some();
-    let blocker = if has_feed { install_blocker() } else { None };
-    let enabled = has_feed && blocker.is_none();
-    set(app, |s| {
-        s.state = if enabled { "idle" } else { "disabled" };
-        s.message = blocker.map(String::from);
-        s.channel = channel;
-        s.current_version = app.package_info().version.to_string();
-    });
-    if !enabled {
-        return;
-    }
-    let first = testenv::get("PEETMAIL_UPDATE_FIRST_CHECK_SECS").and_then(|v| v.parse().ok()).unwrap_or(FIRST_CHECK_SECS);
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(first)).await;
-        loop {
-            check(&app).await;
-            tokio::time::sleep(Duration::from_secs(CHECK_EVERY_SECS)).await;
-        }
-    });
+fn install_failed(target: &str, installed: &str, version: &str) -> bool {
+    // Old builds saved a boolean marker without a target.
+    !matches!(target, "" | "0" | "1") && target != format!("{installed}/{version}")
 }
 
-/// Checks the channel's feed and, if there's a newer version, downloads it (the download
-/// verifies the signature). A check already running is not repeated; an update already
-/// downloaded for this channel is kept. If the channel changes while a check runs, its
-/// result is dropped and the new channel is checked.
-pub async fn check(app: &AppHandle) -> UpdateStatus {
-    let updates = app.state::<Updates>();
-    let Ok(_guard) = updates.checking.try_lock() else { return status(app) };
-    loop {
-        let channel = channel(app);
-        let Some(url) = feed(&channel) else {
-            return set(app, |s| s.state = "disabled");
-        };
-        if let Some(why) = install_blocker() {
-            return set(app, |s| {
-                s.state = "disabled";
-                s.message = Some(why.into());
-            });
+pub fn init(app: &AppHandle, _dir: std::path::PathBuf) {
+    app.manage(Updates {
+        status: Mutex::default(),
+        #[cfg(desktop)]
+        worker: desktop::Worker::new(_dir),
+    });
+    let channel = channel(app);
+    let installed = build_channel().unwrap_or("stable");
+    let version = app.package_info().version.to_string();
+    let (target, automatic, metered) = app.state::<AppState>().db.with(|c| {
+        let target = db::get_setting(c, KEY_RESTART_TO_UPDATE)?.unwrap_or_default();
+        if !target.is_empty() {
+            db::set_setting(c, KEY_RESTART_TO_UPDATE, "")?;
         }
-        if updates.ready.lock().unwrap().as_ref().is_some_and(|r| r.channel == channel) {
-            return status(app);
-        }
-        set(app, |s| {
-            s.state = "checking";
-            s.message = None;
-        });
-        let result = find_and_download(app, url).await;
-        if self::channel(app) != channel {
-            log::info!("update channel changed during the check; checking again");
-            continue;
-        }
-        crate::telemetry::count(
-            "peetmail.update.checks",
-            1,
-            &[
-                crate::telemetry::attr(crate::telemetry::Key::Channel, if channel == "canary" { "canary" } else { "stable" }),
-                crate::telemetry::attr(crate::telemetry::Key::Outcome, match &result {
-                    Ok(None) => "up_to_date",
-                    Ok(Some(_)) => "downloaded",
-                    Err(_) => "error",
-                }),
-            ],
-        );
-        return match result {
-            Ok(None) => {
-                log::info!("update check ({channel}): up to date");
-                set(app, |s| {
-                    s.state = "upToDate";
-                    s.version = None;
-                    s.notes = None;
-                    s.last_check = Some(now());
-                })
-            }
-            Ok(Some((update, bytes))) => {
-                log::info!("update {} ({channel}) downloaded and verified", update.version);
-                let (version, notes) = (update.version.clone(), update.body.clone());
-                *updates.ready.lock().unwrap() = Some(Ready { update, bytes, channel });
-                set(app, |s| {
-                    s.state = "ready";
-                    s.version = Some(version);
-                    s.notes = notes.filter(|n| !n.trim().is_empty());
-                    s.last_check = Some(now());
-                })
-            }
-            Err(e) => {
-                log::warn!("update check ({channel}) failed: {e}");
-                set(app, |s| {
-                    s.state = "error";
-                    s.message = Some(e.to_string());
-                    s.last_check = Some(now());
-                })
-            }
-        };
+        Ok((target, db::get_setting(c, "update_automatic")?.as_deref() != Some("off"),
+            db::get_setting(c, "update_metered")?.as_deref() == Some("on")))
+    }).unwrap_or_default();
+    let blocker = install_blocker();
+    #[cfg(desktop)]
+    let enabled = feed(&channel).is_some() && blocker.is_none();
+    #[cfg(mobile)]
+    let enabled = false;
+    let failed = install_failed(&target, installed, &version);
+    set(app, |s| {
+        s.state = if !enabled { "disabled" } else if failed { "error" } else { "idle" };
+        s.message = if failed { Some(format!("The installation didn't finish. Still running {version}. Try again.")) }
+            else { blocker.map(String::from) };
+        s.restarted = !matches!(target.as_str(), "" | "0");
+        s.automatic = automatic;
+        s.metered = metered;
+        s.channel = channel;
+        s.installed_channel = installed.into();
+        s.current_version = version;
+    });
+    #[cfg(desktop)]
+    if enabled {
+        desktop::start(app.clone(), failed);
     }
+}
+
+pub fn preferences(app: &AppHandle, automatic: bool, metered: bool) -> Result<UpdateStatus> {
+    app.state::<AppState>().db.with(|c| {
+        db::set_setting(c, "update_automatic", if automatic { "on" } else { "off" })?;
+        db::set_setting(c, "update_metered", if metered { "on" } else { "off" })
+    })?;
+    Ok(set(app, |s| {
+        s.automatic = automatic;
+        s.metered = metered;
+    }))
 }
 
 #[cfg(mobile)]
-async fn find_and_download(_app: &AppHandle, _url: Url) -> std::result::Result<Option<(Update, Vec<u8>)>, String> {
-    Err("PeetMail on this device can't update itself.".into())
-}
+pub fn cancel(app: &AppHandle) -> UpdateStatus { status(app) }
 
-#[cfg(desktop)]
-async fn find_and_download(app: &AppHandle, url: Url) -> std::result::Result<Option<(Update, Vec<u8>)>, tauri_plugin_updater::Error> {
-    let updater = app
-        .updater_builder()
-        .endpoints(vec![url])?
-        .on_before_exit(|| {
-            log::info!("closing for the update installer");
-            log::logger().flush();
-            crate::telemetry::shutdown();
-            crate::crash::flush();
-        })
-        .build()?;
-    let Some(update) = updater.check().await? else { return Ok(None) };
-    set(app, |s| {
-        s.state = "downloading";
-        s.version = Some(update.version.clone());
-    });
-    let bytes = update.download(|_, _| {}, || {}).await?;
-    Ok(Some((update, bytes)))
-}
+#[cfg(mobile)]
+pub async fn check(app: &AppHandle) -> UpdateStatus { status(app) }
 
-/// Switches channel. A download for the other channel is dropped; the new channel is
-/// checked straight away. Going from canary to stable takes effect at the next stable
-/// release newer than the running build (no downgrades).
+#[cfg(mobile)]
+pub fn install(_: &AppHandle) -> Result<()> { Err(AppError::Other("Install the new APK.".into())) }
+
 pub fn set_channel(app: &AppHandle, channel: &str) -> Result<UpdateStatus> {
-    let channel = CHANNELS.iter().find(|c| **c == channel).ok_or_else(|| AppError::Other(format!("unknown update channel {channel}")))?;
-    app.state::<AppState>().db.with(|c| db::set_setting(c, KEY_CHANNEL, channel))?;
-    let keep_ready = {
-        let updates = app.state::<Updates>();
-        let mut ready = updates.ready.lock().unwrap();
-        if ready.as_ref().is_some_and(|r| r.channel != *channel) {
-            *ready = None;
-        }
-        ready.is_some()
-    };
-    let enabled = feed(channel).is_some() && install_blocker().is_none();
-    let out = set(app, |s| {
-        s.channel = channel.to_string();
-        if !keep_ready {
-            s.state = if enabled { "idle" } else { "disabled" };
-            s.version = None;
-            s.notes = None;
-        }
-    });
-    if enabled {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            check(&app).await;
-        });
+    if !CHANNELS.contains(&channel) || status(app).state == "disabled" {
+        return Err(AppError::Other("Update channel unavailable.".into()));
     }
-    Ok(out)
-}
-
-/// Installs the downloaded update: PeetMail closes, the installer runs without asking, and
-/// the new version starts. (On Windows the NSIS installer relaunches it; on Linux the
-/// AppImage is replaced and PeetMail restarts itself.) Refused while a message is inside
-/// its undo-send window, so nobody loses the chance to take it back.
-pub fn install(app: &AppHandle) -> Result<()> {
-    let sending = app.state::<AppState>().db.with(|c| outbox::sends_in_progress(c))?;
-    if sending > 0 {
-        return Err(AppError::Other("A message is still sending. Try again in a few seconds.".into()));
-    }
-    let updates = app.state::<Updates>();
-    let ready = updates.ready.lock().unwrap();
-    let Some(ready) = ready.as_ref() else {
-        return Err(AppError::Other("No update is ready to install.".into()));
-    };
-    log::info!("installing update {}", ready.update.version);
-    if let Some(path) = testenv::get("PEETMAIL_FAKE_UPDATE_INSTALL") {
-        // Tests stop here: record what would have been installed instead of running it.
-        let record = serde_json::json!({ "version": ready.update.version, "bytes": ready.bytes.len() });
-        std::fs::write(path, record.to_string())?;
-        return Ok(());
-    }
-    ready.update.install(&ready.bytes).map_err(|e| AppError::Other(format!("couldn't start the installer: {e}")))?;
-    if cfg!(target_os = "linux") {
-        // The AppImage on disk is now the new version; run it. `restart` relaunches the
-        // AppImage file itself, not the mounted copy of the old one.
-        log::info!("update installed; restarting");
-        // `restart` reuses this run's arguments; a `--minimized` autostart would come back
-        // hidden. The flag makes the new version show its window.
-        if let Err(e) = app.state::<AppState>().db.with(|c| db::set_setting(c, KEY_RESTART_TO_UPDATE, "1")) {
-            log::warn!("couldn't note the restart: {e}");
-        }
-        log::logger().flush();
-        crate::telemetry::shutdown();
-        crate::crash::flush();
-        app.restart();
-    }
-    Ok(())
+    #[cfg(desktop)]
+    return desktop::switch(app, channel);
+    #[cfg(mobile)]
+    Ok(status(app))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirms_both_channel_and_version_after_restart() {
+        assert!(!install_failed("stable/1.2.0", "stable", "1.2.0"));
+        assert!(!install_failed("1", "stable", "1.2.0"));
+        assert!(install_failed("stable/1.2.0", "canary", "1.2.0"));
+        assert!(install_failed("stable/1.2.0", "stable", "1.1.0"));
+    }
 
     #[test]
     fn channel_prefers_the_saved_choice_then_the_build() {

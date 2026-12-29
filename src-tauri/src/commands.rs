@@ -484,6 +484,22 @@ pub fn unsnooze_thread(app: AppHandle, state: State<'_, AppState>, account_id: i
 
 // ---------- desktop: start with Windows, quit ----------
 
+#[tauri::command]
+pub fn desktop_installation(app: AppHandle) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return crate::integration::status(&app);
+    #[cfg(not(target_os = "linux"))]
+    { let _ = app; None }
+}
+
+#[tauri::command]
+pub async fn change_desktop_installation(app: AppHandle, remove: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    return crate::update::change_installation(&app, remove);
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (app, remove); Err(AppError::Other("Only available for Linux AppImages.".into())) }
+}
+
 /// Tests and the drive CLI keep "start with Windows" in settings instead of the real
 /// registry Run key (PEETMAIL_FAKE_AUTOSTART=1, debug builds only).
 fn fake_autostart() -> bool {
@@ -846,9 +862,19 @@ pub async fn check_for_updates(app: AppHandle) -> Result<crate::update::UpdateSt
     Ok(crate::update::check(&app).await)
 }
 
+#[tauri::command]
+pub fn cancel_update(app: AppHandle) -> crate::update::UpdateStatus {
+    crate::update::cancel(&app)
+}
+
+#[tauri::command]
+pub fn update_preferences(app: AppHandle, automatic: bool, metered: bool) -> Result<crate::update::UpdateStatus> {
+    crate::update::preferences(&app, automatic, metered)
+}
+
 /// Closes PeetMail and installs the downloaded update.
 #[tauri::command]
-pub fn install_update(app: AppHandle) -> Result<()> {
+pub async fn install_update(app: AppHandle) -> Result<()> {
     crate::update::install(&app)
 }
 

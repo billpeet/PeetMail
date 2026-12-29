@@ -15,3 +15,4 @@ vite.config.ts.timestamp-*
 # `pnpm tauri dev` data: a copy of the installed app's mail (src-tauri/src/datadir.rs)
 /.peetmail-dev
 /.scratch
+/build-downloads/

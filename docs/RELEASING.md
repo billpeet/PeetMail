@@ -9,7 +9,11 @@ PeetMail ships on two update channels, both built by `.github/workflows/release.
 
 Installed apps check their channel every few hours (and a minute after starting), download a newer build in the background, verify its signature, and offer "restart to update" in the footer (`Ctrl+Shift+U`). Users pick the channel in Settings → Updates. A build starts on the channel it was built for, so someone who installs a canary build stays on canary.
 
-Canary versions sort between stable releases: after `0.2.0` comes `0.2.1-canary.N`, and those are older than `0.2.1`. Moving from Canary to Stable therefore takes effect at the next stable release; nobody is downgraded.
+Canary versions sort between stable releases: after `0.2.0` comes `0.2.1-canary.N`, and those are older than `0.2.1`. Only a Canary installation with Stable selected can move to a lower version. A signed compatibility declaration in `latest.json` must match the release version and channel and cover the current database schema and data format. Older feeds without this declaration leave that switch pending. Same-channel checks only move forward.
+
+The Linux build signs the compatibility declaration with the updater key for both desktop builds. The schema comes from the number of SQL migrations. **Increment `src-tauri/data-format-version`** when changing a persisted format in a way older releases cannot read, including settings, queued actions, drafts and saved credentials. New format versions must continue to read older data. Never reuse a published version.
+
+Before promotion, test switching from Stable to Canary and back with a disposable profile on Windows and Linux. Verify that an incompatible Stable stays pending, cancelling drops the staged installer, a completed download survives quitting, and the signed-in account, selected thread and outbox survive a real restart. On Windows check for a silent relaunch with no installer prompts.
 
 ## One-time setup
 
@@ -40,6 +44,22 @@ And these **variables** (Settings → Secrets and variables → Actions → Vari
 And for telemetry, one more secret: `PEETMAIL_OTLP_HEADERS`, the gateway's auth header(s) as `key=value,key=value` (e.g. `Authorization=Basic …`). It's compiled into the app, so use a write-only token that's PeetMail's own.
 
 The gateway is `https://otlp.biap.cc`: Traefik basic auth in front of Alloy's OTLP receiver, in the `futura-observability` compose app in Dokploy on futura. PeetMail's user is `peetmail`, appended to the `traefik.http.middlewares.futura-otlp-auth.basicauth.users` label after the env-provided `polycode` user (the env is encrypted by Dokploy; the compose is not). To rotate: generate a new password, `htpasswd -nBi -C 12 peetmail` on futura, replace the `peetmail:` entry in that label in Dokploy's compose (dollars doubled), redeploy, and `gh secret set PEETMAIL_OTLP_HEADERS` with `Authorization=Basic <base64 of peetmail:password>`. Installed copies keep the credential they were built with, so add the new entry (e.g. user `peetmail2`) alongside the old one, release, and remove the old entry once installs have updated; removing it straight away cuts their telemetry off. If the credential leaks, remove it at once regardless.
+
+### Windows installation and publisher signing
+
+Release builds run `node scripts/windows-package.ts` to generate a Tauri configuration overlay. A fresh double-click install uses a progress window, creates shortcuts and launches the app. Explicit installer flags and maintenance installs keep Tauri’s behaviour. When updating the Tauri CLI, review its upstream NSIS template and update the SHA-256 in the script if needed.
+
+Publisher signing uses [Microsoft Artifact Signing with SignTool](https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations). Without a signing account, profile or endpoint, builds warn and still produce updater-signed releases. Partial configuration, failed signing or an invalid signature or timestamp stops the release.
+
+1. Set up a public trust certificate profile and assign the signing identity the certificate profile signer role on that profile. Configure GitHub OIDC federation for this repository’s protected master branch and release tag refs. Each release tag needs a matching federation rule.
+2. Set the repository Actions variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `PEETMAIL_SIGNING_ENDPOINT` (the account’s regional HTTPS endpoint), `PEETMAIL_SIGNING_ACCOUNT` and `PEETMAIL_SIGNING_PROFILE`. No certificate private key is stored in the repository.
+3. Check the publisher reported in the build summary and the signatures on the installer and installed executable before publishing.
+
+### Download page
+
+Run `node scripts/downloads.ts` to build `build-downloads/` from the two public update feeds. Only installers in the corresponding repository and release are linked. A missing platform is shown as unavailable.
+
+To publish, choose **GitHub Actions** in repository Settings → Pages, set the repository variable `PEETMAIL_PAGES` to `true`, then run the **Downloads** workflow on master. It refreshes the site after successful Canary builds, Stable publication or release edits, and changes to the site source. Use the Pages deployment URL as the base for `download/windows/`, `download/linux/`, `download/canary/windows/` and `download/canary/linux/`. These are browser redirects with a manual link. The native updater continues to use GitHub Releases directly.
 
 ### The updater signing key
 
@@ -122,7 +142,7 @@ By hand, on a phone, from the release page:
 
 Windows Sandbox (built into Windows 11 Pro: *Turn Windows features on or off → Windows Sandbox*) gives a clean machine in seconds.
 
-- [ ] The installer runs without admin rights. The build is unsigned, so SmartScreen shows "Windows protected your PC": choose **More info → Run anyway**.
+- [ ] The installer runs without admin rights. A fresh double-click shows progress, creates shortcuts and opens PeetMail. Verify the publisher when signing is enabled.
 - [ ] PeetMail starts. Sign in with a Microsoft account and with a Google account, and the first sync completes.
 - [ ] Open, archive and undo a conversation; send a message to yourself.
 - [ ] Settings → Updates shows the right version and channel.
@@ -138,6 +158,7 @@ Windows Sandbox (built into Windows 11 Pro: *Turn Windows features on or off →
 CI already starts the release AppImage on Ubuntu 22.04 (`tests/linux/smoke.sh`). By hand, on a real desktop (an Ubuntu 24.04 VM and a Fedora KDE VM cover both main desktops and newer libraries):
 
 - [ ] `chmod +x` the AppImage and double-click it. It starts without root. (Ubuntu 24.04 needs `libfuse2t64` for AppImages.)
+- [ ] Choose **Keep portable**, then install from Settings → Updates. Check the launcher opens the installed copy after deleting the download. Test **Remove and quit** on a disposable profile and confirm the mailbox is preserved.
 - [ ] Sign in, sync, send to yourself. Your keyring holds an item "PeetMail: key for saved sign-ins" and `~/.local/share/com.peetsoftware.peetmail/` has `token.key.keyring`, not `token.key`. Quit and start again: still signed in.
 - [ ] The tray icon shows (on plain GNOME, only with the AppIndicator extension) and its menu works; a notification appears for new mail while PeetMail isn't focused.
 - [ ] Update from the previous release: run the previous AppImage, restart to update. The same file is replaced, PeetMail comes back on the new version, still signed in.

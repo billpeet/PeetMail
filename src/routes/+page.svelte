@@ -5,12 +5,13 @@
   import { calendar } from "#lib/calendar.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
-  import { updates } from "#lib/updates.svelte.js";
+  import { updates, updateText } from "#lib/updates.svelte.js";
   import { whatsNew } from "#lib/whatsnew.svelte.js";
   import { health } from "#lib/health.svelte.js";
   import HealthBanner from "#lib/components/HealthBanner.svelte";
   import WhatsNew from "#lib/components/WhatsNew.svelte";
   import Help from "#lib/components/Help.svelte";
+  import Installation from "#lib/components/Installation.svelte";
   import Setup from "#lib/components/Setup.svelte";
   import ThreadList from "#lib/components/ThreadList.svelte";
   import Reader from "#lib/components/Reader.svelte";
@@ -150,7 +151,7 @@
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
     const stopAndroid = startAndroid();
-    mail.init();
+    const mailReady = mail.init();
     api.outboxStatus().then((s) => mail.setOutbox(s));
     mail.refreshScheduled();
     mail.refreshSnoozed();
@@ -160,7 +161,7 @@
       onSyncStatus((s) => (mail.sync = s)),
       onCalendarChanged(() => calendar.refresh()),
       Promise.resolve(calendar.watchDate()),
-      updates.init(),
+      updates.init(mailReady),
       health.init(),
       onScheduledChanged(() => mail.refreshScheduled()),
       onDraftsChanged(() => mail.refreshDrafts()),
@@ -247,6 +248,19 @@
       { id: "app.health.dismiss", keys: "", label: "Dismiss warnings", group: "App", when: () => health.visible.length > 0, run: () => health.dismiss() },
       { id: "app.feedback", keys: "", label: "Report a problem", group: "App", when: () => !mail.composerActive, run: () => mail.openHelp("report") },
       { id: "app.whatsnew", keys: "", label: "What's new", group: "App", when: () => !!mail.account, run: () => (mail.overlay = "changelog") },
+      { id: "app.updates", keys: "", label: "Update settings", group: "App", when: base, run: () => mail.openSettings("updates") },
+      ...(["stable", "canary"] as const).map(channel => ({
+        id: "app.update." + channel, keys: "", label: channel === "stable" ? "Switch to Stable" : "Switch to Canary", group: "App",
+        when: () => base() && !!updates.status && updates.status.state !== "disabled" && updates.status.channel !== channel && !updates.installing,
+        run: () => updates.setChannel(channel),
+      })),
+      { id: "app.update.automatic", keys: "", label: "Toggle automatic update downloads", group: "App",
+        when: () => base() && !!updates.status && updates.status.state !== "disabled",
+        run: () => updates.status && updates.preferences(!updates.status.automatic, updates.status.metered) },
+      { id: "app.update.metered", keys: "", label: "Toggle update downloads on metered connections", group: "App",
+        when: () => base() && !!updates.status?.automatic && updates.status.state !== "disabled",
+        run: () => updates.status && updates.preferences(updates.status.automatic, !updates.status.metered) },
+      { id: "app.update.cancel", keys: "", label: "Cancel update check or download", group: "App", when: () => updates.cancellable, run: () => updates.cancel() },
       { id: "app.update.check", keys: "", label: "Check for updates", group: "App", when: () => !!mail.account && !updates.busy, run: () => updates.check() },
       { id: "app.sync", keys: "ctrl+r", label: "Sync now", group: "App", when: base, run: () => mail.syncNow() },
       { id: "app.settings", keys: "ctrl+,", label: "Settings", group: "App", when: base, run: () => mail.openSettings() },
@@ -433,8 +447,16 @@
       {/if}
       {#if updates.ready}
         <button data-testid="update-ready" onclick={() => updates.install()} class="text-accent hover:text-ink-100" title="Restart to update (Ctrl+Shift+U)">
-          {updates.status?.version} is ready · restart to update <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>U</kbd>
+          {updates.status?.version} is ready · {updates.status?.channel !== updates.status?.installedChannel ? `restart to switch to ${updates.status?.channel === "stable" ? "Stable" : "Canary"}` : "restart to update"} <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>U</kbd>
         </button>
+      {:else if updates.status?.state === "error" || updates.status?.state === "available"}
+        <button data-testid="update-retry" class="text-accent hover:text-ink-100" onclick={() => updates.check()}>
+          {updates.status.state === "error" ? "Update failed · Retry" : "Update available · Download"}
+        </button>
+      {:else if updates.installing}
+        <span>Installing update…</span>
+      {:else if updates.status && updates.busy && updates.status.state !== "checking"}
+        <span data-testid="update-progress">{updateText(updates.status)}</span>
       {/if}
       {#if keymap.pending.length}<span class="text-ink-300">{keymap.pending.join(" ")} …</span>{/if}
       <span class="ml-auto flex items-center gap-3">
@@ -519,3 +541,4 @@
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}
 {#if mail.overlay === "editevent" && calendar.editing}<EventEditor />{/if}
 {#if mail.overlay === "snooze"}<SnoozePicker />{/if}
+{#if platform === "linux"}<Installation />{/if}

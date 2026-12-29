@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::error::{AppError, Result};
 
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_outbox_search.sql"),
     include_str!("../migrations/0003_recent_opens.sql"),

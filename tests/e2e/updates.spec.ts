@@ -1,5 +1,7 @@
 import { test, expect, openSettings } from "./fixtures";
-import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { killTree, launchApp } from "../harness/app.ts";
+import { readFile, writeFile } from "node:fs/promises";
 import { SIGNED_VERSION } from "../harness/fake-update.ts";
 import type { Page } from "@playwright/test";
 
@@ -69,6 +71,16 @@ test.describe("with update feeds", () => {
     await expect(page.getByTestId("update-ready")).toHaveCount(0);
   });
 
+  test("cancelling a slow check ignores its eventual result", async ({ inbox: page, updates }) => {
+    updates.publish("stable", { version: SIGNED_VERSION, delayMs: 1000 });
+    await openUpdates(page);
+    await page.getByTestId("update-check").click();
+    await page.getByTestId("update-stop").click();
+    await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "idle");
+    await page.waitForTimeout(1200);
+    expect(updates.requests).not.toContain("/payload.bin");
+  });
+
   test("switching channel mid-check drops the old channel's result", async ({ inbox: page, updates }) => {
     updates.publish("stable", { version: SIGNED_VERSION, delayMs: 1500 });
     await openUpdates(page);
@@ -77,10 +89,10 @@ test.describe("with update feeds", () => {
     await page.getByTestId("update-channel").selectOption("canary");
 
     // Canary has nothing; the slow stable answer must not land as "ready".
-    await expect(page.getByTestId("update-status")).toHaveText("Up to date.", { timeout: 10_000 });
+    await expect(page.getByTestId("update-status")).toHaveText("Waiting for the next build on this channel.", { timeout: 10_000 });
     expect(updates.feedRequests("canary")).toBeGreaterThan(0);
     await page.waitForTimeout(500);
-    await expect(page.getByTestId("update-status")).toHaveText("Up to date.");
+    await expect(page.getByTestId("update-status")).toHaveText("Waiting for the next build on this channel.");
     await expect(page.getByTestId("update-channel")).toHaveValue("canary");
   });
 
@@ -104,6 +116,66 @@ test.describe("with update feeds", () => {
     await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "error");
     await expect(page.getByTestId("update-status")).toContainText(`signed for version ${SIGNED_VERSION}`);
     await expect(page.getByTestId("update-install")).toHaveCount(0);
+  });
+
+  test("keeps a staged download across launches and refuses altered bytes before installation", async ({ inbox: page, app, fake, updates }) => {
+    updates.publish("stable", { version: SIGNED_VERSION });
+    await openUpdates(page);
+    await page.getByTestId("update-check").click();
+    await expect(page.getByTestId("update-install")).toBeVisible();
+    await app.browser.close().catch(() => {});
+    killTree(app.proc.pid);
+    const again = await launchApp({ fake, dataDir: app.dataDir, extraEnv: {
+      PEETMAIL_UPDATE_URL: updates.url, PEETMAIL_FAKE_UPDATE_INSTALL: updates.installedPath,
+    } });
+    try {
+      await expect(again.page.getByTestId("update-ready")).toBeVisible({ timeout: 15_000 });
+      expect(updates.requests.filter(p => p === "/payload.bin")).toHaveLength(1);
+      await writeFile(join(app.dataDir, "updates", "package"), "broken");
+      await again.page.getByTestId("update-ready").click();
+      await expect(again.page.getByTestId("update-retry")).toBeVisible();
+      expect(await installed(updates.installedPath)).toBeNull();
+      await again.page.getByTestId("update-retry").click();
+      await expect(again.page.getByTestId("update-ready")).toBeVisible();
+    } finally {
+      await again.browser.close().catch(() => {});
+      killTree(again.proc.pid);
+    }
+  });
+
+  test("manual downloads and cancelling a pending switch", async ({ inbox: page, updates }) => {
+    updates.publish("canary", { version: SIGNED_VERSION });
+    await openUpdates(page);
+    await page.getByTestId("update-automatic").uncheck();
+    await expect(page.getByTestId("update-metered")).toBeDisabled();
+    await page.getByTestId("update-channel").selectOption("canary");
+    await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "available");
+    expect(updates.requests).not.toContain("/payload.bin");
+    await page.getByTestId("update-check").click();
+    await expect(page.getByTestId("update-install")).toHaveText("Restart to switch");
+    await page.getByTestId("update-cancel").click();
+    await expect(page.getByTestId("update-channel")).toHaveValue("stable");
+    await expect(page.getByTestId("update-install")).toHaveCount(0);
+  });
+
+  test.describe("returning from Canary", () => {
+    test.use({ appEnv: { PEETMAIL_TEST_CANARY: "1" } });
+
+    test("waits for signed compatibility and checks it before downloading older Stable", async ({ inbox: page, updates }) => {
+      updates.publish("stable", { version: "0.1.0" });
+      await openUpdates(page);
+      await page.getByTestId("update-channel").selectOption("stable");
+      await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "waiting");
+      updates.publish("stable", { version: "0.1.0", compatibility: "tampered" });
+      await page.getByTestId("update-check").click();
+      await expect(page.getByTestId("update-status")).toContainText("compatibility signature");
+      expect(updates.requests).not.toContain("/payload.bin");
+      updates.publish("stable", { version: "0.1.0", compatibility: "valid" });
+      await page.getByTestId("update-check").click();
+      await expect(page.getByTestId("update-install")).toHaveText("Restart to switch");
+      await page.getByTestId("update-install").click();
+      await expect.poll(() => installed(updates.installedPath)).toMatchObject({ version: "0.1.0" });
+    });
   });
 
   test.describe("while sending", () => {

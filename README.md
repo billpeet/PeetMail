@@ -4,6 +4,10 @@ Fast, minimal, keyboard-first mail and calendar for Windows and Linux. Microsoft
 
 Plan, architecture and roadmap are in [docs/PLAN.md](docs/PLAN.md).
 
+## Install
+
+Download the Windows setup executable or Linux AppImage from [PeetMail releases](https://github.com/billpeet/PeetMail/releases). On Linux, make the AppImage executable, then choose **Install and reopen** or **Keep portable**. See [installation and updates](docs/user/updates.md) for channel switching and removal.
+
 ## Prerequisites
 
 - Node 22+ and pnpm

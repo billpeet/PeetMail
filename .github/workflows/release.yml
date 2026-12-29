@@ -77,6 +77,9 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     needs: version
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: true
       matrix:
@@ -154,6 +157,35 @@ jobs:
           # Not shipped: the binary embeds everything in build/.
           Get-ChildItem build -Recurse -Filter *.map | Remove-Item
 
+      - name: Prepare first-run installer and signing configuration
+        if: matrix.os == 'windows'
+        env:
+          PEETMAIL_SIGNING_ENDPOINT: ${{ vars.PEETMAIL_SIGNING_ENDPOINT }}
+          PEETMAIL_SIGNING_ACCOUNT: ${{ vars.PEETMAIL_SIGNING_ACCOUNT }}
+          PEETMAIL_SIGNING_PROFILE: ${{ vars.PEETMAIL_SIGNING_PROFILE }}
+        run: node scripts/windows-package.ts
+
+      - name: Authenticate to Microsoft Artifact Signing
+        if: matrix.os == 'windows' && vars.PEETMAIL_SIGNING_PROFILE != ''
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Prepare x64 SignTool and signing client
+        if: matrix.os == 'windows' && vars.PEETMAIL_SIGNING_PROFILE != ''
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw "Missing Windows SDK SignTool" }
+          $sdk.DirectoryName >> $env:GITHUB_PATH
+          $client = 'src-tauri/target/windows-package/client'
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/1.0.95/microsoft.trusted.signing.client.1.0.95.nupkg' -OutFile "$client.zip"
+          if ((Get-FileHash "$client.zip").Hash -ne '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f') { throw "Signing client checksum mismatch" }
+          Expand-Archive "$client.zip" -DestinationPath $client -Force
+
       - name: Build the installer
         # tauri.release.conf.json turns on the signed updater artifacts (needs the key below)
         # and skips the frontend build: the step above did it. On Linux, tauri.linux.conf.json
@@ -162,11 +194,13 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.os }}" = linux ]; then
+            node scripts/update-manifest.ts --version "$VERSION" --channel "$CHANNEL" --write-compatibility "$RUNNER_TEMP/compatibility.json"
+            pnpm tauri signer sign "$RUNNER_TEMP/compatibility.json"
             export CARGO_PROFILE_RELEASE_STRIP=false
             pnpm tauri build --config src-tauri/tauri.release.conf.json \
               --config '{"build":{"beforeBundleCommand":"sh scripts/split-debuginfo.sh"}}'
           else
-            pnpm tauri build --config src-tauri/tauri.release.conf.json
+            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/target/windows-package/bundle.json
           fi
         env:
           # Signs the installer for the updater (minisign; unrelated to Authenticode).
@@ -187,6 +221,16 @@ jobs:
           PEETMAIL_MS_CLIENT_ID: ${{ secrets.PEETMAIL_MS_CLIENT_ID }}
           PEETMAIL_GOOGLE_CLIENT_ID: ${{ secrets.PEETMAIL_GOOGLE_CLIENT_ID }}
           PEETMAIL_GOOGLE_CLIENT_SECRET: ${{ secrets.PEETMAIL_GOOGLE_CLIENT_SECRET }}
+
+      - name: Verify Windows publisher signatures and timestamps
+        if: matrix.os == 'windows' && vars.PEETMAIL_SIGNING_PROFILE != ''
+        shell: pwsh
+        run: |
+          foreach ($path in @('src-tauri/target/release/peetmail.exe', "src-tauri/target/release/bundle/nsis/PeetMail_$($env:VERSION)_x64-setup.exe")) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $path
+            if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw "Missing or invalid timestamped signature on $path" }
+            "Publisher: $($signature.SignerCertificate.Subject)" >> $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Smoke-test the AppImage
         if: matrix.os == 'linux'
@@ -223,6 +267,7 @@ jobs:
             $symbolsZip = "PeetMail_$($env:VERSION)_x64-symbols.zip"
           } else {
             $artifact = "src-tauri/target/release/bundle/appimage/PeetMail_$($env:VERSION)_amd64.AppImage"
+            Copy-Item (Join-Path $env:RUNNER_TEMP 'compatibility.json.sig') -Destination $out
             $symbols = 'src-tauri/target/release/peetmail.debug'
             $symbolsZip = "PeetMail_$($env:VERSION)_amd64-linux-symbols.zip"
           }
@@ -375,7 +420,8 @@ jobs:
           } else {
             $notes = git log -1 --format=%s $env:GITHUB_SHA
           }
-          node scripts/update-manifest.ts --version $env:VERSION `
+          node scripts/update-manifest.ts --version $env:VERSION --channel $env:CHANNEL `
+            --compatibility-sig (Join-Path $out 'compatibility.json.sig') `
             --windows-url "$base/$exe" --windows-sig (Join-Path $out "$exe.sig") `
             --linux-url "$base/$appImage" --linux-sig (Join-Path $out "$appImage.sig") `
             --notes "$notes" --out (Join-Path $out 'latest.json')

@@ -20,6 +20,8 @@ mod gmail_send;
 mod graph;
 mod graph_send;
 mod health;
+#[cfg(target_os = "linux")]
+mod integration;
 mod items;
 mod lifecycle;
 mod logging;
@@ -199,7 +201,7 @@ fn create_main_window(app: &tauri::App, dev_data: bool) -> tauri::Result<()> {
     // Started at sign-in (autostart): wait in the tray.
     // A restart to update keeps the old arguments (Linux), but the user just asked for it,
     // so the window shows.
-    let after_update = update::take_restart_flag(app.handle());
+    let after_update = update::after_update(app.handle());
     let minimized = std::env::args().any(|a| a == "--minimized") && !after_update;
     let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
         .title("PeetMail")
@@ -414,7 +416,10 @@ pub fn run() {
                 // Blocks on Kotlin: off the main thread.
                 std::thread::spawn(move || background::schedule(&handle.state::<state::AppState>()));
             }
-            update::init(app.handle());
+            // Keep large installers out of roaming profiles. Harness and dev
+            // instances must never see an installed app's pending package.
+            let cache = if is_test || dev_data { dir.clone() } else { app.path().app_cache_dir().unwrap_or_else(|_| dir.clone()) };
+            update::init(app.handle(), cache.join("updates"));
             health::start(app.handle());
             create_main_window(app, dev_data)?;
             telemetry::record_ms("app.startup", started.elapsed().as_secs_f64() * 1000.0, &[]);
@@ -507,6 +512,8 @@ pub fn run() {
             commands::list_snippets,
             commands::list_signatures,
             commands::set_google_client,
+            commands::desktop_installation,
+            commands::change_desktop_installation,
             commands::get_autostart,
             commands::set_autostart,
             commands::quit_app,
@@ -556,6 +563,8 @@ pub fn run() {
             commands::check_for_updates,
             commands::install_update,
             commands::set_update_channel,
+            commands::update_preferences,
+            commands::cancel_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
