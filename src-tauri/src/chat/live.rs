@@ -623,12 +623,16 @@ fn toasts_for(chats: &[super::Chat]) -> Vec<Toast> {
     chats.iter().map(one).collect()
 }
 
+fn reminders_for(chats: &[super::Chat]) -> Vec<Toast> {
+    chats.iter().map(|c| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into())).collect()
+}
+
 /// Reminds about the snoozed chats whose time has come. Local, and cheap: run every second
 /// (lib.rs). The window brings them back by itself.
 pub fn wake_snoozes(app: &AppHandle) {
     match app.state::<AppState>().chats.woken(now()) {
         Ok(chats) if chats.is_empty() => {}
-        Ok(chats) => toast(app, chats.iter().map(|c| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into())).collect()),
+        Ok(chats) => toast(app, reminders_for(&chats)),
         Err(e) => log::error!("waking snoozed chats: {e}"),
     }
 }
@@ -687,9 +691,13 @@ mod tests {
             muted: false,
             web_url: None,
         };
-        let t = toasts_for(&[chat("oneOnOne", "Sam Carter"), chat("group", "Launch crew")]);
-        assert_eq!(t.iter().map(|t| (t.title.as_str(), t.body.as_str())).collect::<Vec<_>>(), [("Sam Carter", "Lunch?"), ("Sam Carter in Launch crew", "Lunch?")]);
+        // Each opens the chat window when it's clicked.
+        let all = |t: Vec<Toast>| t.into_iter().map(|t| (t.title, t.body, t.open)).collect::<Vec<_>>();
+        let opens = |title: &str, body: &str| (title.to_string(), body.to_string(), Some(notify::Target::Chat));
+        let two = [chat("oneOnOne", "Sam Carter"), chat("group", "Launch crew")];
+        assert_eq!(all(toasts_for(&two)), [opens("Sam Carter", "Lunch?"), opens("Sam Carter in Launch crew", "Lunch?")]);
+        assert_eq!(all(reminders_for(&two[..1])), [opens("Reminder: Sam Carter", "Back in your chat inbox")]);
         let many = toasts_for(&["A", "B", "C", "D", "E"].map(|n| chat("group", n)));
-        assert_eq!(many, [Toast::chat("New messages in 5 chats".into(), "A, B, C and 2 more".into())]);
+        assert_eq!(all(many), [opens("New messages in 5 chats", "A, B, C and 2 more")]);
     }
 }

@@ -50,8 +50,8 @@ pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
     if let Err(e) = mail::sync_all(core).await {
         log::error!("background sync: {e}");
     }
-    // Last: this marks them as shown, and they only show once this returns. If Android ends the
-    // job before that, the next one finds them again.
+    // Last: this marks them as shown, but they only show once this returns. If Android ends the
+    // job in between, they're lost, so nothing slow comes after.
     reminders::remind(core);
     core.take_toasts()
 }

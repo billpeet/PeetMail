@@ -8,7 +8,7 @@ import { calendar } from "./calendar.svelte.js";
 import { mail } from "./mail.svelte.js";
 import { platform } from "./platform.js";
 
-/** Arrived, but not shown yet. */
+/** Arrived, but not shown yet, oldest first. */
 let waiting = $state.raw<Pending[]>([]);
 
 /** Now's a good moment: started up, and no event being edited (its changes would be lost).
@@ -18,7 +18,7 @@ function ready(p: Pending): boolean {
 }
 
 /** Shows it. Returns what's left for later, if an event was opened for editing meanwhile. */
-export async function handle(p: Pending): Promise<Pending | null> {
+async function handle(p: Pending): Promise<Pending | null> {
   if (p.shared) {
     if (!mail.account) {
       if (p.shared.files.length) api.removeDraftFiles(p.shared.files.map((f) => f.id)).catch(() => {});
@@ -51,11 +51,35 @@ export async function handle(p: Pending): Promise<Pending | null> {
   return null;
 }
 
+export function arrive(p: Pending) {
+  waiting = [...waiting, p];
+}
+
+let showing = false;
+
+/** Shows what's waiting, one at a time and in order, so the newest ends up on top. Stops at
+ *  one that has to wait: an event can be opened for editing while the last one loads. */
+export async function showWaiting() {
+  if (showing) return; // that run gets to it
+  showing = true;
+  while (waiting.length && ready(waiting[0])) {
+    const [p, ...later] = waiting;
+    waiting = later;
+    try {
+      const rest = await handle(p);
+      if (rest) waiting = [rest, ...waiting];
+    } catch (e) {
+      mail.showToast({ text: String(e), error: true });
+    }
+  }
+  showing = false;
+}
+
 async function takePending() {
   try {
     const p = await api.takePending();
     if (!p.shared && !p.open && !p.event && !p.mailto.length) return;
-    waiting = [...waiting, p];
+    arrive(p);
     if (mail.overlay === "editevent") mail.showToast({ text: "Save or close the event, and what you opened will show." });
   } catch (e) {
     mail.showToast({ text: String(e), error: true });
@@ -70,24 +94,7 @@ export function startHandoff(): () => void {
   const unlisten = onHandoff(onPending);
   const stop = $effect.root(() => {
     $effect(() => {
-      const now = waiting.filter(ready);
-      if (!now.length) return;
-      untrack(async () => {
-        waiting = waiting.filter((p) => !now.includes(p));
-        for (const p of now) {
-          // An event can have been opened for editing while the last one loaded: wait again.
-          if (!ready(p)) {
-            waiting = [...waiting, p];
-            continue;
-          }
-          try {
-            const rest = await handle(p);
-            if (rest) waiting = [...waiting, rest];
-          } catch (e) {
-            mail.showToast({ text: String(e), error: true });
-          }
-        }
-      });
+      if (waiting.length && ready(waiting[0])) untrack(() => void showWaiting());
     });
   });
   void unlisten.then(onPending); // what arrived before the page was listening

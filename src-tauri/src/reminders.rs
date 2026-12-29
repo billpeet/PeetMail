@@ -145,13 +145,21 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         }
         tx.execute("UPDATE events SET reminded_start = ?2, reminded_at = ?3 WHERE id = ?1", params![r.id, r.start_at, stamp(through)])?;
         let Some(event) = calendar::event_by_remote(&tx, r.account_id, &r.remote_id)? else { continue };
-        // The same meeting in two of your accounts is one meeting.
-        if !out.iter().any(|e| e.account_id != event.account_id && e.start_at == event.start_at && e.subject == event.subject) {
+        if !out.iter().any(|e| same_meeting(e, &event)) {
             out.push(event);
         }
     }
     tx.commit()?;
     Ok(out)
+}
+
+/// Whether two events are one meeting that's in two of your accounts. Events don't keep a
+/// shared id, so it takes the same organizer too: one name at one time can be two meetings.
+fn same_meeting(a: &Event, b: &Event) -> bool {
+    let organizer = |e: &Event| e.organizer_address.as_deref().map(str::to_lowercase);
+    a.account_id != b.account_id
+        && (&a.subject, &a.start_at, &a.end_at) == (&b.subject, &b.start_at, &b.end_at)
+        && organizer(a).is_some_and(|o| organizer(b) == Some(o))
 }
 
 /// "2:00 pm" or "14:00", as the app shows times.
@@ -407,10 +415,16 @@ mod tests {
     fn a_meeting_on_two_calendars_reminds_once() {
         with_account(|c, a| {
             let b = db::upsert_account(c, "google", "b@gmail.com", None, b"t").unwrap().id;
-            upsert_event(c, a, &event("e", START, END, at(&[15]))).unwrap();
-            upsert_event(c, b, &event("e", START, END, at(&[15]))).unwrap();
-            assert_eq!(due(c, "2026-10-27T02:45:00Z").len(), 1);
+            let by = |id: &str, who: Option<&str>| EventUpsert { subject: "Stand-up".into(), organizer_address: who.map(String::from), ..event(id, START, END, at(&[15])) };
+            upsert_event(c, a, &by("e", Some("Sam@x.com"))).unwrap();
+            upsert_event(c, b, &by("e", Some("sam@x.com"))).unwrap();
+            assert_eq!(due(c, "2026-10-27T02:45:00Z"), ["e"]);
             assert!(due(c, "2026-10-27T02:45:05Z").is_empty());
+            // Another team's, or one that doesn't say whose it is, is its own.
+            upsert_event(c, a, &by("ours", Some("sam@x.com"))).unwrap();
+            upsert_event(c, b, &by("theirs", Some("jo@y.com"))).unwrap();
+            upsert_event(c, b, &by("whose", None)).unwrap();
+            assert_eq!(due(c, "2026-10-27T02:45:30Z"), ["ours", "theirs", "whose"]);
             // Two of the same name in one calendar are two events.
             for id in ["x", "y"] {
                 upsert_event(c, a, &EventUpsert { subject: "Interview".into(), ..event(id, START, END, at(&[15])) }).unwrap();
