@@ -12,8 +12,10 @@
 
 - **"Sync error"** in the bottom bar: hover over it for the reason. **Ctrl+R** syncs again. A lost connection fixes itself once you're back online; anything you did offline goes out then.
 - **Older mail is missing**: PeetMail keeps a set number of days on your PC (90 to start with). Search covers that; press **Ctrl+Enter** in a search to look on the server as well, or widen the window under **Settings → Storage**.
-- **No notifications**: PeetMail only notifies while it isn't the window you're using, and Do not disturb (Windows' or your Linux desktop's) hides them. Check **Settings → Notifications & startup**.
-- **Clicking a notification doesn't open the message**: on Windows this works while the notification is on screen; from the notification centre it doesn't. On Linux it depends on your desktop's notifications; GNOME's and KDE's support it.
+- **No notifications**: PeetMail only announces new mail while it isn't the window you're using (event reminders always show), and Do not disturb (Windows' or your Linux desktop's) hides them. Check **Settings → Notifications & startup**.
+- **Clicking a notification doesn't open the message or event, or Join does nothing**: on Windows these work while the notification is on screen; from the notification centre it doesn't. On Linux it depends on your desktop's notifications; GNOME's and KDE's support it.
+- **No reminder for an event**: PeetMail has to be running (the tray is enough) and the event needs a reminder, which its details show. Declined events don't remind you, and neither do all-day Google events that use the calendar's default reminder. Check that **Event reminders** is on under **Settings → Notifications & startup**.
+- **Two reminders for each event**: another calendar app, such as Outlook, reminds you as well. Turn off reminders in one of them.
 - **Email links open in another app**: make PeetMail the **Default mail app** under **Settings → Notifications & startup**. If that isn't offered, PeetMail isn't installed (a portable AppImage) or its launcher was edited.
 - **Pictures in a message don't show**: they're blocked until you press **i**.
 

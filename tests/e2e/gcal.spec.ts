@@ -1,4 +1,6 @@
 import { test, expect, row, selectWithKeys, selectedRow, snap, waitForSyncIdle, showCalendarPane, openSettings, showSettingsPage } from "./fixtures";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { GMAIL_ACCOUNT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } from "../harness/fake-gmail.ts";
 
@@ -297,6 +299,20 @@ test("a new event's Teams tick doesn't carry over to a calendar that offers Meet
   await page.keyboard.press("Control+Enter");
   await expect.poll(() => gmail.state.sent.filter((s) => s.kind === "create-event").length, { timeout: 10_000 }).toBe(1);
   expect(gmail.state.sent.find((s) => s.kind === "create-event")!.body.conferenceData).toBeUndefined();
+});
+
+test("a Google event without its own reminder uses the calendar's", async ({ inbox: page, app, gmail }) => {
+  gmail.state.config.defaultReminders = [{ method: "email", minutes: 60 }, { method: "popup", minutes: 15 }];
+  await addGmail(page);
+  const at = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
+  await gmail.control("gcal-add", { id: "gcal-soon", summary: "Physio", start: { dateTime: at(10) }, end: { dateTime: at(40) }, reminders: { useDefault: true } });
+  // Due for Google's email, not for the notification.
+  await gmail.control("gcal-add", { id: "gcal-later", summary: "Haircut", start: { dateTime: at(50) }, end: { dateTime: at(80) }, reminders: { useDefault: true } });
+  await syncNow(page, gmail);
+  const titles = async () => (await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "")).split("\n").filter(Boolean).map((l) => JSON.parse(l).title);
+  await expect.poll(titles, { timeout: 15_000 }).toContain("Physio");
+  await page.waitForTimeout(6000);
+  expect((await titles()).filter((t) => ["Physio", "Haircut"].includes(t))).toEqual(["Physio"]);
 });
 
 test("a repeating Google event goes as an RRULE, in local time", async ({ inbox: page, gmail }) => {

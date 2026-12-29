@@ -155,7 +155,8 @@ A WorkManager job, `SyncWorker.kt`, runs every 15 minutes (or hourly, or never: 
 1. brings back due snoozes, with their reminders;
 2. drains the outbox, scheduled sends included, but stops waiting for anything more than 15 s away instead of watching the queue;
 3. syncs every account (no body prefetch);
-4. returns the notifications, which Kotlin shows. They go on tauri-plugin-notification's channel, and a tap opens the conversation through `PeetPlugin.onIntent`.
+4. collects the event reminders due before the next run (`reminders.rs`; also done first, in case the job is cut short);
+5. returns the notifications, which Kotlin shows. They go on tauri-plugin-notification's channel, and a tap opens the conversation or event through `PeetPlugin.onIntent`.
 
 **The core context.** Sync, the outbox and notifications used to take an `AppHandle`. They now take a `context::Core`: either the running app, or a *headless* state that the job builds when Android started the process just for it, with no activity and no Tauri app. A headless run opens the database itself, and its events go nowhere. Kotlin unwraps the key for saved sign-ins (`SignInKey.kt`), because there's no plugin to ask. When the app is already running in the background, the run uses its state, and the app hears its events, so the list is current when you come back. When the app is in front the job does nothing, because the app syncs on its own timer.
 
@@ -179,7 +180,7 @@ Installing an update clears the job until PeetMail next opens; it schedules on e
 Also in this stage, **the launcher icon**. `tauri icon` had made the whole desktop tile the adaptive icon's foreground, on white, so a round mask clipped it into a haloed, oversized P. `pnpm icons` now writes Android's icon itself: the P alone inside the safe zone (`icons/source/peetmail-android.svg`) on white, plus a monochrome layer for themed icons. It's white, not the desktop's dark tile, because Pixel's launcher rings every icon in a pale tint of its colours: invisible on white, a halo around anything dark.
 
 Not done:
-- Exact-time snooze reminders and scheduled sends with PeetMail closed. They run on the job's schedule, so they can be 15 minutes or more late (longer in Doze). Exact times would need `AlarmManager` and the exact-alarm permission. Revisit after real use.
+- Exact-time snooze and event reminders, and scheduled sends, with PeetMail closed. They run on the job's schedule, so they can be 15 minutes or more late (longer in Doze); event reminders come up to one period early instead. Exact times would need `AlarmManager` and the exact-alarm permission. Revisit after real use.
 - The last sync time isn't shown on the list yet (see Risks).
 
 ## Stage 6: distribution

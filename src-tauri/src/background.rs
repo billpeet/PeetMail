@@ -3,15 +3,15 @@
 //! Android stops a backgrounded app's timers and cuts it off the network, so on a phone a
 //! WorkManager job (`SyncWorker.kt`) calls in here every 15 minutes or so, with the network
 //! allowed for the length of the job. One run brings due snoozes back, sends what the
-//! outbox holds (scheduled sends included) and syncs every account, then hands the
-//! notifications back to Kotlin to show.
+//! outbox holds (scheduled sends included), syncs every account and collects the meeting
+//! reminders due before the next run, then hands the notifications back to Kotlin to show.
 //!
 //! The job runs in PeetMail's process. If the app is already running there (in the
 //! background), the run uses it; if Android started the process just for the job, there is
 //! no Tauri app, and the run opens the database itself (`Core::headless`).
 
 use crate::context::Core;
-use crate::{actions, mail, notify, outbox, telemetry};
+use crate::{actions, mail, notify, outbox, reminders, telemetry};
 
 /// Brings back the snoozes that are due: the inbox, the server, and a reminder. Run every
 /// second while the app is up (lib.rs), and at the start of each background run.
@@ -46,10 +46,13 @@ pub fn wake_snoozes(core: &Core) {
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
     wake_snoozes(core);
+    // Now, in case the network is slow and Android ends the job; and again for what syncs.
+    reminders::remind(core);
     outbox::drain_now(core).await;
     if let Err(e) = mail::sync_all(core).await {
         log::error!("background sync: {e}");
     }
+    reminders::remind(core);
     core.take_toasts()
 }
 
@@ -90,7 +93,7 @@ mod jni_entry {
 
     use crate::context::Core;
     use crate::error::{AppError, Result};
-    use crate::notify::Toast;
+    use crate::notify::{Target, Toast};
 
     static APP: OnceLock<AppHandle> = OnceLock::new();
 
@@ -146,8 +149,19 @@ mod jni_entry {
         let list: Vec<_> = toasts
             .iter()
             .map(|t| {
-                let (account_id, conversation_id) = t.open.clone().unzip();
-                json!({ "title": t.title, "body": t.body, "accountId": account_id, "conversationId": conversation_id })
+                let mut out = json!({ "title": t.title, "body": t.body });
+                match &t.open {
+                    Some(Target::Conversation(account_id, id)) => {
+                        out["accountId"] = json!(account_id);
+                        out["conversationId"] = json!(id);
+                    }
+                    Some(Target::Event(account_id, id)) => {
+                        out["accountId"] = json!(account_id);
+                        out["eventId"] = json!(id);
+                    }
+                    None => {}
+                }
+                out
             })
             .collect();
         json!({ "toasts": list }).to_string()
@@ -231,7 +245,7 @@ mod tests {
         let toasts = core.take_toasts();
         assert_eq!(toasts.len(), 1, "collected, not shown");
         assert_eq!(toasts[0].title, "Reminder: Lunch");
-        assert_eq!(toasts[0].open, Some((a, "c1".to_string())), "a tap opens the conversation");
+        assert_eq!(toasts[0].open, Some(notify::Target::Conversation(a, "c1".to_string())), "a tap opens the conversation");
         assert!(core.take_toasts().is_empty(), "handed over once");
     }
 

@@ -209,7 +209,14 @@
             <option value="off">Off</option>
           </select>
         </SettingRow>
-        {#if !isDesktop() && android.notifications === "denied" && mail.boot?.preferences.notify !== "off"}
+        <SettingRow label="Event reminders" hint="At the time set on each event, even while you're using PeetMail. Turn off if another calendar app reminds you here.">
+          <input type="checkbox" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {
+            const on = e.currentTarget.checked;
+            mail.setPreference("eventReminders", on);
+            if (on) checkNotifications(true);
+          }} class="size-4 accent-accent" />
+        </SettingRow>
+        {#if !isDesktop() && android.notifications === "denied" && (mail.boot?.preferences.notify !== "off" || mail.boot?.preferences.eventReminders)}
           <SettingRow label="Blocked by Android" hint="Android won't show PeetMail's notifications until you allow them.">
             <button data-testid="notify-allow" onclick={() => api.openNotificationSettings()} class="rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100">Open settings</button>
           </SettingRow>

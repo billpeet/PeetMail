@@ -1,9 +1,9 @@
-//! New-mail and reminder notifications (Windows toasts).
+//! Notifications: new mail, snoozes coming back, and showing meeting reminders (reminders.rs).
 //!
 //! After each sync, unread inbox mail newer than a per-account watermark is announced,
 //! then the watermark moves past everything seen. The first sync only sets the watermark,
-//! so signing in (or turning notifications back on) never dumps a backlog. Nothing shows
-//! while PeetMail is the focused window.
+//! so signing in (or turning notifications back on) never dumps a backlog. None of this
+//! shows while PeetMail is the focused window; meeting reminders do.
 
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -76,17 +76,44 @@ pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode:
     Ok(out)
 }
 
-/// One toast, and the conversation it's about, if it's about one (a tap opens it: Android).
+/// What a click on a notification opens: an account's conversation, or its event (by the
+/// server's id).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Conversation(i64, String),
+    Event(i64, String),
+}
+
+/// One toast, and what it's about, if it's about one thing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
     pub title: String,
     pub body: String,
-    pub open: Option<(i64, String)>,
+    pub open: Option<Target>,
+    /// Offers to join the event's online meeting.
+    pub join: bool,
+    /// Shows even while PeetMail is the window in use.
+    pub always: bool,
+}
+
+/// The notification plugin's name for the set of buttons on a meeting's reminder.
+#[cfg(desktop)]
+const MEETING_BUTTONS: &str = "meeting";
+#[cfg(desktop)]
+pub const ACTION_JOIN: &str = "join";
+
+/// Tells the notification plugin about the buttons notifications can have.
+#[cfg(desktop)]
+pub fn register_buttons(app: &AppHandle) -> tauri_plugin_notification::Result<()> {
+    use tauri_plugin_notification::{Action, ActionType, NotificationExt};
+    let join = Action::builder(ACTION_JOIN, "Join").build();
+    app.notification().register_action_types(vec![ActionType::builder(MEETING_BUTTONS).actions(vec![join]).build()])
 }
 
 impl Toast {
+    /// About mail.
     fn new(title: String, body: String, open: Option<(i64, String)>) -> Self {
-        Self { title, body, open }
+        Self { title, body, open: open.map(|(a, c)| Target::Conversation(a, c)), join: false, always: false }
     }
 }
 
@@ -152,15 +179,22 @@ fn app_in_front(_app: &AppHandle) -> bool {
 
 /// Shows toasts (or, in tests, appends them to PEETMAIL_NOTIFY_LOG as JSON lines). Code
 /// that may run in a background job goes through `Core::notify` instead.
-pub fn show(app: &AppHandle, toasts: Vec<Toast>) {
-    if toasts.is_empty() || app_in_front(app) {
+pub fn show(app: &AppHandle, mut toasts: Vec<Toast>) {
+    if app_in_front(app) {
+        toasts.retain(|t| t.always);
+    }
+    if toasts.is_empty() {
         return;
     }
     if let Some(path) = crate::testenv::get("PEETMAIL_NOTIFY_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             for t in &toasts {
-                let _ = writeln!(f, "{}", serde_json::json!({ "title": t.title, "body": t.body }));
+                let mut line = serde_json::json!({ "title": t.title, "body": t.body });
+                if t.join {
+                    line["join"] = true.into();
+                }
+                let _ = writeln!(f, "{line}");
             }
         }
         return;
@@ -168,9 +202,16 @@ pub fn show(app: &AppHandle, toasts: Vec<Toast>) {
     use tauri_plugin_notification::NotificationExt;
     for t in toasts {
         let mut n = app.notification().builder().title(t.title).body(t.body);
-        // PeetPlugin.kt reads these back when the notification is tapped.
-        if let Some((account_id, conversation_id)) = t.open {
-            n = n.extra("accountId", account_id).extra("conversationId", conversation_id);
+        // handoff.rs and PeetPlugin.kt read these back when the notification is clicked.
+        match t.open {
+            Some(Target::Conversation(account_id, id)) => n = n.extra("accountId", account_id).extra("conversationId", id),
+            Some(Target::Event(account_id, id)) => n = n.extra("accountId", account_id).extra("eventId", id),
+            None => {}
+        }
+        // On a phone the event opens on a tap, with its Join button.
+        #[cfg(desktop)]
+        if t.join {
+            n = n.action_type_id(MEETING_BUTTONS);
         }
         if let Err(e) = n.show() {
             log::warn!("notification failed: {e}");

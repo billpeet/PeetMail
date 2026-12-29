@@ -47,15 +47,17 @@ Saved sign-ins are encrypted with a key kept in the phone's secure hardware (the
 
 ## Notifications
 
-PeetMail asks to send notifications after you sign in. If you said no, **Settings → Notifications & startup** has a button to open Android's settings and allow them. Tap a notification to open that conversation.
+PeetMail asks to send notifications after you sign in. If you said no, **Settings → Notifications & startup** has a button to open Android's settings and allow them. Tap a notification to open that conversation or event.
 
 ## Checking for mail with PeetMail closed
 
 PeetMail checks for mail every 15 minutes while it's closed, and as soon as you switch back to it. Each check also sends anything waiting to go (including messages scheduled to send later) and brings back snoozed conversations whose time has come, with a reminder.
 
+Event reminders come with these checks too. So that you hear about a meeting before it starts, a check also shows the reminders due before the next one, which makes them up to 15 minutes early (or an hour, if PeetMail checks every hour). With **Only when PeetMail is open**, events remind you only while it's open.
+
 Change how often under **Settings → Notifications & startup → Check for mail**: every 15 minutes, every hour, or only when PeetMail is open.
 
-Android decides when the checks actually run, and holds them back to save battery, especially when the phone has been lying still for a while. So mail, sends and snooze reminders can arrive later than the setting says. For checks on time, set PeetMail's **App battery usage** to **Unrestricted**: the **Battery** button under the setting opens PeetMail's page in Android's settings.
+Android decides when the checks actually run, and holds them back to save battery, especially when the phone has been lying still for a while. So mail, sends and reminders can arrive later than the setting says. For checks on time, set PeetMail's **App battery usage** to **Unrestricted**: the **Battery** button under the setting opens PeetMail's page in Android's settings.
 
 ## Not on Android (yet)
 

@@ -633,13 +633,27 @@ pub fn move_to_background(app: AppHandle) -> Result<()> {
 }
 
 /// What was handed to PeetMail from outside, ready for the page: a share (Android; its files
-/// already added as draft attachments), an email link, and a clicked notification's conversation.
+/// already added as draft attachments), an email link, and a clicked notification's conversation
+/// or event.
 #[derive(Serialize, Default)]
 pub struct Pending {
     shared: Option<Shared>,
     /// A `mailto:` URL (desktop).
     mailto: Option<String>,
     open: Option<db::ThreadRow>,
+    event: Option<crate::calendar::Event>,
+}
+
+/// The conversation or event a notification was about, unless it has gone since.
+fn opened(state: &AppState, target: Option<crate::notify::Target>) -> Result<(Option<db::ThreadRow>, Option<crate::calendar::Event>)> {
+    use crate::notify::Target;
+    state.db.with(|c| {
+        Ok(match target {
+            Some(Target::Conversation(account_id, id)) => (db::conversation_row(c, account_id, &id)?, None),
+            Some(Target::Event(account_id, id)) => (None, crate::calendar::event_by_remote(c, account_id, &id)?),
+            None => (None, None),
+        })
+    })
 }
 
 #[derive(Serialize, Default)]
@@ -682,21 +696,21 @@ pub async fn take_pending(state: State<'_, AppState>) -> Result<Pending> {
             }
             out
         });
-        let open = match got.open {
-            Some(o) => state.db.with(|c| db::conversation_row(c, o.account_id, &o.conversation_id))?,
-            None => None,
-        };
-        Ok(Pending { shared, mailto: None, open })
+        let (open, event) = opened(&state, got.open.and_then(|o| o.target()))?;
+        Ok(Pending { shared, mailto: None, open, event })
     }
     #[cfg(not(target_os = "android"))]
     {
         let got = crate::handoff::take();
-        let open = match got.open {
-            Some((account_id, conversation_id)) => state.db.with(|c| db::conversation_row(c, account_id, &conversation_id))?,
-            None => None,
-        };
-        Ok(Pending { shared: None, mailto: got.mailto, open })
+        let (open, event) = opened(&state, got.open)?;
+        Ok(Pending { shared: None, mailto: got.mailto, open, event })
     }
+}
+
+/// How the page writes times, for reminders to match: "2:00 pm" (true) or "14:00".
+#[tauri::command]
+pub fn set_clock(state: State<'_, AppState>, hour12: bool) -> Result<()> {
+    state.db.with(|c| db::set_setting(c, crate::reminders::KEY_HOUR12, if hour12 { "1" } else { "0" }))
 }
 
 /// Whether PeetMail may show notifications: "granted", "denied" or "prompt". `ask` shows

@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
 - Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
 - Clicking a new-mail notification or a reminder opens its conversation. (On Windows that works while the notification is on screen, not later from the notification centre.)
 - PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).

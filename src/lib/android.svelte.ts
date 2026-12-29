@@ -34,7 +34,8 @@ async function askOnce() {
   try {
     asked = localStorage.getItem(ASKED_KEY) === "1";
   } catch {}
-  const wanted = mail.accounts.length > 0 && (mail.boot?.preferences.notify ?? "focused") !== "off";
+  const prefs = mail.boot?.preferences;
+  const wanted = mail.accounts.length > 0 && ((prefs?.notify ?? "focused") !== "off" || (prefs?.eventReminders ?? true));
   await checkNotifications(wanted && !asked);
   if (wanted && !asked) {
     try {

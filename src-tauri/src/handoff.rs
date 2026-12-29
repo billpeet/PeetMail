@@ -5,8 +5,10 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::ActionPerformed;
+
+use crate::notify::{Target, ACTION_JOIN};
 
 const EVENT: &str = "handoff";
 
@@ -14,8 +16,8 @@ const EVENT: &str = "handoff";
 pub struct Handoff {
     /// The whole `mailto:` URL. Whoever made the link chose what's in it: never logged.
     pub mailto: Option<String>,
-    /// The account and conversation a notification was about.
-    pub open: Option<(i64, String)>,
+    /// What a notification was about.
+    pub open: Option<Target>,
 }
 
 static PENDING: Mutex<Handoff> = Mutex::new(Handoff { mailto: None, open: None });
@@ -47,22 +49,46 @@ pub fn launched_again(app: &AppHandle, args: &[String]) {
     arrived(app);
 }
 
-/// A click on a notification: the window comes back, on the conversation it was about
-/// (a summary of several messages has none).
+/// A click on a notification: the window comes back, on the conversation or event it was
+/// about (a summary of several has none). Join on a meeting's reminder goes straight to
+/// the meeting.
 pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
-    if action.action_id() != "tap" {
-        return;
+    let target = target(action);
+    match action.action_id() {
+        "tap" => {}
+        ACTION_JOIN => {
+            let Some(Target::Event(account_id, id)) = &target else { return };
+            match join_url(app, *account_id, id) {
+                Ok(Some(url)) => {
+                    if let Err(e) = crate::commands::open_external(app.clone(), url) {
+                        log::warn!("joining a meeting: {e}");
+                    }
+                    return;
+                }
+                // Changed since the reminder: show the event instead.
+                Ok(None) => {}
+                Err(e) => log::warn!("looking up a meeting to join: {e}"),
+            }
+        }
+        _ => return,
     }
-    if let Some(target) = target(action) {
+    if let Some(target) = target {
         with_pending(|p| p.open = Some(target));
     }
     arrived(app);
 }
 
-/// The conversation `notify::show` put in the notification.
-fn target(action: &ActionPerformed) -> Option<(i64, String)> {
+/// What `notify::show` put in the notification.
+fn target(action: &ActionPerformed) -> Option<Target> {
     let extra = action.notification()?.extra();
-    Some((extra.get("accountId")?.as_i64()?, extra.get("conversationId")?.as_str()?.to_string()))
+    let account_id = extra.get("accountId")?.as_i64()?;
+    let id = |key: &str| extra.get(key).and_then(|v| v.as_str()).map(String::from);
+    id("conversationId").map(|c| Target::Conversation(account_id, c)).or_else(|| id("eventId").map(|e| Target::Event(account_id, e)))
+}
+
+fn join_url(app: &AppHandle, account_id: i64, event_id: &str) -> crate::error::Result<Option<String>> {
+    let state = app.state::<crate::state::AppState>();
+    Ok(state.db.with(|c| crate::calendar::event_by_remote(c, account_id, event_id))?.and_then(|e| e.join_url))
 }
 
 fn arrived(app: &AppHandle) {
@@ -91,11 +117,12 @@ mod tests {
     }
 
     #[test]
-    fn a_notification_says_which_conversation_it_was_about() {
+    fn a_notification_says_which_conversation_or_event_it_was_about() {
         let tap = |extra| serde_json::from_value::<ActionPerformed>(json!({
             "actionId": "tap", "inputValue": null, "notification": { "id": 7, "title": "Priya", "extra": extra },
         })).unwrap();
-        assert_eq!(target(&tap(json!({ "accountId": 2, "conversationId": "c1" }))), Some((2, "c1".into())));
+        assert_eq!(target(&tap(json!({ "accountId": 2, "conversationId": "c1" }))), Some(Target::Conversation(2, "c1".into())));
+        assert_eq!(target(&tap(json!({ "accountId": 2, "eventId": "e1" }))), Some(Target::Event(2, "e1".into())));
         assert_eq!(target(&tap(json!({}))), None, "a summary is about several");
     }
 }

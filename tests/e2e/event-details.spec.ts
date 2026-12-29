@@ -12,6 +12,8 @@ async function open(page: Page, remoteId: string) {
 }
 
 test("a meeting shows its description, reminder, categories, online meeting and guests grouped by answer", async ({ inbox: page, fake }, testInfo) => {
+  // Set on the server only: PeetMail reads it when the details open.
+  fake.state.events.get("evt-invite")!.isReminderOn = true;
   await open(page, "evt-invite");
   await expect(page.getByTestId("event-series")).toHaveCount(0); // a single meeting
   await expect(description(page).locator("li").first()).toHaveText("New onboarding mockups");

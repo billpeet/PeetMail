@@ -155,6 +155,7 @@
     const stopAndroid = startAndroid();
     const stopHandoff = startHandoff();
     defaultMail.refresh();
+    api.setClock(!!new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12).catch(() => {});
     const mailReady = mail.init();
     api.outboxStatus().then((s) => mail.setOutbox(s));
     mail.refreshScheduled();

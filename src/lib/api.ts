@@ -136,7 +136,7 @@ export type DraftFile = { id: number; name: string; mime: string; size: number }
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
-export type Pending = { shared: Shared | null; mailto: string | null; open: ThreadRow | null };
+export type Pending = { shared: Shared | null; mailto: string | null; open: ThreadRow | null; event: CalendarEvent | null };
 export type NotificationPermission = "granted" | "denied" | "prompt";
 export type SendOutcome = { id: number; sendAt: string; scheduled: boolean };
 export type Draft = {
@@ -189,6 +189,8 @@ export type Preferences = {
   undoSendSecs: number;
   /** New-mail notifications. */
   notify: "off" | "focused" | "all";
+  /** Remind about calendar events. */
+  eventReminders: boolean;
   /** Closing the window keeps PeetMail running in the tray. */
   closeToTray: boolean;
   /** Phones: how often to check for mail with PeetMail closed (minutes), or only while open. */
@@ -350,6 +352,8 @@ export const api = {
   moveToBackground: () => invoke<void>("move_to_background"),
   /** What was handed to PeetMail from outside: an email link, a clicked notification, a share (Android). */
   takePending: () => invoke<Pending>("take_pending"),
+  /** How times are written here ("2:00 pm" or "14:00"), for reminders to match. */
+  setClock: (hour12: boolean) => invoke<void>("set_clock", { hour12 }),
   /** "granted" | "denied" | "prompt"; `ask` shows Android's prompt if it hasn't been answered. */
   notificationPermission: (ask: boolean) => invoke<NotificationPermission>("notification_permission", { ask }),
   openNotificationSettings: () => invoke<void>("open_notification_settings"),

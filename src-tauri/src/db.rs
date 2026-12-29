@@ -29,6 +29,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0017_settings_sync.sql"),
     include_str!("../migrations/0018_account_items.sql"),
     include_str!("../migrations/0019_invite_recurrence_id.sql"),
+    include_str!("../migrations/0020_event_reminders.sql"),
 ];
 
 pub struct Db {
@@ -1205,6 +1206,20 @@ mod tests {
         }
         migrate(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn events_synced_before_reminders_are_fetched_again_and_still_show_meanwhile() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 19).unwrap();
+        let a = upsert_account(&c, "microsoft", "b@x.com", None, b"t").unwrap().id;
+        c.execute("INSERT INTO events (account_id, remote_id, subject, start_at, end_at) VALUES (?1, 'e', 'Standup', '2026-10-27T03:00:00Z', '2026-10-27T03:15:00Z')", [a]).unwrap();
+        c.execute("INSERT INTO calendar_sync (account_id, delta_link, window_start, window_end) VALUES (?1, 'link', '', '')", [a]).unwrap();
+        migrate(&mut c).unwrap();
+        let link: Option<String> = c.query_row("SELECT delta_link FROM calendar_sync", [], |r| r.get(0)).unwrap();
+        assert_eq!(link, None);
+        let (subject, reminders): (String, Option<String>) = c.query_row("SELECT subject, reminders FROM event_view", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((subject.as_str(), reminders), ("Standup", None));
     }
 
     fn json_settings(c: &Connection, prefix: &str) -> Vec<(String, serde_json::Value)> {

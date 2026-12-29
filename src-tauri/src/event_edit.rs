@@ -495,6 +495,9 @@ pub fn apply_locally(conn: &Connection, account_id: i64, remote_id: &str, c: &Ev
     if let Some(s) = &c.show_as {
         set("show_as = ?3", s)?;
     }
+    if let Some(r) = &c.reminder {
+        set("reminders = ?3", &crate::reminders::Reminders::At(r.minutes.into_iter().collect()).stored())?;
+    }
     Ok(())
 }
 

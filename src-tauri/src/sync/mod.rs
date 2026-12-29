@@ -40,6 +40,10 @@ const LOCAL: &[&str] = &[
     "layout",
     "list_width",
     "close_to_tray",
+    // Off where another calendar app already reminds you, which is about that device.
+    "event_reminders",
+    // How this system writes times (the page tells Rust).
+    "hour12",
     // How often a phone checks in the background is that phone's business.
     "check_mail",
     "privacy_notice_seen",

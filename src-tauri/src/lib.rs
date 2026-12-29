@@ -34,6 +34,7 @@ mod notify;
 mod outbox;
 mod query;
 mod recurrence;
+mod reminders;
 mod rooms;
 mod sanitize;
 mod scrub;
@@ -463,6 +464,7 @@ pub fn run() {
                 }
                 use tauri_plugin_notification::NotificationExt;
                 let handle = app.handle().clone();
+                notify::register_buttons(app.handle())?;
                 app.notification().on_action(move |a| handoff::notification_action(&handle, a))?;
             }
             create_main_window(app, dev_data)?;
@@ -474,11 +476,18 @@ pub fn run() {
                 create_tray(app)?;
             }
 
-            // Snoozes wake on time: a cheap indexed check each second.
-            let snoozer = context::Core::from(app.handle());
+            // Snoozes wake on time: a cheap indexed check each second. Meeting reminders, set
+            // in whole minutes, are looked for less often.
+            let core = context::Core::from(app.handle());
             tauri::async_runtime::spawn(async move {
+                let mut until_reminders = 0;
                 loop {
-                    background::wake_snoozes(&snoozer);
+                    background::wake_snoozes(&core);
+                    if until_reminders == 0 {
+                        reminders::remind(&core);
+                        until_reminders = 5;
+                    }
+                    until_reminders -= 1;
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
@@ -570,6 +579,7 @@ pub fn run() {
             commands::debug_panic,
             commands::debug_launch,
             commands::debug_notification_action,
+            commands::set_clock,
             default_mail::default_mail_app,
             default_mail::make_default_mail_app,
             commands::set_snippets,

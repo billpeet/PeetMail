@@ -17,6 +17,7 @@ use crate::context::Core;
 use crate::calendar::{self, EventUpsert, Invite};
 use crate::error::{AppError, Result};
 use crate::outbox::{NewEvent, Op, Rsvp};
+use crate::reminders::Reminders;
 use crate::state::AppState;
 
 const DEFAULT_BASE: &str = "https://www.googleapis.com/calendar/v3";
@@ -120,7 +121,17 @@ pub fn parse_event(v: &Value) -> Option<EventUpsert> {
         },
         series_master_id: s("/recurringEventId"),
         has_details: true,
+        reminders: Some(if v.pointer("/reminders/useDefault").and_then(Value::as_bool).unwrap_or(true) {
+            Reminders::Default
+        } else {
+            Reminders::At(popup_minutes(&v["reminders"]["overrides"]))
+        }),
     })
+}
+
+/// The minutes of a list of reminders, without the ones Google emails itself.
+fn popup_minutes(list: &Value) -> Vec<i64> {
+    list.as_array().into_iter().flatten().filter(|r| r["method"] != "email").filter_map(|r| r["minutes"].as_i64()).collect()
 }
 
 // ---------- sync ----------
@@ -140,6 +151,7 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
         let mut seen: HashSet<String> = HashSet::new();
         let mut changed = false;
         let mut page_token: Option<String> = None;
+        let mut default_reminders: Option<Vec<i64>> = None;
         loop {
             let mut q: Vec<(&str, String)> = vec![("singleEvents", "true".into()), ("maxResults", "250".into())];
             match &sync.delta_link {
@@ -163,6 +175,10 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
                 }
                 Err(e) => return Err(e),
             };
+            // On every page, whatever changed.
+            if page["defaultReminders"].is_array() {
+                default_reminders = Some(popup_minutes(&page["defaultReminders"]));
+            }
             let items = page["items"].as_array().cloned().unwrap_or_default();
             if !items.is_empty() {
                 changed = true;
@@ -199,7 +215,11 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
             if full {
                 changed |= calendar::sweep_unseen(c, account_id, &seen)?;
             }
-            calendar::save_sync_state(c, account_id, &sync)
+            calendar::save_sync_state(c, account_id, &sync)?;
+            match &default_reminders {
+                Some(minutes) => calendar::save_default_reminders(c, account_id, minutes),
+                None => Ok(()),
+            }
         })?;
         if changed {
             let _ = app.emit(calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": account_id }));
@@ -482,6 +502,18 @@ pub async fn invite_for_message(state: &AppState, message_id: i64, account_id: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_reminders_google_leaves_to_us() {
+        let reminders = |r: Value| {
+            let start = json!({ "dateTime": "2026-10-28T09:00:00+10:00" });
+            parse_event(&json!({ "id": "e", "start": start, "end": start, "reminders": r })).unwrap().reminders.unwrap()
+        };
+        assert_eq!(reminders(json!({ "useDefault": true })), Reminders::Default);
+        let own = json!([{ "method": "popup", "minutes": 1440 }, { "method": "email", "minutes": 60 }, { "method": "popup", "minutes": 10 }]);
+        assert_eq!(reminders(json!({ "useDefault": false, "overrides": own })), Reminders::At(vec![1440, 10]), "Google sends the email itself");
+        assert_eq!(reminders(json!({ "useDefault": false })), Reminders::At(vec![]));
+    }
 
     #[test]
     fn parses_events_invitations_series_and_all_day() {

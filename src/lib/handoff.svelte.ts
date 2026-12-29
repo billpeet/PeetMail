@@ -4,6 +4,7 @@
 import { untrack } from "svelte";
 import { composeFromShare } from "./android.svelte.js";
 import { api, onHandoff, type Pending } from "./api.js";
+import { calendar } from "./calendar.svelte.js";
 import { mail } from "./mail.svelte.js";
 import { platform } from "./platform.js";
 
@@ -38,13 +39,17 @@ async function handle(p: Pending) {
     mail.showMail();
     await mail.openRecent(p.open);
   }
+  if (p.event) {
+    calendar.selected = p.event;
+    mail.overlay = "event";
+  }
   if (p.mailto) mail.composeMailto(p.mailto);
 }
 
 async function takePending() {
   try {
     const p = await api.takePending();
-    if (!p.shared && !p.open && !p.mailto) return;
+    if (!p.shared && !p.open && !p.event && !p.mailto) return;
     waiting = [...waiting, p];
     if (mail.overlay === "editevent") mail.showToast({ text: "Save or close the event, and what you opened will show." });
   } catch (e) {

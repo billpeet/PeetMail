@@ -274,7 +274,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 ### Calendar
 
-- **Meeting reminders.** A reminder can be set on an event, but PeetMail never shows it: the only toasts are new mail and snoozes. The cached rows need the reminder time (`isReminderOn`, `reminderMinutesBeforeStart`, Google's `reminders`), and the toast a Join action. The gap most likely to cost someone something, so first in line.
+- [x] **Event reminders** (`reminders.rs`). `events.reminders` holds the minutes before the start (Graph's `isReminderOn`/`reminderMinutesBeforeStart`, Google's popup `reminders`, the calendar's `defaultReminders`; bare occurrences use their series master's), and `reminded_start`/`reminded_at` what has been shown, so each shows once, and again if the event moves. Checked every 5 s, and on Android in each background run, which looks one period ahead. A missed one shows until the event ends or is an hour in; more than three at once become a summary; the same meeting on two accounts reminds once; declined and cancelled events don't. They show with PeetMail in front too. A click opens the event, Join (desktop) opens the meeting. Setting: Event reminders, on by default, per device. Not done: snoozing or dismissing a reminder, a default reminder for all-day Google events (the API doesn't give it out), Join on Android's notification, exact times with PeetMail closed on Android.
 - Events past the synced window (30 days back, 120 ahead) don't show at all: a week further out looks empty. Fetch a week outside the window when it's opened.
 - Searching events.
 - Month view, and a full-screen day view alongside the week view.
