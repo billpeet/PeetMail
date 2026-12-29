@@ -118,6 +118,10 @@ export type FakeConfig = {
   holdOnly?: RegExp | null;
   /** The next N writes get their connection cut with no response, like a dropped socket. */
   dropWrites: number;
+  /** The message delta of the folder with this id returns 400 ("": none). */
+  failDelta: string;
+  /** The next N requests inside a `$batch` are throttled, each on its own (the batch succeeds). */
+  throttleBatched: number;
   /** Messages a fresh message delta leaves out, though they're there (Graph lists 5,000 at most). */
   unlisted: string[];
   /** Next calendar delta-link request returns 410 (one-shot). */
@@ -162,7 +166,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -399,7 +403,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       // GETs of folders, which is all the app batches. Answers come back in any order.
       const b = await readBody(req);
       if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
-      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } }) }));
+      const throttled = () => state.config.throttleBatched > 0 && state.config.throttleBatched-- && { status: 429, headers: { "Retry-After": "1" }, body: { error: { code: "TooManyRequests", message: "Too many" } } };
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(throttled() || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
       return reply(200, { responses: responses.reverse() });
     }
     if (method === "GET") {
@@ -980,6 +985,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
     const pageSize = Number(String(req.headers.prefer ?? "").match(/odata\.maxpagesize=(\d+)/)?.[1] ?? 10);
     const base = `${origin}/v1.0/me/mailFolders/${folder}/messages/delta`;
+    if (state.config.failDelta === folder) return graphError(reply, 400, "ErrorInternalServerError", "Delta failed (test)");
 
     // Continuing a paging session.
     if (q.has("$skiptoken")) {
@@ -1074,7 +1080,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",

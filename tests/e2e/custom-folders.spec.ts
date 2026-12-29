@@ -147,6 +147,40 @@ test("a conversation filed in a folder that's just been deleted comes back to th
   await expect(row(page, "conv-plain")).toBeVisible({ timeout: 10_000 });
 });
 
+test("undoing that at once, before the move goes out, puts it back", async ({ inbox: page, fake }) => {
+  const { clients } = await makeFolders(page, fake);
+  await fake.control("folder", { id: clients, gone: true });
+  await row(page, "conv-plain").click();
+  await moveTo(page, "clients");
+  await expect(page.getByTestId("toast")).toContainText("Moved to Clients");
+  await page.keyboard.press("z");
+  await expect(page.getByTestId("toast")).toContainText("Undid");
+  await page.keyboard.press("Escape");
+  await syncNow(page, fake);
+  await waitForSyncIdle(page);
+  await expect(row(page, "conv-plain")).toBeVisible();
+  expect(await folderOf(fake, "msg-plain")).toBe("AAMkAGI2-inbox");
+});
+
+test("a folder that won't sync doesn't hold up the others or the calendar", async ({ inbox: page, fake }) => {
+  const { clients, acme } = await makeFolders(page, fake);
+  await fake.control("config", { failDelta: clients });
+  await fake.control("deliver", { subject: "Stuck", folder: clients, conversationId: "conv-stuck" });
+  await fake.control("deliver", { subject: "Not stuck", folder: acme, conversationId: "conv-free" });
+  await openFolder(page, "acme", "Acme");
+  const since = fake.state.requests.length;
+  await syncNow(page, fake);
+  await expect(row(page, "conv-free")).toBeVisible();
+  await waitForSyncIdle(page);
+  expect(deltasOf(fake, since, clients)).toBeGreaterThan(0);
+  expect(fake.requestsSince(since).some((r) => r.path.includes("calendarView"))).toBe(true);
+
+  await fake.control("config", { failDelta: "" });
+  await openFolder(page, "clients", "Clients");
+  await syncNow(page, fake);
+  await expect(row(page, "conv-stuck")).toBeVisible();
+});
+
 test("a selection moves as one step", async ({ inbox: page, fake }) => {
   const { acme, clients } = await makeFolders(page, fake);
   await page.keyboard.press("J");
@@ -248,6 +282,7 @@ test("a message filed in a folder whose counts come out the same isn't lost", as
   // One read message out and another in: still one message, none unread.
   await fake.control("move", { id: ids[0], folder: "archive" });
   await fake.control("move", { id: "msg-plain", folder: clients });
+  await fake.control("config", { throttleBatched: 1 }); // asking where it went takes a second try
   const since = fake.state.requests.length;
   await syncNow(page, fake);
   await expect(row(page, "conv-plain")).toHaveCount(0);

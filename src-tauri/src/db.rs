@@ -701,7 +701,8 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
 pub fn note_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO removed_messages (folder_id, remote_id)
-         SELECT folder_id, remote_id FROM messages WHERE folder_id = ?1 AND remote_id = ?2",
+         SELECT folder_id, remote_id FROM messages
+         WHERE account_id = (SELECT account_id FROM folders WHERE id = ?1) AND remote_id = ?2 AND folder_id = ?1",
         params![folder_id, remote_id],
     )?;
     Ok(())
@@ -717,9 +718,13 @@ pub fn unlisted_messages(conn: &Connection, account_id: i64, folder_id: i64, cut
     Ok(ids.into_iter().filter(|id| !listed.contains(id) && !busy.contains(id)).collect())
 }
 
-/// The message is in the folder after all (it came back).
-pub fn forget_removed(conn: &Connection, folder_id: i64, remote_id: &str) -> Result<()> {
-    conn.execute("DELETE FROM removed_messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?;
+/// The message turned up, in the folder it had left or another: that settles where it is, for
+/// every folder that said it was gone.
+pub fn forget_removed(conn: &Connection, account_id: i64, remote_id: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM removed_messages WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?1) AND remote_id = ?2",
+        params![account_id, remote_id],
+    )?;
     Ok(())
 }
 
@@ -733,7 +738,7 @@ pub fn unsettled_removals(conn: &Connection, account_id: i64, complete: bool) ->
     let mut stmt = conn.prepare(
         "SELECT r.remote_id FROM removed_messages r
          JOIN folders f ON f.id = r.folder_id
-         JOIN messages m ON m.folder_id = r.folder_id AND m.remote_id = r.remote_id
+         JOIN messages m ON m.account_id = f.account_id AND m.remote_id = r.remote_id AND m.folder_id = r.folder_id
          WHERE f.account_id = ?1 AND COALESCE(f.role, '') NOT IN ('deleteditems', ?2)",
     )?;
     let ids = stmt.query_map(params![account_id, JUNK_ROLE], |r| r.get(0))?;
@@ -752,9 +757,10 @@ pub enum Whereabouts {
 
 /// Settles what an account's sync found removed. A message that moved (`found`, for the
 /// `unsettled_removals`) goes to its new folder, one that's gone is dropped, and one that
-/// can't be told yet waits for the next sync. Then drops folders that are gone, with what's
-/// left in them: once every folder has synced, as mail may have moved from there to one
-/// that hasn't. Returns whether anything changed.
+/// can't be told yet, or was changed here meanwhile, waits for the next sync. Then drops
+/// folders that are gone, with what's left in them: once every folder has synced, as mail may
+/// have moved from there to one that hasn't, and not with mail just moved there, whose move
+/// can still be undone. Returns whether anything changed.
 pub fn finish_removals(
     conn: &mut Connection,
     account_id: i64,
@@ -772,10 +778,12 @@ pub fn finish_removals(
     };
     let mut n = 0;
     for (folder_id, remote_id) in noted {
+        if busy.contains(&remote_id) {
+            continue;
+        }
         // Everything below only touches a message still in that folder: one moved here
         // meanwhile stays where it was put.
         let target = match found.get(&remote_id) {
-            Some(_) if busy.contains(&remote_id) => continue,
             Some(Whereabouts::Unknown) => continue,
             Some(Whereabouts::In(id)) => match folders.iter().find(|f| &f.remote_id == id && !crate::mail_folders::is_system(f.role.as_deref())) {
                 Some(f) => Some(f.id),
@@ -787,16 +795,29 @@ pub fn finish_removals(
         };
         n += match target {
             Some(to) if to == folder_id => 0,
-            Some(to) => tx.execute("UPDATE messages SET folder_id = ?3 WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id, to])?,
-            None => tx.execute("DELETE FROM messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?,
+            Some(to) => tx.execute(
+                "UPDATE messages SET folder_id = ?4 WHERE account_id = ?1 AND remote_id = ?3 AND folder_id = ?2",
+                params![account_id, folder_id, remote_id, to],
+            )?,
+            None => tx.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?3 AND folder_id = ?2",
+                params![account_id, folder_id, remote_id],
+            )?,
         };
-        forget_removed(&tx, folder_id, &remote_id)?;
+        tx.execute("DELETE FROM removed_messages WHERE folder_id = ?1 AND remote_id = ?2", params![folder_id, remote_id])?;
     }
     for id in gone_folders {
+        let held: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT remote_id FROM messages WHERE folder_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if held.iter().any(|m| !complete || busy.contains(m)) {
+            continue;
+        }
         n += tx.execute(
-            "DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL
-               AND (?3 OR NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = folders.id))",
-            params![id, account_id, complete],
+            "DELETE FROM folders WHERE id = ?1 AND account_id = ?2 AND role IS NULL",
+            params![id, account_id],
         )?;
     }
     tx.commit()?;
@@ -1140,15 +1161,17 @@ pub fn surface(conn: &Connection, message_id: i64, at: &str) -> Result<()> {
 
 /// Puts a message back as it was. If its folder has gone since (deleted in Outlook, or it
 /// turned out to be the archive), it stays where it is and the account is fetched afresh:
-/// with its move cancelled, nothing else would say where the server has it.
+/// with its move cancelled, nothing else would say where the server has it. The same if the
+/// message itself has gone from here.
 pub fn restore_state(conn: &Connection, account_id: i64, s: &MessageState) -> Result<()> {
-    if folder_by_id(conn, account_id, s.folder_id)?.is_none() {
-        resync_account(conn, account_id)?;
-    }
-    conn.execute(
+    let folder_gone = folder_by_id(conn, account_id, s.folder_id)?.is_none();
+    let restored = conn.execute(
         "UPDATE messages SET folder_id = COALESCE((SELECT id FROM folders WHERE id = ?2), folder_id), is_read = ?3, is_flagged = ?4 WHERE id = ?1",
         params![s.id, s.folder_id, s.is_read, s.is_flagged],
     )?;
+    if folder_gone || restored == 0 {
+        resync_account(conn, account_id)?;
+    }
     Ok(())
 }
 

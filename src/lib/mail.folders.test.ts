@@ -91,5 +91,15 @@ describe("an open folder", () => {
     h.folders = h.folders.filter((f) => (f as MailFolder).id !== 3);
     await mail.refreshFolders();
     expect(mail.mailbox).toBe("inbox");
+    expect(mail.view).toBe("list");
+  });
+
+  it("leaves the calendar up when the folder behind it is deleted", async () => {
+    await mail.openFolder(mail.folders[2]);
+    mail.view = "calendar";
+    h.folders = h.folders.filter((f) => (f as MailFolder).id !== 3);
+    await mail.refreshFolders();
+    expect(mail.mailbox).toBe("inbox");
+    expect(mail.view).toBe("calendar");
   });
 });

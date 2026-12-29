@@ -233,7 +233,7 @@ fn folders_changed(app: &Core, account_id: i64) {
 
 /// Syncs each folder's messages: the well-known ones, then the custom ones with changes.
 /// `gone` gets the rows of folders deleted on the server. Returns whether the custom folders
-/// could be listed.
+/// could be listed and synced.
 async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut Vec<i64>) -> Result<bool> {
     use crate::telemetry::{attr, traced, Key};
     let began = state.db.with(|c| db::resyncs(c))?;
@@ -261,11 +261,18 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     if found.changed {
         folders_changed(app, account_id);
     }
+    let mut complete = true;
     for (folder, total, unread) in &found.due {
         // Never the folder's name or id: those are the user's.
         match traced("sync.folder", vec![attr(Key::Folder, "custom")], sync_folder(app, state, account_id, folder, began)).await {
             Ok(()) => state.db.with(|c| db::set_seen_counts(c, folder.id, *total, *unread))?,
             Err(AppError::Graph { status: 404, .. }) => log::info!("folder {} was deleted meanwhile", folder.id),
+            // One folder's trouble mustn't hold up the rest, or the calendar. Being throttled
+            // or signed out isn't one folder's.
+            Err(AppError::Graph { status, .. }) if !matches!(status, 401 | 429 | 503) => {
+                log::warn!("couldn't sync folder {}: {status}", folder.id);
+                complete = false;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -275,7 +282,7 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     if pruned > 0 {
         folders_changed(app, account_id);
     }
-    Ok(true)
+    Ok(complete)
 }
 
 /// The oldest date kept (the mail window).
@@ -382,7 +389,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
                         db::note_removed(&tx, folder.id, remote_id)?;
                         continue;
                     }
-                    db::forget_removed(&tx, folder.id, remote_id)?;
+                    db::forget_removed(&tx, account_id, remote_id)?;
                     let m = parse_message(item);
                     if filter_locally && m.received_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
                         continue;

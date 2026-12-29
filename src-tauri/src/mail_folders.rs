@@ -38,8 +38,7 @@ pub async fn refresh(state: &AppState, account_id: i64) -> Result<FolderChanges>
     let mut roles = known_roles(state, account_id)?;
     // A folder not seen before may be one of Outlook's own, whatever it's called here.
     let known = state.db.with(|c| db::list_folders(c, account_id))?;
-    let new = level.iter().filter_map(|f| f["id"].as_str()).any(|id| !known.iter().any(|k| k.remote_id == id));
-    if new {
+    if has_new(&level, &known) {
         note_system_folders(state, account_id).await?;
         roles = known_roles(state, account_id)?;
     }
@@ -66,6 +65,11 @@ pub async fn refresh(state: &AppState, account_id: i64) -> Result<FolderChanges>
         (level, paths) = children(state, account_id, &parents).await?;
     }
     state.db.with(|c| db::store_custom_folders(c, account_id, &found))
+}
+
+/// Whether a listing has a folder that isn't stored yet, not counting those that never are.
+fn has_new(level: &[Value], known: &[db::Folder]) -> bool {
+    level.iter().filter_map(|f| listed(f, "")).any(|l| !known.iter().any(|k| k.remote_id == l.remote_id))
 }
 
 /// A folder from Graph's listing, unless it's one to leave alone: hidden, a saved search, or
@@ -110,7 +114,7 @@ async fn note_system_folders(state: &AppState, account_id: i64) -> Result<()> {
 
 /// A request in a batch that would likely work next time (the batch itself succeeds even so).
 fn is_transient(status: u16) -> bool {
-    matches!(status, 429 | 503 | 504)
+    matches!(status, 408 | 429) || status >= 500
 }
 
 /// Asks where messages are now, by their ids (which a move doesn't change).
@@ -165,8 +169,35 @@ async fn all_pages(state: &AppState, account_id: i64, first: String) -> Result<V
     Ok(out)
 }
 
-/// Several GETs in one request: each one's status and body, in the order asked.
+/// Times a batch's failed requests are asked again.
+const BATCH_RETRIES: u32 = 2;
+/// The longest wait before that, in seconds.
+const BATCH_WAIT_MAX: u64 = 30;
+
+/// Several GETs in one request: each one's status and body, in the order asked. Graph
+/// throttles them one by one, so those are asked again.
 async fn batch(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec<(u16, Value)>> {
+    let mut out = vec![(504, Value::Null); urls.len()];
+    let mut left: Vec<usize> = (0..urls.len()).collect();
+    for attempt in 0..=BATCH_RETRIES {
+        let asked: Vec<String> = left.iter().map(|i| urls[*i].clone()).collect();
+        let mut wait = 1 << attempt;
+        for (i, (status, body, retry_after)) in left.iter().zip(batch_once(state, account_id, &asked).await?) {
+            wait = wait.max(retry_after.unwrap_or(0));
+            out[*i] = (status, body);
+        }
+        left.retain(|i| is_transient(out[*i].0));
+        if left.is_empty() || attempt == BATCH_RETRIES {
+            break;
+        }
+        log::warn!("{} of {} batched requests failed, asking again", left.len(), urls.len());
+        tokio::time::sleep(std::time::Duration::from_secs(wait.min(BATCH_WAIT_MAX))).await;
+    }
+    Ok(out)
+}
+
+/// One `$batch`: each answer's status, body and `Retry-After`.
+async fn batch_once(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec<(u16, Value, Option<u64>)>> {
     let requests: Vec<Value> = urls
         .iter()
         .enumerate()
@@ -180,16 +211,23 @@ async fn batch(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec
         .map(|i| {
             let id = i.to_string();
             match answers.iter().find(|a| a["id"].as_str() == Some(&id)) {
-                Some(a) => (a["status"].as_u64().unwrap_or(500) as u16, a["body"].clone()),
-                None => (504, Value::Null),
+                Some(a) => (a["status"].as_u64().unwrap_or(500) as u16, a["body"].clone(), retry_after(&a["headers"])),
+                None => (504, Value::Null, None),
             }
         })
         .collect())
 }
 
+/// `Retry-After` in seconds, from an answer's headers (whose names can be in any case).
+fn retry_after(headers: &Value) -> Option<u64> {
+    let (_, v) = headers.as_object()?.iter().find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))?;
+    v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions;
     use crate::db::{Db, MessageUpsert};
     use rusqlite::Connection;
 
@@ -291,7 +329,7 @@ mod tests {
             }
             put(c, fa, "filed");
             put(c, inbox, "back");
-            db::forget_removed(c, inbox, "back")?;
+            db::forget_removed(c, a, "back")?;
             // Folder b is gone from the server.
             assert_eq!(db::store_custom_folders(c, a, &[folder("a", 1, 1)])?.gone, vec![fb]);
             // A sync cut short may not have found what moved out of it: its mail stays for now.
@@ -379,6 +417,134 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    /// An account with an inbox and an archive, message "m" in the inbox, and a folder "a".
+    fn setup(c: &mut Connection) -> (i64, i64, i64, i64) {
+        let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t").unwrap().id;
+        let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox").unwrap().id;
+        let archive = db::insert_folder(c, a, "ARC", "archive", "Archive").unwrap().id;
+        let fa = db::store_custom_folders(c, a, &[folder("a", 1, 0)]).unwrap().due[0].0.id;
+        put(c, a, inbox, "m");
+        (a, inbox, archive, fa)
+    }
+
+    fn put(c: &Connection, a: i64, f: i64, id: &str) {
+        let m = MessageUpsert { remote_id: id.into(), conversation_id: Some(format!("c-{id}")), received_at: Some("2026-10-01T10:00:00Z".into()), ..Default::default() };
+        db::upsert_message(c, a, f, &m).unwrap();
+    }
+
+    fn place(c: &Connection, id: &str) -> Option<i64> {
+        c.query_row("SELECT folder_id FROM messages WHERE remote_id = ?1", [id], |r| r.get(0)).ok()
+    }
+
+    #[test]
+    fn a_message_moved_back_while_the_sync_runs_isnt_taken_for_removed() {
+        for noted_again in [false, true] {
+            let db = Db::open_in_memory().unwrap();
+            db.with(|c| {
+                let (a, inbox, archive, _) = setup(c);
+                // Archived in Outlook: the inbox says removed, the archive has it.
+                db::note_removed(c, inbox, "m")?;
+                put(c, a, archive, "m");
+                db::forget_removed(c, a, "m")?;
+                assert_eq!(c.query_row("SELECT COUNT(*) FROM removed_messages", [], |r| r.get::<_, i64>(0))?, 0, "it's been found");
+                let entry = actions::apply(c, a, "c-m", actions::Action::MoveToInbox)?;
+                if noted_again {
+                    db::note_removed(c, inbox, "m")?;
+                }
+                db::finish_removals(c, a, &[], &HashMap::new(), true)?;
+                assert_eq!(place(c, "m"), Some(inbox), "its move is still to go out");
+                actions::undo(c, &entry)?;
+                assert_eq!(place(c, "m"), Some(archive));
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_thats_gone_waits_for_mail_just_moved_there() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox, _, fa) = setup(c);
+            let (_, entries) = actions::move_many(c, &[(a, "c-m".into())], fa, None)?;
+            let gone = db::store_custom_folders(c, a, &[])?.gone;
+            db::finish_removals(c, a, &gone, &HashMap::new(), true)?;
+            for e in &entries {
+                actions::undo(c, e)?;
+            }
+            assert_eq!(place(c, "m"), Some(inbox));
+            assert!(db::finish_removals(c, a, &gone, &HashMap::new(), true)?);
+            assert!(db::folder_by_id(c, a, fa)?.is_none(), "gone once nothing's on its way there");
+            assert_eq!(place(c, "m"), Some(inbox));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undoing_a_change_to_a_message_thats_gone_from_here_fetches_the_account_afresh() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, _, _, fa) = setup(c);
+            let (_, entries) = actions::move_many(c, &[(a, "c-m".into())], fa, None)?;
+            let before = db::resyncs(c)?;
+            c.execute("DELETE FROM messages", [])?;
+            for e in &entries {
+                actions::undo(c, e)?;
+            }
+            assert_eq!(db::resyncs(c)?, before + 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Emptying a big Deleted Items reports thousands at once: reading the whole folder for
+    /// each would hold the database for minutes.
+    #[test]
+    fn many_removed_messages_are_settled_quickly() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, _, archive, _) = setup(c);
+            let ids: Vec<String> = (0..6000).map(|i| format!("old-{i}")).collect();
+            let tx = c.transaction()?;
+            ids.iter().for_each(|id| put(&tx, a, archive, id));
+            let started = std::time::Instant::now();
+            for id in &ids {
+                db::note_removed(&tx, archive, id)?;
+            }
+            tx.commit()?;
+            assert_eq!(db::unsettled_removals(c, a, true)?.len(), ids.len());
+            let found = ids.iter().map(|id| (id.clone(), Whereabouts::Gone)).collect();
+            db::finish_removals(c, a, &[], &found, true)?;
+            let took = started.elapsed();
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?, 1);
+            assert!(took.as_secs_f64() < 3.0, "took {took:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_is_never_stored_isnt_new() {
+        let known = [db::Folder { id: 1, account_id: 1, remote_id: "inbox".into(), role: Some("inbox".into()), name: "Inbox".into(), delta_link: None, last_synced_at: None }];
+        let f = |id: &str, extra: Value| {
+            let mut v = json!({ "id": id, "displayName": id });
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let search = f("s", json!({ "@odata.type": "#microsoft.graph.mailSearchFolder" }));
+        assert!(!has_new(&[f("inbox", json!({})), search.clone(), f("h", json!({ "isHidden": true }))], &known));
+        assert!(has_new(&[search, f("clients", json!({}))], &known));
+    }
+
+    #[test]
+    fn reads_how_long_a_throttled_request_should_wait() {
+        assert_eq!(retry_after(&json!({ "Retry-After": "7" })), Some(7));
+        assert_eq!(retry_after(&json!({ "retry-after": 3, "Content-Type": "application/json" })), Some(3));
+        assert_eq!(retry_after(&json!({})), None);
+        assert_eq!(retry_after(&Value::Null), None);
     }
 
     #[test]

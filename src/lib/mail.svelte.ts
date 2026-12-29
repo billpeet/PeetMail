@@ -1069,8 +1069,13 @@ class MailStore {
     } catch {
       return;
     }
-    // Deleted in Outlook while it was open.
-    if (this.mailbox === "folder" && !this.shownFolder) await this.switchSplit(0);
+    // Deleted in Outlook while it was open, or behind the calendar, which stays.
+    if (this.mailbox === "folder" && !this.shownFolder) {
+      const { view } = this;
+      const switched = this.switchSplit(0);
+      if (view === "calendar") this.view = view;
+      await switched;
+    }
   }
 
   /** The folders `g l` lists: custom ones, of the accounts showing. */
