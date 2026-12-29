@@ -1,4 +1,4 @@
-import { test, expect, row } from "./fixtures";
+import { closed, test, expect, row } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Sent = Record<string, any>;
@@ -60,6 +60,7 @@ test("replies and forwards carry Bcc (and a forward its Cc)", async ({ inbox: pa
   await page.getByTestId("compose-body").click();
   await page.keyboard.type("See you Sunday");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
   await expect.poll(() => sentOfKind(fake, "reply").length, { timeout: 10_000 }).toBe(1);
   expect(addresses(sentOfKind(fake, "reply")[0].bcc)).toEqual(["dad@outlook.com"]);
 
@@ -122,6 +123,8 @@ test("the toolbar formats the selection; a link can be set on selected words", a
   // Select "the plan" (two words back).
   await page.keyboard.press("Control+Shift+ArrowLeft");
   await page.keyboard.press("Control+Shift+ArrowLeft");
+  // The editor hears of a new selection just after it's made; a click before then formats nothing.
+  await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe("the plan");
   await page.getByTestId("compose-format-underline").click();
   await expect(body.locator("u")).toHaveText("the plan");
   await page.getByTestId("compose-format-link").click();

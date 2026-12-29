@@ -1,4 +1,4 @@
-import { test, expect, row, syncNow } from "./fixtures";
+import { closed, test, expect, row, syncNow } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Sent = Record<string, any>;
@@ -50,6 +50,7 @@ test("sending a draft takes it out of Outlook's Drafts too", async ({ inbox: pag
   await page.getByTestId("compose-body").click();
   await page.keyboard.type("Sent from a draft");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
   await expect.poll(() => serverDrafts(fake).length, { timeout: 10_000 }).toBe(0);
   await syncNow(page, fake);

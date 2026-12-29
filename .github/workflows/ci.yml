@@ -77,8 +77,15 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
+      # Each test's data dir and browser profile go in TEMP, normally on C:. About ten minutes
+      # after a runner starts, Windows Update and the storage service (StorSvc) keep C: busy
+      # for a minute or more, and every test froze for 20 to 45 s. D: stays quick.
       - name: E2E (Playwright against the fake servers)
-        run: pnpm test:e2e
+        shell: pwsh
+        run: |
+          $env:TEMP = $env:TMP = Join-Path $env:RUNNER_TEMP 'e2e'
+          New-Item -ItemType Directory -Force $env:TEMP | Out-Null
+          pnpm test:e2e
 
       # Bundle the test-only executable after WebView2 has finished with it.
       # The hosted runner is disposable. Never install over an existing copy.
