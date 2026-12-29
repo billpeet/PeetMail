@@ -34,7 +34,9 @@ mod mail;
 mod mail_folders;
 mod meeting_links;
 mod notify;
+mod out_of_office;
 mod outbox;
+mod pictures;
 mod query;
 mod recurrence;
 mod reminders;
@@ -592,6 +594,7 @@ pub fn run() {
             commands::record_open,
             commands::recent_opens,
             commands::list_events,
+            commands::fetch_events,
             commands::invite_event,
             commands::respond_to_event,
             commands::event_detail,
@@ -599,6 +602,9 @@ pub fn run() {
             commands::list_rooms,
             commands::meeting_provider,
             commands::reconnect_account,
+            commands::out_of_office,
+            commands::connect_out_of_office,
+            commands::set_out_of_office,
             commands::update_event,
             commands::delete_calendar_event,
             commands::create_event,
@@ -635,6 +641,7 @@ pub fn run() {
             commands::set_signatures,
             commands::cancel_send,
             commands::add_draft_file,
+            commands::draft_picture,
             commands::remove_draft_files,
             commands::save_draft,
             commands::list_drafts,

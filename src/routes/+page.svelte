@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { api, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSettingsChanged, onSyncStatus } from "#lib/api.js";
   import { settingsSync } from "#lib/settingsSync.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
@@ -20,7 +20,7 @@
   import Composer from "#lib/components/Composer.svelte";
   import Palette from "#lib/components/Palette.svelte";
   import { count } from "#lib/format.js";
-  import { Columns2, PanelRight, Rows3, Search, Settings as SettingsIcon, SquarePen, X } from "@lucide/svelte";
+  import { Columns2, PanelRight, Plane, Rows3, Search, Settings as SettingsIcon, SquarePen, X } from "@lucide/svelte";
   import WeekView from "#lib/components/WeekView.svelte";
   import Rail from "#lib/components/Rail.svelte";
   import EventDetails from "#lib/components/EventDetails.svelte";
@@ -41,6 +41,7 @@
   import { startAndroid } from "#lib/android.svelte.js";
   import { startHandoff } from "#lib/handoff.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
+  import { outOfOffice } from "#lib/outOfOffice.svelte.js";
 
   // `base`: signed in, nothing modal open (global keys). `ready`: base, in the mail views
   // (every mail binding hangs off it, so mail keys don't act on a hidden conversation
@@ -151,6 +152,10 @@
       api.moveToBackground().catch(() => {});
     }
   }
+
+  // Again when an account comes or goes, but not each time the list is read.
+  const signedIn = $derived(mail.accounts.map((a) => a.id).join(" "));
+  $effect(() => (signedIn ? untrack(() => outOfOffice.watch(() => mail.accounts.map((a) => a.id))) : undefined));
 
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
@@ -278,6 +283,7 @@
       { id: "app.update.check", keys: "", label: "Check for updates", group: "App", when: () => !!mail.account && !updates.busy, run: () => updates.check() },
       { id: "app.sync", keys: "ctrl+r", label: "Sync now", group: "App", when: base, run: () => mail.syncNow() },
       { id: "app.settings", keys: "ctrl+,", label: "Settings", group: "App", when: base, run: () => mail.openSettings() },
+      { id: "app.outOfOffice", keys: "", label: "Out of office replies", group: "App", when: base, run: () => mail.openSettings("away") },
       { id: "app.settingsSync", keys: "", label: "Settings sync", group: "App", when: base, run: () => mail.openSettings("sync") },
       { id: "app.settingsSync.now", keys: "", label: "Sync settings now", group: "App", when: () => base() && settingsSync.on, run: () => settingsSync.syncNow().catch((e) => mail.showToast({ text: String(e), error: true })) },
       { id: "app.help", keys: "?", label: "Keyboard shortcuts", group: "App", when: () => !!mail.account && !mail.composerActive, run: () => (mail.overlay = mail.overlay === "help" ? null : "help") },
@@ -500,6 +506,9 @@
             {mail.account.email}
           {/if}
         </span>
+        {#if mail.accounts.some((a) => outOfOffice.isActive(a.id))}
+          <button data-testid="footer-out-of-office" title="Out-of-office replies are on. Click to change them." onclick={() => mail.openSettings("away")} class="flex items-center gap-1.5 text-amber-300 hover:text-amber-200"><Plane size={13} /> Out of office</button>
+        {/if}
         <button data-testid="footer-settings" title="Settings (Ctrl+,)" aria-label="Settings" onclick={() => mail.openSettings()} class="icon-btn size-6"><SettingsIcon size={14} /></button>
       </span>
     </footer>

@@ -57,6 +57,23 @@ export type EditRequest =
     }
   | { mode: "edit"; event: CalendarEvent; series: boolean };
 
+/** Whether the server has been asked about the days showing that the synced calendar doesn't cover. */
+export type Beyond = {
+  loading: boolean;
+  /** Accounts that couldn't be asked: their days may look free when they aren't. */
+  failed: string[];
+  /** The days this is about. */
+  days?: string;
+};
+
+/** Days from today always inside the synced calendar (calendar.rs, MIN_BACK_DAYS and MIN_AHEAD_DAYS). */
+const NEAR = { back: 13, ahead: 88 };
+/** An answer that takes longer than this is waited for in sight. */
+const SLOW_MS = 400;
+
+/** Going through the calendar quickly asks only about where it stops. */
+const SETTLE_MS = 200;
+
 class CalendarStore {
   /** Day shown in the day view (local midnight). */
   day = $state(startOfDay(new Date()));
@@ -66,6 +83,8 @@ class CalendarStore {
   /** First day of the week shown in the week view. */
   weekStart = $state(startOfWeek(new Date()));
   weekEvents = $state.raw<CalendarEvent[]>([]);
+  dayBeyond = $state.raw<Beyond>({ loading: false, failed: [] });
+  weekBeyond = $state.raw<Beyond>({ loading: false, failed: [] });
   /** Event whose details are open. */
   selected = $state.raw<CalendarEvent | null>(null);
   /** What the event editor is doing (overlay "editevent"). */
@@ -136,8 +155,8 @@ class CalendarStore {
 
   async loadWeek() {
     const seq = ++this.#weekSeq;
-    const events = await fetchEvents(this.weekStart, addDays(this.weekStart, 7));
-    if (seq === this.#weekSeq) this.weekEvents = events;
+    const from = this.weekStart;
+    await this.#show(from, addDays(from, 7), () => seq === this.#weekSeq, (events) => (this.weekEvents = events), this.weekBeyond, (b) => (this.weekBeyond = b));
   }
 
   shiftWeek(n: number) {
@@ -183,8 +202,36 @@ class CalendarStore {
 
   async load() {
     const seq = ++this.#seq;
-    const events = await fetchEvents(this.day, addDays(this.day, 1));
-    if (seq === this.#seq) this.dayEvents = events;
+    const from = this.day;
+    await this.#show(from, addDays(from, 1), () => seq === this.#seq, (events) => (this.dayEvents = events), this.dayBeyond, (b) => (this.dayBeyond = b));
+  }
+
+  /**
+   * Shows what's cached, then what the server has for days outside the synced calendar
+   * (nothing is asked when there are none). `current` turns false once another day is showing.
+   */
+  async #show(from: Date, to: Date, current: () => boolean, show: (events: CalendarEvent[]) => void, was: Beyond, beyond: (b: Beyond) => void) {
+    const cached = await fetchEvents(from, to);
+    if (!current()) return;
+    show(cached);
+    const today = startOfDay(new Date());
+    if (from >= addDays(today, -NEAR.back) && to <= addDays(today, NEAR.ahead)) return beyond({ loading: false, failed: [] });
+    // Asked again after every change to the calendar: what's known about these days stands until then.
+    const days = `${localDate(from)} ${localDate(to)}`;
+    const again = was.days === days;
+    if (!again) beyond({ loading: false, failed: [] });
+    void (async () => {
+      await new Promise((r) => setTimeout(r, SETTLE_MS));
+      if (!current()) return;
+      const slow = setTimeout(() => current() && !again && beyond({ loading: true, failed: [] }), SLOW_MS);
+      const failed = await api.fetchEvents(from.toISOString(), to.toISOString(), localDate(from), localDate(to)).catch(() => ["your accounts"]);
+      clearTimeout(slow);
+      if (!current()) return;
+      const events = await fetchEvents(from, to);
+      if (!current()) return;
+      show(events);
+      beyond({ loading: false, failed, days });
+    })();
   }
 
   async goToDay(d: Date) {

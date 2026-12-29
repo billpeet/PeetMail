@@ -32,6 +32,8 @@ import type { HelpPage } from "./docs";
 import { getBody, prefetchBody } from "./bodies";
 import type { Snippet } from "./snippets";
 import { hasOwnText, startingSignature, withSignature } from "./signatures";
+import { mergeFiles } from "./draftFiles";
+import { attached, going } from "./pictures";
 import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
 import { visibility } from "./accounts.svelte";
@@ -62,7 +64,7 @@ export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
 
 /** The pages of Settings, in sidebar order. */
-export type SettingsPage = "accounts" | "mail" | "calendar" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
+export type SettingsPage = "accounts" | "mail" | "away" | "calendar" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
 
 export type ComposerState = {
   /** The account it's sent from. */
@@ -101,7 +103,7 @@ export type ComposerState = {
 export function worthKeeping(c: ComposerState): boolean {
   const typed = (s: string) => s.trim().length > 0;
   // The signature it opened with isn't something you wrote.
-  if ((c.html ? hasOwnText(c.html) : typed(c.body)) || c.attachments.length) return true;
+  if ((c.html ? hasOwnText(c.html) : typed(c.body)) || going(c.attachments, c.html).length) return true;
   if (c.kind === "new") return typed(c.to) || typed(c.cc) || typed(c.bcc) || typed(c.subject);
   if (c.kind === "forward") return typed(c.to) || typed(c.cc) || typed(c.bcc) || c.droppedAttachments.length > 0;
   return typed(c.bcc);
@@ -121,7 +123,7 @@ function draftRow(d: SavedDraft): ThreadRow {
     messageCount: 1,
     unreadCount: 0,
     isFlagged: false,
-    hasAttachments: d.draft.attachments.length > 0,
+    hasAttachments: attached(d.draft.attachments).length > 0,
     sortAt: d.updatedAt,
     reminder: false,
     noReply: false,
@@ -149,6 +151,12 @@ export function withDraftRows(rows: ThreadRow[], drafts: SavedDraft[], complete:
 /** What each open composer last saved (or opened with), so closing one unchanged doesn't
  * save over a newer version of its draft from Outlook or Gmail. */
 const lastSaved = new WeakMap<ComposerState, string>();
+
+/** The ids of the files it had then. */
+function hadFiles(c: ComposerState): number[] | null {
+  const last = lastSaved.get(c);
+  return last ? (JSON.parse(last)[1] as DraftDoc).attachments.map((f) => f.id) : null;
+}
 
 const draftDoc = (c: ComposerState): DraftDoc => ({
   kind: c.kind,
@@ -1459,7 +1467,8 @@ class MailStore {
     return this.#queueDraftOp(async () => {
       if (this.#sending === c) return;
       if (!worthKeeping(c)) {
-        if (c.draftId !== null) await api.deleteDraft(c.draftId);
+        // Its files are pictures taken out of the text: Ctrl+Z can bring them back while it's open.
+        if (c.draftId !== null && !(await api.dropEmptyDraft(c.draftId, hadFiles(c)))) return;
         c.draftId = null;
         lastSaved.delete(c);
         return;
@@ -1467,7 +1476,7 @@ class MailStore {
       const doc = $state.snapshot(draftDoc(c)) as DraftDoc;
       const json = JSON.stringify([c.accountId, doc]);
       if (c.draftId !== null && lastSaved.get(c) === json) return; // nothing new
-      c.draftId = await api.saveDraft(c.draftId, c.accountId, doc);
+      c.draftId = await api.saveDraft(c.draftId, c.accountId, doc, hadFiles(c));
       lastSaved.set(c, json);
     })
       .then(() => this.refreshDrafts())
@@ -1551,12 +1560,47 @@ class MailStore {
     } catch {
       return;
     }
+    this.#takeFiles();
     // The Inbox's draft rows follow, the selection staying where it was.
     if (this.#draftRowsHere || this.threads.some((t) => t.draftId !== undefined)) {
       const keep = this.current;
       this.threads = this.#mergeDrafts(this.threads, this.#exhausted);
       const idx = keep ? this.threads.findIndex((t) => t.accountId === keep.accountId && t.conversationId === keep.conversationId) : -1;
       this.selected = idx >= 0 ? idx : Math.min(this.selected, Math.max(0, this.threads.length - 1));
+    }
+  }
+
+  /** A file attached to the open draft in Outlook or Gmail shows here too. (A save before that
+   * keeps it: see `had` in `saveDraft`.) */
+  #takeFiles() {
+    const c = this.#composer;
+    const last = c && lastSaved.get(c);
+    const d = this.drafts.find((x) => x.id === c?.draftId && x.accountId === c.accountId);
+    if (!c || !last || !d || this.#sending === c) return;
+    const [account, doc] = JSON.parse(last) as [number, DraftDoc];
+    const merged = mergeFiles(c.attachments, doc.attachments, d.draft.attachments);
+    if (!merged) {
+      // Shown already, but a save from before it came has just finished: it's known now, so taking
+      // it out here counts.
+      if (d.draft.attachments.some((f) => !doc.attachments.some((x) => x.id === f.id))) {
+        lastSaved.set(c, JSON.stringify([account, { ...doc, attachments: d.draft.attachments }]));
+      }
+      return;
+    }
+    // Nothing of yours is left in it, and saving that would delete the draft: show what's there now.
+    if (!worthKeeping({ ...c, attachments: merged.files })) {
+      if (this.pendingFiles > 0) return; // but something is on its way into it
+      this.#composer = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id };
+      lastSaved.set(this.#composer!, JSON.stringify([d.accountId, draftDoc(this.#composer!)]));
+      return;
+    }
+    const unchanged = JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) === last;
+    c.attachments = merged.files;
+    // With nothing else to save this isn't an edit: what was written there meanwhile stays.
+    lastSaved.set(c, JSON.stringify([account, { ...doc, attachments: unchanged ? merged.files : d.draft.attachments }]));
+    if (merged.came.length) {
+      const where = this.accountOf(c.accountId)?.provider === "google" ? "Gmail" : "Outlook";
+      this.showToast({ text: `Attached in ${where}: ${merged.came.map((f) => f.name).join(", ")}` });
     }
   }
 
@@ -1651,9 +1695,10 @@ class MailStore {
         body: c.body,
         html: c.html,
         sendAt: sendAt?.toISOString(),
-        attachments: c.attachments.map((f) => f.id),
+        attachments: going(c.attachments, c.html).map((f) => f.id),
         droppedAttachments: c.kind === "forward" ? c.droppedAttachments : [],
         draftId: c.draftId,
+        had: hadFiles(c),
         conversationId: c.conversationId,
         remindAt: c.remindAt,
       });
@@ -1665,6 +1710,7 @@ class MailStore {
       this.#sendQueued(out, out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…");
     } catch (e) {
       this.showToast({ text: String(e), error: true });
+      this.refreshDrafts(); // it may be about a file attached elsewhere
     } finally {
       if (this.#sending === c) this.#sending = null;
     }
@@ -1703,6 +1749,7 @@ class MailStore {
       // Back on its draft (out of Drafts while it was being sent).
       draftId: d.draftId ?? null,
     };
+    lastSaved.set(this.composer!, JSON.stringify([q.accountId, draftDoc(this.composer!)]));
     this.refreshDrafts();
     return true;
   }

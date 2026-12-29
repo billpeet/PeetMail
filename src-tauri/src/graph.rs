@@ -23,6 +23,17 @@ pub fn base() -> &'static str {
 /// Immutable IDs survive moves between folders, so an archived message keeps its id.
 pub const PREFER_IMMUTABLE: &str = r#"IdType="ImmutableId""#;
 
+/// When a request is made again by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Again {
+    /// Whenever the server is busy (429, 503).
+    Busy,
+    /// Only when it was turned down (429). After a 503 it may have been done all the same, and
+    /// what it adds would be there twice.
+    TurnedDown,
+    Never,
+}
+
 const MAX_RETRIES: u32 = 5;
 /// Quota errors wait 5, 10, 20, 40s (or the server's Retry-After) before giving up.
 const QUOTA_RETRIES: u32 = 4;
@@ -49,15 +60,14 @@ pub async fn request(
     body: Option<&Value>,
     prefer: &[&str],
 ) -> Result<Value> {
-    let res = send(http, token, method, url, body, prefer, true).await?;
+    let res = send(http, token, method, url, body, prefer, Again::Busy).await?;
     body_of(res).await
 }
 
-/// `request`, asking only once. For what mustn't happen twice: a busy server (503) may have
-/// done it all the same, and only the first answer says so. Nor is a 429
-/// waited out here: the draft may have been changed by the time it's asked again.
-pub async fn request_once(http: &reqwest::Client, token: &str, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
-    body_of(send(http, token, method, url, body, prefer, false).await?).await
+/// `request`, for what mustn't happen twice.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_again(http: &reqwest::Client, token: &str, method: Method, url: &str, body: Option<&Value>, prefer: &[&str], again: Again) -> Result<Value> {
+    body_of(send(http, token, method, url, body, prefer, again).await?).await
 }
 
 async fn body_of(res: reqwest::Response) -> Result<Value> {
@@ -70,7 +80,7 @@ async fn body_of(res: reqwest::Response) -> Result<Value> {
 
 /// GET returning raw bytes (attachment `$value`, images).
 pub async fn get_bytes(http: &reqwest::Client, token: &str, url: &str) -> Result<Vec<u8>> {
-    let res = send(http, token, Method::GET, url, None, &[], true).await?;
+    let res = send(http, token, Method::GET, url, None, &[], Again::Busy).await?;
     Ok(res.bytes().await?.to_vec())
 }
 
@@ -95,7 +105,7 @@ async fn send(
     url: &str,
     body: Option<&Value>,
     prefer: &[&str],
-    again: bool,
+    again: Again,
 ) -> Result<reqwest::Response> {
     let method_name: &'static str = match method {
         Method::GET => "GET",
@@ -116,9 +126,14 @@ async fn send_with_retries(
     url: &str,
     body: Option<&Value>,
     prefer: &[&str],
-    again: bool,
+    again: Again,
 ) -> Result<reqwest::Response> {
     let mut attempt = 0;
+    let waits_out = |s: StatusCode| match again {
+        Again::Busy => s == StatusCode::TOO_MANY_REQUESTS || s == StatusCode::SERVICE_UNAVAILABLE,
+        Again::TurnedDown => s == StatusCode::TOO_MANY_REQUESTS,
+        Again::Never => false,
+    };
     loop {
         let mut req = http
             .request(method.clone(), url)
@@ -143,8 +158,7 @@ async fn send_with_retries(
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        let throttled = status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE;
-        if again && throttled && attempt < MAX_RETRIES {
+        if waits_out(status) && attempt < MAX_RETRIES {
             let wait = retry_after.unwrap_or(2u64.pow(attempt));
             telemetry::count("peetmail.http.throttled", 1, &[attr(Key::Provider, api_of(url)), attr(Key::Status, status.as_u16())]);
             log::warn!("throttled ({status}), retrying in {wait}s");
@@ -156,7 +170,7 @@ async fn send_with_retries(
         let body: Value = res.json().await.unwrap_or_default();
         let message = body["error"]["message"].as_str().unwrap_or("unknown error").to_string();
         // Google reports quota as 403 (rateLimitExceeded / "Quota exceeded"): wait longer.
-        if again && status == StatusCode::FORBIDDEN && is_quota_error(&body) && attempt < QUOTA_RETRIES {
+        if again != Again::Never && status == StatusCode::FORBIDDEN && is_quota_error(&body) && attempt < QUOTA_RETRIES {
             let wait = retry_after.unwrap_or(5 * 2u64.pow(attempt)).min(60);
             log::warn!("quota exceeded, retrying in {wait}s: {message}");
             tokio::time::sleep(Duration::from_secs(wait)).await;

@@ -62,8 +62,8 @@ export type ThreadRow = {
   reminder: boolean;
   /** Back because nobody replied by the time you set. */
   noReply: boolean;
-  /** With that, or while waiting for a reply: who hasn't ("Priya Nair +2"). */
-  waitingOn?: string;
+  /** Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet. */
+  sentTo?: string;
   /** A new-message draft shown in the Inbox among the conversations (its local id). */
   draftId?: number;
   /** For a draft row: who it's to. */
@@ -131,6 +131,8 @@ export type SendInput = {
   droppedAttachments?: string[];
   /** The saved draft this is (sending removes it). */
   draftId?: number | null;
+  /** As for `saveDraft`. With a file it doesn't know of, it isn't sent. */
+  had?: number[] | null;
   /** The conversation it answers (kept with its draft until it has gone). */
   conversationId?: string | null;
   /** Remind me then (UTC ISO) if nobody has replied. */
@@ -157,7 +159,14 @@ export type DraftDoc = {
 /** A saved draft. */
 export type SavedDraft = { id: number; accountId: number; updatedAt: string; draft: DraftDoc };
 /** A file attached in the composer (its bytes wait in Rust until the message has gone). */
-export type DraftFile = { id: number; name: string; mime: string; size: number };
+export type DraftFile = {
+  id: number;
+  name: string;
+  mime: string;
+  size: number;
+  /** A picture in the text, which shows it as `cid:` this. */
+  contentId?: string;
+};
 
 /** Shared to PeetMail from another app; the files are already draft attachments. */
 export type Shared = { subject: string | null; text: string | null; files: DraftFile[]; failed: string[] };
@@ -309,6 +318,34 @@ export type ServerSearchOutcome = {
   failed: string[];
 };
 
+/** Who gets out-of-office replies: only your organisation, your contacts too, or everyone. */
+export type Audience = "none" | "contacts" | "all";
+
+/** Out-of-office replies as the mail server has them. */
+export type OutOfOffice = {
+  on: boolean;
+  /** UTC. Without them it's on until it's turned off. */
+  start: string | null;
+  end: string | null;
+  message: string;
+  /** What people outside your organisation get, when it's something else (Outlook). */
+  externalMessage: string | null;
+  external: Audience;
+};
+
+/** A null message stays as it is on the server. `seen`: what the form was filled in from; it isn't
+ * saved over anything newer. */
+export type OutOfOfficeChange = {
+  on: boolean;
+  start: string | null;
+  end: string | null;
+  message: string | null;
+  same: boolean;
+  externalMessage: string | null;
+  external: Audience;
+  seen: Pick<OutOfOffice, "message" | "externalMessage" | "external">;
+};
+
 export const api = {
   bootstrap: () => invoke<Bootstrap>("bootstrap"),
   setClientId: (clientId: string) => invoke<void>("set_client_id", { clientId }),
@@ -352,11 +389,17 @@ export const api = {
   /** Timed events by UTC instants [from, to); all-day events by local dates [fromDate, toDate). */
   listEvents: (from: string, to: string, fromDate: string, toDate: string) =>
     invoke<CalendarEvent[]>("list_events", { from, to, fromDate, toDate }),
+  /** Fetches the days of a range outside the synced calendar. Resolves with the accounts that couldn't be asked. */
+  fetchEvents: (from: string, to: string, fromDate: string, toDate: string) => invoke<string[]>("fetch_events", { from, to, fromDate, toDate }),
   inviteEvent: (messageId: number) => invoke<Invite | null>("invite_event", { messageId }),
   listRooms: (accountId: number) => invoke<RoomList>("list_rooms", { accountId }),
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */
   meetingProvider: (accountId: number) => invoke<string | null>("meeting_provider", { accountId }),
   /** Sign a known account in again in place (new tokens, optionally extra permissions); keeps its mail. */
+  outOfOffice: (accountId: number) => invoke<{ access: boolean; settings: OutOfOffice | null }>("out_of_office", { accountId }),
+  /** Asks for the permission it needs, in the browser. */
+  connectOutOfOffice: (accountId: number) => invoke<void>("connect_out_of_office", { accountId }),
+  setOutOfOffice: (accountId: number, change: OutOfOfficeChange) => invoke<OutOfOffice>("set_out_of_office", { accountId, change }),
   reconnectAccount: (accountId: number, addScopes?: string[]) => invoke<Account>("reconnect_account", { accountId, addScopes: addScopes ?? null }),
   createEvent: (accountId: number, event: NewEvent) => invoke<CalendarEvent>("create_event", { accountId, event }),
   eventDetail: (accountId: number, remoteId: string) => invoke<EventDetail>("event_detail", { accountId, remoteId }),
@@ -410,17 +453,24 @@ export const api = {
   undo: () => invoke<string | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
   sendMessage: (input: SendInput) => invoke<SendOutcome>("send_message", { input }),
-  /** Hands a file's bytes to Rust as the raw request body. */
-  addDraftFile: async (file: File) =>
+  /** Hands a file's bytes to Rust as the raw request body. `inText`: a picture for the text. */
+  addDraftFile: async (file: File, inText = false) =>
     invoke<DraftFile>("add_draft_file", new Uint8Array(await file.arrayBuffer()), {
-      headers: { "x-file-name": encodeURIComponent(file.name), "x-file-type": file.type },
+      headers: { "x-file-name": encodeURIComponent(file.name), "x-file-type": file.type, ...(inText ? { "x-file-inline": "1" } : {}) },
     }),
+  /** A picture in a draft's text, as a data URI. */
+  draftPicture: (id: number) => invoke<string>("draft_picture", { id }),
   removeDraftFiles: (ids: number[]) => invoke<void>("remove_draft_files", { ids }),
   /** Saves (or updates, with its id) a draft. Returns its id. */
-  saveDraft: (id: number | null, accountId: number, draft: DraftDoc) => invoke<number>("save_draft", { id, accountId, draft }),
+  /** `had`: the ids of the files it had when it was last saved or opened. What a sync attached to it
+   * since, or took out, stays that way. */
+  saveDraft: (id: number | null, accountId: number, draft: DraftDoc, had: number[] | null) => invoke<number>("save_draft", { id, accountId, draft, had }),
   listDrafts: () => invoke<SavedDraft[]>("list_drafts"),
   /** Discards a draft and its files. */
-  deleteDraft: (id: number) => invoke<void>("delete_draft", { id }),
+  deleteDraft: (id: number) => invoke<boolean>("delete_draft", { id }),
+  /** Removes a draft with nothing left in it, but not its files. `had` as for `saveDraft`: with a file
+   * attached elsewhere since, it stays. Returns whether it went. */
+  dropEmptyDraft: (id: number, had: number[] | null) => invoke<boolean>("delete_draft", { id, keepFiles: true, had }),
   cancelSend: (id: number) => invoke<QueuedSend | null>("cancel_send", { id }),
   scheduledSends: () => invoke<QueuedSend[]>("scheduled_sends"),
   suggestContacts: (prefix: string) => invoke<Contact[]>("suggest_contacts", { prefix }),

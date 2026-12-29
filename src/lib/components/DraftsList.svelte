@@ -7,6 +7,7 @@
   import { mail } from "#lib/mail.svelte.js";
   import { listDate } from "#lib/format.js";
   import type { SavedDraft } from "#lib/api.js";
+  import { attached } from "#lib/pictures.js";
   import { Paperclip } from "@lucide/svelte";
 
   let active = $state(0);
@@ -63,7 +64,7 @@
               <span class="text-ink-100">{d.draft.subject || "(no subject)"}</span>
               <span class="ml-2 text-ink-500">{d.draft.body.split("\n").find((l) => l.trim()) ?? ""}</span>
             </span>
-            {#if d.draft.attachments.length}<Paperclip size={13} class="shrink-0 text-ink-500" aria-label="Has attachments" />{/if}
+            {#if attached(d.draft.attachments).length}<Paperclip size={13} class="shrink-0 text-ink-500" aria-label="Has attachments" />{/if}
             <span data-testid="draft-when" class="w-24 shrink-0 text-right text-xs text-ink-500">{listDate(d.updatedAt)}</span>
           </button>
         </li>

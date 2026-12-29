@@ -63,6 +63,7 @@
   </p>
   <p class="text-xs text-ink-500">
     Queries: <code>from:</code> <code>to:</code> <code>subject:</code> <code>is:unread</code> <code>is:flagged</code>
-    <code>is:focused</code> <code>is:other</code> <code>is:invite</code> <code>has:attachment</code>, free text, <code>-</code> to negate.
+    <code>is:focused</code> <code>is:other</code> <code>is:invite</code> <code>has:attachment</code>
+    <code>after:</code> <code>before:</code> <code>on:</code> a date, free text, <code>-</code> to negate.
   </p>
 </form>

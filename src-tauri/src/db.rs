@@ -38,6 +38,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0026_outbox_server_draft.sql"),
     include_str!("../migrations/0027_list_folders_again.sql"),
     include_str!("../migrations/0028_mail_partly_checked.sql"),
+    include_str!("../migrations/0029_events_outside.sql"),
+    include_str!("../migrations/0030_pictures.sql"),
+    include_str!("../migrations/0031_draft_file_remote.sql"),
 ];
 
 pub struct Db {
@@ -265,9 +268,9 @@ pub struct ThreadRow {
     pub reminder: bool,
     /// Back because nobody replied (followups.rs).
     pub no_reply: bool,
-    /// With that, or while waiting: who hasn't ("Priya Nair +2").
+    /// Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_on: Option<String>,
+    pub sent_to: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1105,6 +1108,7 @@ pub fn list_threads(
 ) -> Result<Vec<ThreadRow>> {
     use rusqlite::types::Value as V;
     let mut params: Vec<V> = Vec::new();
+    let sent = matches!(scope, Scope::Role("sentitems"));
     let scope_sql = scope.sql(conn, &mut params)?;
     params.extend(filter.params.iter().cloned());
     let cursor_sql = match cursor {
@@ -1127,7 +1131,8 @@ pub fn list_threads(
            WINDOW w AS (PARTITION BY account_id, conversation_id ORDER BY received_at DESC, id DESC)
          )
          SELECT id, account_id, conversation_id, subject, from_name, from_address, received_at, preview,
-                cnt, unread, is_flagged, has_attachments, sort_at, {NO_REPLY}
+                cnt, unread, is_flagged, has_attachments, sort_at, {NO_REPLY},
+                COALESCE(NULLIF(to_json, '[]'), cc_json)
          FROM ranked m
          WHERE rn = 1 {cursor_sql}
          ORDER BY sort_at DESC, id DESC
@@ -1152,12 +1157,13 @@ pub fn list_threads(
             reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
             sort_at: r.get(12)?,
             no_reply: r.get(13)?,
-            waiting_on: None,
+            // In Sent, who it went to: from is always you.
+            sent_to: sent.then(|| r.get::<_, Option<String>>(14)).transpose()?.map(|to| to.as_deref().and_then(crate::followups::names).unwrap_or_else(|| "undisclosed recipients".into())),
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<ThreadRow>>>()?;
     for t in rows.iter_mut().filter(|t| t.no_reply) {
-        t.waiting_on = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
+        t.sent_to = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
     }
     Ok(rows)
 }
@@ -1417,7 +1423,7 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
                 reminder: r.get::<_, String>(13)? > r.get::<_, String>(6)?,
                 sort_at: r.get(13)?,
                 no_reply: r.get(14)?,
-                waiting_on: None,
+                sent_to: None,
             },
             opened_at: r.get(12)?,
         })
@@ -1454,7 +1460,7 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
                 reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
                 sort_at: r.get(12)?,
                 no_reply: r.get(13)?,
-                waiting_on: None,
+                sent_to: None,
             })
         })
         .optional()?;
@@ -1685,6 +1691,28 @@ mod tests {
         migrate(&mut c).unwrap();
         let link = |f: i64| c.query_row("SELECT delta_link FROM folders WHERE id = ?1", [f], |r| r.get::<_, Option<String>>(0)).unwrap();
         assert_eq!((link(big), link(small).as_deref(), link(gmail).as_deref()), (None, None, Some("link")));
+    }
+
+    #[test]
+    fn drafts_from_before_their_attachments_were_noted_keep_them_and_come_in_again() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 30).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, token_blob) VALUES (1, 'microsoft', 'b@x.com', x'00');
+               INSERT INTO draft_files (id, name, mime, size, data) VALUES (4, 'plan.pdf', 'application/pdf', 3, x'010203'), (9, 'b.txt', '', 1, x'00');
+               INSERT INTO drafts (id, account_id, data, remote_id, remote_version, dirty) VALUES
+                 (1, 1, '{"imported":true}', 'R1', 'v', 0), (2, 1, '{"imported":true}', 'R2', 'v', 1), (3, 1, '{"kind":"reply"}', 'R3', 'v', 0), (4, 1, 'unreadable', 'R4', 'v', 0);"#,
+        )
+        .unwrap();
+        migrate(&mut c).unwrap();
+        assert_eq!(crate::draft_files::data(&c, 4).unwrap().as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(crate::draft_files::remote_id(&c, 4).unwrap().as_deref(), Some(""), "not known which it is in Outlook");
+        crate::draft_files::remove(&c, &[9]).unwrap();
+        assert_eq!(crate::draft_files::add(&c, "c.txt", "", b"x").unwrap().id, 10);
+        // Its pictures were left out: an unchanged one from Outlook is fetched again.
+        let versions: Vec<Option<String>> = c.prepare("SELECT remote_version FROM drafts ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|v| v.unwrap()).collect();
+        assert_eq!(versions[0], Some(crate::drafts::unnoted("v")));
+        assert_eq!(versions[1..], [Some("v".into()), Some("v".into()), Some("v".into())]);
     }
 
     #[test]
@@ -2350,6 +2378,16 @@ mod tests {
             };
             assert_eq!(convs(Mailbox::Inbox), ["c-inbox"]);
             assert_eq!(convs(Mailbox::Sent), ["c-sent"]);
+            // Sent says who each went to; other lists who it's from.
+            for (id, to, cc, shown) in [
+                ("s1", r#"[{"name":"Priya","address":"p@x.com"},{"name":null,"address":"s@x.com"}]"#, "[]", "Priya +1"),
+                ("s1", "[]", r#"[{"name":null,"address":"s@x.com"}]"#, "s@x.com"),
+                ("s1", "[]", "[]", "undisclosed recipients"),
+            ] {
+                c.execute("UPDATE messages SET to_json = ?2, cc_json = ?3 WHERE remote_id = ?1", params![id, to, cc])?;
+                let to = |m: Mailbox| list_threads(c, m.scope(), &crate::query::compile(""), None, 10).unwrap().into_iter().find(|t| t.conversation_id == "c-sent").unwrap().sent_to;
+                assert_eq!((to(Mailbox::Sent).as_deref(), to(Mailbox::All)), (Some(shown), None));
+            }
             assert_eq!(convs(Mailbox::Done), ["c-done", "c-done-b"]);
             assert_eq!(convs(Mailbox::Trash), ["c-trash"]);
             assert_eq!(convs(Mailbox::Junk), ["c-junk"]);

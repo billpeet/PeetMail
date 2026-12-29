@@ -24,6 +24,9 @@ const DEFAULT_BASE: &str = "https://www.googleapis.com/calendar/v3";
 static BASE: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| crate::testenv::get("PEETMAIL_GCAL_URL").unwrap_or_else(|| DEFAULT_BASE.to_string()));
 
+/// The permission it takes (auth::GOOGLE_SCOPES). Google lets you leave out single ones.
+pub const SCOPE: &str = "calendar.events";
+
 fn events_url() -> String {
     format!("{}/calendars/primary/events", *BASE)
 }
@@ -195,6 +198,7 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
                             calendar::delete_event(&tx, account_id, id)?;
                         } else if let Some(e) = parse_event(item) {
                             seen.insert(e.remote_id.clone());
+                            calendar::forget_outside(&tx, account_id, id)?;
                             calendar::upsert_event(&tx, account_id, &e)?;
                         }
                     }
@@ -225,6 +229,25 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
             let _ = app.emit(calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": account_id }));
         }
         return Ok(());
+    }
+}
+
+/// Every event in `[from, to)`, for days outside the synced window (calendar::fetch_range).
+pub async fn list_range(state: &AppState, account_id: i64, from: &str, to: &str) -> Result<Vec<EventUpsert>> {
+    let mut events = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut q = vec![("singleEvents", "true"), ("maxResults", "250"), ("timeMin", from), ("timeMax", to)];
+        if let Some(p) = &page_token {
+            q.push(("pageToken", p));
+        }
+        let url = url::Url::parse_with_params(&events_url(), &q).expect("valid url").to_string();
+        let page = call(state, account_id, Method::GET, &url, None).await?;
+        events.extend(page["items"].as_array().into_iter().flatten().filter(|e| e["status"] != "cancelled").filter_map(parse_event));
+        match page["nextPageToken"].as_str() {
+            Some(p) => page_token = Some(p.to_string()),
+            None => return Ok(events),
+        }
     }
 }
 

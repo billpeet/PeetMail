@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::error::{AppError, Result};
 use crate::gmail::{self, base};
 use crate::outbox::{Draft, DraftKind};
+use crate::pictures;
 use crate::sanitize;
 use crate::state::AppState;
 
@@ -280,14 +281,22 @@ async fn load_original(state: &AppState, account_id: i64, remote_id: &str, with_
     Ok((original, inline, attachments))
 }
 
-/// The forwarded attachments the user kept, then the files they attached.
-fn with_draft_files(state: &AppState, mut forwarded: Vec<Part>, d: &Draft) -> Result<Vec<Part>> {
-    forwarded.retain(|p| !d.dropped_attachments.contains(&p.filename));
-    for f in &d.attachments {
-        let data = state.db.with(|c| crate::draft_files::for_send(c, f))?;
-        forwarded.push(Part { filename: f.name.clone(), mime: f.mime.clone(), data, content_id: None });
-    }
-    Ok(forwarded)
+/// What a draft carries of its own, as (the pictures its text shows, the files attached).
+pub fn draft_parts(state: &AppState, content: &pictures::Content) -> Result<(Vec<Part>, Vec<Part>)> {
+    let shown = content
+        .pictures
+        .iter()
+        .map(|p| Ok(Part { filename: p.name.clone(), mime: p.mime.clone(), data: p.data(state)?, content_id: Some(p.cid.clone()) }))
+        .collect::<Result<_>>()?;
+    let files = content
+        .files
+        .iter()
+        .map(|f| {
+            let data = state.db.with(|c| crate::draft_files::for_send(c, f))?;
+            Ok(Part { filename: f.name.clone(), mime: f.mime.clone(), data, content_id: None })
+        })
+        .collect::<Result<_>>()?;
+    Ok((shown, files))
 }
 
 /// Sends a draft from a Gmail account. `reply_to` is the original's Gmail id for replies
@@ -301,7 +310,7 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
         .ok_or_else(|| AppError::Other("unknown account".into()))?;
     let from = format_address(account.display_name.as_deref(), &account.email);
 
-    let (original, inline, attachments) = match (d.kind, reply_to) {
+    let (original, mut inline, mut attachments) = match (d.kind, reply_to) {
         (DraftKind::New, _) => (None, vec![], vec![]),
         (kind, Some(rid)) => {
             let (o, i, a) = load_original(state, account_id, rid, kind == DraftKind::Forward).await?;
@@ -309,7 +318,12 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
         }
         (_, None) => return Err(AppError::Graph { status: 400, message: "reply has no original message".into() }),
     };
-    let attachments = with_draft_files(state, attachments, d)?;
+    let content = pictures::content(d);
+    let (shown, files) = draft_parts(state, &content)?;
+    inline.extend(shown);
+    // The forwarded attachments you kept, then the files you attached.
+    attachments.retain(|p| !d.dropped_attachments.contains(&p.filename));
+    attachments.extend(files);
 
     let mut to = d.to.clone();
     if to.is_empty() && matches!(d.kind, DraftKind::Reply | DraftKind::ReplyAll)
@@ -317,7 +331,7 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
         to.push(o.from.clone());
     }
     let subject = subject_for(d.kind, &d.subject, original.as_ref().map(|o| o.subject.as_str()).unwrap_or(""));
-    let (text, html) = compose_bodies(d.kind, &d.body, d.html_body(), original.as_ref());
+    let (text, html) = compose_bodies(d.kind, &d.body, content.html, original.as_ref());
     let threading = original.as_ref().filter(|_| d.kind != DraftKind::Forward);
     let in_reply_to = threading.and_then(|o| o.message_id.clone());
     let references = threading.and_then(|o| match (&o.references, &o.message_id) {

@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::db::{self, Account, Folder, MessageUpsert};
 use crate::error::{AppError, Result};
-use crate::graph::{self, PREFER_IMMUTABLE};
+use crate::graph::{self, Again, PREFER_IMMUTABLE};
 use crate::{outbox, sanitize};
 use crate::state::AppState;
 
@@ -77,15 +77,16 @@ pub async fn graph_call(
     }
 }
 
-/// `graph_call`, asking only once (`graph::request_once`). A 401 is a clear no, so that one
-/// is asked again.
-pub async fn graph_call_once(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
+/// `graph_call`, for what mustn't happen twice: `again` says what it may ask again after. (A
+/// 401 always: that's a clear no.)
+#[allow(clippy::too_many_arguments)]
+pub async fn graph_call_again(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str], again: Again) -> Result<Value> {
     let token = state.access_token(account_id).await?;
-    match graph::request_once(&state.http, &token, method.clone(), url, body, prefer).await {
+    match graph::request_again(&state.http, &token, method.clone(), url, body, prefer, again).await {
         Err(AppError::Graph { status: 401, .. }) => {
             state.invalidate_access_token(account_id).await;
             let token = state.access_token(account_id).await?;
-            graph::request_once(&state.http, &token, method, url, body, prefer).await
+            graph::request_again(&state.http, &token, method, url, body, prefer, again).await
         }
         other => other,
     }
@@ -199,6 +200,7 @@ async fn sync_account(app: &Core, state: &AppState, account: &Account) -> Result
     match crate::draft_sync::pull(state, account.id).await {
         Ok(true) => {
             let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+            crate::outbox::kick(app.clone()); // one of them may have something to put up
         }
         Ok(false) => {}
         Err(e) => log::warn!("drafts sync failed for account {}: {e}", account.id),
@@ -635,7 +637,10 @@ pub fn parse_message(v: &Value) -> MessageUpsert {
 
 /// Searches the whole mailbox (Graph `$search`, KQL from `query::graph_search`) and keeps
 /// what it finds for the open search. Returns how many messages it found.
-pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: usize, generation: u64) -> Result<usize> {
+/// `in_dates`: whether a message received then is in the query's dates.
+pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: usize, generation: u64, in_dates: impl Fn(Option<&str>) -> bool) -> Result<usize> {
+    /// Newest first, a busy day after the ones asked for can fill the first page.
+    const PAGES: usize = 5;
     let url = Url::parse_with_params(
         &format!("{}/me/messages", graph::base()),
         &[
@@ -645,8 +650,18 @@ pub async fn search_server(state: &AppState, account_id: i64, kql: &str, limit: 
         ],
     )
     .expect("valid url");
-    let page = graph_get(state, account_id, url.as_str(), &[PREFER_IMMUTABLE]).await?;
-    keep_search_results(state, account_id, &page, true, generation)
+    let (mut next, mut found, mut kept) = (Some(url.to_string()), 0, 0);
+    for _ in 0..PAGES {
+        let Some(url) = next.filter(|_| found < limit && crate::server_search::still_open(generation)) else { break };
+        let mut page = graph_get(state, account_id, &url, &[PREFER_IMMUTABLE]).await?;
+        if let Some(items) = page["value"].as_array_mut() {
+            items.retain(|m| in_dates(m["receivedDateTime"].as_str()));
+            found += items.len();
+        }
+        kept += keep_search_results(state, account_id, &page, true, generation)?;
+        next = page["@odata.nextLink"].as_str().map(String::from);
+    }
+    Ok(kept)
 }
 
 /// Fetches the rest of a conversation opened from server search results (its other messages

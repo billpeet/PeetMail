@@ -63,25 +63,27 @@ Everything has a keyboard shortcut. The ones to start with:
 
 The mouse works too, everywhere.
 
-The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent, Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), along with the ones [waiting for a reply](#if-nobody-replies), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
+The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent (which shows who you wrote to), Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), along with the ones [waiting for a reply](#if-nobody-replies), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
 
 Folders you've made in Outlook are under **Folders** in the sidebar (**g l**): type part of a name and press **Enter** to open one. Each shows its mail from your mail window. **l** moves the conversation you're on to a folder, and can also put it back in the Inbox or in Done; messages you sent stay in Sent. While a folder is open, **e** archives what's in it and **h** snoozes it (it comes back to your inbox). Anywhere else, **e** leaves mail that's already in a folder where it is, but **#** deletes the whole conversation, filed messages included. Make, rename and delete folders in Outlook; PeetMail picks up the changes. Gmail labels don't show as folders yet.
 
 **!** moves a conversation to Junk; in Gmail that's the same as Report spam. Check Junk (**g !**) now and then for real mail caught by mistake: **!** or **e** there marks it as not spam and moves it back to your inbox. Junk mail stays out of All mail and search.
 
-Search (**/**) looks through the mail on your PC as you type: words, `from:`, `to:`, `subject:`, `is:unread`, `has:attachment` and the rest. For anything older than your mail window, press **Ctrl+Enter** (or **Search the server for older mail** under the results) and PeetMail asks Microsoft or Gmail too, showing the newest 100 matches from each account among the others. You can open, reply to and file them like any mail. They aren't kept: closing the search lets them go again.
+Search (**/**) looks through the mail on your PC as you type: words, `from:`, `to:`, `subject:`, `is:unread`, `has:attachment` and the rest. `after:`, `before:` and `on:` take a date: `2026-10-03`, `2026-10`, `october`, `yesterday`, `monday`, `2w` (two weeks ago) or `"last week"`, so `from:sam after:october` is Sam's mail since 1 October. For anything older than your mail window, press **Ctrl+Enter** (or **Search the server for older mail** under the results) and PeetMail asks Microsoft or Gmail too, showing the newest 100 matches from each account among the others. You can open, reply to and file them like any mail. They aren't kept: closing the search lets them go again.
 
 A reply or forward opens under the conversation you're reading, so the messages you're answering stay in view above it. The original message is quoted under your reply when it's sent. **Esc** puts it away.
 
 What you write is saved as you type, so nothing is lost if you close the message or PeetMail closes unexpectedly. A message you close without sending stays as a draft: a new message shows at the top of your Inbox marked **Draft**, and a reply stays with the conversation it answers. Move on to another conversation mid-reply and the reply waits there; come back and it's under the messages again (press **r** to carry on with it). **Drafts** (**g d**) lists them all: **Enter** opens one, **#** throws it away. **Ctrl+Shift+D** (or the bin at the bottom of the message) throws away the message you're writing.
 
-Drafts are the same as in Outlook and Gmail: one you start here shows up there a few seconds later, and ones you start there show up here. If a draft is changed in both places, the last change wins.
+Drafts are the same as in Outlook and Gmail: one you start here shows up there a few seconds later, and ones you start there show up here. If a draft is changed in both places, the last change wins. If something is attached in Outlook to a draft that's waiting to be sent from here, it isn't sent: it's back in Drafts for you to check.
 
-Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; paste a picture on its own to attach it).
+Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; copy and paste those on their own).
+
+To put a picture in the text, paste it (a screenshot, say), or press **Ctrl+Shift+P** or click the picture button to pick one. It goes where the cursor is. Click it and press **Delete** to take it out again. A kind of picture that some mail apps can't show, such as HEIC, is attached instead.
 
 **Ctrl+Shift+C** and **Ctrl+Shift+B** add Cc and Bcc. People in Bcc get the message, but no one else sees their addresses.
 
-To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them, a screenshot included. A message can carry up to 25 MB of attachments. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
+To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them. (A pasted picture goes in the text: drag it on to attach it.) A message can carry up to 25 MB of attachments and pictures. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
 
 ### Several conversations at once
 
@@ -105,6 +107,12 @@ Some people answer inside the quoted text. PeetMail leaves a message whole when 
 
 Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to; you see what it says first), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
+## Out of office
+
+Under **Settings → Out of office**, turn on replies for an account and write what they say. Leave the dates empty to start now, or choose when they start and end. With Outlook you can write another message for people outside your organisation. It starts as a copy of the first; after that, changes to one don't touch the other. The first time, PeetMail asks for permission in your browser.
+
+Outlook or Gmail sends the replies, so they go out with your PC off, and what you set in either place shows in both. While they're on, **Out of office** shows at the bottom of the window; click it to turn them off.
+
 ## Your mail on this PC
 
 PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
@@ -112,6 +120,8 @@ PeetMail keeps recent mail on your PC, so it opens instantly and you can read it
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 
 Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. Click a notification to open its conversation. Mail that a rule puts straight into a folder isn't announced unless you turn on **Include mail filed in folders**. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
+
+Your calendar from a month back to about four months ahead is kept on your PC, so it works offline. Go further and PeetMail fetches the days as you open them, and says so if it can't.
 
 PeetMail reminds you about calendar events at the time set on each one, even while you're using it. Click the reminder to open the event, or **Join** to go straight to an online meeting. Open an event to see its reminder, and press **e** there to change it. If your PC was asleep when a reminder was due, it shows when you're back, unless the event is over or started more than an hour ago. If Outlook or another app reminds you too, turn off **Event reminders** under **Settings → Notifications & startup**.
 

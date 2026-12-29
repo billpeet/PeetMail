@@ -9,7 +9,9 @@ Each account can have its own signature. PeetMail adds it under new messages, an
 3. Tick **Add to replies and forwards too** if you want it there as well.
 4. Click **Save signatures**.
 
-Pictures and the colours or fonts of a signature pasted from Outlook aren't kept yet.
+For a logo, paste the picture on its own or press **Ctrl+Shift+P** or click the picture button. A large one is made smaller, so it doesn't weigh down every message.
+
+The colours and fonts of a signature pasted from Outlook aren't kept, and neither are its pictures: paste those one by one.
 
 ## In the composer
 

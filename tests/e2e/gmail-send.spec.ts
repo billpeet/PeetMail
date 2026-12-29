@@ -226,3 +226,26 @@ test("a Gmail draft comes in and is sent through Gmail's copy, in its thread", a
   expect(html).toContain(", sending from PeetMail");
   expect(gmail.state.drafts.size).toBe(0);
 });
+
+test("a file replaced in Gmail by another of the same name is the one that comes in and is sent", async ({ inbox: page, gmail }) => {
+  await addGmail(page);
+  const plan = (text: string) => ({ attachments: [{ name: "plan.txt", text }] });
+  const { id } = await gmail.control("draft", { subject: "The plan", to: "lee@friends.example", html: "<div>Hi Lee</div>", ...plan("draft plan") });
+  const sync = async () => {
+    await page.keyboard.press("Control+r");
+    await waitForSyncIdle(page);
+  };
+  await sync();
+  await page.keyboard.press("g");
+  await page.keyboard.press("d");
+  await expect(page.getByTestId("draft-row")).toContainText("The plan");
+  await gmail.control("draft-update", { id, subject: "The final plan", ...plan("final plan") });
+  await sync();
+  await expect(page.getByTestId("draft-row")).toContainText("The final plan");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  const s = await sent(gmail);
+  expect(leaves(s.mime).at(-1)!.body.toString("utf8")).toBe("final plan");
+});

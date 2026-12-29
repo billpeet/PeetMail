@@ -5,9 +5,16 @@ let resolveRows: (rows: unknown[]) => void = () => {};
 const removed: number[] = [];
 const saved: { id: number | null; draft: Record<string, unknown> & { body: string } }[] = [];
 const deleted: number[] = [];
+/** Drafts deleted without their files. */
+const keptFiles: number[] = [];
 /** A save doesn't answer until this has. */
 let slowSave: Promise<void> = Promise.resolve();
-const sentInputs: { draftId?: number | null }[] = [];
+const sentInputs: { draftId?: number | null; had?: number[] | null }[] = [];
+/** The files each save says the draft had. */
+const hads: (number[] | null)[] = [];
+let takenBack: unknown = null;
+/** An emptied draft stays, as a file was attached to it elsewhere. */
+let staysFor = false;
 let listDrafts: () => Promise<unknown[]> = () => Promise.resolve([]);
 vi.mock("./api", () => ({
   api: {
@@ -20,8 +27,10 @@ vi.mock("./api", () => ({
     recentOpens: () => Promise.resolve([]),
     removeDraftFiles: (ids: number[]) => (removed.push(...ids), Promise.resolve()),
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
-    saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), slowSave.then(() => id ?? 100 + saved.length)),
-    deleteDraft: (id: number) => (deleted.push(id), Promise.resolve()),
+    cancelSend: () => Promise.resolve(takenBack),
+    saveDraft: (id: number | null, _account: number, draft: never, had: number[] | null) => (saved.push({ id, draft }), hads.push(had), slowSave.then(() => id ?? 100 + saved.length)),
+    deleteDraft: (id: number) => (deleted.push(id), Promise.resolve(true)),
+    dropEmptyDraft: (id: number, had: number[] | null) => (hads.push(had), staysFor ? Promise.resolve(false) : (deleted.push(id), keptFiles.push(id), Promise.resolve(true))),
     listDrafts: () => listDrafts(),
     scheduledSends: () => Promise.resolve([]),
   },
@@ -61,10 +70,121 @@ describe("drafts", () => {
   });
   const settle = () => new Promise((r) => setTimeout(r, 0));
   const reset = () => {
+    hads.length = 0;
     removed.length = 0;
     saved.length = 0;
     deleted.length = 0;
+    keptFiles.length = 0;
   };
+
+  const stored = (attachments: unknown[], over = {}) => [{ id: 7, accountId: 1, updatedAt: "", draft: { ...composer(), attachments, ...over } }];
+  const later = async () => {
+    await mail.refreshDrafts();
+    await settle();
+  };
+
+  it("a file attached elsewhere shows in the open draft, and a save says which files it knew", async () => {
+    reset();
+    mail.composer = null;
+    listDrafts = () => Promise.resolve(stored([file(1), file(2)], { subject: "Hi" }));
+    mail.openDraft(stored([file(1)], { subject: "Hi" })[0] as never);
+    const c = mail.composer!;
+    c.body = "typed before the list came";
+    mail.autosave(c);
+    await settle();
+    expect(hads).toEqual([[1]]);
+    await later();
+    expect(c.attachments.map((f) => f.id)).toEqual([1, 2]);
+    c.body = "typed after";
+    mail.autosave(c);
+    await settle();
+    expect(hads[1]).toEqual([1, 2]);
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
+
+  it("the only file taken out elsewhere doesn't delete the draft: what's there now shows", async () => {
+    reset();
+    mail.composer = null;
+    mail.openDraft(stored([file(1)])[0] as never);
+    listDrafts = () => Promise.resolve(stored([], { body: "Written in Outlook" }));
+    await later();
+    expect((mail.composer as ComposerState | null)?.body).toBe("Written in Outlook");
+    mail.autosave(mail.composer!);
+    await settle();
+    expect([saved, deleted]).toEqual([[], []]);
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
+
+  it("a draft emptied here stays for a file attached elsewhere, which then shows", async () => {
+    reset();
+    mail.composer = null;
+    mail.openDraft(stored([file(1)])[0] as never);
+    listDrafts = () => Promise.resolve(stored([file(2)]));
+    staysFor = true;
+    mail.composer!.attachments = [];
+    mail.autosave(mail.composer!);
+    await settle();
+    await settle();
+    staysFor = false;
+    expect(hads).toEqual([[1]]);
+    const c = mail.composer as ComposerState | null;
+    expect([c?.draftId, c?.attachments.map((f) => f.id)]).toEqual([7, [2]]);
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
+
+  it("a file that came while a save was on its way can be taken out again", async () => {
+    reset();
+    mail.composer = null;
+    listDrafts = () => Promise.resolve(stored([file(1), file(2)], { subject: "Hi" }));
+    mail.openDraft(stored([file(1)], { subject: "Hi" })[0] as never);
+    const c = mail.composer!;
+    let saves: () => void = () => {};
+    slowSave = new Promise((r) => (saves = r));
+    c.body = "typed";
+    mail.autosave(c);
+    await later(); // file 2 shows before the save answers
+    expect(c.attachments.map((f) => f.id)).toEqual([1, 2]);
+    saves();
+    await settle();
+    await settle();
+    c.attachments = c.attachments.filter((f) => f.id !== 2);
+    mail.autosave(c);
+    await settle();
+    expect(hads.at(-1)).toEqual([1, 2]);
+    expect(saved.at(-1)!.draft.attachments).toHaveLength(1);
+    slowSave = Promise.resolve();
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
+
+  it("the composer isn't replaced while a file is on its way into it", async () => {
+    reset();
+    mail.composer = null;
+    mail.openDraft(stored([file(1)])[0] as never);
+    const c = mail.composer!;
+    listDrafts = () => Promise.resolve(stored([], { body: "Written in Outlook" }));
+    mail.pendingFiles = 1;
+    await later();
+    expect(mail.composer).toBe(c);
+    mail.pendingFiles = 0;
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
+
+  it("a send taken back still notices a file attached elsewhere", async () => {
+    reset();
+    mail.composer = null;
+    takenBack = { accountId: 1, draft: { kind: "new", to: ["a@b.c"], cc: [], subject: "Hi", body: "x", html: "", attachments: [file(1)], draftId: 7 } };
+    listDrafts = () => Promise.resolve(stored([file(1), file(2)], { subject: "Hi" }));
+    await mail.unsend(1);
+    await later();
+    expect((mail.composer as ComposerState | null)?.attachments.map((f) => f.id)).toEqual([1, 2]);
+    await mail.discardComposer();
+    listDrafts = () => Promise.resolve([]);
+  });
 
   it("keeps only what you wrote or attached; a reply's own To and subject don't count", () => {
     expect(worthKeeping(composer())).toBe(false);
@@ -121,6 +241,26 @@ describe("drafts", () => {
     mail.composer = null;
     await settle();
     expect(deleted).toEqual([9]);
+  });
+
+  it("a picture taken out of the text is kept while the composer is open, and isn't sent", async () => {
+    reset();
+    const picture = { ...file(3), contentId: "a@peetmail" };
+    const c = composer({ kind: "reply", html: "<p></p>", draftId: 11, attachments: [picture] });
+    mail.composer = c;
+    mail.autosave(mail.composer!); // nothing left in it
+    await settle();
+    expect([deleted, keptFiles, removed]).toEqual([[11], [11], []]);
+    Object.assign(mail.composer!, { to: "p@x.com", html: "<p>ok</p>", body: "ok" });
+    await mail.send();
+    expect(sentInputs.at(-1)).toMatchObject({ attachments: [] });
+
+    // Closed instead: it goes.
+    reset();
+    mail.composer = composer({ kind: "reply", html: "<p></p>", attachments: [picture] });
+    mail.composer = null;
+    await settle();
+    expect(removed).toEqual([3]);
   });
 
   it("discarding removes the draft and its files", async () => {

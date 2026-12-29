@@ -2,11 +2,16 @@
 //!
 //!   from:contoso.com  to:sam  subject:invoice  is:unread  is:read  is:flagged
 //!   is:focused  is:other  is:invite  has:attachment  "exact phrase"  free words
+//!   before:2026-10-03  after:october  on:yesterday  after:"last week"  before:3m
+//!
+//! Dates are days, weeks, months or years on this PC's clock (see `period`). `after:`
+//! includes the day named and `before:` leaves it out, as in Gmail.
 //!
 //! Prefix any term with `-` to negate it. Terms are ANDed. Free words hit the FTS
 //! index (subject, sender, recipients, preview, and bodies once fetched) as prefixes;
 //! "quoted text" matches as an exact phrase.
 
+use chrono::{DateTime, Datelike, Duration, Local, Months, NaiveDate, TimeZone, Utc};
 use rusqlite::types::Value as SqlValue;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,8 +23,16 @@ enum Term {
     HasAttachment,
     /// account:work — mail of accounts whose address contains this.
     Account(String),
+    /// Received in [from, to), either end open. None: a date that can't be read.
+    Received(Option<Span>),
     Text(String),
     Phrase(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Span {
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,6 +87,87 @@ fn unquote(s: &str) -> String {
     s.trim_matches('"').to_string()
 }
 
+/// The days a date in a query covers, first and one past the last: `2026-10-03`,
+/// `2026-10`, `2026`, `today`, `yesterday`, `monday` (the last one), `3d` `2w` `6m` `1y`
+/// (that long ago), `october` (the last one), and `this`/`last` `week`/`month`/`year`.
+/// Weeks start on Monday, as in the calendar. Dates like 3/10/2026 aren't read: which part
+/// is the month depends on where you are.
+fn period(value: &str, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+    const MONTHS: [&str; 12] =
+        ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    const DAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    // "oct" and "october", but not "o".
+    let named = |names: &[&str], v: &str| (v.len() >= 3).then(|| names.iter().position(|n| n.starts_with(v))).flatten();
+    let day = |d: NaiveDate| Some((d, d.succ_opt()?));
+    let month = |y: i32, m: u32| {
+        let first = NaiveDate::from_ymd_opt(y, m, 1)?;
+        Some((first, first.checked_add_months(Months::new(1))?))
+    };
+    let year = |y: i32| Some((NaiveDate::from_ymd_opt(y, 1, 1)?, NaiveDate::from_ymd_opt(y + 1, 1, 1)?));
+    let week = |d: NaiveDate| {
+        let monday = d - Duration::days(d.weekday().num_days_from_monday().into());
+        Some((monday, monday + Duration::days(7)))
+    };
+
+    let v = value.trim().to_lowercase().replace(['-', '_'], " ");
+    let words: Vec<&str> = v.split_whitespace().collect();
+    let is_year = |y: &str| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit());
+    match words[..] {
+        ["today"] => day(today),
+        ["yesterday"] => day(today.pred_opt()?),
+        ["this", "week"] => week(today),
+        ["last", "week"] => week(today - Duration::days(7)),
+        ["this", "month"] => month(today.year(), today.month()),
+        ["last", "month"] => {
+            let d = today.checked_sub_months(Months::new(1))?;
+            month(d.year(), d.month())
+        }
+        ["this", "year"] => year(today.year()),
+        ["last", "year"] => year(today.year() - 1),
+        [y] if is_year(y) => year(y.parse().ok()?),
+        [y, m] if is_year(y) => month(y.parse().ok()?, m.parse().ok()?),
+        [y, m, d] if is_year(y) => day(NaiveDate::from_ymd_opt(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)?),
+        ["last", name] | [name] => {
+            if let Some(i) = named(&DAYS, name) {
+                let back = (7 + today.weekday().num_days_from_monday() as i64 - i as i64) % 7;
+                return day(today - Duration::days(if back == 0 { 7 } else { back }));
+            }
+            if let Some(i) = named(&MONTHS, name) {
+                let m = i as u32 + 1;
+                return month(if m > today.month() { today.year() - 1 } else { today.year() }, m);
+            }
+            let unit = name.chars().last()?;
+            let n: u32 = name[..name.len() - unit.len_utf8()].parse().ok()?;
+            day(match unit {
+                'd' => today.checked_sub_signed(Duration::days(n.into()))?,
+                'w' => today.checked_sub_signed(Duration::weeks(n.into()))?,
+                'm' => today.checked_sub_months(Months::new(n))?,
+                'y' => today.checked_sub_months(Months::new(n.checked_mul(12)?))?,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Midnight on this PC's clock. Where the clocks skip midnight, the first moment after it.
+fn midnight(d: NaiveDate) -> Option<DateTime<Utc>> {
+    let start = d.and_hms_opt(0, 0, 0)?;
+    (0..=4)
+        .find_map(|half_hours| Local.from_local_datetime(&(start + Duration::minutes(30 * half_hours))).earliest())
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// `before:`, `after:` or `on:` a date.
+fn received(key: &str, value: &str, today: NaiveDate) -> Option<Span> {
+    let (first, end) = period(value, today)?;
+    Some(match key {
+        "before" => Span { from: None, to: Some(midnight(first)?) },
+        "after" => Span { from: Some(midnight(first)?), to: None },
+        _ => Span { from: Some(midnight(first)?), to: Some(midnight(end)?) },
+    })
+}
+
 fn parse(input: &str) -> Vec<Clause> {
     tokenize(input)
         .into_iter()
@@ -90,10 +184,17 @@ fn parse(input: &str) -> Vec<Clause> {
                     "is" => Term::Is(v.to_ascii_lowercase()),
                     "has" if v.starts_with("attach") => Term::HasAttachment,
                     "account" | "in" => Term::Account(unquote(v)),
+                    key @ ("before" | "after" | "on") => Term::Received(received(key, &unquote(v), Local::now().date_naive())),
                     _ => Term::Text(unquote(&body)),
                 },
                 _ if body.starts_with('"') => Term::Phrase(unquote(&body)),
                 _ => Term::Text(unquote(&body)),
+            };
+            // "Not before" is "after", which the server can search for on its own.
+            let (negated, term) = match term {
+                Term::Received(Some(Span { from: None, to: Some(at) })) if negated => (false, Term::Received(Some(Span { from: Some(at), to: None }))),
+                Term::Received(Some(Span { from: Some(at), to: None })) if negated => (false, Term::Received(Some(Span { from: None, to: Some(at) }))),
+                term => (negated, term),
             };
             match &term {
                 Term::Text(t) | Term::Phrase(t) if t.trim().is_empty() => None,
@@ -159,6 +260,17 @@ fn compile_clauses(clauses: Vec<Clause>) -> Filter {
                 _ => "0".into(), // unknown is: matches nothing, so typos are visible
             },
             Term::HasAttachment => "m.has_attachments = 1".into(),
+            Term::Received(None) => "0".into(), // as for an unknown is:
+            Term::Received(Some(span)) => {
+                let mut ends = Vec::new();
+                for (end, op) in [(span.from, ">="), (span.to, "<")] {
+                    if let Some(at) = end {
+                        params.push(SqlValue::Text(at.format("%Y-%m-%dT%H:%M:%SZ").to_string()));
+                        ends.push(format!("m.received_at {op} ?"));
+                    }
+                }
+                format!("({})", ends.join(" AND "))
+            }
             Term::Text(t) => {
                 params.push(SqlValue::Text(fts_match(&t)));
                 "m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?)".into()
@@ -218,7 +330,14 @@ pub fn graph_search(input: &str) -> Option<String> {
             Term::HasAttachment => Some("hasAttachments:true".into()),
             Term::Text(t) => server_value(&t),
             Term::Phrase(t) => server_phrase(&t),
-            Term::Is(_) | Term::Account(_) => None,
+            // Whole days here, on a clock that may not be this PC's: a day more at each end,
+            // and the exact times are checked on what comes back.
+            Term::Received(Some(span)) if !negated => {
+                let day = |at: DateTime<Utc>, days| (at + Duration::days(days)).format("%Y-%m-%d");
+                let ends = [span.from.map(|at| format!("received>={}", day(at, -1))), span.to.map(|at| format!("received<={}", day(at, 1)))];
+                Some(ends.into_iter().flatten().collect::<Vec<_>>().join(" AND "))
+            }
+            Term::Is(_) | Term::Account(_) | Term::Received(_) => None,
         };
         let Some(kql) = kql else { continue };
         positive |= !negated;
@@ -252,7 +371,12 @@ pub fn gmail_search(input: &str) -> Option<String> {
             },
             Term::Text(t) => server_value(&t),
             Term::Phrase(t) => server_phrase(&t),
-            Term::Account(_) => None,
+            // `after:` leaves out the second it names.
+            Term::Received(Some(span)) if !negated => {
+                let ends = [span.from.map(|at| format!("after:{}", at.timestamp() - 1)), span.to.map(|at| format!("before:{}", at.timestamp()))];
+                Some(ends.into_iter().flatten().collect::<Vec<_>>().join(" "))
+            }
+            Term::Account(_) | Term::Received(_) => None,
         };
         let Some(q) = q else { continue };
         positive |= !negated;
@@ -270,24 +394,32 @@ pub fn account_matches(input: &str, email: &str) -> bool {
     })
 }
 
-/// Adds the server search's results to a search filter: messages the server matched that
-/// also pass the terms only checked here (`is:`, `account:`). Free text isn't checked again:
-/// the server matched it, often in a body that isn't cached.
-pub fn with_server_hits(local: Filter, input: &str) -> Filter {
-    let local_only: Vec<Clause> = parse(input).into_iter().filter(|c| matches!(c.term, Term::Is(_) | Term::Account(_))).collect();
-    let checks = if local_only.is_empty() { None } else { Some(compile_clauses(local_only)) };
-    let mut params = local.params;
-    let extra = match checks {
-        Some(f) => {
-            params.extend(f.params);
-            format!(" AND {}", f.sql)
-        }
-        None => String::new(),
-    };
-    Filter {
-        sql: format!("({}) OR (m.id IN (SELECT message_id FROM search_cache WHERE hit = 1){extra})", local.sql),
-        params,
+/// What the server search found: messages it matched that also pass the terms checked here
+/// (`is:`, `account:`, dates). Free text isn't checked again: the server matched it, often in
+/// a body that isn't cached.
+pub fn server_hits(input: &str) -> Filter {
+    let checks: Vec<Clause> = parse(input).into_iter().filter(|c| matches!(c.term, Term::Is(_) | Term::Account(_) | Term::Received(_))).collect();
+    let checks = compile_clauses(checks);
+    let extra = if checks.sql == "1" { String::new() } else { format!(" AND {}", checks.sql) };
+    Filter { sql: format!("m.id IN (SELECT message_id FROM search_cache WHERE hit = 1){extra}"), params: checks.params }
+}
+
+/// Whether a message received then (UTC RFC 3339) is in the query's dates. The server is asked
+/// for whole days, on a clock that may not be this PC's.
+pub fn in_dates(input: &str) -> impl Fn(Option<&str>) -> bool {
+    let spans: Vec<(bool, Span)> = parse(input).into_iter().filter_map(|c| if let Term::Received(Some(s)) = c.term { Some((c.negated, s)) } else { None }).collect();
+    move |at| {
+        let at = at.and_then(|t| DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&Utc));
+        spans.iter().all(|(negated, s)| at.is_some_and(|at| (s.from.is_none_or(|f| at >= f) && s.to.is_none_or(|t| at < t)) != *negated))
     }
+}
+
+/// Adds the server search's results to a search filter.
+pub fn with_server_hits(local: Filter, input: &str) -> Filter {
+    let hits = server_hits(input);
+    let mut params = local.params;
+    params.extend(hits.params);
+    Filter { sql: format!("({}) OR ({})", local.sql, hits.sql), params }
 }
 
 /// Filter for one tab of the split inbox, so every message lands in exactly one tab.
@@ -342,6 +474,91 @@ mod tests {
                 Clause { negated: false, term: Term::HasAttachment },
             ]
         );
+    }
+
+    #[test]
+    fn a_servers_answers_are_kept_to_the_dates_asked_for() {
+        let ok = in_dates("survey after:2026-10-03 -on:2026-10-10 is:unread");
+        let noon = |d: &str| Local.from_local_datetime(&format!("{d}T12:00:00").parse().unwrap()).unwrap().with_timezone(&Utc).to_rfc3339();
+        assert!(ok(Some(&noon("2026-10-03"))) && ok(Some(&noon("2026-10-11"))));
+        assert!(!ok(Some(&noon("2026-10-02"))) && !ok(Some(&noon("2026-10-10"))) && !ok(None));
+        assert!(in_dates("survey is:unread")(None));
+    }
+
+    #[test]
+    fn dates_are_read_as_the_days_they_cover() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        let today = d("2026-10-29"); // a Thursday
+        let covers = |v: &str| period(v, today).map(|(a, b)| (a.to_string(), b.to_string()));
+        for (value, first, end) in [
+            ("2026-10-03", "2026-10-03", "2026-10-04"),
+            ("2026-02", "2026-02-01", "2026-03-01"),
+            ("2025", "2025-01-01", "2026-01-01"),
+            ("today", "2026-10-29", "2026-10-30"),
+            ("Yesterday", "2026-10-28", "2026-10-29"),
+            ("monday", "2026-10-26", "2026-10-27"),
+            ("thu", "2026-10-22", "2026-10-23"), // not today: that's "today"
+            ("last fri", "2026-10-23", "2026-10-24"),
+            ("last week", "2026-10-19", "2026-10-26"),
+            ("this-week", "2026-10-26", "2026-11-02"),
+            ("last month", "2026-09-01", "2026-10-01"),
+            ("last year", "2025-01-01", "2026-01-01"),
+            ("october", "2026-10-01", "2026-11-01"),
+            ("dec", "2025-12-01", "2026-01-01"), // December hasn't been yet
+            ("last december", "2025-12-01", "2026-01-01"),
+            ("10d", "2026-10-19", "2026-10-20"),
+            ("2w", "2026-10-15", "2026-10-16"),
+            ("8m", "2026-02-28", "2026-03-01"), // there's no 29 February
+            ("1y", "2025-10-29", "2025-10-30"),
+        ] {
+            assert_eq!(covers(value), Some((first.to_string(), end.to_string())), "{value}");
+        }
+        for value in ["3/10/2026", "2026-13", "2026-02-30", "ma", "soon", "last", "last soon", "5", "é", "4294967295y", "last week or so"] {
+            assert_eq!(covers(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn dates_filter_on_when_mail_came() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, received_at TEXT, is_read INTEGER)").unwrap();
+        // The first and last second of 2 and 3 October 2026, by this PC's clock.
+        for (id, date, time) in [(1, "2026-10-02", (23, 59, 59)), (2, "2026-10-03", (0, 0, 0)), (3, "2026-10-03", (23, 59, 59)), (4, "2026-10-04", (0, 0, 0))] {
+            let at = Local.from_local_datetime(&date.parse::<NaiveDate>().unwrap().and_hms_opt(time.0, time.1, time.2).unwrap()).earliest().unwrap();
+            conn.execute("INSERT INTO messages VALUES (?1, ?2, 0)", rusqlite::params![id, at.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string()]).unwrap();
+        }
+        let found = |q: &str| -> Vec<i64> {
+            let f = compile(q);
+            let mut stmt = conn.prepare(&format!("SELECT id FROM messages m WHERE {} ORDER BY id", f.sql)).unwrap();
+            let ids = stmt.query_map(rusqlite::params_from_iter(f.params), |r| r.get(0)).unwrap();
+            ids.map(|r| r.unwrap()).collect()
+        };
+        assert_eq!(found("on:2026-10-03"), [2, 3]);
+        assert_eq!(found("after:2026-10-03"), [2, 3, 4]);
+        assert_eq!(found("before:2026-10-03"), [1]);
+        assert_eq!(found("-before:2026-10-03"), [2, 3, 4]);
+        assert_eq!(found("-after:2026-10-03"), [1]);
+        assert_eq!(found("-on:2026-10-03"), [1, 4]);
+        assert_eq!(found("after:2026-10-03 before:2026-10-04 is:unread"), [2, 3]);
+        assert_eq!(found("after:3/10/2026"), Vec::<i64>::new(), "a date that can't be read finds nothing, so it's noticed");
+    }
+
+    #[test]
+    fn servers_are_asked_for_dates_and_the_exact_times_are_checked_here() {
+        // A day wider for Outlook, which only knows whole days.
+        let noon = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let (from, to) = (midnight("2026-10-03".parse().unwrap()).unwrap(), midnight("2026-10-04".parse().unwrap()).unwrap());
+        let kql = graph_search("budget on:2026-10-03").unwrap();
+        assert!(kql.starts_with("budget AND received>=2026-10-0") && kql.contains(" AND received<=2026-10-0"), "{kql}");
+        assert!(noon("2026-10-01T00:00:00Z") <= from - Duration::days(1) && !kql.contains("received>=2026-10-03"), "{kql}");
+        assert_eq!(gmail_search("budget on:2026-10-03"), Some(format!("budget after:{} before:{}", from.timestamp() - 1, to.timestamp())));
+        // A date is enough to search on; one that can't be read, or "not on", isn't.
+        assert!(graph_search("before:2025").unwrap().starts_with("received<="));
+        assert!(gmail_search("-before:2025").unwrap().starts_with("after:"));
+        assert_eq!((graph_search("on:someday"), gmail_search("-on:2025")), (None, None));
+        let hits = with_server_hits(compile("on:2026-10-03"), "on:2026-10-03");
+        assert!(hits.sql.ends_with("WHERE hit = 1) AND (m.received_at >= ? AND m.received_at < ?))"), "{}", hits.sql);
+        assert_eq!(hits.params.len(), 4);
     }
 
     #[test]

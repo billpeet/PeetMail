@@ -20,6 +20,9 @@ pub struct DraftFile {
     pub name: String,
     pub mime: String,
     pub size: i64,
+    /// A picture in the text, which shows it as `cid:` this (pictures.rs). None: attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
 }
 
 /// "12.3 MB", for messages about the limit.
@@ -67,6 +70,11 @@ fn clean_name(name: &str) -> String {
 }
 
 pub fn add(conn: &Connection, name: &str, mime: &str, data: &[u8]) -> Result<DraftFile> {
+    add_with(conn, name, mime, data, None)
+}
+
+/// `content_id`: it's a picture in the text.
+pub fn add_with(conn: &Connection, name: &str, mime: &str, data: &[u8], content_id: Option<&str>) -> Result<DraftFile> {
     let size = data.len() as i64;
     let name = clean_name(name);
     if size > MAX_TOTAL {
@@ -77,11 +85,11 @@ pub fn add(conn: &Connection, name: &str, mime: &str, data: &[u8]) -> Result<Dra
         m => m.to_string(),
     };
     let id = conn.query_row(
-        "INSERT INTO draft_files (name, mime, size, data) VALUES (?1, ?2, ?3, ?4) RETURNING id",
-        params![name, mime, size, data],
+        "INSERT INTO draft_files (name, mime, size, data, content_id) VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+        params![name, mime, size, data, content_id],
         |r| r.get(0),
     )?;
-    Ok(DraftFile { id, name, mime, size })
+    Ok(DraftFile { id, name, mime, size, content_id: content_id.map(String::from) })
 }
 
 /// A file's bytes. None if it's gone (sent, or discarded).
@@ -95,12 +103,35 @@ pub fn for_send(conn: &Connection, f: &DraftFile) -> Result<Vec<u8>> {
     data(conn, f.id)?.ok_or_else(|| AppError::Graph { status: 400, message: "an attached file is no longer there".into() })
 }
 
+/// Notes which attachment of Outlook's draft a file is.
+pub fn set_remote(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
+    conn.execute("UPDATE draft_files SET remote_id = ?2 WHERE id = ?1", params![id, remote_id])?;
+    Ok(())
+}
+
+/// Which attachment of Outlook's draft a file is. None: not there. "": it isn't known, as it's
+/// from before this was noted.
+pub fn remote_id(conn: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT remote_id FROM draft_files WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten())
+}
+
+/// The one of `files` that's attachment `remote_id` of Outlook's draft. Never by its name: a
+/// corrected file often has the same one.
+pub fn matching<'a>(conn: &Connection, files: &[&'a DraftFile], remote_id: &str) -> Result<Option<&'a DraftFile>> {
+    for f in files {
+        if self::remote_id(conn, f.id)?.as_deref() == Some(remote_id) {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
+}
+
 /// What's known about these files, in the order given; an error names any that are gone.
 pub fn describe(conn: &Connection, ids: &[i64]) -> Result<Vec<DraftFile>> {
-    let mut stmt = conn.prepare_cached("SELECT name, mime, size FROM draft_files WHERE id = ?1")?;
+    let mut stmt = conn.prepare_cached("SELECT name, mime, size, content_id FROM draft_files WHERE id = ?1")?;
     ids.iter()
         .map(|&id| {
-            stmt.query_row([id], |r| Ok(DraftFile { id, name: r.get(0)?, mime: r.get(1)?, size: r.get(2)? }))
+            stmt.query_row([id], |r| Ok(DraftFile { id, name: r.get(0)?, mime: r.get(1)?, size: r.get(2)?, content_id: r.get(3)? }))
                 .optional()?
                 .ok_or_else(|| AppError::Other("an attached file is no longer there; attach it again".into()))
         })
@@ -167,6 +198,36 @@ mod tests {
         let big = vec![0u8; MAX_TOTAL as usize + 1];
         let err = db.with(|c| add(c, "huge.iso", "", &big)).unwrap_err().to_string();
         assert!(err.contains("huge.iso is 25.0 MB"), "{err}");
+    }
+
+    #[test]
+    fn a_file_is_matched_by_what_it_is_on_the_server_not_by_its_name() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let old = add(c, "plan.pdf", "", b"old")?;
+            set_remote(c, old.id, "A1")?;
+            let corrected = add(c, "plan.pdf", "", b"corrected")?;
+            assert_eq!(matching(c, &[&corrected, &old], "A1")?, Some(&old));
+            assert_eq!(matching(c, &[&corrected], "A1")?, None);
+            assert_eq!(matching(c, &[&old], "A2")?, None, "replaced in Outlook");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_removed_files_id_never_becomes_anothers() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let uploading = add(c, "plan.pdf", "", b"old")?;
+            remove(c, &[uploading.id])?;
+            let corrected = add(c, "plan.pdf", "", b"corrected")?;
+            // The upload of the first one finishes.
+            set_remote(c, uploading.id, "A1")?;
+            assert_eq!(remote_id(c, corrected.id)?, None);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -42,13 +42,52 @@ pub struct SavedDraft {
     pub draft: DraftDoc,
 }
 
-/// Threading of a Gmail draft started elsewhere, needed to push it back unchanged.
+/// What's known about the server's copy, needed to push the draft back without changing the rest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct RemoteMeta {
+    /// Threading of a Gmail draft started elsewhere.
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
+    /// Outlook's attachments. None: from before they were noted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<ServerFiles>,
+}
+
+/// The attachments of Outlook's draft that are this draft's (they came in with it, or went up
+/// from here), and the others seen there, by their ids there. Only its own are ever taken out:
+/// anything else was put there by Outlook, and PeetMail may not be able to show it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ServerFiles {
+    pub ids: Vec<String>,
+    /// Outlook's own, as last seen. One that isn't here either was added since.
+    pub others: Vec<String>,
+    /// One on its way up. Its answer can get lost, and then its id isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sending: Option<Sending>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Sending {
+    pub name: String,
+    /// What was there before it.
+    pub before: Vec<String>,
+    /// A digest of its bytes: someone can add another of that name in Outlook just then.
+    pub digest: String,
+}
+
+impl ServerFiles {
+    pub fn has(&self, id: &str) -> bool {
+        self.ids.iter().any(|i| i == id)
+    }
+
+    /// The digest of the one whose upload lost its answer, if the attachment `id` can be it.
+    pub fn maybe_sent(&self, id: &str, name: &str) -> Option<&str> {
+        let s = self.sending.as_ref()?;
+        (s.name == name && !self.has(id) && !s.before.iter().any(|b| b == id)).then_some(s.digest.as_str())
+    }
 }
 
 /// A draft with its sync state.
@@ -78,13 +117,22 @@ pub struct Saved {
 /// Saves a local edit: updates `id` if it's still there, else adds a new draft. Marks it
 /// as changed here, so the next push sends it. A draft moved to another account (From
 /// changed) gets a new server copy there; the old one is returned to delete.
+///
+/// One started elsewhere stays that, and in its conversation: a send that was taken back
+/// comes from a composer that doesn't know.
 pub fn save(conn: &Connection, id: Option<i64>, account_id: i64, doc: &DraftDoc) -> Result<Saved> {
-    let data = serde_json::to_string(doc)?;
+    let mut data = serde_json::to_string(doc)?;
     if let Some(id) = id {
-        let before: Option<(i64, Option<String>)> =
-            conn.query_row("SELECT account_id, remote_id FROM drafts WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        if let Some((old_account, old_remote)) = before {
+        let before: Option<(i64, Option<String>, String)> = conn
+            .query_row("SELECT account_id, remote_id, data FROM drafts WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        if let Some((old_account, old_remote, old_data)) = before {
             let moved = old_account != account_id;
+            let old: DraftDoc = serde_json::from_str(&old_data).unwrap_or_default();
+            if old.imported && !moved {
+                let conversation_id = doc.conversation_id.clone().or(old.conversation_id);
+                data = serde_json::to_string(&DraftDoc { imported: true, conversation_id, ..doc.clone() })?;
+            }
             // NEXT_SEQ is a constant subquery; the values are all bound.
             conn.execute(
                 &format!(
@@ -108,15 +156,37 @@ pub fn save(conn: &Connection, id: Option<i64>, account_id: i64, doc: &DraftDoc)
     Ok(Saved { id, moved_from: None })
 }
 
+/// What happened to a draft's attachments elsewhere since the composer last knew them (`had`):
+/// the files a pull brought in that it doesn't show (`mine`: what it does), and the ones it shows
+/// that a pull took out. A composer that hasn't heard of it yet mustn't undo it. (Pictures go
+/// with the text.)
+pub fn files_since(conn: &Connection, id: i64, account_id: i64, had: &[i64], mine: &[DraftFile]) -> Result<(Vec<DraftFile>, Vec<DraftFile>)> {
+    let Some(row) = get(conn, id)?.filter(|r| r.account_id == account_id) else { return Ok(Default::default()) };
+    let has = |list: &[DraftFile], id: i64| list.iter().any(|f| f.id == id);
+    let mut came = row.doc.attachments;
+    let mut went = mine.to_vec();
+    went.retain(|f| f.content_id.is_none() && had.contains(&f.id) && !has(&came, f.id));
+    came.retain(|f| f.content_id.is_none() && !had.contains(&f.id) && !has(mine, f.id));
+    Ok((came, went))
+}
+
+/// For a draft with nothing left in its composer, which `had` these files: if one was attached
+/// elsewhere since, the draft is left with that. Returns its account then.
+pub fn keep_for_files(conn: &Connection, id: i64, had: &[i64]) -> Result<Option<i64>> {
+    let Some(row) = get(conn, id)? else { return Ok(None) };
+    let (came, _) = files_since(conn, id, row.account_id, had, &[])?;
+    if came.is_empty() {
+        return Ok(None);
+    }
+    save(conn, Some(id), row.account_id, &DraftDoc { attachments: came, ..row.doc })?;
+    Ok(Some(row.account_id))
+}
+
 /// Removes a draft deleted on the server, unless it was changed here (or is being sent)
 /// since the caller looked: then the local copy is the later save. Returns whether it went.
+/// Its files stay until the next start (`purge_orphans`): it can be open in the composer.
 pub fn delete_if_unchanged(conn: &Connection, id: i64) -> Result<bool> {
-    let data: Option<String> =
-        conn.query_row("DELETE FROM drafts WHERE id = ?1 AND dirty = 0 AND hidden = 0 RETURNING data", [id], |r| r.get(0)).optional()?;
-    let Some(data) = data else { return Ok(false) };
-    let doc: DraftDoc = serde_json::from_str(&data).unwrap_or_default();
-    draft_files::remove(conn, &doc.attachments.iter().map(|f| f.id).collect::<Vec<_>>())?;
-    Ok(true)
+    Ok(conn.execute("DELETE FROM drafts WHERE id = ?1 AND dirty = 0 AND hidden = 0", [id])? > 0)
 }
 
 fn row_from(r: &rusqlite::Row) -> rusqlite::Result<(DraftRow, String)> {
@@ -193,12 +263,30 @@ pub fn delete(conn: &Connection, id: i64, keep_files: bool) -> Result<Option<(i6
     Ok(remote_id.map(|r| (account_id, r)))
 }
 
-/// A push landed: the server's copy is `remote_id` at `version`. Still changed here if it
-/// was edited again while the push was on its way (`seq` moved on).
-pub fn mark_pushed(conn: &Connection, id: i64, seq: i64, remote_id: &str, version: &str) -> Result<()> {
+/// A push of `row` landed: the server's copy is `remote_id` at `version` (None: it has
+/// something that hasn't come in, so the next pull looks). Still changed here if it was edited
+/// again while the push was on its way (`seq` moved on). False if the draft is gone, or has
+/// moved to another account: then the copy isn't its own.
+pub fn mark_pushed(conn: &Connection, row: &DraftRow, remote_id: &str, version: Option<&str>) -> Result<bool> {
+    let marked = conn.execute(
+        "UPDATE drafts SET remote_id = ?4, remote_version = ?5, dirty = CASE WHEN seq = ?3 THEN 0 ELSE dirty END WHERE id = ?1 AND account_id = ?2",
+        params![row.id, row.account_id, row.seq, remote_id, version],
+    )?;
+    Ok(marked > 0)
+}
+
+/// What a draft from before its attachments were noted has for a version (migration 31): the one
+/// it had, marked so it's brought in again.
+pub fn unnoted(version: &str) -> String {
+    format!("?{version}")
+}
+
+/// Notes the server's copy while a push is still filling it. (Not once the draft has moved to
+/// another account.)
+pub fn note_remote(conn: &Connection, id: i64, account_id: i64, remote_id: &str, meta: &RemoteMeta) -> Result<()> {
     conn.execute(
-        "UPDATE drafts SET remote_id = ?3, remote_version = ?4, dirty = CASE WHEN seq = ?2 THEN 0 ELSE dirty END WHERE id = ?1",
-        params![id, seq, remote_id, version],
+        "UPDATE drafts SET remote_id = ?3, remote_meta = ?4 WHERE id = ?1 AND account_id = ?2",
+        params![id, account_id, remote_id, serde_json::to_string(meta)?],
     )?;
     Ok(())
 }
@@ -210,6 +298,12 @@ pub fn detach(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
         "UPDATE drafts SET remote_id = NULL, remote_version = NULL, remote_meta = NULL, dirty = 1 WHERE id = ?1 AND remote_id = ?2",
         params![id, remote_id],
     )?;
+    Ok(())
+}
+
+/// A pulled draft has something the server's copy doesn't: it goes up.
+pub fn set_dirty(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("UPDATE drafts SET dirty = 1 WHERE id = ?1", [id])?;
     Ok(())
 }
 
@@ -229,24 +323,21 @@ pub fn set_hidden(conn: &Connection, id: i64, hidden: bool) -> Result<()> {
 
 /// The server's version of a draft, pulled: replaces what's here, or adds it if it's new.
 /// Checked again here, in the same write: a draft changed here (or being sent) since the
-/// pull looked keeps its local version (the later save), and None is returned.
+/// pull looked keeps its local version (the later save), and None is returned. Files the new
+/// version no longer has stay until the next start, as in `delete_if_unchanged`.
 pub fn apply_remote(conn: &Connection, account_id: i64, remote_id: &str, version: &str, meta: &RemoteMeta, doc: &DraftDoc) -> Result<Option<i64>> {
     let data = serde_json::to_string(doc)?;
     let meta = serde_json::to_string(meta)?;
-    let existing: Option<(i64, String, bool, bool)> = conn
+    let existing: Option<(i64, bool, bool)> = conn
         .query_row(
-            "SELECT id, data, dirty, hidden FROM drafts WHERE account_id = ?1 AND remote_id = ?2",
+            "SELECT id, dirty, hidden FROM drafts WHERE account_id = ?1 AND remote_id = ?2",
             params![account_id, remote_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     match existing {
-        Some((_, _, dirty, hidden)) if dirty || hidden => Ok(None),
-        Some((id, old, _, _)) => {
-            // Files the new version no longer has go.
-            let old: DraftDoc = serde_json::from_str(&old).unwrap_or_default();
-            let gone: Vec<i64> = old.attachments.iter().filter(|f| !doc.attachments.iter().any(|n| n.id == f.id)).map(|f| f.id).collect();
-            draft_files::remove(conn, &gone)?;
+        Some((_, dirty, hidden)) if dirty || hidden => Ok(None),
+        Some((id, ..)) => {
             conn.execute(
                 &format!(
                     "UPDATE drafts SET data = ?2, remote_version = ?3, remote_meta = ?4, dirty = 0, seq = {NEXT_SEQ},
@@ -317,6 +408,78 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_that_lost_its_answer_is_one_that_wasnt_there_before() {
+        let mut files = ServerFiles { ids: vec!["A1".into()], ..Default::default() };
+        assert!(files.has("A1") && !files.has("O1"));
+        assert_eq!(files.maybe_sent("A2", "plan.pdf"), None);
+        files.sending = Some(Sending { name: "plan.pdf".into(), before: vec!["A1".into(), "O1".into()], digest: "d".into() });
+        assert_eq!(files.maybe_sent("A2", "plan.pdf"), Some("d"));
+        for (id, name) in [("A1", "plan.pdf"), ("O1", "plan.pdf"), ("O2", "notes.txt")] {
+            assert_eq!(files.maybe_sent(id, name), None);
+        }
+    }
+
+    #[test]
+    fn a_push_that_lands_after_the_draft_moved_to_another_account_isnt_its_copy() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
+            let b = db::upsert_account(c, "microsoft", "b@y.com", None, b"t")?.id;
+            let id = save(c, None, a, &doc("x"))?.id;
+            let pushing = get(c, id)?.unwrap();
+            save(c, Some(id), b, &doc("x"))?;
+            assert!(!mark_pushed(c, &pushing, "R1", Some("v1"))?);
+            let row = get(c, id)?.unwrap();
+            assert_eq!((row.remote_id, row.dirty), (None, true), "it still has to go up in the other one");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn what_a_pull_did_to_the_files_of_an_open_draft_is_known_to_its_next_save() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let (kept, went, came) = (draft_files::add(c, "a", "", b"a")?, draft_files::add(c, "b", "", b"b")?, draft_files::add(c, "c", "", b"c")?);
+            let picture = draft_files::add_with(c, "p.png", "image/png", b"p", Some("p@x"))?;
+            let id = save(c, None, a, &DraftDoc { attachments: vec![kept.clone(), came.clone(), picture], ..doc("x") })?.id;
+            let had = [kept.id, went.id];
+            let nothing = (vec![], vec![]);
+            assert_eq!(files_since(c, id, a, &had, &[kept.clone(), went.clone()])?, (vec![came.clone()], vec![went.clone()]));
+            assert_eq!(files_since(c, id, a, &had, &[])?, (vec![came.clone()], vec![]), "both taken out here");
+            assert_eq!(files_since(c, id, a, &had, &[kept.clone(), came.clone()])?, nothing, "shown already");
+            assert_eq!(files_since(c, id, a, &[kept.id, came.id], std::slice::from_ref(&kept))?, nothing, "taken out here");
+            assert_eq!(files_since(c, id, a + 1, &[], &[])?, nothing, "moved to another account");
+            // Emptied here: it's left with what came.
+            assert_eq!(keep_for_files(c, id, &had)?, Some(a));
+            let left = get(c, id)?.unwrap();
+            assert_eq!((left.doc.attachments, left.dirty), (vec![came.clone()], true));
+            assert_eq!(keep_for_files(c, id, &[came.id])?, None);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_draft_started_elsewhere_stays_one_when_its_send_is_taken_back() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let b = db::upsert_account(c, "microsoft", "b@y.com", None, b"t")?.id;
+            let theirs = DraftDoc { imported: true, conversation_id: Some("c1".into()), ..doc("from Outlook") };
+            let id = apply_remote(c, a, "R1", "v1", &RemoteMeta::default(), &theirs)?.unwrap();
+            save(c, Some(id), a, &doc("edited after Undo"))?;
+            let now = get(c, id)?.unwrap().doc;
+            assert_eq!((now.imported, now.conversation_id.as_deref(), now.subject.as_str()), (true, Some("c1"), "edited after Undo"));
+            save(c, Some(id), b, &doc("moved"))?;
+            assert!(!get(c, id)?.unwrap().doc.imported, "a new draft in the other account");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn drafts_go_with_their_account() {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| {
@@ -337,13 +500,13 @@ mod tests {
             let id = save(c, None, a, &doc("x"))?.id;
             let pushing = get(c, id)?.unwrap();
             assert!(pushing.dirty);
-            mark_pushed(c, id, pushing.seq, "R1", "v1")?;
+            assert!(mark_pushed(c, &pushing, "R1", Some("v1"))?);
             let pushed = get(c, id)?.unwrap();
             assert_eq!((pushed.remote_id.as_deref(), pushed.remote_version.as_deref(), pushed.dirty), (Some("R1"), Some("v1"), false));
 
             let pushing = get(c, id)?.unwrap();
             save(c, Some(id), a, &doc("x, typed while pushing"))?;
-            mark_pushed(c, id, pushing.seq, "R1", "v2")?;
+            assert!(mark_pushed(c, &pushing, "R1", Some("v2"))?);
             assert!(get(c, id)?.unwrap().dirty, "the newer edit still has to go up");
             Ok(())
         })
@@ -383,6 +546,8 @@ mod tests {
             assert_eq!(apply_remote(c, a, "R1", "v2", &meta, &DraftDoc { attachments: vec![new.clone()], imported: true, ..doc("edited in Outlook") })?, Some(id));
             let row = get(c, id)?.unwrap();
             assert_eq!((row.doc.subject.as_str(), row.remote_version.as_deref()), ("edited in Outlook", Some("v2")));
+            assert!(draft_files::data(c, old.id)?.is_some(), "an open composer may still have it");
+            draft_files::purge_orphans(c)?;
             assert!(draft_files::data(c, old.id)?.is_none(), "the replaced file goes");
             assert_eq!(with_remote(c, a)?.len(), 1);
             // Being sent: hidden from the list, back when the send is taken back.
@@ -421,7 +586,7 @@ mod tests {
             let work = db::upsert_account(c, "microsoft", "b@work.com", None, b"t")?.id;
             let home = db::upsert_account(c, "google", "b@gmail.com", None, b"t")?.id;
             let id = save(c, None, work, &doc("x"))?.id;
-            mark_pushed(c, id, get(c, id)?.unwrap().seq, "R-work", "v1")?;
+            assert!(mark_pushed(c, &get(c, id)?.unwrap(), "R-work", Some("v1"))?);
             assert_eq!(save(c, Some(id), work, &doc("x, edited"))?.moved_from, None);
             let saved = save(c, Some(id), home, &doc("x, from home"))?;
             assert_eq!(saved.moved_from, Some((work, "R-work".to_string())));

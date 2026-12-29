@@ -83,7 +83,7 @@ const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
 type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string; going?: boolean };
 /** An attachment upload session: the chunks received so far. */
-type Upload = { draftId: string; name: string; contentType: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
+type Upload = { draftId: string; name: string; contentType: string; isInline: boolean; contentId?: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
 type ChangeKind = "upsert" | "partial" | "remove";
 type Change = { seq: number; id: string; kind: ChangeKind; fields?: Json; folders: string[] };
 type Session = { items: Json[]; pageSize: number; deltaLink: string };
@@ -132,6 +132,8 @@ export type FakeConfig = {
   tidyWhileListing: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
+  /** Listing days outside the synced window (/me/calendarView) fails. */
+  failCalendarView: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
   omitODataType: boolean;
   /** Message delta rejects the derived-type select (eventMessage/meetingMessageType) with 400. */
@@ -161,6 +163,12 @@ export type FakeConfig = {
   /** The next N attachments added to a draft lose their response, and every request after
    * them fails too until `offline` is false. */
   offlineAtAttachment: number;
+  /** The next N attachments added to a draft are there, but their response is lost. */
+  loseAttachmentAnswer: number;
+  /** ...and here they get a 503. */
+  busyAttachment: number;
+  /** How long an attachment that was added takes to answer, in ms. */
+  slowAttachment: number;
   /** Every Graph request's connection drops. */
   offline: boolean;
   /** The account is a personal one (Outlook.com): a short id, and no Teams. */
@@ -195,9 +203,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, loseAttachmentAnswer: 0, busyAttachment: 0, slowAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
+    /** mailboxSettings.automaticRepliesSetting. */
+    automaticReplies: {
+      status: "disabled", externalAudience: "all", internalReplyMessage: "", externalReplyMessage: "",
+      scheduledStartDateTime: { dateTime: "2026-01-01T00:00:00.0000000", timeZone: "UTC" }, scheduledEndDateTime: { dateTime: "2026-01-02T00:00:00.0000000", timeZone: "UTC" },
+    } as Json,
     eventSeq: 0,
     eventChanges: [] as { seq: number; id: string; removed: boolean }[],
     /** Writes the app made: sends, replies, moves, patches. */
@@ -445,7 +458,29 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const r = await chats.handleSubscriptions(method, p.split("/")[2], method === "POST" || method === "PATCH" ? await readBody(req) : {}, granted);
       return reply(r.status, r.body ?? "");
     }
+    if (p === "/me/mailboxSettings" || p === "/me/mailboxSettings/automaticRepliesSetting") {
+      if (!granted.includes("mailboxsettings.readwrite")) return graphError(reply, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+      if (method === "GET") return reply(200, p.endsWith("Setting") ? state.automaticReplies : { automaticRepliesSetting: state.automaticReplies });
+      if (method !== "PATCH" || p.endsWith("Setting")) return graphError(reply, 405, "BadRequest", "Only PATCH /me/mailboxSettings changes them");
+      const set = (await readBody(req)).automaticRepliesSetting as Json;
+      if (set.status === "scheduled" && !(set.scheduledStartDateTime?.dateTime < set.scheduledEndDateTime?.dateTime)) return graphError(reply, 400, "ErrorInvalidParameter", "The scheduled time isn't valid");
+      Object.assign(state.automaticReplies, set);
+      state.sent.push({ kind: "automatic-replies", ...set });
+      return reply(200, { automaticRepliesSetting: state.automaticReplies });
+    }
     if (p === "/me/calendarView/delta") return calendarDelta(req, url, reply);
+    // Unlike delta: every event in full, occurrences included, and no series masters.
+    if (p === "/me/calendarView" && method === "GET") {
+      const from = url.searchParams.get("startDateTime") ?? "", to = url.searchParams.get("endDateTime") ?? "";
+      if (!from || !to) return graphError(reply, 400, "ErrorInvalidParameter", "startDateTime and endDateTime are required");
+      if (state.config.failCalendarView) return graphError(reply, 500, "InternalServerError", "Calendar view failed (test)");
+      const top = 1; // Pages can be any size.
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const inside = [...state.events.values()].filter((e) => e.type !== "seriesMaster" && eventInstant(e.start, e.isAllDay) < to && eventInstant(e.end, e.isAllDay) > from);
+      const next = new URL(url);
+      next.searchParams.set("$skip", String(skip + top));
+      return reply(200, { value: inside.slice(skip, skip + top).map(fullForm), ...(skip + top < inside.length ? { "@odata.nextLink": `${origin}/v1.0${p}${next.search}` } : {}) });
+    }
 
     if (p === "/$batch" && method === "POST") {
       // GETs of folders, which is all the app batches. Answers come back in any order.
@@ -707,12 +742,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       if (!search && conversation === undefined) return graphError(reply, 400, "BadRequest", "Only $search or a conversationId $filter is supported here");
       const matches = search ? kqlMatcher(search) : (msg: GraphMessage) => msg.conversationId === conversation;
       const top = Number(url.searchParams.get("$top") ?? 10);
-      const value = [...state.messages.values()]
-        .filter(matches)
-        .sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))
-        .slice(0, top)
-        .map(metadata);
-      return reply(200, { value });
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const found = [...state.messages.values()].filter(matches).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+      const next = new URL(url);
+      next.searchParams.set("$skip", String(skip + top));
+      return reply(200, { value: found.slice(skip, skip + top).map(metadata), ...(skip + top < found.length ? { "@odata.nextLink": `${origin}/v1.0${p}${next.search}` } : {}) });
     }
 
     const m = p.match(/^\/me\/messages\/([^/]+)$/);
@@ -757,7 +791,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
 
   /**
    * A small KQL subset, as PeetMail sends it: terms joined by AND, NOT before a term,
-   * from: recipients: subject: hasAttachments:true, words and "phrases" (anywhere in the
+   * from: recipients: subject: hasAttachments:true received>=/<=date, words and "phrases" (anywhere in the
    * subject, sender, preview or body).
    */
   function kqlMatcher(param: string): (m: GraphMessage) => boolean {
@@ -768,6 +802,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     const people = (list: GraphMessage["toRecipients"]) => list.map((r) => `${r.emailAddress.name} ${r.emailAddress.address}`).join(" ");
     return (m) =>
       terms.every((t) => {
+        // Whole days, in UTC.
+        const date = t.value.match(/^received(>=|<=)(\d{4}-\d\d-\d\d)$/);
+        if (date) return date[1] === ">=" ? m.receivedDateTime.slice(0, 10) >= date[2] : m.receivedDateTime.slice(0, 10) <= date[2];
         const from = `${m.from.emailAddress.name} ${m.from.emailAddress.address}`;
         const hit =
           t.key === "from" ? from.toLowerCase().includes(t.value)
@@ -835,6 +872,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   let draftCount = 0;
   let folderCount = 0;
   let uploadCount = 0;
+  let attachmentCount = 0;
   let stampSeq = 0;
   /** A lastModifiedDateTime that always moves on, even within a millisecond. */
   const stamp = () => new Date(Date.now() + ++stampSeq).toISOString();
@@ -877,14 +915,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(204, "");
     }
     if (rest === "attachments" && method === "GET") {
-      // Graph pages long lists. Here one a page, for the caller that asks for sizes.
-      const q = new URL(req.url!, origin).searchParams;
-      if (q.get("$select") === "id,name,size") {
-        const at = Number(q.get("$skip") ?? 0);
-        const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$select=id,name,size&$skip=${at + 1}` } : {};
-        return reply(200, { value: d.attachments.slice(at, at + 1).map((a) => ({ id: a.id, name: a.name, size: a.size })), ...next });
-      }
-      return reply(200, { value: d.attachments.map(({ contentBytes, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
+      // Graph pages long lists. Here one a page.
+      const at = Number(new URL(req.url!, origin).searchParams.get("$skip") ?? 0);
+      const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$skip=${at + 1}` } : {};
+      return reply(200, { ...next, value: d.attachments.slice(at, at + 1).map(({ contentBytes, contentId, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
     }
     if (rest === "attachments" && method === "POST") {
       const b = await readBody(req);
@@ -892,7 +926,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const bytes = Buffer.from(b.contentBytes ?? "", "base64");
       // Graph refuses inline file attachments of 3 MB or more.
       if (bytes.length >= 3 * 1024 * 1024) return graphError(reply, 413, "ErrorRequestEntityTooLarge", "Use an upload session for files of 3 MB or more");
-      const a: FakeAttachment = { id: `${id}-att-${d.attachments.length}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: false, contentBytes: bytes.toString("base64") };
+      const a: FakeAttachment = { id: `${id}-added-${++attachmentCount}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: b.isInline ?? false, contentId: b.contentId, contentBytes: bytes.toString("base64") };
       if (state.config.sentMeanwhile > 0) {
         state.config.sentMeanwhile--;
         state.drafts.delete(id);
@@ -908,6 +942,16 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       }
       d.attachments.push(a);
       d.modified = stamp();
+      if (state.config.loseAttachmentAnswer > 0) {
+        state.config.loseAttachmentAnswer--;
+        req.socket.destroy();
+        return;
+      }
+      if (state.config.busyAttachment > 0) {
+        state.config.busyAttachment--;
+        return graphError(reply, 503, "ServiceUnavailable", "Busy (test)", { "Retry-After": "0" });
+      }
+      if (state.config.slowAttachment) await new Promise((r) => setTimeout(r, state.config.slowAttachment));
       return reply(201, a);
     }
     const bytes = rest.match(/^attachments\/([^/]+)\/\$value$/);
@@ -917,6 +961,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply.bytes(200, Buffer.from(a.contentBytes, "base64"), a.contentType);
     }
     const one = rest.match(/^attachments\/([^/]+)$/);
+    if (one && method === "GET") {
+      const a = d.attachments.find((x) => x.id === decodeURIComponent(one[1]));
+      return a ? reply(200, { "@odata.type": "#microsoft.graph.fileAttachment", ...a }) : graphError(reply, 404, "ErrorItemNotFound", "Attachment not found");
+    }
     if (one && method === "DELETE") {
       d.attachments = d.attachments.filter((a) => a.id !== decodeURIComponent(one[1]));
       d.modified = stamp();
@@ -925,7 +973,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (rest === "attachments/createUploadSession" && method === "POST") {
       const item = (await readBody(req)).AttachmentItem ?? {};
       const sid = `up-${++uploadCount}`;
-      state.uploads.set(sid, { draftId: id, name: item.name, contentType: item.contentType ?? "", size: Number(item.size), chunks: [], received: 0, ranges: [] });
+      state.uploads.set(sid, { draftId: id, name: item.name, contentType: item.contentType ?? "", isInline: item.isInline ?? false, contentId: item.contentId, size: Number(item.size), chunks: [], received: 0, ranges: [] });
       return reply(201, { uploadUrl: `${origin}/upload/${sid}?authtoken=secret`, expirationDateTime: new Date(Date.now() + 3600_000).toISOString(), nextExpectedRanges: ["0-"] });
     }
     if (rest === "send" && method === "POST") {
@@ -984,7 +1032,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (u.received < u.size) return reply(200, { nextExpectedRanges: [`${u.received}-`] });
     const d = state.drafts.get(u.draftId)!;
     const data = Buffer.concat(u.chunks);
-    d.attachments.push({ id: `${u.draftId}-att-${d.attachments.length}`, name: u.name, contentType: u.contentType, size: data.length, isInline: false, contentBytes: data.toString("base64") });
+    d.attachments.push({ id: `${u.draftId}-added-${++attachmentCount}`, name: u.name, contentType: u.contentType, size: data.length, isInline: u.isInline, contentId: u.contentId, contentBytes: data.toString("base64") });
     state.uploads.delete(sid);
     state.sent.push({ kind: "upload", draftId: u.draftId, name: u.name, chunks: u.ranges.length });
     return reply(201, {});
@@ -1018,7 +1066,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     change(id, "upsert");
     state.sent.push({
       kind: s.kind, messageId: s.messageId, id, subject: s.subject, html: s.html, to: s.to, cc: s.cc, bcc: s.bcc ?? [],
-      attachments: attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size, isInline: a.isInline, content: a.contentBytes })),
+      attachments: attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size, isInline: a.isInline, contentId: a.contentId, content: a.contentBytes })),
     });
   }
 
@@ -1052,6 +1100,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return page(s, sid, Number(offset));
     }
     let items: Json[];
+    const windowed = q.get("window") ?? `${q.get("startDateTime")}_${q.get("endDateTime")}`;
     if (q.has("$deltatoken")) {
       if (state.config.expireCalendarDelta) {
         state.config.expireCalendarDelta = false;
@@ -1060,7 +1109,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const since = Number(q.get("$deltatoken"));
       const latest = new Map<string, boolean>();
       for (const c of state.eventChanges) if (c.seq > since) latest.set(c.id, c.removed);
-      items = [...latest].map(([id, removed]) => (removed || !state.events.has(id) ? { id, "@removed": { reason: "deleted" } } : deltaForm(state.events.get(id)!)));
+      // Only about the window asked for at the start: an event outside it is as good as gone.
+      const [from, to] = (q.get("window") ?? "_").split("_");
+      const outside = (e: GraphEvent) => e.type !== "seriesMaster" && !(eventInstant(e.start, e.isAllDay) < to && eventInstant(e.end, e.isAllDay) > from);
+      items = [...latest].map(([id, removed]) => (removed || !state.events.has(id) || outside(state.events.get(id)!) ? { id, "@removed": { reason: "deleted" } } : deltaForm(state.events.get(id)!)));
     } else {
       const from = q.get("startDateTime") ?? "";
       const to = q.get("endDateTime") ?? "";
@@ -1074,7 +1126,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         .map(deltaForm);
     }
     const sid = b64url(randomBytes(6));
-    const s: Session = { items, pageSize, deltaLink: `${base}?$deltatoken=${state.eventSeq}` };
+    const s: Session = { items, pageSize, deltaLink: `${base}?$deltatoken=${state.eventSeq}&window=${windowed}` };
     state.sessions.set(sid, s);
     return page(s, sid, 0);
 
@@ -1217,10 +1269,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
             "POST /_test/remove {id}   POST /_test/move {id, folder}",
             "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
-            "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
+            "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text, inline?} or {name, contentId} or {name, text, type: itemAttachment}]}   POST /_test/draft-update {id, subject?, html?, detach?: name, attach?: {name, text}}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, offline?, tidyWhileListing?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, loseAttachmentAnswer?: count, busyAttachment?: count, slowAttachment?: ms, offline?, tidyWhileListing?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",
@@ -1355,9 +1407,15 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       case "POST /_test/draft": {
         // A draft written in Outlook.
         const id = `draft-${++draftCount}`;
-        const attachments: FakeAttachment[] = ((body.attachments ?? []) as { name: string; text: string }[]).map((a, n) => ({
-          id: `${id}-att-${n}`, name: a.name, contentType: "text/plain", size: a.text.length, isInline: false, contentBytes: Buffer.from(a.text).toString("base64"),
-        }));
+        const attachments: FakeAttachment[] = ((body.attachments ?? []) as { name: string; text?: string; contentId?: string; inline?: boolean; type?: string }[]).map((a, n) => {
+          // With a content id: a picture in the text.
+          const bytes = a.contentId ? Buffer.from(PIXEL_PNG, "base64") : Buffer.from(a.text ?? "");
+          return {
+            id: `${id}-att-${n}`, name: a.name, contentType: a.contentId ? "image/png" : "text/plain", size: bytes.length,
+            isInline: a.inline ?? !!a.contentId, contentId: a.contentId, contentBytes: bytes.toString("base64"),
+            ...(a.type ? { "@odata.type": `#microsoft.graph.${a.type}` } : {}),
+          };
+        });
         state.drafts.set(id, {
           kind: "new", subject: body.subject ?? "", html: body.html ?? "", to: (body.to ?? []).map(recipient), cc: [], bcc: (body.bcc ?? []).map(recipient),
           attachments, modified: stamp(), conversationId: body.conversationId,
@@ -1369,6 +1427,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         if (!d) return send(res, 404, { error: "no such draft" });
         if (body.subject !== undefined) d.subject = body.subject;
         if (body.html !== undefined) d.html = body.html;
+        if (body.detach) d.attachments = d.attachments.filter((a) => a.name !== body.detach);
+        if (body.attach) {
+          const bytes = Buffer.from(body.attach.text);
+          d.attachments.push({ id: `${body.id}-later-${++attachmentCount}`, name: body.attach.name, contentType: "text/plain", size: bytes.length, isInline: false, contentBytes: bytes.toString("base64") });
+        }
         d.modified = stamp();
         return ok();
       }

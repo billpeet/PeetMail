@@ -207,7 +207,7 @@ function payloadOf(m: FakeGmailMessage, format: string): Json {
  * "phrases" (anywhere in the subject, sender, snippet or text), `-` to negate.
  */
 function searchMatcher(q: string): (m: FakeGmailMessage) => boolean {
-  const rest = q.replace(/-?in:\w+/g, "").replace(/after:\d+/g, "");
+  const rest = q.replace(/-?in:\w+/g, "").replace(/(after|before):\d+/g, "");
   const terms = [...rest.matchAll(/(-?)(\{[^}]*\}|(?:(\w+):)?("[^"]*"|\S+))/g)].map((t) => {
     const group = t[2].startsWith("{");
     return { not: t[1] === "-", key: group ? "to" : t[3]?.toLowerCase(), value: (group ? t[2].match(/to:(\S+)/)?.[1] ?? "" : t[4]).replace(/^"|"$/g, "").toLowerCase() };
@@ -293,6 +293,9 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     /** false: the token lacks calendar access (an account that signed in before the scope). */
     grantCalendar: true,
     requests: [] as { method: string; path: string; query: string; status: number }[],
+    vacation: { enableAutoReply: false, responseSubject: "Away from my desk" } as Json,
+    /** What the latest sign-in asked for. */
+    scopes: [] as string[],
     /** Writes the app made (modify, trash, label creation). */
     sent: [] as Json[],
     /** draft id -> its message id (which changes on every update, like Gmail's). */
@@ -366,6 +369,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       if (q.get("code_challenge_method") !== "S256") return reply(400, "<h1>PKCE required</h1>");
       if (q.get("access_type") !== "offline") return reply(400, "<h1>expected access_type=offline</h1>");
       const code = randomBytes(12).toString("base64url");
+      state.scopes = (q.get("scope") ?? "").split(" ");
       state.codes.set(code, { challenge: q.get("code_challenge") ?? "", redirectUri: q.get("redirect_uri") ?? "" });
       const back = new URL(q.get("redirect_uri") ?? "");
       back.searchParams.set("code", code);
@@ -427,12 +431,22 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     }
     state.usage.push({ at: now, cost: c });
 
+    if (rest === "/settings/vacation") {
+      if (!state.scopes.some((x) => x.endsWith("/gmail.settings.basic"))) return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", errors: [{ reason: "insufficientPermissions" }], status: "PERMISSION_DENIED" } });
+      if (method === "PUT") {
+        // A PUT replaces the lot, like Google's.
+        state.vacation = await readBody(req);
+        state.sent.push({ kind: "vacation", body: state.vacation });
+      }
+      return reply(200, state.vacation);
+    }
     if (rest === "/profile") return reply(200, { emailAddress: GMAIL_ACCOUNT.email, messagesTotal: state.messages.size, historyId: String(state.historyId) });
 
     if (rest === "/messages" && method === "GET") {
       const label = url.searchParams.get("labelIds");
       const q = url.searchParams.get("q") ?? "";
       const after = Number(q.match(/after:(\d+)/)?.[1] ?? 0) * 1000;
+      const before = Number(q.match(/before:(\d+)/)?.[1] ?? Infinity) * 1000;
       // in:/-in: terms, like Gmail's search (in:drafts is the DRAFT label).
       const inLabel = (name: string) => (name === "drafts" ? "DRAFT" : name.toUpperCase());
       const terms = [...q.matchAll(/(-?)in:(\w+)/g)].map((t) => ({ not: t[1] === "-", label: inLabel(t[2]) }));
@@ -440,7 +454,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const spamTrash = url.searchParams.get("includeSpamTrash") === "true" || label === "SPAM" || label === "TRASH";
       const size = Math.min(Number(url.searchParams.get("maxResults") ?? 100), state.config.pageSize);
       const all = [...state.messages.values()]
-        .filter((m) => (!label || m.labelIds.includes(label)) && m.internalDate > after)
+        .filter((m) => (!label || m.labelIds.includes(label)) && m.internalDate > after && m.internalDate < before)
         .filter((m) => terms.every((t) => m.labelIds.includes(t.label) !== t.not))
         .filter(searchMatcher(q))
         .filter((m) => spamTrash || !m.labelIds.some((l) => l === "SPAM" || l === "TRASH"))
@@ -693,7 +707,12 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
         const mid = state.drafts.get(b.id);
         const old = mid && state.messages.get(mid);
         if (!old) return reply(404, { error: "no such draft" });
-        return reply(200, putDraft(b.id, { ...old, ...(b.subject !== undefined ? { subject: b.subject } : {}), ...(b.html !== undefined ? { html: b.html } : {}) }));
+        return reply(200, putDraft(b.id, {
+          ...old,
+          ...(b.subject !== undefined ? { subject: b.subject } : {}),
+          ...(b.html !== undefined ? { html: b.html } : {}),
+          ...(b.attachments ? { attachments: (b.attachments as { name: string; text: string }[]).map((a) => ({ filename: a.name, mimeType: "text/plain", data: Buffer.from(a.text) })) } : {}),
+        }));
       }
       case "draft-remove": {
         const mid = state.drafts.get(b.id);

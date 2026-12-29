@@ -387,6 +387,11 @@ pub struct Parts {
     /// cid -> (mime type, data or attachment id, is attachment id)
     pub inline: HashMap<String, (String, String, bool)>,
     pub attachments: Vec<mail::Attachment>,
+    /// Attachments that are in `inline` too, as (attachment id, cid): pictures the text shows,
+    /// from mail apps that mark them as attached.
+    pub shown: Vec<(String, String)>,
+    /// The file names of `inline` ones that have one, by cid.
+    pub names: HashMap<String, String>,
     /// An invitation's text/calendar part.
     pub calendar: Option<(String, bool, String)>,
 }
@@ -429,10 +434,14 @@ fn walk(part: &Value, out: &mut Parts) {
     let inline_disposition = header(part, "Content-Disposition").is_some_and(|d| d.trim().to_ascii_lowercase().starts_with("inline"));
     if !filename.is_empty() || (cid.is_some() && mime.starts_with("image/")) {
         if let Some(cid) = cid.filter(|_| inline_disposition || filename.is_empty() || mime.starts_with("image/")) {
-            out.inline.insert(cid, (mime.clone(), content.clone(), is_id));
+            out.inline.insert(cid.clone(), (mime.clone(), content.clone(), is_id));
+            if !filename.is_empty() {
+                out.names.insert(cid.clone(), decode_words(filename));
+            }
             if inline_disposition || filename.is_empty() {
                 return;
             }
+            out.shown.push((part["partId"].as_str().unwrap_or_default().to_string(), cid));
         }
         out.attachments.push(mail::Attachment {
             id: part["partId"].as_str().unwrap_or_default().to_string(),

@@ -15,6 +15,7 @@ use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::state::AppState;
 use crate::draft_files::DraftFile;
+use crate::pictures;
 use crate::graph_send::Handoff;
 use crate::{mail, sanitize};
 
@@ -189,14 +190,20 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// The message's own HTML (without any quoted original).
+    /// The message's own HTML (without any quoted original), as it's sent.
     pub fn html_body(&self) -> String {
+        pictures::content(self).html
+    }
+
+    /// The same with its pictures as they are in the composer.
+    pub fn own_html(&self) -> String {
         if self.html.trim().is_empty() { sanitize::compose_html(&self.body) } else { sanitize::compose_rich(&self.html) }
     }
 
-    /// Needs more than a single Graph call: files to add, or forwarded ones to take out.
+    /// Needs more than a single Graph call: files or pictures to add, or forwarded files to
+    /// take out.
     pub fn has_file_changes(&self) -> bool {
-        !self.attachments.is_empty() || (self.kind == DraftKind::Forward && !self.dropped_attachments.is_empty())
+        !self.attachments.is_empty() || self.html.contains("<img") || (self.kind == DraftKind::Forward && !self.dropped_attachments.is_empty())
     }
 }
 
@@ -559,6 +566,10 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     }
                     if let (Op::CreateEvent(_), Some(local)) = (&row.op, row.remote_id.as_deref()) {
                         crate::calendar::finish_create(c, row.account_id, local, response)?;
+                        // A list of events asked for before it was there doesn't have it.
+                        if let Some(id) = response["id"].as_str() {
+                            state.settled.note(row.account_id, id);
+                        }
                     }
                     c.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
                 }

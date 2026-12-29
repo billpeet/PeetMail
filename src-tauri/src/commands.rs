@@ -212,6 +212,25 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     Ok(Account { signed_in: true, ..account })
 }
 
+/// An account's out-of-office replies on its server, if it lets PeetMail see them.
+#[tauri::command]
+pub async fn out_of_office(state: State<'_, AppState>, account_id: i64) -> Result<crate::out_of_office::Status> {
+    crate::out_of_office::get(&state, account_id).await
+}
+
+/// Asks the user to let PeetMail see and change them, in the browser.
+#[tauri::command]
+pub async fn connect_out_of_office(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<()> {
+    let scope = crate::out_of_office::scope_for(&state, account_id)?;
+    reconnect_account(app, state, account_id, Some(vec![scope.to_string()])).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_out_of_office(state: State<'_, AppState>, account_id: i64, change: crate::out_of_office::Change) -> Result<crate::out_of_office::Settings> {
+    crate::out_of_office::set(&state, account_id, &change).await
+}
+
 /// Signs an account out of this PC, removing its cached mail. `everywhere` (settings sync)
 /// also takes it off the synced list of accounts, so the other PCs sign it out too; otherwise
 /// this PC just stops offering it.
@@ -1045,6 +1064,9 @@ pub struct SendInput {
     /// The saved draft this is, which sending removes.
     #[serde(default)]
     draft_id: Option<i64>,
+    /// The files it had when the composer last saved or opened it.
+    #[serde(default)]
+    had: Option<Vec<i64>>,
     /// The conversation it answers, for the draft it's kept as until it has gone.
     #[serde(default)]
     conversation_id: Option<String>,
@@ -1090,7 +1112,9 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         && remind <= goes {
         return Err(AppError::Other("the reminder is set for before the message goes".into()));
     }
-    let attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
+    let mut attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
+    // Pictures taken out of the text again don't go (and don't count).
+    attachments.retain(|f| f.content_id.as_ref().is_none_or(|cid| crate::pictures::reference(&input.html, cid).is_some()));
     let total: i64 = attachments.iter().map(|f| f.size).sum();
     if total > draft_files::MAX_TOTAL {
         return Err(AppError::Other(format!(
@@ -1130,6 +1154,12 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         // draft without its send.
         let tx = conn.transaction()?;
         let c = &tx;
+        if let (Some(id), Some(had)) = (draft.draft_id, &input.had) {
+            let (came, went) = drafts::files_since(c, id, input.account_id, had, &draft.attachments)?;
+            if let Some((f, what)) = came.first().map(|f| (f, "attached to")).or(went.first().map(|f| (f, "taken out of"))) {
+                return Err(AppError::Other(format!("{} was {what} this draft somewhere else just now. Check it, then send again.", f.name)));
+            }
+        }
         draft.draft_id = Some(keep_as_draft(c, input.account_id, input.conversation_id.clone(), &draft)?);
         let id = outbox::enqueue_at(c, input.account_id, reference.as_deref(), &Op::Send(draft.clone()), at)?;
         tx.commit()?;
@@ -1170,7 +1200,7 @@ fn keep_as_draft(c: &rusqlite::Connection, account_id: i64, conversation_id: Opt
 
 /// Takes a file the composer picked, dropped or pasted. The bytes are the raw request body
 /// (no JSON or base64 round trip); the name and type come in `x-file-name` (percent-encoded)
-/// and `x-file-type` headers.
+/// and `x-file-type` headers. `x-file-inline`: it's a picture in the text, and gets a content id.
 #[tauri::command]
 pub fn add_draft_file(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<draft_files::DraftFile> {
     let data = body_bytes(request.body()).ok_or_else(|| AppError::Other("expected the file's bytes".into()))?;
@@ -1180,7 +1210,27 @@ pub fn add_draft_file(state: State<'_, AppState>, request: tauri::ipc::Request<'
         .next()
         .map(|(_, v)| v.into_owned())
         .unwrap_or_default();
-    state.db.with(|c| draft_files::add(c, &name, &header("x-file-type"), data))
+    let mime = header("x-file-type");
+    if header("x-file-inline").is_empty() {
+        return state.db.with(|c| draft_files::add(c, &name, &mime, data));
+    }
+    if !crate::pictures::is_picture(&mime) {
+        return Err(AppError::Other("that kind of picture can't go in the text".into()));
+    }
+    let (cid, name) = crate::pictures::new_id(&mime);
+    state.db.with(|c| draft_files::add_with(c, &name, &mime, data, Some(&cid)))
+}
+
+/// A picture in a draft's text, as the `data:` URI the composer shows it with.
+#[tauri::command]
+pub fn draft_picture(state: State<'_, AppState>, id: i64) -> Result<String> {
+    use base64::Engine;
+    let gone = || AppError::Other("the picture is no longer there".into());
+    let f = state.db.with(|c| draft_files::describe(c, &[id]))?.pop().ok_or_else(gone)?;
+    // From someone else's draft it could be anything; as an image it can only fail to show.
+    let mime = if crate::pictures::is_picture(&f.mime) { f.mime.as_str() } else { "image/png" };
+    let data = state.db.with(|c| draft_files::data(c, id))?.ok_or_else(gone)?;
+    Ok(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)))
 }
 
 /// A request's bytes. Android's WebView can't hand a raw body over, so Tauri's fallback sends
@@ -1198,10 +1248,15 @@ fn body_bytes(body: &tauri::ipc::InvokeBody) -> Option<std::borrow::Cow<'_, [u8]
 /// Saves the composer's message as a draft (as it's typed, and when it's closed). Returns
 /// the draft's id, which later saves pass back.
 #[tauri::command]
-pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, account_id: i64, draft: drafts::DraftDoc) -> Result<i64> {
+pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, account_id: i64, mut draft: drafts::DraftDoc, had: Option<Vec<i64>>) -> Result<i64> {
     let id = state.db.with(|conn| {
         let tx = conn.transaction()?;
         let c = &tx;
+        if let (Some(id), Some(had)) = (id, had) {
+            let (came, went) = drafts::files_since(c, id, account_id, &had, &draft.attachments)?;
+            draft.attachments.retain(|f| !went.contains(f));
+            draft.attachments.extend(came);
+        }
         let saved = drafts::save(c, id, account_id, &draft)?;
         // Up to the server a moment later (one push for a burst of typing).
         outbox::enqueue_push_draft(c, account_id, saved.id)?;
@@ -1222,17 +1277,25 @@ pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>
     state.db.with(|c| drafts::list(c))
 }
 
-/// Discards a draft and its attached files.
+/// Discards a draft and its attached files. `keep_files`: the composer still has them (Ctrl+Z
+/// can bring a picture back). `had`: it's only that nothing is left in the composer, which had
+/// these files. With one attached elsewhere since, the draft stays, with that. Returns whether it went.
 #[tauri::command]
-pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<()> {
-    state.db.with(|c| {
-        if let Some((account_id, remote_id)) = drafts::delete(c, id, false)? {
+pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64, keep_files: Option<bool>, had: Option<Vec<i64>>) -> Result<bool> {
+    let gone = state.db.with(|conn| {
+        let tx = conn.transaction()?;
+        let c = &tx;
+        let kept = had.map(|had| drafts::keep_for_files(c, id, &had)).transpose()?.flatten();
+        if let Some(account_id) = kept {
+            outbox::enqueue_push_draft(c, account_id, id)?;
+        } else if let Some((account_id, remote_id)) = drafts::delete(c, id, keep_files.unwrap_or(false))? {
             outbox::enqueue(c, account_id, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
         }
-        Ok(())
+        tx.commit()?;
+        Ok(kept.is_none())
     })?;
     outbox::kick(&app);
-    Ok(())
+    Ok(gone)
 }
 
 /// Forgets files the composer no longer wants (removed, or the message discarded).
@@ -1453,6 +1516,10 @@ struct StoredSignature {
     managed: bool,
 }
 
+/// The most a signature's HTML may be, logo included. The sync server takes 256 KB for a
+/// setting once it's encrypted and in base64, and one that's over holds up all the others.
+const MAX_SIGNATURE: usize = 160_000;
+
 /// Lowercases addresses, sanitizes the HTML and drops empty signatures (unless the
 /// organisation adds one); the last entry for an address wins.
 fn clean_signatures(signatures: Vec<Signature>) -> Vec<Signature> {
@@ -1477,6 +1544,9 @@ pub fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>> {
 #[tauri::command]
 pub fn set_signatures(state: State<'_, AppState>, signatures: Vec<Signature>) -> Result<Vec<Signature>> {
     let clean = clean_signatures(signatures);
+    if clean.iter().any(|s| s.html.len() > MAX_SIGNATURE) {
+        return Err(AppError::Other("The pictures in that signature are too big. Use a smaller logo.".into()));
+    }
     let entries: Vec<(String, StoredSignature)> = clean
         .iter()
         .map(|s| (s.address.clone(), StoredSignature { html: s.html.clone(), replies: s.replies, managed: s.managed }))
@@ -1510,6 +1580,28 @@ pub fn list_events(
     to_date: String,
 ) -> Result<Vec<crate::calendar::Event>> {
     state.db.with(|c| crate::calendar::list_events(c, &from, &to, &from_date, &to_date))
+}
+
+/// Fetches the days of a range that are outside the synced calendar window, from every account
+/// that has a calendar. Returns the addresses of those that couldn't be asked: their events are
+/// missing, which mustn't look like a free day.
+#[tauri::command]
+pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String, from_date: String, to_date: String) -> Result<Vec<String>> {
+    let utc = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .map_err(|_| AppError::Other("That isn't a date".into()))
+    };
+    let range = crate::calendar::Range { from: utc(&from)?, to: utc(&to)?, from_date, to_date };
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    let mut failed = Vec::new();
+    for a in accounts.iter().filter(|a| a.signed_in) {
+        if let Err(e) = crate::calendar::fetch_range(&state, a, &range).await {
+            log::warn!("days outside the synced calendar failed for account {}: {e}", a.id);
+            failed.push(a.email.clone());
+        }
+    }
+    Ok(failed)
 }
 
 /// Creates an event (quick add). It shows at once; the outbox creates it on the server.

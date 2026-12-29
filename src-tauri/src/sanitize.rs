@@ -50,8 +50,27 @@ fn compose_builder() -> ammonia::Builder<'static> {
     b.tags(HashSet::from([
         "p", "br", "strong", "b", "em", "i", "u", "s", "a", "ul", "ol", "li", "blockquote", "code", "pre", "h1", "h2", "h3", "hr",
     ]))
-    .tag_attributes(std::collections::HashMap::from([("a", HashSet::from(["href"])), ("ol", HashSet::from(["start"]))]))
-    .url_schemes(HashSet::from(["http", "https", "mailto"]))
+    // Pictures are the message's own (`cid:`) or a signature's logo (`data:`), never remote.
+    .add_tags(["img"])
+    .tag_attributes(std::collections::HashMap::from([
+        ("a", HashSet::from(["href"])),
+        ("ol", HashSet::from(["start"])),
+        ("img", HashSet::from(["src", "alt", "width"])),
+    ]))
+    .url_schemes(HashSet::from(["http", "https", "mailto", "cid", "data"]))
+    .attribute_filter(|tag, attribute, value| {
+        let keep = match (tag, attribute) {
+            ("img", "src") => value.starts_with("cid:") || crate::pictures::data_uri(value).is_some(),
+            ("img", "width") => value.parse::<u32>().is_ok(),
+            // The scheme as a browser reads it: whatever its case, past spaces and control characters.
+            (_, "href") => {
+                let url: String = value.chars().filter(|c| !c.is_whitespace() && !c.is_control()).take(8).collect::<String>().to_ascii_lowercase();
+                !url.starts_with("cid:") && !url.starts_with("data:")
+            }
+            _ => true,
+        };
+        keep.then_some(value.into())
+    })
     .link_rel(Some("noopener noreferrer"));
     b
 }
@@ -61,12 +80,15 @@ fn compose_builder() -> ammonia::Builder<'static> {
 /// (an empty one as a blank line), like Gmail's and Outlook's own composers: `<p>` margins
 /// differ between mail clients, divs look the same everywhere.
 pub fn compose_rich(html: &str) -> String {
-    let clean = COMPOSE_CLEANER.clean(html).to_string();
+    // An image left without a source (a remote one) goes altogether.
+    let clean = map_images(&COMPOSE_CLEANER.clean(html).to_string(), |_| Img::Keep);
     let mut lines = clean
         .replace("<p></p>", "<div><br></div>")
         .replace("<p>", "<div>")
         .replace("</p>", "</div>")
         .replace("<blockquote>", r#"<blockquote style="margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex">"#)
+        // For apps that follow it; the rest go by its width.
+        .replace("<img ", r#"<img style="max-width:100%;height:auto" "#)
         // The signature as Outlook marks its own, a line below the text.
         .replace(&format!(r#"<div class="{SIGNATURE_CLASS}">"#), &format!(r#"<div id="Signature" class="{SIGNATURE_CLASS}" style="margin-top:1em">"#));
     // Blank lines left at the end are just where the caret was.
@@ -77,14 +99,16 @@ pub fn compose_rich(html: &str) -> String {
 }
 
 /// A server draft's HTML (from Outlook, Gmail, or our own push) as the composer's: its
-/// formatting, with each `<div>` line as a paragraph. Everything else goes.
+/// formatting and its own pictures, with each `<div>` line as a paragraph. Everything else
+/// goes.
 pub fn import_draft_html(html: &str) -> String {
     static IMPORT: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
         let mut b = compose_builder();
         b.add_tags(["div"]).rm_clean_content_tags(["style"]).clean_content_tags(HashSet::from(["style", "script", "title", "head"]));
         b
     });
-    lines_of_divs(&IMPORT.clean(html).to_string()).replace("<p><br></p>", "<p></p>").trim().to_string()
+    let clean = map_images(&IMPORT.clean(html).to_string(), |src| if src.starts_with("cid:") { Img::Keep } else { Img::Drop });
+    lines_of_divs(&clean).replace("<p><br></p>", "<p></p>").trim().to_string()
 }
 
 /// `<div>`s that hold only text and inline markup are lines (paragraphs); ones that hold
@@ -142,10 +166,13 @@ pub fn compose_html(text: &str) -> String {
 }
 
 /// A signature from Settings: sanitized to the composer's markup (it's put into the
-/// composer as it is), or None when it has no text (an emptied editor still holds `<p></p>`).
+/// composer as it is), or None when it has no text or logo (an emptied editor still holds
+/// `<p></p>`).
 pub fn clean_signature(html: &str) -> Option<String> {
     let clean = compose_builder().clean(html.trim()).to_string();
-    (!html_to_text(&clean).trim().is_empty()).then_some(clean)
+    // Its pictures are in it; a message's (`cid:`) wouldn't be there next time.
+    let clean = map_images(&clean, |src| if src.starts_with("data:") { Img::Keep } else { Img::Drop });
+    (clean.contains("<img") || !html_to_text(&clean).trim().is_empty()).then_some(clean)
 }
 
 /// Plain text of a sanitized HTML body for the search index, capped so huge newsletters
@@ -255,6 +282,37 @@ pub fn rewrite_img_src(html: &str, mut f: impl FnMut(&str) -> Option<String>) ->
     out
 }
 
+/// What becomes of an `<img>` (`map_images`).
+pub enum Img {
+    Keep,
+    Drop,
+    Src(String),
+}
+
+/// Like `rewrite_img_src`, where an image can also go. One without a source does.
+pub fn map_images(html: &str, mut f: impl FnMut(&str) -> Img) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find("<img") {
+        let end = rest[start..].find('>').map_or(rest.len(), |e| start + e + 1);
+        let tag = &rest[start..end];
+        out.push_str(&rest[..start]);
+        let mut answer = Img::Drop;
+        rewrite_img_src(tag, |src| {
+            answer = f(&src.replace("&amp;", "&"));
+            None
+        });
+        match answer {
+            Img::Keep => out.push_str(tag),
+            Img::Drop => {}
+            Img::Src(new) => out.push_str(&rewrite_img_src(tag, |_| Some(new.clone()))),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Remote image URLs in sanitized HTML, deduplicated, in order.
 pub fn remote_images(html: &str) -> Vec<String> {
     let mut urls = Vec::new();
@@ -328,6 +386,26 @@ mod tests {
     }
 
     #[test]
+    fn imported_drafts_keep_their_own_pictures_but_no_remote_ones() {
+        let h = import_draft_html(r#"<div>Look <img src="cid:image001.png@01DB" width="300" style="x" onerror="x()"></div><div><img src="https://t/p.gif"><img src="data:image/png;base64,AAEC">end</div><a href="cid:x">l</a><a href=" DATA:text/html,x">m</a><a href="d&#9;ata:text/html,x">n</a>"#);
+        assert!(h.contains(r#"<p>Look <img src="cid:image001.png@01DB" width="300"></p>"#), "{h}");
+        assert!(h.contains("<p>end</p>"), "{h}");
+        assert!(!h.contains("href"), "{h}");
+    }
+
+    #[test]
+    fn a_pictures_description_cant_break_out_of_its_tag() {
+        for alt in ["a > b", "><script>x()</script>", "><img src=https://t/p.gif>"] {
+            let html = format!(r#"<p><img alt="{alt}" src="cid:a"></p>"#);
+            let out = import_draft_html(&html);
+            assert!(out.contains(r#"src="cid:a""#) && !out.contains("<script") && out.matches("<img").count() == 1, "{out}");
+            // Dropped, it goes whole.
+            let gone = map_images(&compose_rich(&html), |_| Img::Drop);
+            assert!(gone.contains("<div></div>") && !gone.contains("cid:"), "{gone}");
+        }
+    }
+
+    #[test]
     fn compose_html_escapes_and_breaks_lines() {
         let h = compose_html("Hi <Sam>,\r\n\r\nLine one\nLine two");
         assert!(h.contains("<p>Hi &lt;Sam&gt;,</p><p>Line one<br>Line two</p>"));
@@ -343,7 +421,9 @@ mod tests {
     #[test]
     fn signatures_from_settings_are_cleaned_and_empty_ones_are_none() {
         assert_eq!(clean_signature(r#"<p onclick="x()">Boris<script>x()</script></p>"#).as_deref(), Some("<p>Boris</p>"));
-        for empty in ["", "<p></p>", "  <p> </p> "] {
+        let logo = r#"<p><img src="data:image/png;base64,AAEC" width="120"></p>"#;
+        assert_eq!(clean_signature(logo).as_deref(), Some(logo), "a logo alone is a signature");
+        for empty in ["", "<p></p>", "  <p> </p> ", r#"<p><img src="https://x/logo.png"></p>"#, r#"<p><img src="cid:gone"></p>"#] {
             assert_eq!(clean_signature(empty), None);
         }
     }

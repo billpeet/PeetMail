@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::state::AppState;
 use crate::{gmail, mail, query};
 
-/// The newest matches fetched per account.
+/// The newest matches fetched per account (a page more can come with a date).
 pub const LIMIT: usize = 100;
 
 /// Bumped (under the database lock) whenever the search closes or a new one starts. A
@@ -67,11 +67,11 @@ pub async fn search(app: &AppHandle, state: &AppState, input: &str, hidden: &[i6
             gmail::search_server(&app.into(), state, a.id, &q, LIMIT, generation).await
         } else {
             let Some(kql) = query::graph_search(input) else { continue };
-            mail::search_server(state, a.id, &kql, LIMIT, generation).await
+            mail::search_server(state, a.id, &kql, LIMIT, generation, query::in_dates(input)).await
         };
         out.searched += 1;
         match result {
-            Ok(n) => out.found += n,
+            Ok(_) => {}
             // The query's words are in the URL, which errors can carry: log the kind only.
             Err(e) => {
                 refused |= matches!(e, AppError::Graph { status: 400, .. });
@@ -81,6 +81,10 @@ pub async fn search(app: &AppHandle, state: &AppState, input: &str, hidden: &[i6
         }
         let _ = app.emit(mail::EVENT_MAIL_CHANGED, serde_json::json!({ "accountId": a.id, "folderId": null }));
     }
+    // Counted here: the server may return more than the query asks for (whole days, `is:`).
+    let hits = query::server_hits(input);
+    let sql = format!("SELECT COUNT(*) FROM messages m WHERE {}", hits.sql);
+    out.found = state.db.with(|c| Ok(c.query_row(&sql, rusqlite::params_from_iter(&hits.params), |r| r.get::<_, i64>(0))?))? as usize;
     // Only the query's shape, never its words.
     let (terms, operators) = query::shape(input);
     let outcome = if out.searched == 0 {
@@ -98,7 +102,7 @@ pub async fn search(app: &AppHandle, state: &AppState, input: &str, hidden: &[i6
         &[attr(Key::Terms, terms), attr(Key::Operators, operators), attr(Key::Results, out.found), attr(Key::Outcome, outcome)],
     );
     match outcome {
-        "unsearchable" => Err(AppError::Other("Add words, from:, to: or subject: to search the server.".into())),
+        "unsearchable" => Err(AppError::Other("Add words, from:, to:, subject: or a date to search the server.".into())),
         "error" if refused => Err(AppError::Other("The server couldn't run that search. Try fewer or simpler words.".into())),
         "error" => Err(AppError::Other("Couldn't reach the server. Check your connection and try again.".into())),
         _ => Ok(out),

@@ -1,12 +1,23 @@
-import { closed, test, expect, row, syncNow } from "./fixtures";
+import { closed, test, expect, row, syncNow, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { killTree, launchApp } from "../harness/app.ts";
 
 type Sent = Record<string, any>;
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
 const sentOfKind = (fake: Fake, kind: string) => fake.state.sent.filter((s: Sent) => s.kind === kind);
 const serverDrafts = (fake: Fake) => [...fake.state.drafts.values()];
 const draftRows = (page: Page) => page.getByTestId("draft-row");
+const contents = (list: Sent[], key = "contentBytes") => list.map((a) => `${a.name}: ${Buffer.from(a[key], "base64")}`).sort();
+const text = (name: string, content: string | Buffer) => ({ name, mimeType: "text/plain", buffer: Buffer.from(content) });
 const addresses = (list: Sent[]) => list.map((r) => r.emailAddress.address);
+
+/** `syncNow` while a composer is open: it has the keyboard then. */
+async function syncBehind(page: Page) {
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("sync_now"));
+  await waitForSyncIdle(page);
+}
 
 async function goToDrafts(page: Page) {
   await page.keyboard.press("g");
@@ -145,6 +156,258 @@ test("a draft from Outlook is sent through Outlook's copy", async ({ inbox: page
   expect(fake.state.drafts.size).toBe(0);
 });
 
+test("a file of a draft from Outlook swapped for a corrected one of the same name is the one that's sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "notes.txt", text: "notes" }, { name: "plan.txt", text: "old" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  const files = page.getByTestId("compose-attachment");
+  await expect(files).toHaveCount(2);
+  await files.filter({ hasText: "plan.txt" }).getByRole("button").last().click();
+  await expect(files).toHaveCount(1);
+  await page.getByTestId("compose-file-input").setInputFiles([{ name: "plan.txt", mimeType: "text/plain", buffer: Buffer.from("corrected") }]);
+  await expect(files).toHaveCount(2);
+  // In Outlook too, once it's saved.
+  await expect.poll(() => contents(serverDrafts(fake)[0].attachments, "contentBytes"), { timeout: 10_000 }).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+});
+
+test("a file swapped while the old one was still going up to Outlook is the one that's sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  const files = page.getByTestId("compose-attachment");
+  await fake.control("config", { slowAttachment: 3000 });
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "old")]);
+  await expect.poll(() => serverDrafts(fake)[0].attachments.length, { timeout: 10_000 }).toBe(1); // no answer yet
+  await fake.control("config", { slowAttachment: 0 });
+  await files.getByRole("button").last().click();
+  await expect(files).toHaveCount(0);
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "corrected")]);
+  await expect(files).toHaveCount(1);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["plan.txt: corrected"]);
+});
+
+test("a file whose upload lost its answer is in Outlook's draft once", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "agenda.txt", text: "1. budget" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await fake.control("config", { loseAttachmentAnswer: 1 });
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "the plan")]);
+  await expect.poll(() => fake.state.config.loseAttachmentAnswer, { timeout: 10_000 }).toBe(0);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["agenda.txt: 1. budget", "plan.txt: the plan"]);
+});
+
+test("a file Outlook took while saying it was busy is there once", async ({ inbox: page, fake }) => {
+  await fake.control("config", { busyAttachment: 1 });
+  await page.keyboard.press("c");
+  await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "the plan")]);
+  const added = () => fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length;
+  await expect.poll(added, { timeout: 20_000 }).toBe(2);
+  await expect.poll(() => contents(serverDrafts(fake)[0].attachments), { timeout: 5000 }).toEqual(["plan.txt: the plan"]);
+});
+
+test("a file of the same name attached in Outlook while one's answer was lost stays, and comes in", async ({ inbox: page, fake }) => {
+  const { id } = await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  await fake.control("config", { loseAttachmentAnswer: 1 });
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "the plan")]);
+  await expect.poll(() => fake.state.config.loseAttachmentAnswer, { timeout: 10_000 }).toBe(0);
+  await fake.control("draft-update", { id, attach: { name: "plan.txt", text: "Outlook's" } });
+  const both = ["plan.txt: Outlook's", "plan.txt: the plan"];
+  // (The fake lists only requests it answered.)
+  await expect.poll(() => fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments")).length, { timeout: 20_000 }).toBe(1);
+  await expect.poll(() => contents(serverDrafts(fake)[0].attachments)).toEqual(both);
+  await page.waitForTimeout(1500); // noted
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("composer")).toHaveCount(0);
+  await syncNow(page, fake);
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(2);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(both);
+});
+
+test("a file attached in Outlook to a draft that's open here shows, and stays when you write on", async ({ inbox: page, fake }) => {
+  const { id } = await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "plan.txt", text: "the plan" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  const files = page.getByTestId("compose-attachment");
+  await expect(files).toHaveCount(1);
+  await fake.control("draft-update", { id, attach: { name: "photo.txt", text: "from my phone" } });
+  const subject = async (s: string) => {
+    await page.getByTestId("compose-subject").fill(s);
+    await expect.poll(() => serverDrafts(fake)[0].subject, { timeout: 10_000 }).toBe(s);
+    await page.waitForTimeout(1500); // noted
+  };
+  await subject("One");
+  await syncBehind(page);
+  await expect(files).toHaveCount(2);
+  await expect(page.getByTestId("toast")).toContainText("Attached in Outlook: photo.txt");
+  await subject("Two");
+  const all = ["photo.txt: from my phone", "plan.txt: the plan"];
+  expect(contents(serverDrafts(fake)[0].attachments)).toEqual(all);
+  // Taken out here, it goes there.
+  await files.filter({ hasText: "photo.txt" }).getByRole("button").last().click();
+  await expect.poll(() => contents(serverDrafts(fake)[0].attachments), { timeout: 10_000 }).toEqual(["plan.txt: the plan"]);
+  await page.waitForTimeout(1500); // noted
+  await syncBehind(page);
+  await expect(files).toHaveCount(1);
+});
+
+test("a picture Outlook refers to in another way is still in the text, and sent", async ({ inbox: page, fake }) => {
+  const { id } = await fake.control("draft", { subject: "Outlook started this", html: '<div>Hi <img src="cid:pic@host" width="20"></div>', to: ["priya@fabrikam.io"], attachments: [{ name: "pic.png", contentId: "pic@host" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  // Open here with the old way of writing it when the new one comes in...
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("compose-body").getByTestId("text-picture")).toHaveCount(1);
+  await fake.control("draft-update", { id, subject: "Saved again", html: '<div>Hi <img src="cid:pic%40host" width="20"></div>' });
+  await syncBehind(page);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("End");
+  await page.keyboard.type("still here");
+  await expect.poll(() => serverDrafts(fake)[0].html, { timeout: 10_000 }).toContain("still here");
+  await page.waitForTimeout(1500); // noted
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("composer")).toHaveCount(0);
+  // ...and opened with it.
+  await fake.control("draft-update", { id, subject: "Saved again", html: '<div>Hi <img src="cid:pic%40host" width="20"></div>' });
+  await syncNow(page, fake);
+  await expect(draftRows(page)).toContainText("Saved again");
+  await page.keyboard.press("Enter");
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  const sent = sentOfKind(fake, "new")[0];
+  expect(sent.html).toContain("cid:pic%40host");
+  expect(sent.attachments.map((a: Sent) => a.name)).toEqual(["pic.png"]);
+});
+
+test("of two files with one name, a big one too, the one you remove is the one that goes", async ({ inbox: page, fake }) => {
+  const big = Buffer.alloc(3 * 1024 * 1024 + 10, 66);
+  await page.keyboard.press("c");
+  await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+  await page.getByTestId("compose-subject").fill("Two plans");
+  await page.getByTestId("compose-file-input").setInputFiles([text("plan.txt", "small"), text("plan.txt", big)]);
+  const sizes = () => serverDrafts(fake)[0]?.attachments.map((a) => a.size).sort((a, b) => a - b);
+  await expect.poll(sizes, { timeout: 20_000 }).toEqual([5, big.length]);
+  await page.waitForTimeout(1500); // both noted
+  await page.getByTestId("compose-attachment").first().getByRole("button").last().click();
+  await expect.poll(sizes, { timeout: 15_000 }).toEqual([big.length]);
+  // It was there already: it isn't sent up again.
+  expect(sentOfKind(fake, "upload")).toHaveLength(1);
+});
+
+test("what Outlook attached that can't be shown here stays, and is sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", {
+    subject: "Outlook started this", html: '<div>Hi Priya <img src="cid:pic%40host" width="20"></div>', to: ["priya@fabrikam.io"],
+    attachments: [{ name: "terms.pdf", text: "terms", inline: true }, { name: "pic.png", contentId: "pic@host" }, { name: "FW: Quote", text: "mail", type: "itemAttachment" }],
+  });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  // The file marked as being in the text is listed; the picture is in it.
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await expect(page.getByTestId("compose-attachment")).toContainText("terms.pdf");
+  await expect(page.getByTestId("compose-body").getByTestId("text-picture")).toHaveCount(1);
+  await page.getByTestId("compose-subject").fill("Changed here");
+  await expect.poll(() => serverDrafts(fake)[0].subject, { timeout: 10_000 }).toBe("Changed here");
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+  const sent = sentOfKind(fake, "new")[0];
+  expect(sent.attachments.map((a: Sent) => a.name).sort()).toEqual(["FW: Quote", "pic.png", "terms.pdf"]);
+  expect(sent.html).toContain("cid:pic%40host");
+  expect(sentOfKind(fake, "draft-create")).toHaveLength(0);
+});
+
+test("a file swapped before the update that notes which is which is still the one that's sent", async ({ app, inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "notes.txt", text: "notes" }, { name: "plan.txt", text: "old" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await app.browser.close().catch(() => {});
+  killTree(app.proc.pid);
+  // As the version before left it: swapped here, and Outlook's draft not brought up to date.
+  const db = new DatabaseSync(join(app.dataDir, "peetmail.db"));
+  db.exec("UPDATE draft_files SET remote_id = ''; UPDATE drafts SET remote_meta = '{}', dirty = 1");
+  db.prepare("UPDATE draft_files SET data = ?, size = ? WHERE name = 'plan.txt'").run(Buffer.from("corrected"), 9);
+  db.close();
+  const again = await launchApp({ fake, dataDir: app.dataDir });
+  try {
+    await expect.poll(() => contents(serverDrafts(fake)[0].attachments), { timeout: 20_000 }).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+    // The one that was the same wasn't sent up again.
+    expect(fake.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/attachments"))).toHaveLength(1);
+  } finally {
+    await again.close();
+  }
+});
+
+test("after the update, a corrected file that never got to Outlook stays, and one replaced in Outlook comes in", async ({ app, inbox: page, fake }) => {
+  const draft = (subject: string) => fake.control("draft", { subject, html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: `${subject}.txt`, text: "old" }, { name: "FW: Quote", text: "mail", type: "itemAttachment" }] });
+  const { id: here } = await draft("here");
+  const { id: there } = await draft("there");
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(2);
+  await app.browser.close().catch(() => {});
+  killTree(app.proc.pid);
+  // As the version before left them, after the migration: both count as brought up to date.
+  const file = join(app.dataDir, "peetmail.db");
+  let db = new DatabaseSync(file);
+  db.exec("UPDATE draft_files SET remote_id = ''; UPDATE drafts SET remote_meta = '{}', dirty = 0, remote_version = '?' || remote_version");
+  db.prepare("UPDATE draft_files SET data = ?, size = ? WHERE name = 'here.txt'").run(Buffer.from("corrected"), 9);
+  db.close();
+  await fake.control("draft-update", { id: there, detach: "there.txt", attach: { name: "there.txt", text: "newer" } });
+  const again = await launchApp({ fake, dataDir: app.dataDir });
+  try {
+    // It goes up by itself, so nothing changed there later can bring the old one back.
+    const inOutlook = () => contents(fake.state.drafts.get(here)!.attachments);
+    await expect.poll(inOutlook, { timeout: 20_000 }).toEqual(["FW: Quote: mail", "here.txt: corrected"]);
+    await again.page.waitForTimeout(1500); // noted
+    await fake.control("draft-update", { id: here, html: "<div>Hi again</div>" });
+    await syncNow(again.page, fake);
+    await goToDrafts(again.page);
+    await expect(draftRows(again.page).filter({ hasText: "Hi again" })).toHaveCount(1);
+    await draftRows(again.page).filter({ hasText: "here" }).filter({ hasNotText: "there" }).click();
+    await again.page.getByTestId("compose-body").click();
+    await again.page.keyboard.press("Control+Enter");
+    await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+    expect(sentOfKind(fake, "new")[0].id).toBe(here);
+    expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["FW: Quote: mail", "here.txt: corrected"]);
+  } finally {
+    await again.close();
+  }
+  db = new DatabaseSync(file);
+  expect(db.prepare("SELECT CAST(f.data AS TEXT) AS t FROM drafts d, json_each(d.data, '$.attachments') a JOIN draft_files f ON f.id = json_extract(a.value, '$.id') WHERE f.name = 'there.txt'").all().map((r) => r.t)).toEqual(["newer"]);
+  db.close();
+});
+
 test("a draft from Outlook whose send lost its answer goes once", async ({ inbox: page, fake }) => {
   await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
   await syncNow(page, fake);
@@ -239,5 +502,53 @@ test.describe("undo send", () => {
     await expect(draftRows(page)).toHaveCount(1);
     expect(fake.state.drafts.size).toBe(1);
     expect(sentOfKind(fake, "draft-create")).toHaveLength(1);
+  });
+
+  test("a draft from Outlook taken back and sent again still goes through Outlook's copy", async ({ inbox: page, fake }) => {
+    const { id } = await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
+    await syncNow(page, fake);
+    await goToDrafts(page);
+    await expect(draftRows(page)).toHaveCount(1);
+    await page.keyboard.press("Enter");
+    await page.getByTestId("compose-body").click();
+    await page.keyboard.press("Control+Enter");
+    await expect(page.getByTestId("composer")).toHaveCount(0);
+    await page.keyboard.press("z");
+    await page.getByTestId("compose-subject").fill("Changed my mind");
+    await expect.poll(() => serverDrafts(fake)[0].subject, { timeout: 10_000 }).toBe("Changed my mind");
+    await page.getByTestId("compose-body").click();
+    await page.keyboard.press("Control+Enter");
+    await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+    expect(fake.state.requests.some((r) => r.method === "POST" && r.path.endsWith(`/messages/${id}/send`))).toBe(true);
+    expect(sentOfKind(fake, "draft-create")).toHaveLength(0);
+  });
+
+  test("a file attached in Outlook to a draft that's waiting to go isn't sent unseen", async ({ inbox: page, fake }) => {
+    const { id } = await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "plan.txt", text: "the plan" }] });
+    await syncNow(page, fake);
+    await goToDrafts(page);
+    await expect(draftRows(page)).toHaveCount(1);
+    await page.keyboard.press("Enter");
+    await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+    await page.getByTestId("compose-body").click();
+    await page.keyboard.press("Control+Enter");
+    await expect(page.getByTestId("composer")).toHaveCount(0);
+    await fake.control("draft-update", { id, attach: { name: "salaries.txt", text: "private" } });
+    await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
+    await expect(page.getByTestId("outbox-failed")).toHaveAttribute("title", /attached to its draft in Outlook/);
+    expect(sentOfKind(fake, "new")).toHaveLength(0);
+    // Back in Drafts, and there it is.
+    await expect(draftRows(page)).toHaveCount(1);
+    await expect.poll(async () => {
+      await syncNow(page, fake);
+      await page.keyboard.press("Enter");
+      const n = await page.getByTestId("compose-attachment").count();
+      if (n < 2) await page.keyboard.press("Escape");
+      return n;
+    }, { timeout: 20_000 }).toBe(2);
+    await page.getByTestId("compose-body").click();
+    await page.keyboard.press("Control+Enter");
+    await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 15_000 }).toBe(1);
+    expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["plan.txt: the plan", "salaries.txt: private"]);
   });
 });
