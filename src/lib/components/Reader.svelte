@@ -1,14 +1,15 @@
 <script lang="ts">
   import { mail } from "#lib/mail.svelte.js";
-  import { longDate, senderName } from "#lib/format.js";
+  import { formatSendAt, longDate, senderName } from "#lib/format.js";
   import type { MessageRow, Recipient } from "#lib/api.js";
   import MessageBody from "./MessageBody.svelte";
   import Attachments from "./Attachments.svelte";
   import InviteCard from "./InviteCard.svelte";
   import Composer from "./Composer.svelte";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
+  import { isForward } from "#lib/quotes.js";
 
   /** Shown as the reading pane beside the list (preview layout), not full width. */
   const inPane = $derived(mail.previewing && mail.view === "list");
@@ -19,7 +20,7 @@
   // In Done, e brings the conversation back to the inbox; in Trash, e and # restore it;
   // in Junk, e and ! mean "not spam".
   const archiveAction = $derived(mail.triageFor("archive"));
-  const archiveBack = $derived(archiveAction !== "archive");
+  const archiveBack = $derived(archiveAction === "moveToInbox" || archiveAction === "notSpam");
   const trashBack = $derived(mail.triageFor("trash") === "moveToInbox");
   const notSpam = $derived(mail.triageFor("spam") === "notSpam");
 
@@ -46,6 +47,7 @@
   }
 
   const images = $derived(mail.imagesFor !== null && mail.imagesFor === mail.threadFor);
+  const quotes = $derived(mail.quotesFor !== null && mail.quotesFor === mail.threadFor);
 
   // Newest and unread messages start expanded; the rest collapse to one line.
   // Initialise once per conversation, after its messages have loaded, so background
@@ -150,7 +152,7 @@
     {#if archiveBack}
       {@render action("reader-archive", "Move to Inbox (E)", () => mail.act(archiveAction), Inbox)}
     {:else}
-      {@render action("reader-archive", "Archive (E)", () => mail.act("archive"), Archive)}
+      {@render action("reader-archive", "Archive (E)", () => mail.act(archiveAction), Archive)}
     {/if}
     {#if trashBack}
       {@render action("reader-trash", "Restore to Inbox (#)", () => mail.act("moveToInbox"), ArchiveRestore)}
@@ -178,10 +180,21 @@
 <div bind:this={readerEl} data-testid="reader" data-conversation-id={mail.threadFor} ontouchstart={touchStart} ontouchend={touchEnd} role="document" class="min-h-0 flex-1 overflow-y-auto">
   <div class={["mx-auto max-w-4xl", layout.compact ? "px-2 py-4" : "px-8 py-6"]}>
     <h1 class={["font-semibold text-ink-100 select-text", layout.compact ? "mb-4 px-2 text-lg leading-snug" : "mb-5 text-xl"]}>{mail.current?.subject || "(no subject)"}</h1>
+    {#if mail.reminder || mail.current?.noReply}
+      <p data-testid="reader-reminder" class={["-mt-3 mb-4 flex flex-wrap items-center gap-x-1.5 text-xs text-ink-500", layout.compact && "px-2"]}>
+        <BellRing size={13} class="text-accent" />
+        {#if mail.reminder}
+          <span>Reminder {formatSendAt(mail.reminder.until)} if nobody replies.</span>
+          <button data-testid="reader-reminder-remove" onclick={() => mail.remind(null, [mail.current!])} class="text-accent hover:underline">Remove</button>
+        {:else}
+          <span>Nobody has replied yet.</span>
+        {/if}
+      </p>
+    {/if}
     {#if mail.invite}<InviteCard invite={mail.invite} />{/if}
 
     <div class="space-y-2">
-      {#each mail.thread as m (m.id)}
+      {#each mail.thread as m, i (m.id)}
         {@const open = expanded.has(m.id)}
         <article data-testid="message" data-message-id={m.id} data-expanded={open} class="overflow-hidden rounded-lg border border-ink-700 bg-ink-900">
           <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => toggle(m.id)}>
@@ -215,7 +228,13 @@
             <span class="shrink-0 text-xs text-ink-500">{longDate(m.receivedAt)}</span>
           </button>
           {#if open}
-            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><MessageBody messageId={m.id} {images} /></div>
+            {#if mail.list?.messageId === m.id}
+              <p data-testid="mailing-list" class="px-4 pb-1.5 text-xs text-ink-500">
+                From a mailing list.
+                <button data-testid="mailing-list-unsubscribe" onclick={() => mail.startUnsubscribe()} class="text-accent hover:underline">Unsubscribe</button>{#if !layout.compact}{" "}or press <kbd>U</kbd>{/if}.
+              </p>
+            {/if}
+            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} {images} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
             {#if m.hasAttachments}<Attachments messageId={m.id} />{/if}
           {/if}
         </article>
@@ -244,7 +263,7 @@
       {#if archiveBack}
         {@render action("reader-archive", "Move to Inbox", () => mail.act(archiveAction), Inbox)}
       {:else}
-        {@render action("reader-archive", "Archive", () => mail.act("archive"), Archive)}
+        {@render action("reader-archive", "Archive", () => mail.act(archiveAction), Archive)}
       {/if}
       {#if trashBack}
         {@render action("reader-trash", "Restore to Inbox", () => mail.act("moveToInbox"), ArchiveRestore)}
@@ -259,6 +278,7 @@
         <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 w-60 overflow-hidden rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-reply-all", "Reply all", () => mail.respond("replyAll"), ReplyAll)}
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
+          {@render menuItem("reader-remind", "Remind me if no reply", () => mail.startRemind(), BellRing)}
           {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
           {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-amber-400" : "")}
           {@render menuItem("reader-unread", "Mark as unread", () => mail.act("markUnread"), Mail)}
@@ -267,6 +287,7 @@
           {:else}
             {@render menuItem("reader-spam", "Spam", () => mail.act("spam"), ShieldAlert)}
           {/if}
+          {@render menuItem("reader-quotes", quotes ? "Hide quoted text" : "Show quoted text", () => mail.toggleQuotes(), TextQuote)}
           {#if !images}{@render menuItem("reader-images", "Load images", () => (mail.imagesFor = mail.threadFor), Image)}{/if}
         </div>
       {/if}

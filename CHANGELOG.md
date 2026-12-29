@@ -25,7 +25,11 @@ Unreleased into that version's section when cutting a stable release.
 - Declining one meeting of a recurring series shows as declined straight away.
 - A message the mail server refuses shows up in Drafts straight away, even with Drafts already open.
 - A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
-
+- Be reminded when nobody replies: press **Ctrl+Shift+H** while writing a message, or `H` on a conversation, and pick a time. If no reply has come by then, it's back at the top of your inbox. Snoozed (`g` then `h`) lists what you're waiting for.
+- The earlier messages a reply repeats are folded away, so a long conversation is only what each person wrote. Press `q`, or click **•••** in a message, to show them.
+- Leave a mailing list with `U` (or **Unsubscribe** at the top of its messages). PeetMail says how it will do it, then sends the request, writes the email or opens the list's page for you.
+- If a message you're sending mentions an attachment and has none, PeetMail asks before it goes. Press **Ctrl+Enter** again to send it anyway.
+- Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 
 - On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.

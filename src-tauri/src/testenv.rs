@@ -12,6 +12,7 @@
 //! | PEETMAIL_GOOGLE_AUTH_URL      | Google OAuth base (serves /authorize and /token)         |
 //! | PEETMAIL_AUTH_AUTOFOLLOW=1    | Follow the authorize URL with reqwest, not a browser     |
 //! | PEETMAIL_SYNC_INTERVAL_SECS   | Background sync interval (default 60)                    |
+//! | PEETMAIL_DELTA_LIMIT          | Messages a fresh folder listing may be cut off at (default 4500) |
 //! | PEETMAIL_HEADLESS=1           | Window hidden, no taskbar entry, never takes focus       |
 //! | PEETMAIL_DOWNLOAD_DIR         | Attachments and diagnostics save here; Explorer isn't opened |
 //! | PEETMAIL_FAKE_HEALTH          | Health check stand-ins: `disk_free_mb=50;clock_skew_secs=3600;webview=100.0;db_check=…;readonly=1` |
@@ -22,6 +23,7 @@
 //! | PEETMAIL_FAKE_AUTOSTART=1     | "Start with Windows" lives in settings, not the registry |
 //! | PEETMAIL_FAKE_DEFAULT_MAIL=1  | "Default mail app" lives in settings, not the desktop's   |
 //! | PEETMAIL_TEST_CANARY=1        | Treat the harness as a Canary install for channel tests  |
+//! | PEETMAIL_LOCAL_LISTS=1        | One-click unsubscribe may go to this PC over http         |
 //! | PEETMAIL_UPDATE_URL           | Update feeds: <url>/<channel>/latest.json (else GitHub)   |
 //! | PEETMAIL_UPDATE_FIRST_CHECK_SECS | First background update check after this (default 60) |
 //! | PEETMAIL_FAKE_UPDATE_INSTALL  | Installing an update writes {version, bytes} to this file |

@@ -108,7 +108,7 @@ Done. One set of components with two layouts; `layout.compact` (`src/lib/layout.
 
 - **Shell** (`CompactShell.svelte`, rendered instead of the rail, panes and footer): a header (mailboxes drawer, title, sync indicator, search), the split tabs as a scrolling strip, the list or the calendar's day, a floating compose button, and a bottom bar (Mail, Calendar, Search, Settings). No title bar, reading pane, right pane or resize handles. The mailbox list (`src/lib/mailboxes.ts`) is shared with the desktop rail.
 - **List**: three-line rows (sender and time, subject, preview), 84 px tall; no hover actions (swipes come in Stage 3).
-- **Reader**: full screen; back and previous/next on top; archive, delete, snooze, reply and a "more" menu (reply all, forward, flag, unread, spam, load images) at the bottom.
+- **Reader**: full screen; back and previous/next on top; archive, delete, snooze, reply and a "more" menu (reply all, forward, flag, unread, spam, remind me if nobody replies, load images) at the bottom.
 - **Mail at phone width**: the body's own CSS already squeezes tables and images; whatever still can't shrink (fixed `min-width` blocks, unbreakable rows) is zoomed out to fit (`fitScale`, floor 0.4), refitted when the frame's width changes.
 - **Dialogs**: every backdrop and box carries `dialog-backdrop` and `dialog-panel` (a full-screen page) or `dialog-sheet` (full width, from the top, clear of the keyboard); `app.css` does the rest. Settings and Help are a list of sections, each opening on its own page. Key hints on buttons and hint lines (`key-hints`) are hidden.
 - **Composer**: full screen; formatting tools on one row, the send buttons on the next.
@@ -155,8 +155,9 @@ A WorkManager job, `SyncWorker.kt`, runs every 15 minutes (or hourly, or never: 
 1. brings back due snoozes, with their reminders;
 2. drains the outbox, scheduled sends included, but stops waiting for anything more than 15 s away instead of watching the queue;
 3. syncs every account (no body prefetch);
-4. collects the event reminders due before the next run (`reminders.rs`; last, because it marks them as shown and a job that's cut short shows nothing);
-5. returns the notifications, which Kotlin shows. They go on tauri-plugin-notification's channel, and a tap opens the conversation or event through `PeetPlugin.onIntent`.
+4. brings up the mail nobody has replied to by its time (`followups.rs`; after the sync, as the reply may only now be here);
+5. collects the event reminders due before the next run (`reminders.rs`; last, because it marks them as shown and a job that's cut short shows nothing);
+6. returns the notifications, which Kotlin shows. They go on tauri-plugin-notification's channel, and a tap opens the conversation or event through `PeetPlugin.onIntent`.
 
 **The core context.** Sync, the outbox and notifications used to take an `AppHandle`. They now take a `context::Core`: either the running app, or a *headless* state that the job builds when Android started the process just for it, with no activity and no Tauri app. A headless run opens the database itself, and its events go nowhere. Kotlin unwraps the key for saved sign-ins (`SignInKey.kt`), because there's no plugin to ask. When the app is already running in the background, the run uses its state, and the app hears its events, so the list is current when you come back. When the app is in front the job does nothing, because the app syncs on its own timer.
 

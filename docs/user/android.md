@@ -51,7 +51,7 @@ PeetMail asks to send notifications after you sign in. If you said no, **Setting
 
 ## Checking for mail with PeetMail closed
 
-PeetMail checks for mail every 15 minutes while it's closed, and as soon as you switch back to it. Each check also sends anything waiting to go (including messages scheduled to send later) and brings back snoozed conversations whose time has come, with a reminder.
+PeetMail checks for mail every 15 minutes while it's closed, and as soon as you switch back to it. Each check also sends anything waiting to go (including messages scheduled to send later) and brings back snoozed conversations whose time has come, and mail nobody has replied to by the time you set, with a reminder.
 
 Event reminders come with these checks too. So that you hear about a meeting before it starts, a check also shows the reminders due before the next one, which makes them up to 15 minutes early (or an hour, if PeetMail checks every hour). With **Only when PeetMail is open**, events remind you only while it's open.
 

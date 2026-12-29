@@ -126,6 +126,8 @@ export type FakeConfig = {
   throttleBatched: number;
   /** Messages a fresh message delta leaves out, though they're there (Graph lists 5,000 at most). */
   unlisted: string[];
+  /** Most messages a fresh message delta with a date filter lists, newest first (Graph: 5,000); 0 = all. */
+  deltaCap: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
@@ -168,7 +170,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -252,6 +254,15 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       record(req, url, 200);
       res.writeHead(200, { "Content-Type": "image/png" });
       return res.end(Buffer.from(PIXEL_PNG, "base64"));
+    }
+    if (p.startsWith("/list/")) {
+      // Stand-in for a mailing list's one-click unsubscribe (RFC 8058); /list/broken turns it down.
+      let text = "";
+      for await (const chunk of req) text += chunk;
+      state.sent.push({ kind: "list", method: req.method, path: p, body: text, type: req.headers["content-type"], cookie: req.headers.cookie, authorization: req.headers.authorization });
+      record(req, url, 200);
+      res.writeHead(p === "/list/broken" ? 302 : 200, p === "/list/broken" ? { Location: `${origin}/list/elsewhere` } : {});
+      return res.end();
     }
     if (p.startsWith("/upload/")) return uploadChunk(req, url, reply);
     if (p.startsWith("/v1.0/") || p.startsWith("/beta/")) {
@@ -432,13 +443,31 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (method === "POST" && p === "/me/messages") {
       const m = await readBody(req);
       const id = `draft-${++draftCount}`;
-      state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp() });
+      state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp(), conversationId: `conv-${id}` });
       state.sent.push({ kind: "draft-create", id });
-      return reply(201, { id, subject: m.subject ?? "" });
+      return reply(201, { id, subject: m.subject ?? "", conversationId: `conv-${id}` });
     }
     // The Drafts folder, listed (draft sync).
     if (p === "/me/mailFolders/drafts/messages" && method === "GET") {
       return reply(200, { value: [...state.drafts.entries()].map(([id, d]) => ({ id, lastModifiedDateTime: d.modified ?? "" })) });
+    }
+    // A folder's messages since a date, newest first, in pages.
+    const folderList = p.match(/^\/me\/mailFolders\/([^/]+)\/messages$/);
+    if (folderList && method === "GET") {
+      const id = folderId(decodeURIComponent(folderList[1]));
+      if (!id) return graphError(reply, 404, "ErrorFolderNotFound", "Folder not found");
+      const cutoff = url.searchParams.get("$filter")?.match(/^receivedDateTime ge (\S+)$/)?.[1];
+      if (!cutoff || url.searchParams.get("$orderby") !== "receivedDateTime desc") return graphError(reply, 400, "BadRequest", "Only receivedDateTime filters, newest first, are supported here");
+      const top = Number(url.searchParams.get("$top") ?? 10);
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const inside = [...state.messages.values()].filter((m) => m.parentFolderId === id && m.receivedDateTime >= cutoff).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+      const body: Json = { value: inside.slice(skip, skip + top).map((m) => deltaMessage(m, (url.searchParams.get("$select") ?? "").includes("eventMessage/meetingMessageType"))) };
+      if (inside.length > skip + top) {
+        const next = new URL(url);
+        next.searchParams.set("$skip", String(skip + top));
+        body["@odata.nextLink"] = next.toString();
+      }
+      return reply(200, body);
     }
     const draftRoute = p.match(/^\/me\/messages\/(draft-[^/]+)(?:\/(.*))?$/);
     if (draftRoute) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
@@ -488,7 +517,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         const attachments = kind === "forward" ? (msg.attachments ?? []).map((a, i) => ({ ...a, id: `${id}-fwd-${i}` })) : [];
         state.drafts.set(id, { ...fields, attachments, modified: stamp() });
         state.sent.push({ kind: "draft-create", id, from: action[2] });
-        return reply(201, { id, subject: fields.subject });
+        return reply(201, { id, subject: fields.subject, conversationId: fields.conversationId });
       }
       sendCopy(fields);
       return reply(202, "");
@@ -668,7 +697,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         });
       }
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
-      return reply(200, { id: msg.id, body: msg.body });
+      const fields = (url.searchParams.get("$select") ?? "body").split(",");
+      return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });
     }
     graphError(reply, 404, "NotFound", `No fake route for ${method} ${p}`);
   }
@@ -1018,6 +1048,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       items = [...state.messages.values()]
         .filter((m) => m.parentFolderId === folder && !state.config.unlisted.includes(m.id) && (!cutoff || m.receivedDateTime >= cutoff))
         .sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))
+        .slice(0, cutoff && state.config.deltaCap ? state.config.deltaCap : undefined)
         .map((m) => deltaMessage(m, withMeeting));
     }
 
@@ -1077,14 +1108,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return ok({
           routes: [
             "POST /_test/reset {count?, seed?}",
-            "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}]}",
+            "POST /_test/deliver {count?, subject?, receivedAt?: ISO, from?: [name, address], to?: [[name, address]], cc?, conversationId?, body?: html, folder?, inference?, attachments?: [{name, contentType?, text}], headers?: {name: value}}",
             "POST /_test/update {id, fields: {isRead?, flag?, subject?...}}",
             "POST /_test/remove {id}   POST /_test/move {id, folder}",
             "POST /_test/folder {id?, name?, parent?: id or well-known name, hidden?, search?, gone?}",
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",
@@ -1125,6 +1156,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             msg.eventId = body.eventId;
             msg.meetingMessageType = "meetingRequest";
           }
+          if (body.headers) msg.internetMessageHeaders = Object.entries(body.headers as Record<string, string>).map(([name, value]) => ({ name, value }));
           if (body.body) msg.body = { contentType: "html", content: body.body };
           if (body.attachments) {
             msg.attachments = (body.attachments as { name: string; contentType?: string; text: string }[]).map((a, n) => {

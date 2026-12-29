@@ -54,6 +54,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.12",
+    "happy-dom": "^21.0.4",
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",

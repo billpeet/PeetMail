@@ -16,6 +16,7 @@ mod draft_sync;
 mod drafts;
 mod error;
 mod event_edit;
+mod followups;
 mod gcal;
 mod gmail;
 mod gmail_send;
@@ -47,6 +48,7 @@ mod support;
 mod sync;
 mod telemetry;
 mod testenv;
+mod unsubscribe;
 mod update;
 
 use std::time::Duration;
@@ -522,6 +524,7 @@ pub fn run() {
                 let mut until_reminders = 0;
                 loop {
                     background::wake_snoozes(&core);
+                    background::check_followups(&core);
                     chat::live::wake_snoozes(&chats);
                     if until_reminders == 0 {
                         reminders::remind(&core);
@@ -604,7 +607,10 @@ pub fn run() {
             commands::move_threads,
             commands::list_mail_folders,
             commands::unsnooze_thread,
+            commands::remind_threads,
             commands::list_snoozed,
+            commands::unsubscribe_way,
+            commands::unsubscribe_one_click,
             commands::list_snippets,
             commands::list_signatures,
             commands::set_google_client,

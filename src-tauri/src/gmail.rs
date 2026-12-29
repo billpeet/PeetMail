@@ -482,10 +482,10 @@ async fn calendar_text(state: &AppState, account_id: i64, remote_id: &str, parts
     }
 }
 
-/// Sanitized HTML for a message, and its invitation's iCalendar text if any (not cached
-/// here; mail::message_body caches).
-pub async fn fetch_body(state: &AppState, account_id: i64, remote_id: &str) -> Result<(String, Option<String>)> {
-    let v = get(state, account_id, &format!("{}/messages/{remote_id}?format=full", base())).await?;
+/// Sanitized HTML for a message, its invitation's iCalendar text if any, and its headers (not
+/// cached here; mail::message_body caches).
+pub async fn fetch_body(state: &AppState, account_id: i64, remote_id: &str) -> Result<(String, Option<String>, Value)> {
+    let mut v = get(state, account_id, &format!("{}/messages/{remote_id}?format=full", base())).await?;
     let parts = collect_parts(&v["payload"]);
     let ics = calendar_text(state, account_id, remote_id, &parts).await.unwrap_or_else(|e| {
         log::info!("calendar part of {remote_id}: {e}");
@@ -514,7 +514,7 @@ pub async fn fetch_body(state: &AppState, account_id: i64, remote_id: &str) -> R
         }
         html = sanitize::rewrite_img_src(&html, |src| src.strip_prefix("cid:").and_then(|cid| by_cid.get(cid).cloned()));
     }
-    Ok((html, ics))
+    Ok((html, ics, v["payload"]["headers"].take()))
 }
 
 /// A message resource ("full", "metadata", ...).

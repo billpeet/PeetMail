@@ -34,9 +34,11 @@
   import { isMailto } from "#lib/mailto.js";
   import { fitScale } from "#lib/fit.js";
   import { pageSwipe } from "#lib/gestures.js";
+  import { foldQuote } from "#lib/quotes.js";
 
   // `images`: fetch remote images through Rust and inline them (press i in the reader).
-  let { messageId, images = false }: { messageId: number; images?: boolean } = $props();
+  // `foldable`: what it quotes is in the conversation too, so fold it; `quotes`: show it (q).
+  let { messageId, images = false, foldable = false, quotes = false }: { messageId: number; images?: boolean; foldable?: boolean; quotes?: boolean } = $props();
 
   // The iframe stays invisible until its content has been measured, then appears at full
   // height in one step. Cached bodies are read synchronously, so they skip the placeholder.
@@ -48,6 +50,15 @@
   let shownFor: number | null = null;
   /** How far a body laid out wider than the frame was shrunk to fit it (phones only). */
   let scale = $state(1);
+
+  /** Shows or hides the folded quote, once the body is there (if it has one). */
+  let showQuote: ((on: boolean) => void) | null = null;
+  let quoteShown = false;
+  $effect(() => {
+    quoteShown = quotes;
+    // Only q runs this: showing it measures the height, and a new height mustn't undo a click.
+    untrack(() => showQuote?.(quoteShown));
+  });
 
   $effect(() => {
     const id = messageId;
@@ -108,6 +119,26 @@
       height = doc.documentElement.scrollHeight;
       measured.set(id, height);
     };
+    showQuote = null;
+    const quote = foldable ? foldQuote(doc.body) : null;
+    if (quote) {
+      const { button, show } = quote;
+      button.dataset.testid = "quote-toggle";
+      // Inline, so the sender's styles can't reach it.
+      button.style.cssText = "all:unset;display:block;margin:8px 0;padding:0 8px;border-radius:4px;background:#e8e8ee;color:#555;font:10px/16px sans-serif;letter-spacing:1px;cursor:pointer";
+      // The keyboard stays where it was.
+      button.addEventListener("mousedown", (e) => e.preventDefault());
+      button.addEventListener("click", () => showQuote?.(!quoteShown));
+      showQuote = (on) => {
+        quoteShown = on;
+        show(on);
+        fitWidth();
+        // The page is never shorter than its frame, so only the body says how much went.
+        height = Math.ceil(doc.body.getBoundingClientRect().height);
+        measured.set(id, height);
+      };
+      show(quoteShown);
+    }
     fitWidth();
     // Late images can widen it, and turning the phone changes the room it has.
     for (const img of Array.from(doc.images)) img.addEventListener("load", () => (fitWidth(), fit()));

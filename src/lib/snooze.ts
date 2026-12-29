@@ -1,5 +1,5 @@
-// Snooze presets, like Superhuman's: later today, this evening, tomorrow, the weekend,
-// next week. Pure: pass `now` in tests.
+// Snooze and "no reply" reminder presets. Snooze's are like Superhuman's: later today, this evening, tomorrow,
+// the weekend, next week. Pure: pass `now` in tests.
 
 export type SnoozePreset = { id: string; label: string; at: Date };
 
@@ -23,4 +23,22 @@ export function snoozePresets(now = new Date()): SnoozePreset[] {
   else list.push({ id: "weekend", label: "Next weekend", at: day(now, dow === 6 ? 7 : 6, MORNING) });
   list.push({ id: "nextweek", label: "Next week", at: day(now, ((8 - dow) % 7) || 7, MORNING) });
   return list;
+}
+
+/** When to be reminded that nobody has replied: mornings, and not on a weekend. */
+export function remindPresets(now = new Date()): SnoozePreset[] {
+  const morning = (days: number) => {
+    const at = day(now, days, MORNING);
+    const dow = at.getDay();
+    return dow === 6 ? day(now, days + 2, MORNING) : dow === 0 ? day(now, days + 1, MORNING) : at;
+  };
+  const list: SnoozePreset[] = [
+    { id: "day", label: "Tomorrow", at: morning(1) },
+    { id: "days", label: "In 3 days", at: morning(3) },
+    { id: "week", label: "In a week", at: morning(7) },
+    { id: "fortnight", label: "In 2 weeks", at: morning(14) },
+  ];
+  if (list[0].at.getDate() !== day(now, 1, MORNING).getDate()) list[0].label = "Monday";
+  // From a Friday, tomorrow and three days on are both Monday.
+  return list.filter((p, i) => i === 0 || p.at.getTime() !== list[i - 1].at.getTime());
 }

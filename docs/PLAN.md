@@ -95,12 +95,14 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `u` | Toggle read | ✓ |
 | `s` | Flag | ✓ |
 | `h` | Snooze: presets (later today, this evening, tomorrow, weekend, next week) or a typed time | ✓ |
-| `g h` | Snoozed, a list view (`Enter` read, `h` change time, `u` back now, `e`/`#` archive/delete; undo returns them to Snoozed) | ✓ |
+| `H` | Remind me if nobody replies: a conversation, by a preset or a typed time | ✓ |
+| `g h` | Snoozed, a list view, with what's waiting for a reply (`Enter` read, `h` change time, `u` back now, `e`/`#` archive/delete; undo returns them to Snoozed) | ✓ |
 | `r` / `a` / `f` | Reply / reply all / forward | ✓ |
 | `c` | Compose | ✓ |
 | `/` | Search | ✓ |
 | `Tab` / `Shift+Tab` | Next / previous split | ✓ |
 | `z` | Undo last action (also takes back a send during its undo window) | ✓ |
+| `Ctrl+Shift+H` | Remind me if nobody replies to this message, in the composer | ✓ |
 | `Ctrl+Shift+Enter` | Send later, in the composer ("tomorrow 9am", "mon", "in 2 hours", or a preset) | ✓ |
 | `;name`, `Ctrl+;` | Insert a snippet, in the composer | ✓ |
 | `Ctrl+Shift+S` | Remove or restore the signature, in the composer | ✓ |
@@ -110,6 +112,8 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | In quick add: next / previous calendar | ✓ |
 | `g s` | Scheduled, a list view (`Enter` edit, `#` cancel) | ✓ |
 | `i` | Load remote images in the open conversation | ✓ |
+| `q` | Show / hide quoted text in the open conversation | ✓ |
+| `U` | Unsubscribe from the mailing list the conversation is from | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
 | `g c` | Calendar (week view, first day set in Settings; ←/→ change week, `t` this week, Esc back) | ✓ |
@@ -164,7 +168,7 @@ Deferred from Phase 1:
 
 ### Phase 3: polish
 
-- [x] Snooze (`h`). The conversation moves to a hidden "PeetMail Snoozed" server folder (visible if the mailbox refuses hidden folders), so other clients stop showing it too. PeetMail wakes it on time (a 1s local check; on next start if it was closed): back to the inbox, newest message unread, sorted on top by its wake time (`messages.sort_at`) with a Reminder badge. Undoable. Not done: "remind me if nobody replies".
+- [x] Snooze (`h`). The conversation moves to a hidden "PeetMail Snoozed" server folder (visible if the mailbox refuses hidden folders), so other clients stop showing it too. PeetMail wakes it on time (a 1s local check; on next start if it was closed): back to the inbox, newest message unread, sorted on top by its wake time (`messages.sort_at`) with a Reminder badge. Undoable.
 - [x] Undo send (delay window, 10s by default, set in Settings), scheduled send. Both wait in the local outbox, so a scheduled message only goes out while PeetMail is running (or as soon as it next starts). Server-side deferred delivery (`PR_DEFERRED_SEND_TIME`) would send with the PC off, but needs the draft-then-send flow; revisit if that matters.
 - [x] Snippets: made in Settings (name + text); in the composer type `;name` or press `Ctrl+;`, pick with ↑/↓, Enter inserts. Placeholders `{first_name}` `{name}` (first recipient; guessed from the address when there's no name) and `{my_first_name}` `{my_name}`. Stored in settings as JSON.
 - [x] Multiple accounts in one unified view. Settings > Accounts adds (the browser sign-in asks which account) and signs out accounts. The inbox, split tabs and counts span every signed-in account's inbox (`Scope::Inboxes`); search spans all mail. With two or more accounts each row gets an account-coloured dot, the composer a From picker (replies and forwards go from the account the mail came to), and `account:` (alias `in:`) filters by account in search and splits. Conversations never merge across accounts. Calendar already showed every account's events.
@@ -181,7 +185,7 @@ Release builds sign in with PeetMail's own apps. Registering your own (for local
 ## Risks and open questions
 
 - **Delta and the date filter.** It's unverified whether Graph accepts a `receivedDateTime ge` filter on message delta for both M365 and Outlook.com accounts. If it returns 400, sync falls back to fetching everything and filtering locally, which is correct but slower on the first sync. Check the logs on first sync.
-- **More than 5,000 messages in the mail window.** Graph lists at most 5,000 in a delta query with a date filter, so the first sync of a folder with more than that in the window misses some, without saying so. A resync keeps what's already here (`note_unlisted`). To fix: page through an ordinary filtered listing when a first sync reaches 5,000.
+- **More than 5,000 messages in the mail window.** Graph lists at most 5,000 in a delta query with a date filter, without saying it left some out. A fresh listing of 4,500 or more is followed by an ordinary filtered listing of the folder, paged to the end (`list_rest`), before its delta link is saved. Migration 0023 has folders that may have been cut off listed again. Not verified against a real mailbox: that Graph's delta link then reports changes to messages beyond the 5,000.
 - **WebView2 memory.** Expect roughly 100 to 150 MB. Watch it as features land, and keep the DOM small (the virtual list, collapsed messages).
 - **Single DB mutex.** Fine while queries take microseconds. If sync writes ever cause visible UI stalls, split into a writer connection and a read pool.
 - **Calendar scope.** Outlook-style calendars get feature-heavy fast. Hold the line on minimal.
@@ -251,14 +255,14 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 ### Tier 2: Superhuman-style power features
 
-- **Remind me if nobody replies.** On send or from a conversation: if no reply has arrived by a time, the conversation comes back to the inbox. Reuses the snooze machinery (wake time, Reminder badge). Noted as not done under Snooze.
+- [x] **Remind me if nobody replies** (`H` on a conversation, `Ctrl+Shift+H` in the composer). If no reply has arrived by the time picked, the conversation comes back to the top of the inbox with a "No reply" badge and a notification (`followups.rs`, migration 0025). Nothing moves, here or on the server, since what's waiting is mostly in Sent: the inbox scope also takes in conversations whose reminder has come up, until they're archived, deleted, snoozed or answered. A reply is mail in the conversation newer than when the reminder was set, not from you, not in Trash or Junk and not an automatic reply (told by its subject). It only comes up once a sync has begun since it was due (`accounts.mail_checked_at`), so a reply still on the server counts. A message sent with a reminder goes through a draft on Graph, the only way to learn its conversation. Not done: reminders are on the PC they were set on, not synced; automatic replies aren't told by their headers.
 - **Move to folder / label.**
   - [x] Outlook folders: synced, opened (`g l`) and moved to (`l`); see "Custom Outlook folders" above.
   - Gmail labels: list a label's mail, and add or remove labels with `l` (a message can carry several, so it's not a move).
   - Making a folder from the picker, and `folder:` in search and splits.
-- **Unsubscribe** with one key, from the `List-Unsubscribe` header (one-click POST per RFC 8058, else mailto or the link).
+- [x] **Unsubscribe** with one key (`U`, `triage.unsubscribe`), from the `List-Unsubscribe` header, which comes with the body (`$select=body,internetMessageHeaders`; Gmail's `format=full` has it) and is kept in `mailing_lists` (migration 0024); bodies cached before that are asked for theirs once. A dialog says what will happen. Best first (`unsubscribe.rs`): the one-click POST (RFC 8058; public https hosts only, no redirects, no cookies), an email to the `mailto:` address through the outbox (so it can be undone), or the list's page in the browser, which is also where a refused POST ends. Not done: checking that a DKIM signature covers the header, as RFC 8058 asks.
 - **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
-- **Hide quoted text.** Fold the earlier messages each reply repeats behind a "…" (Outlook's, Gmail's and our own quote markup; the text stays searchable).
+- [x] **Hide quoted text.** `quotes.ts` finds the earlier messages a reply repeats, in the reader's frame, and folds them behind a "•••" button; `q` shows them in the whole conversation (`reader.quotes`). It knows Gmail's, Apple Mail's, Thunderbird's and our own quote elements, Outlook's header block (by id, which `sanitize.rs` keeps, or by its line's style, for bodies cached before and for desktop Outlook), and plain-text `>` lines. When unsure it folds nothing: answers between quoted parts, a message with nothing of its own, forwards, and the oldest message here (what it repeats isn't in the conversation). The body in the cache is unchanged, so search still finds the text.
 - **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.
 - **Opening links from the keyboard.** A hint mode that labels the links in the open message, or a palette list of them.
 - **Where to go after archiving:** next, previous, or back to the list (Settings > Mail). Today it always moves to the next conversation.
@@ -281,7 +285,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Shared mailboxes and send-as aliases** (M365 delegates, Gmail send-as addresses) in the From picker. Their configuration syncs between devices (`docs/SYNC.md`, stage 5).
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.
 - **Read receipts**: ask for one when sending, and answer or ignore requests.
-- **"You forgot the attachment"**: ask before sending a message that mentions one and has none.
+- [x] **"You forgot the attachment"**: sending a message that mentions one and has none asks first, in the composer (`forgotten.ts`; English; the signature, quotes and "your attachment" don't count). `ctrl+Enter` again sends it anyway, Esc goes back to writing. Scheduling asks too.
 - **Attachments**: a preview without opening another app, and "save all".
 - **Always load images from this sender**, so newsletters you trust don't need `i` each time.
 - **Print / save as PDF** for a conversation.

@@ -180,6 +180,9 @@ pub struct Draft {
     /// once it has gone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_id: Option<i64>,
+    /// Remind me then (UTC RFC 3339) if nobody has replied (followups.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_at: Option<String>,
 }
 
 impl Draft {
@@ -478,6 +481,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
         let mut lost_move = false;
         let mut drafts_touched = false;
+        let mut reminders_touched = false;
         state.db.with(|c| {
             if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
                 state.settled.change_landed(c, row.account_id, id, &row.op)?;
@@ -509,6 +513,13 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
             match &result {
                 Ok(response) => {
+                    if let Op::Send(d) = &row.op {
+                        // It has gone: trouble here mustn't send it again.
+                        reminders_touched = crate::followups::sent(c, row.account_id, d, response).unwrap_or_else(|e| {
+                            log::error!("couldn't set the reminder of a sent message: {e}");
+                            false
+                        });
+                    }
                     if let (Op::CreateEvent(_), Some(local)) = (&row.op, row.remote_id.as_deref()) {
                         crate::calendar::finish_create(c, row.account_id, local, response)?;
                     }
@@ -550,6 +561,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         sent_any |= result.is_ok() || lost_move;
         if drafts_touched {
             let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+        }
+        if reminders_touched {
+            let _ = app.emit(mail::EVENT_MAIL_CHANGED, json!({ "accountId": row.account_id, "folderId": null }));
         }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
@@ -667,7 +681,8 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             };
             (Method::POST, format!("{}/move", msg_url(rid()?)), json!({ "destinationId": destination }))
         }
-        Op::Send(d) if d.has_file_changes() => return crate::graph_send::send(state, row.account_id, row.remote_id.as_deref(), d).await,
+        // The one-call send doesn't say which conversation the message is in.
+        Op::Send(d) if d.has_file_changes() || d.remind_at.is_some() => return crate::graph_send::send(state, row.account_id, row.remote_id.as_deref(), d).await,
         Op::Send(d) => send_request(base, row.remote_id.as_deref(), d)?,
         Op::Respond { response } => (
             Method::POST,

@@ -228,3 +228,50 @@ test("a send Graph took but whose answer was lost isn't sent twice", async ({ in
   expect(sentOfKind(fake, "new")).toHaveLength(1);
   expect(fake.state.drafts.size).toBe(0); // and nothing left half-built in Drafts
 });
+
+test("a message that mentions an attachment and has none asks before it's sent", async ({ inbox: page, fake }, testInfo) => {
+  const asked = page.getByTestId("compose-forgot");
+  await startNew(page, "priya@fabrikam.io", "Drawings"); // "Files attached."
+  // Pressed twice in a hurry: the second isn't an answer to a question not seen yet.
+  await page.keyboard.press("Control+Enter");
+  await page.keyboard.press("Control+Enter");
+  await snap(page, testInfo, "forgotten-attachment");
+  await expect(asked).toBeVisible();
+
+  // Esc is "not yet": the question goes, the message stays.
+  await page.keyboard.press("Escape");
+  await expect(asked).toHaveCount(0);
+  await expect(page.getByTestId("composer")).toBeVisible();
+
+  // With a file it goes without asking.
+  await page.waitForTimeout(600);
+  await page.keyboard.press("Control+Enter");
+  await expect(asked).toBeVisible();
+  await page.getByTestId("compose-file-input").setInputFiles([file("plan.txt", "plan")]);
+  await expect(page.getByTestId("compose-attachment")).toHaveCount(1);
+  await expect(asked).toHaveCount(0);
+  await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  expect(sentOfKind(fake, "new")[0].attachments).toHaveLength(1);
+});
+
+test("the missing attachment can be ignored, also when scheduling", async ({ inbox: page, fake }) => {
+  await startNew(page, "priya@fabrikam.io", "Drawings");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("compose-forgot")).toBeVisible();
+  await page.waitForTimeout(600);
+  await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+
+  await startNew(page, "priya@fabrikam.io", "Later");
+  await page.keyboard.press("Control+Shift+Enter");
+  await page.getByTestId("compose-later-preset").first().click();
+  await expect(page.getByTestId("compose-forgot-send")).toContainText("Schedule anyway");
+  await page.waitForTimeout(600);
+  await page.getByTestId("compose-forgot-send").click();
+  await closed(page, "composer");
+  await expect(page.getByTestId("toast")).toContainText("Scheduled for");
+  expect(sentOfKind(fake, "new")).toHaveLength(1);
+});

@@ -25,6 +25,8 @@ pub struct DraftDoc {
     pub html: String,
     pub attachments: Vec<DraftFile>,
     pub dropped_attachments: Vec<String>,
+    /// Remind me then if nobody has replied (UTC RFC 3339).
+    pub remind_at: Option<String>,
     /// Started in Outlook or Gmail: sent through the server's copy, which keeps its
     /// threading (PeetMail doesn't know which message it answers).
     pub imported: bool,

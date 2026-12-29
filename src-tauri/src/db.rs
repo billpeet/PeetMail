@@ -32,6 +32,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_event_reminders.sql"),
     include_str!("../migrations/0021_custom_folders.sql"),
     include_str!("../migrations/0022_ids_never_reused.sql"),
+    include_str!("../migrations/0023_folders_cut_off.sql"),
+    include_str!("../migrations/0024_mailing_lists.sql"),
+    include_str!("../migrations/0025_followups.sql"),
 ];
 
 pub struct Db {
@@ -257,6 +260,11 @@ pub struct ThreadRow {
     pub sort_at: String,
     /// Back from a snooze (sorted by its wake time, not its date).
     pub reminder: bool,
+    /// Back because nobody replied (followups.rs).
+    pub no_reply: bool,
+    /// With that, or while waiting: who hasn't ("Priya Nair +2").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -870,11 +878,12 @@ pub fn finish_removals(
 }
 
 /// Drops cached messages older than the configured window. Not ones an open server search
-/// found (see `search_cache`), or with something on its way to the server: if that fails, the
+/// found (see `search_cache`), in a conversation with a "no reply" reminder, or with something on its way to the server: if that fails, the
 /// message has to be put back.
 pub fn prune_older_than(conn: &Connection, folder_id: i64, cutoff_iso: &str) -> Result<usize> {
     Ok(conn.execute(
         "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)
+           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)
            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = messages.account_id AND o.remote_id = messages.remote_id
                              AND o.status IN ('pending', 'inflight'))",
         params![folder_id, cutoff_iso],
@@ -938,6 +947,9 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
     if has("snoozes", "until")? {
         conn.execute("DELETE FROM snoozes", [])?;
     }
+    if has("followups", "until")? {
+        conn.execute("DELETE FROM followups", [])?;
+    }
     if has("drafts", "dirty")? {
         conn.execute("UPDATE drafts SET dirty = 0", [])?;
     }
@@ -968,9 +980,11 @@ pub struct Cursor {
 pub enum Scope {
     /// One folder.
     Folder(i64),
-    /// One well-known folder (`folders.role`) of every signed-in account: `Role("inbox")` is
-    /// the unified inbox and its splits.
+    /// One well-known folder (`folders.role`) of every signed-in account.
     Role(&'static str),
+    /// The unified inbox and its splits: what's in every signed-in account's inbox, and
+    /// conversations back because nobody replied (followups.rs), wherever their mail is.
+    Inbox,
     /// Archived conversations with nothing left in the inbox or snoozed: a reply that lands
     /// in an archived conversation takes it out of Done and back to the inbox.
     Done,
@@ -994,7 +1008,7 @@ pub enum Mailbox {
 impl Mailbox {
     pub fn scope(self) -> Scope {
         match self {
-            Mailbox::Inbox => Scope::Role("inbox"),
+            Mailbox::Inbox => Scope::Inbox,
             Mailbox::Done => Scope::Done,
             Mailbox::Sent => Scope::Role("sentitems"),
             Mailbox::Snoozed => Scope::Role(crate::actions::SNOOZED_ROLE),
@@ -1021,14 +1035,18 @@ pub const JUNK_ROLE: &str = "junkemail";
 /// as SQL over `f` (folders). Only their own view (Trash, Junk) shows them.
 const HIDDEN_ROLES: &str = "COALESCE(f.role, '') IN ('deleteditems', 'junkemail')";
 
+/// Whether the conversation is back because nobody replied (followups.rs), as SQL over `m`.
+const NO_REPLY: &str = "EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = m.account_id
+                                  AND fu.conversation_id = m.conversation_id AND fu.fired_at IS NOT NULL)";
+
 /// Signed-in accounts' folders with this role, as SQL over `?` (the role).
 const ROLE_FOLDERS: &str = "SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account_id
                             WHERE f.role = ? AND a.token_blob IS NOT NULL";
 
 impl Scope {
     /// SQL condition on `m` (messages), pushing any parameter it needs.
-    fn sql(&self, params: &mut Vec<rusqlite::types::Value>) -> String {
-        match self {
+    fn sql(&self, conn: &Connection, params: &mut Vec<rusqlite::types::Value>) -> Result<String> {
+        Ok(match self {
             Scope::Folder(id) => {
                 params.push(rusqlite::types::Value::Integer(*id));
                 "m.folder_id = ?".to_string()
@@ -1037,13 +1055,28 @@ impl Scope {
                 params.push(rusqlite::types::Value::Text(role.to_string()));
                 format!("m.folder_id IN ({ROLE_FOLDERS})")
             }
+            Scope::Inbox => {
+                params.push(rusqlite::types::Value::Text("inbox".into()));
+                // Mostly there are none, and a plain folder lookup is the quicker query.
+                if !conn.query_row("SELECT EXISTS (SELECT 1 FROM followups WHERE fired_at IS NOT NULL)", [], |r| r.get(0))? {
+                    return Ok(format!("m.folder_id IN ({ROLE_FOLDERS})"));
+                }
+                format!(
+                    "m.id IN (SELECT i.id FROM messages i WHERE i.folder_id IN ({ROLE_FOLDERS})
+                              UNION ALL
+                              SELECT w.id FROM followups fu JOIN accounts a ON a.id = fu.account_id
+                              JOIN messages w ON w.account_id = fu.account_id AND w.conversation_id = fu.conversation_id
+                              JOIN folders f ON f.id = w.folder_id
+                              WHERE fu.fired_at IS NOT NULL AND a.token_blob IS NOT NULL AND NOT {HIDDEN_ROLES})"
+                )
+            }
             Scope::Done => {
                 params.push(rusqlite::types::Value::Text("archive".into()));
                 format!(
                     "m.folder_id IN ({ROLE_FOLDERS}) AND NOT EXISTS (
                        SELECT 1 FROM messages o JOIN folders fo ON fo.id = o.folder_id
                        WHERE o.account_id = m.account_id AND o.conversation_id = m.conversation_id
-                         AND fo.role IN ('inbox', '{}'))",
+                         AND fo.role IN ('inbox', '{}')) AND NOT {NO_REPLY}",
                     crate::actions::SNOOZED_ROLE
                 )
             }
@@ -1051,7 +1084,7 @@ impl Scope {
                 "m.folder_id NOT IN (SELECT f.id FROM folders f WHERE {HIDDEN_ROLES})
                  AND m.account_id IN (SELECT id FROM accounts WHERE token_blob IS NOT NULL)"
             ),
-        }
+        })
     }
 }
 
@@ -1066,7 +1099,7 @@ pub fn list_threads(
 ) -> Result<Vec<ThreadRow>> {
     use rusqlite::types::Value as V;
     let mut params: Vec<V> = Vec::new();
-    let scope_sql = scope.sql(&mut params);
+    let scope_sql = scope.sql(conn, &mut params)?;
     params.extend(filter.params.iter().cloned());
     let cursor_sql = match cursor {
         Some(c) => {
@@ -1088,8 +1121,8 @@ pub fn list_threads(
            WINDOW w AS (PARTITION BY account_id, conversation_id ORDER BY received_at DESC, id DESC)
          )
          SELECT id, account_id, conversation_id, subject, from_name, from_address, received_at, preview,
-                cnt, unread, is_flagged, has_attachments, sort_at
-         FROM ranked
+                cnt, unread, is_flagged, has_attachments, sort_at, {NO_REPLY}
+         FROM ranked m
          WHERE rn = 1 {cursor_sql}
          ORDER BY sort_at DESC, id DESC
          LIMIT ?",
@@ -1112,15 +1145,21 @@ pub fn list_threads(
             has_attachments: r.get(11)?,
             reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
             sort_at: r.get(12)?,
+            no_reply: r.get(13)?,
+            waiting_on: None,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = rows.collect::<rusqlite::Result<Vec<ThreadRow>>>()?;
+    for t in rows.iter_mut().filter(|t| t.no_reply) {
+        t.waiting_on = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
+    }
+    Ok(rows)
 }
 
 /// Conversations (and unread conversations) in a scope matching a filter. Used for split tab counts.
 pub fn count_threads(conn: &Connection, scope: Scope, filter: &crate::query::Filter) -> Result<(i64, i64)> {
     let mut params = Vec::new();
-    let scope_sql = scope.sql(&mut params);
+    let scope_sql = scope.sql(conn, &mut params)?;
     params.extend(filter.params.iter().cloned());
     // Conversation ids are per account, so count (account, conversation) pairs.
     let sql = format!(
@@ -1193,6 +1232,12 @@ pub fn conversation_states(
         Ok(MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Notes that a sync which began at `at` got all of an account's mail.
+pub fn set_mail_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    conn.execute("UPDATE accounts SET mail_checked_at = ?2 WHERE id = ?1", params![account_id, at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()])?;
+    Ok(())
 }
 
 /// Puts a message at the top of its list (a snooze waking up).
@@ -1309,7 +1354,8 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
                   w AS (PARTITION BY m.account_id, m.conversation_id ORDER BY m.received_at DESC, m.id DESC)
          )
          SELECT l.id, l.account_id, l.conversation_id, l.subject, l.from_name, l.from_address, l.received_at,
-                l.preview, l.cnt, l.unread, l.is_flagged, l.has_attachments, r.opened_at, l.sort_at
+                l.preview, l.cnt, l.unread, l.is_flagged, l.has_attachments, r.opened_at, l.sort_at,
+                EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = l.account_id AND fu.conversation_id = l.conversation_id AND fu.fired_at IS NOT NULL)
          FROM recent_opens r
          JOIN latest l ON l.account_id = r.account_id AND l.conversation_id = r.conversation_id AND l.rn = 1
          ORDER BY r.opened_at DESC
@@ -1332,6 +1378,8 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
                 has_attachments: r.get(11)?,
                 reminder: r.get::<_, String>(13)? > r.get::<_, String>(6)?,
                 sort_at: r.get(13)?,
+                no_reply: r.get(14)?,
+                waiting_on: None,
             },
             opened_at: r.get(12)?,
         })
@@ -1340,12 +1388,11 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
 }
 
 /// One conversation as a list row (its newest message, outside Deleted Items and Junk), for
-/// opening it from elsewhere: a tapped notification on Android.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// opening it from elsewhere (a tapped notification on Android) and for followups.rs.
 pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<Option<ThreadRow>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT m.id, m.account_id, m.conversation_id, m.subject, m.from_name, m.from_address, m.received_at,
-                m.preview, COUNT(*) OVER (), SUM(1 - m.is_read) OVER (), m.is_flagged, m.has_attachments, m.sort_at
+                m.preview, COUNT(*) OVER (), SUM(1 - m.is_read) OVER (), m.is_flagged, m.has_attachments, m.sort_at, {NO_REPLY}
          FROM messages m JOIN folders f ON f.id = m.folder_id
          WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND NOT {HIDDEN_ROLES}
          ORDER BY m.received_at DESC, m.id DESC
@@ -1368,6 +1415,8 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
                 has_attachments: r.get(11)?,
                 reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
                 sort_at: r.get(12)?,
+                no_reply: r.get(13)?,
+                waiting_on: None,
             })
         })
         .optional()?;
@@ -1574,6 +1623,30 @@ mod tests {
         }
         migrate(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn folders_that_may_have_been_cut_off_are_listed_again() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 22).unwrap();
+        let folder = |c: &Connection, provider: &str, name: &str, messages: i64| {
+            c.execute("INSERT INTO accounts (provider, email) VALUES (?1, ?2)", [provider, name]).unwrap();
+            let a = c.last_insert_rowid();
+            let f = insert_folder(c, a, name, "inbox", "Inbox").unwrap().id;
+            set_delta_link(c, f, Some("link")).unwrap();
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                 INSERT INTO messages (account_id, folder_id, remote_id, conversation_id, subject, received_at)
+                 SELECT ?1, ?2, 'm' || i, 'c' || i, '', '2026-10-20T10:00:00Z' FROM n",
+                params![a, f, messages],
+            )
+            .unwrap();
+            f
+        };
+        let (big, small, gmail) = (folder(&c, "microsoft", "big", 5000), folder(&c, "microsoft", "small", 4000), folder(&c, "google", "gmail", 5000));
+        migrate(&mut c).unwrap();
+        let link = |f: i64| c.query_row("SELECT delta_link FROM folders WHERE id = ?1", [f], |r| r.get::<_, Option<String>>(0)).unwrap();
+        assert_eq!((link(big), link(small).as_deref(), link(gmail).as_deref()), (None, Some("link"), Some("link")));
     }
 
     #[test]

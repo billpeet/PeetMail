@@ -22,12 +22,14 @@ import {
   type SyncStatus,
   type ThreadRow,
   type QueuedSend,
+  type SendOutcome,
   type SnoozedThread,
+  type UnsubscribeWay,
 } from "./api";
 import { parseMailto } from "./mailto";
 import { textToHtml } from "./richtext";
 import type { HelpPage } from "./docs";
-import { prefetchBody } from "./bodies";
+import { getBody, prefetchBody } from "./bodies";
 import type { Snippet } from "./snippets";
 import { hasOwnText, startingSignature, withSignature } from "./signatures";
 import { calendar } from "./calendar.svelte";
@@ -38,7 +40,7 @@ import { folderLabel } from "./folders";
 import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
-import { formatSendAt } from "./format";
+import { formatSendAt, senderName } from "./format";
 
 const PAGE = 200;
 /** Most rows `list_threads` returns for one query. */
@@ -52,12 +54,12 @@ const TOAST_MS = 5000;
 const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
-export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move";
+export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind";
 /** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder (`Mail.folderId`). */
 export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 
 /** Actions that take a conversation out of the list it's in. */
-const REMOVALS: Action[] = ["archive", "trash", "moveToInbox", "spam", "notSpam"];
+const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
 
 /** The pages of Settings, in sidebar order. */
 export type SettingsPage = "accounts" | "mail" | "calendar" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
@@ -82,6 +84,8 @@ export type ComposerState = {
   attachments: DraftFile[];
   /** Forwards: names of the original's attachments taken out. */
   droppedAttachments: string[];
+  /** Remind me then (UTC ISO) if nobody has replied. */
+  remindAt?: string | null;
   /** The saved draft it's kept in, once it has been saved. */
   draftId: number | null;
   /** A draft started in Outlook or Gmail. */
@@ -120,6 +124,7 @@ function draftRow(d: SavedDraft): ThreadRow {
     hasAttachments: d.draft.attachments.length > 0,
     sortAt: d.updatedAt,
     reminder: false,
+    noReply: false,
     draftId: d.id,
     draftTo: d.draft.to.replace(/[,;\s]+$/, "") || d.draft.bcc.replace(/[,;\s]+$/, ""),
   };
@@ -157,8 +162,14 @@ const draftDoc = (c: ComposerState): DraftDoc => ({
   html: c.html,
   attachments: c.attachments,
   droppedAttachments: c.droppedAttachments,
+  remindAt: c.remindAt ?? null,
   imported: c.imported,
 });
+
+/** A draft's reminder, unless its time went by while it lay there. */
+const stillAhead = (at: string | null | undefined) => (at && new Date(at).getTime() > Date.now() ? at : null);
+
+export type MailingList = { messageId: number; accountId: number; name: string; way: UnsubscribeWay };
 
 export type Toast = { text: string; undo?: boolean; error?: boolean };
 
@@ -272,11 +283,17 @@ class MailStore {
   threadFor = $state<string | null>(null);
   /** The meeting invite in the open conversation, if any (for the RSVP card and y/m/n). */
   invite = $state.raw<Invite | null>(null);
+  /** The mailing list the open conversation's newest received message came from, if any. */
+  list = $state.raw<MailingList | null>(null);
+  /** The list the Unsubscribe dialog asks about. */
+  leaving = $state.raw<MailingList | null>(null);
   #inviteSeq = 0;
   /** Invite messages whose lookup failed: list refreshes and reopening retry them without toasting again. */
   #inviteFailed = new Set<number>();
   /** Remote images allowed for the open conversation. */
   imagesFor = $state<string | null>(null);
+  /** The open conversation's quoted text shows (q), rather than being folded away. */
+  quotesFor = $state<string | null>(null);
 
   #composer = $state<ComposerState | null>(null);
   /** The open composer. Closing it, or opening another, keeps what's in it as a draft
@@ -528,6 +545,7 @@ class MailStore {
    */
   triageFor(action: "archive" | "trash" | "spam"): Action {
     if (this.search !== null) return action;
+    if (this.mailbox === "snoozed" && action === "archive") return "archiveSnoozed";
     if (this.mailbox === "junk") return action === "trash" ? "trash" : "notSpam";
     if (this.mailbox === "done" && action === "archive") return "moveToInbox";
     if (this.mailbox === "trash" && action !== "spam") return "moveToInbox";
@@ -695,6 +713,7 @@ class MailStore {
         this.thread = thread;
         this.threadFor = cur.conversationId;
         this.#loadInvite();
+        this.#loadList();
       }
     }
   }
@@ -826,6 +845,7 @@ class MailStore {
     this.thread = rows;
     this.threadFor = t.conversationId;
     this.#loadInvite();
+    this.#loadList();
     this.view = "reader";
     this.#fetchRestOfConversation(t);
     api.recordOpen(t.accountId, t.conversationId).then(async () => (this.recent = await api.recentOpens()));
@@ -860,6 +880,7 @@ class MailStore {
     this.thread = rows;
     this.threadFor = t.conversationId;
     this.#loadInvite();
+    this.#loadList();
     this.#fetchRestOfConversation(t);
     this.#dwellTimer = setTimeout(() => {
       // A selection covers the reading pane: the conversation wasn't on screen.
@@ -891,6 +912,11 @@ class MailStore {
   /** `1` / the rail: back to mail from wherever you are (the calendar, the reader stays). */
   showMail() {
     if (this.view === "calendar") this.view = "list";
+  }
+
+  /** q: shows the earlier messages that replies in the open conversation repeat, or folds them away. */
+  toggleQuotes() {
+    this.quotesFor = this.quotesFor === this.threadFor ? null : this.threadFor;
   }
 
   back() {
@@ -1139,6 +1165,76 @@ class MailStore {
     }
   }
 
+  // ---------- mailing lists ----------
+
+  #received = (m: MessageRow) => m.folderRole !== "sentitems" && !this.isMe(m.fromAddress);
+
+  /** The mailing list a conversation's newest received message came from, if it's from one. */
+  async #findList(accountId: number, thread: MessageRow[]): Promise<MailingList | null> {
+    const m = thread.findLast(this.#received);
+    if (!m) return null;
+    const way = await api.unsubscribeWay(m.id);
+    return way && { messageId: m.id, accountId, name: senderName(m.fromName, m.fromAddress), way };
+  }
+
+  /** Looks whether the conversation just opened is from a mailing list, for its Unsubscribe link. */
+  async #loadList() {
+    const { thread, threadFor } = this;
+    const accountId = this.current?.accountId;
+    const last = thread.at(-1);
+    if (this.list && !thread.some((m) => m.id === this.list!.messageId)) this.list = null;
+    // Answered: a discussion, not something to leave at a glance (U still can).
+    if (accountId === undefined || !last || !this.#received(last)) return;
+    try {
+      // The headers come with the body: wait for it rather than ask for them on their own.
+      await getBody(last.id).catch(() => {});
+      const list = await this.#findList(accountId, thread);
+      if (this.threadFor === threadFor && this.current?.accountId === accountId) this.list = list;
+    } catch {
+      // Offline: no link; U says why.
+    }
+  }
+
+  /** U: asks about leaving the mailing list the current conversation is from. */
+  async startUnsubscribe() {
+    const t = this.current;
+    if (!t || t.draftId !== undefined) return;
+    try {
+      const thread = this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+      const list = await this.#findList(t.accountId, thread);
+      // Moved on, or opened something else, while it was looked up.
+      if (this.current?.conversationId !== t.conversationId || this.overlay !== null) return;
+      if (!list) return this.showToast({ text: "This isn't from a mailing list you can unsubscribe from" });
+      this.leaving = list;
+      this.overlay = "unsubscribe";
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** Leaves the list the dialog asked about. */
+  async unsubscribe() {
+    const list = this.leaving;
+    if (!list) return;
+    if (this.overlay === "unsubscribe") this.overlay = null;
+    this.leaving = null;
+    try {
+      if (list.way.kind === "page") return await api.openExternal(list.way.url);
+      if (list.way.kind === "mail") {
+        const { to, subject, body } = parseMailto(list.way.url);
+        const text = body || "unsubscribe";
+        const out = await api.sendMessage({ accountId: list.accountId, kind: "new", referenceMessageId: null, to: to.split(",").map((a) => a.trim()), cc: [], bcc: [], subject: subject || "unsubscribe", body: text, html: textToHtml(text), attachments: [], droppedAttachments: [], draftId: null, conversationId: null });
+        return this.#sendQueued(out, `Asking ${list.name} to take you off the list…`);
+      }
+      this.showToast({ text: `Unsubscribing from ${list.name}…` });
+      if (await api.unsubscribeOneClick(list.messageId)) return this.showToast({ text: `Unsubscribed from ${list.name}. It can take a few days to stop.` });
+      await api.openExternal(list.way.url);
+      this.showToast({ text: `${list.name} didn't accept that, so its page is open in your browser`, error: true });
+    } catch (e) {
+      this.showToast({ text: `Couldn't unsubscribe: ${e}`, error: true });
+    }
+  }
+
   // ---------- snooze ----------
 
   /** Opens the snooze picker for `t` (default: the selection, else the current conversation). */
@@ -1169,6 +1265,48 @@ class MailStore {
       await this.refresh();
       this.refreshSnoozed();
       if (wasCurrent) await this.#afterRemoval();
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  // ---------- "remind me if nobody replies" ----------
+
+  /** The current conversation's reminder, while it's waiting for a reply. */
+  reminder = $derived.by(() => {
+    const t = this.current;
+    return t ? this.snoozed.find((s) => s.ifNoReply && s.accountId === t.accountId && s.conversationId === t.conversationId) : undefined;
+  });
+
+  /** H: asks when to be reminded about the selection, else the current conversation. */
+  startRemind() {
+    const targets = this.batching ? this.batch : this.current ? [this.current] : [];
+    if (!targets.length) return;
+    if (targets.length === 1 && targets[0].draftId !== undefined) return this.showToast({ text: "That's a draft: open it and press Ctrl+Shift+H" });
+    this.snoozeTargets = targets;
+    this.overlay = "remind";
+  }
+
+  /** Whether any of the conversations the picker is for has a reminder to remove. */
+  get remindersPicked(): boolean {
+    return this.snoozeTargets.some((t) => this.snoozed.some((s) => s.ifNoReply && s.accountId === t.accountId && s.conversationId === t.conversationId));
+  }
+
+  /** Sets the reminder of the conversations the picker is for, or removes it (null). */
+  async remind(until: Date | null, targets = this.snoozeTargets) {
+    if (this.overlay === "remind") this.overlay = null;
+    this.snoozeTargets = [];
+    if (!targets.length) return;
+    const cur = this.current;
+    const listed = () => !!cur && this.threads.some((t) => t.accountId === cur.accountId && t.conversationId === cur.conversationId);
+    const was = listed();
+    try {
+      const out = await api.remindThreads(targets.map(ref), until?.toISOString() ?? null);
+      this.clearChecked();
+      if (out.label) this.showToast({ text: until ? `You'll be reminded ${formatSendAt(until.toISOString())} if nobody replies` : out.label, undo: true });
+      await Promise.all([this.refresh(), this.refreshSnoozed()]);
+      // One that was here because nobody replied has gone again.
+      if (was && !listed()) await this.#afterRemoval();
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1364,7 +1502,7 @@ class MailStore {
   /** Reopens a saved draft in the composer. */
   openDraft(d: SavedDraft) {
     if (this.#composer?.draftId === d.id) return;
-    const c: ComposerState = { ...d.draft, accountId: d.accountId, draftId: d.id };
+    const c: ComposerState = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id };
     this.composer = c;
     lastSaved.set(this.composer!, JSON.stringify([c.accountId, draftDoc(c)]));
   }
@@ -1469,6 +1607,9 @@ class MailStore {
     if (!c) return;
     // Sent now, it would go without the file still on its way.
     if (this.pendingFiles > 0) return this.showToast({ text: "Still attaching: send again in a moment", error: true });
+    if (c.remindAt && new Date(c.remindAt) <= (sendAt ?? new Date())) {
+      return this.showToast({ text: "The reminder is set for before it's sent: change it (Ctrl+Shift+H) and send again", error: true });
+    }
     const split = (s: string) => s.split(/[,;]/).map((x) => x.trim()).filter(Boolean);
     this.#sending = c;
     try {
@@ -1489,22 +1630,27 @@ class MailStore {
         droppedAttachments: c.kind === "forward" ? c.droppedAttachments : [],
         draftId: c.draftId,
         conversationId: c.conversationId,
+        remindAt: c.remindAt,
       });
       // Not the setter: the outbox has the files now, and the draft goes with the send. And
       // only this one: another composer may have opened while the send was on its way.
       if (this.#composer === c) this.#composer = null;
       this.refreshDrafts();
-      const delayMs = new Date(out.sendAt).getTime() - Date.now();
-      // Undo works while the toast is up, and never after the message has gone.
-      this.#lastSend = { id: out.id, until: Date.now() + (out.scheduled ? TOAST_MS : Math.max(0, delayMs)) };
-      const undo = out.scheduled || delayMs > 0;
-      this.showToast({ text: out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…", undo });
-      this.refreshScheduled();
+      this.#sendQueued(out, out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…");
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     } finally {
       if (this.#sending === c) this.#sending = null;
     }
+  }
+
+  /** A message is on its way: says so, with Undo while it can be taken back. */
+  #sendQueued(out: SendOutcome, text: string) {
+    const delayMs = new Date(out.sendAt).getTime() - Date.now();
+    // Undo works while the toast is up, and never after the message has gone.
+    this.#lastSend = { id: out.id, until: Date.now() + (out.scheduled ? TOAST_MS : Math.max(0, delayMs)) };
+    this.showToast({ text, undo: out.scheduled || delayMs > 0 });
+    this.refreshScheduled();
   }
 
   /** Takes back a send that hasn't gone and reopens it in the composer. */
@@ -1527,6 +1673,7 @@ class MailStore {
       html: d.html || textToHtml(d.body),
       attachments: d.attachments ?? [],
       droppedAttachments: d.droppedAttachments ?? [],
+      remindAt: stillAhead(d.remindAt),
       // Back on its draft (out of Drafts while it was being sent).
       draftId: d.draftId ?? null,
     };

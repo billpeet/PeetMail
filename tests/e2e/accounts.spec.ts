@@ -75,7 +75,7 @@ test("replies go from the account the mail came to; new mail can pick its From",
   await expect(from).toBeDisabled();
   await expect(from.locator("option:checked")).toContainText(WORK_ACCOUNT.mail);
   await expect(page.getByTestId("compose-to")).toHaveValue("legal@work.example");
-  await page.keyboard.type("Signed and attached.");
+  await page.keyboard.type("Signed and returned.");
   await page.keyboard.press("Control+Enter");
   await closed(page, "composer");
   await expect.poll(() => sentOf(pair.second, "reply").length, { timeout: 10_000 }).toBe(1);

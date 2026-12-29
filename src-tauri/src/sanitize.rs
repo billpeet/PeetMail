@@ -13,10 +13,17 @@ static CLEANER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
             "style", "class", "align", "valign", "bgcolor", "width", "height", "border", "dir", "color",
             "face", "size", "cellpadding", "cellspacing",
         ])
+        // How the reader finds the earlier messages a reply repeats (src/lib/quotes.ts).
+        .add_tag_attributes("div", ["id"])
+        .add_tag_attributes("blockquote", ["type"])
+        .attribute_filter(|_, attribute, value| (attribute != "id" || QUOTE_IDS.contains(&value)).then_some(value.into()))
         .url_schemes(HashSet::from(["http", "https", "mailto", "tel", "cid", "data"]))
         .link_rel(Some("noopener noreferrer"));
     b
 });
+
+/// The ids Outlook gives the start of the messages it quotes. The only ones kept.
+const QUOTE_IDS: [&str; 3] = ["divRplyFwdMsg", "appendonsend", "mail-editor-reference-message-container"];
 
 pub fn clean_html(html: &str) -> String {
     CLEANER.clean(html).to_string()
@@ -277,6 +284,12 @@ mod tests {
         assert!(out.contains(r##"bgcolor="#fff""##));
         assert!(out.contains("p{color:red}"));
         assert!(out.contains(r##"href="https://a.example""##));
+    }
+
+    #[test]
+    fn what_marks_a_quote_is_kept_and_no_other_id() {
+        let out = clean_html(r#"<div id="divRplyFwdMsg">From: Sam</div><div id="mine">x</div><p id="appendonsend">y</p><blockquote type="cite" id="q">z</blockquote>"#);
+        assert_eq!(out, r#"<div id="divRplyFwdMsg">From: Sam</div><div>x</div><p>y</p><blockquote type="cite">z</blockquote>"#);
     }
 
     #[test]

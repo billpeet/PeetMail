@@ -31,6 +31,8 @@
   import ScheduledList from "#lib/components/ScheduledList.svelte";
   import DraftsList from "#lib/components/DraftsList.svelte";
   import SnoozePicker from "#lib/components/SnoozePicker.svelte";
+  import { remindPresets } from "#lib/snooze.js";
+  import Unsubscribe from "#lib/components/Unsubscribe.svelte";
   import FolderPicker from "#lib/components/FolderPicker.svelte";
   import { isDesktop, platform } from "#lib/platform.js";
   import { layout } from "#lib/layout.svelte.js";
@@ -233,7 +235,9 @@
       { id: "snoozed.wake", keys: "u", label: "Back to inbox now (in Snoozed)", group: "Triage", when: () => hasThread() && inSnoozed(), run: () => mail.unsnooze() },
       { id: "triage.flag", keys: "s", label: "Toggle flag", group: "Triage", when: hasThread, run: () => mail.toggleFlag() },
       { id: "triage.snooze", keys: "h", label: "Snooze", group: "Triage", when: hasThread, run: () => mail.startSnooze() },
+      { id: "triage.remind", keys: "H", label: "Remind me if nobody replies", group: "Triage", when: hasThread, run: () => mail.startRemind() },
       { id: "triage.move", keys: "l", label: "Move to folder", group: "Triage", when: hasThread, run: () => mail.startMove() },
+      { id: "triage.unsubscribe", keys: "U", label: "Unsubscribe from mailing list", group: "Triage", when: hasOne, run: () => mail.startUnsubscribe() },
       { id: "triage.undo", keys: "z", label: "Undo", group: "Triage", when: ready, run: () => mail.undo() },
 
       { id: "compose.new", keys: "c", label: "Compose", group: "Write", when: base, run: () => mail.compose() },
@@ -248,6 +252,7 @@
       { id: "invite.maybe", keys: "m", label: "Maybe (tentative)", group: "Calendar", when: hasInvite, run: () => mail.rsvp("tentative") },
       { id: "invite.decline", keys: "n", label: "Decline invite", group: "Calendar", when: hasInvite, run: () => mail.rsvp("decline") },
       { id: "reader.images", keys: "i", label: "Load images", group: "Read", when: inReader, run: () => (mail.imagesFor = mail.threadFor) },
+      { id: "reader.quotes", keys: "q", label: "Show or hide quoted text", group: "Read", when: () => inReader() || (inThreads() && mail.previewing), run: () => mail.toggleQuotes() },
 
       { id: "app.palette", keys: "ctrl+k", label: "Command palette", group: "App", when: () => !!mail.account && !mail.composerActive && mail.overlay !== "palette", run: () => (mail.overlay = "palette") },
       { id: "app.quit", keys: "ctrl+q", label: "Quit PeetMail", group: "App", when: () => !!mail.account && isDesktop(), run: () => api.quitApp() },
@@ -550,10 +555,27 @@
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}
 {#if mail.overlay === "editevent" && calendar.editing}<EventEditor />{/if}
+{#if mail.overlay === "unsubscribe" && mail.leaving}
+  <Unsubscribe list={mail.leaving.name} way={mail.leaving.way} address={mail.accountOf(mail.leaving.accountId)?.email ?? "you"} onclose={() => (mail.overlay = null)} />
+{/if}
 {#if mail.overlay === "snooze"}
   {@const targets = mail.snoozeTargets}
   <SnoozePicker target={targets.length > 1 ? `${targets.length} conversations` : targets[0]?.subject || "(no subject)"} onchoose={(at) => mail.snooze(at)} onclose={() => (mail.overlay = null)}>
     {#snippet note()} · <kbd>g</kbd> <kbd>h</kbd> shows snoozed mail{/snippet}
+  </SnoozePicker>
+{/if}
+{#if mail.overlay === "remind"}
+  {@const targets = mail.snoozeTargets}
+  <SnoozePicker
+    target={targets.length > 1 ? `${targets.length} conversations` : targets[0]?.subject || "(no subject)"}
+    prompt="If nobody replies, remind me…"
+    verb="set"
+    presets={remindPresets()}
+    onchoose={(at) => mail.remind(at)}
+    onremove={mail.remindersPicked ? () => mail.remind(null) : undefined}
+    onclose={() => (mail.overlay = null)}
+  >
+    {#snippet note()} · <kbd>g</kbd> <kbd>h</kbd> shows what's waiting{/snippet}
   </SnoozePicker>
 {/if}
 {#if mail.overlay === "folders"}<FolderPicker mode="open" />{/if}

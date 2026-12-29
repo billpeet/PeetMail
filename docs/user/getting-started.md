@@ -52,7 +52,9 @@ Everything has a keyboard shortcut. The ones to start with:
 | **z** | Undo, including a send for a few seconds |
 | **/** | Search |
 | **h** | Snooze until later |
+| **H** | Remind me if nobody replies |
 | **l** | Move to a folder |
+| **U** | Unsubscribe from a mailing list |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
 | **3** | [Teams chat](chat.md), in its own window (early version) |
@@ -61,7 +63,7 @@ Everything has a keyboard shortcut. The ones to start with:
 
 The mouse works too, everywhere.
 
-The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent, Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
+The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent, Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), along with the ones [waiting for a reply](#if-nobody-replies), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
 
 Folders you've made in Outlook are under **Folders** in the sidebar (**g l**): type part of a name and press **Enter** to open one. Each shows its mail from your mail window. **l** moves the conversation you're on to a folder, and can also put it back in the Inbox or in Done; messages you sent stay in Sent. While a folder is open, **e** archives what's in it and **h** snoozes it (it comes back to your inbox). Anywhere else, **e** leaves mail that's already in a folder where it is, but **#** deletes the whole conversation, filed messages included. Make, rename and delete folders in Outlook; PeetMail picks up the changes. Gmail labels don't show as folders yet.
 
@@ -79,13 +81,27 @@ Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and 
 
 **Ctrl+Shift+C** and **Ctrl+Shift+B** add Cc and Bcc. People in Bcc get the message, but no one else sees their addresses.
 
-To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them, a screenshot included. A message can carry up to 25 MB of attachments. A forward lists the original's attachments; remove any you don't want to pass on with its **×**.
+To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them, a screenshot included. A message can carry up to 25 MB of attachments. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
 
 ### Several conversations at once
 
 Press **x** to select the conversation you're on, and **x** again to take it out. **Shift+J** and **Shift+K** select as you move down or up, and **Ctrl+A** selects everything in the view, including what's further down the list. With the mouse, Ctrl+click a conversation to select it and Shift+click to select everything up to it. The number selected shows at the top of the list.
 
-While conversations are selected, **e**, **#**, **u**, **s**, **h** and **l** act on all of them: archive, delete, mark read, flag, snooze or move to a folder (one account at a time). If only some are unread, **u** marks them all read; if they're all read, it marks them all unread (**s** does the same with flags). One **z** undoes the whole lot. **Esc** clears the selection, and so does opening a conversation or going to another mailbox. To clear a whole view in one go, press **Ctrl+A** and then **e**.
+While conversations are selected, **e**, **#**, **u**, **s**, **h**, **H** and **l** act on all of them: archive, delete, mark read, flag, snooze, remind if nobody replies or move to a folder (one account at a time). If only some are unread, **u** marks them all read; if they're all read, it marks them all unread (**s** does the same with flags). One **z** undoes the whole lot. **Esc** clears the selection, and so does opening a conversation or going to another mailbox. To clear a whole view in one go, press **Ctrl+A** and then **e**.
+
+### If nobody replies
+
+Waiting for an answer? Press **Ctrl+Shift+H** while you write (or click the bell next to **Send later**) and pick a time. If nobody has replied by then, the conversation comes back to the top of your inbox, marked **No reply**, with a notification. If somebody does reply, you hear nothing more about it. Out-of-office replies don't count.
+
+**H** (Shift+H) does the same for a conversation you've already sent or received; pressing it again changes or removes the reminder. You can archive the conversation meanwhile. Snoozed (**g h**) lists what you're waiting for, marked **If no reply**: **u** brings one back now and **e** drops its reminder. Once one is back in your inbox, **e** is done with it, **h** puts it off, and writing again settles it.
+
+Reminders are kept on the PC you set them on, and come up while PeetMail is running there and can check for new mail.
+
+## Reading
+
+A reply usually repeats the messages before it. PeetMail folds those away, since they're already in the conversation above: press **q** to show them in every message, or click **•••** in one. Forwarded messages, and answers written between quoted lines, always show in full. So does the oldest message you have in a conversation, as what it repeats isn't on your PC.
+
+Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
 ## Your mail on this PC
 
