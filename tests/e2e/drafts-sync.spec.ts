@@ -145,6 +145,27 @@ test("a draft from Outlook is sent through Outlook's copy", async ({ inbox: page
   expect(fake.state.drafts.size).toBe(0);
 });
 
+test("a file of a draft from Outlook swapped for a corrected one of the same name is the one that's sent", async ({ inbox: page, fake }) => {
+  await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"], attachments: [{ name: "notes.txt", text: "notes" }, { name: "plan.txt", text: "old" }] });
+  await syncNow(page, fake);
+  await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1);
+  await page.keyboard.press("Enter");
+  const files = page.getByTestId("compose-attachment");
+  await expect(files).toHaveCount(2);
+  await files.filter({ hasText: "plan.txt" }).getByRole("button").last().click();
+  await expect(files).toHaveCount(1);
+  await page.getByTestId("compose-file-input").setInputFiles([{ name: "plan.txt", mimeType: "text/plain", buffer: Buffer.from("corrected") }]);
+  await expect(files).toHaveCount(2);
+  // In Outlook too, once it's saved.
+  const contents = (list: Sent[], key: string) => list.map((a) => `${a.name}: ${Buffer.from(a[key], "base64")}`).sort();
+  await expect.poll(() => contents(serverDrafts(fake)[0].attachments, "contentBytes"), { timeout: 10_000 }).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+  await page.getByTestId("compose-body").click();
+  await page.keyboard.press("Control+Enter");
+  await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
+  expect(contents(sentOfKind(fake, "new")[0].attachments, "content")).toEqual(["notes.txt: notes", "plan.txt: corrected"]);
+});
+
 test("a draft from Outlook whose send lost its answer goes once", async ({ inbox: page, fake }) => {
   await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
   await syncNow(page, fake);

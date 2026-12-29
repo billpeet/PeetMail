@@ -10,6 +10,8 @@
 //! - Sending removes the server's copy. A draft started elsewhere is sent through its server
 //!   copy (Graph send, Gmail drafts.send), which keeps its threading.
 
+use std::collections::HashSet;
+
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use reqwest::Method;
@@ -143,36 +145,58 @@ async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
     Ok((rid, v["lastModifiedDateTime"].as_str().unwrap_or_default().to_string()))
 }
 
-/// Makes the server draft's attachments match the local files (by name). A forward keeps
+/// Makes the server draft's attachments match the local files: pictures by name (each has
+/// its own), files by their id there, as a corrected one often has the same name. A forward keeps
 /// the original's attachments Graph copied in, except the ones taken out.
 async fn graph_sync_files(state: &AppState, account_id: i64, rid: &str, doc: &DraftDoc, content: &Content) -> Result<()> {
     let msg = format!("{}/me/messages/{rid}", graph::base());
-    let list = graph_call(state, account_id, Method::GET, &format!("{msg}/attachments?$select=id,name,isInline"), None, &[PREFER_IMMUTABLE]).await?;
     // (id, name, whether the text shows it)
-    let on_server: Vec<(String, String, bool)> = list["value"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let on_server: Vec<(String, String, bool)> = graph_send::attachments(state, account_id, &msg, "id,name,isInline")
+        .await?
+        .iter()
         .filter_map(|a| Some((a["id"].as_str()?.to_string(), a["name"].as_str().unwrap_or_default().to_string(), a["isInline"].as_bool().unwrap_or(false))))
         .collect();
+    let mut there: HashSet<i64> = HashSet::new();
     for (aid, name, inline) in &on_server {
         let keep = if *inline {
             // The pictures of the message it answers aren't in the text, and aren't ours to
             // take out; ones of yours that went from the text are.
             content.pictures.iter().any(|p| p.name == *name) || !(doc.imported || pictures::made_here(name))
         } else {
-            content.files.iter().any(|f| f.name == *name) || (doc.kind == DraftKind::Forward && !doc.imported && !doc.dropped_attachments.contains(name))
+            let left: Vec<&DraftFile> = content.files.iter().filter(|f| !there.contains(&f.id)).collect();
+            let ours = state.db.with(|c| {
+                let ours = draft_files::matching(c, &left, aid, name)?;
+                ours.map(|f| draft_files::set_remote(c, f.id, aid)).transpose()?;
+                Ok(ours.map(|f| f.id))
+            })?;
+            there.extend(ours);
+            ours.is_some() || (doc.kind == DraftKind::Forward && !doc.imported && !doc.dropped_attachments.contains(name))
         };
         if !keep {
             graph_call(state, account_id, Method::DELETE, &format!("{msg}/attachments/{aid}"), None, &[PREFER_IMMUTABLE]).await?;
         }
     }
-    let there = |name: &str, shown: bool| on_server.iter().any(|(_, n, inline)| n == name && *inline == shown);
-    for p in content.pictures.iter().filter(|p| !there(&p.name, true)) {
+    for p in content.pictures.iter().filter(|p| !on_server.iter().any(|(_, n, inline)| *inline && *n == p.name)) {
         graph_send::add_picture(state, account_id, &msg, p).await?;
     }
-    for f in content.files.iter().filter(|f| !there(&f.name, false)) {
-        graph_send::add_file(state, account_id, &msg, f).await?;
+    let mut uploaded: Vec<&DraftFile> = Vec::new();
+    for f in content.files.iter().filter(|f| !there.contains(&f.id)) {
+        match graph_send::add_file(state, account_id, &msg, f).await? {
+            Some(aid) => state.db.with(|c| draft_files::set_remote(c, f.id, &aid))?,
+            None => uploaded.push(f), // a big one: the upload doesn't say
+        }
+    }
+    if !uploaded.is_empty() {
+        for a in graph_send::attachments(state, account_id, &msg, "id,name,isInline").await? {
+            let (Some(aid), Some(name)) = (a["id"].as_str(), a["name"].as_str()) else { continue };
+            if on_server.iter().any(|(id, ..)| id == aid) {
+                continue;
+            }
+            if let Some(i) = uploaded.iter().position(|f| f.name == name) {
+                let f = uploaded.remove(i);
+                state.db.with(|c| draft_files::set_remote(c, f.id, aid))?;
+            }
+        }
     }
     Ok(())
 }
@@ -325,6 +349,8 @@ struct Pulled {
 
 /// A file of a server draft.
 struct Wanted {
+    /// Its id in Outlook's draft. Gmail has none that lasts.
+    id: Option<String>,
     name: String,
     mime: String,
     /// A picture's content id. Outlook says it only with the file itself: "" until then.
@@ -443,7 +469,7 @@ async fn fetch_files_into(
     let shows = |cid: &str| html.contains(&format!("\"cid:{}\"", cid.replace('&', "&amp;")));
     let mut out: Vec<DraftFile> = Vec::new();
     for w in wanted {
-        let have = local.and_then(|l| {
+        let by_name = || local.and_then(|l| {
             l.doc.attachments.iter().find(|f| {
                 let same = match (&w.cid, &f.content_id) {
                     (None, None) => true,
@@ -454,6 +480,14 @@ async fn fetch_files_into(
                 same && f.name == w.name && !out.iter().any(|o| o.id == f.id)
             })
         });
+        // Outlook's files go by their id: a new one can have the old one's name.
+        let have = match &w.id {
+            Some(id) if w.cid.is_none() => {
+                let files: Vec<&DraftFile> = local.iter().flat_map(|l| &l.doc.attachments).filter(|f| f.content_id.is_none() && !out.iter().any(|o| o.id == f.id)).collect();
+                state.db.with(|c| draft_files::matching(c, &files, id, &w.name))?
+            }
+            _ => by_name(),
+        };
         if let Some(f) = have {
             out.push(f.clone());
             continue;
@@ -476,7 +510,11 @@ async fn fetch_files_into(
             Source::GmailPart(msg, part) => gmail::attachment(state, account_id, msg, part).await?,
             Source::GmailContent(msg, content, is_id) => gmail::content_bytes(state, account_id, msg, content, *is_id).await?,
         };
-        let f = state.db.with(|c| draft_files::add_with(c, &w.name, &w.mime, &data, cid.as_deref()))?;
+        let f = state.db.with(|c| {
+            let f = draft_files::add_with(c, &w.name, &w.mime, &data, cid.as_deref())?;
+            w.id.as_ref().map(|id| draft_files::set_remote(c, f.id, id)).transpose()?;
+            Ok(f)
+        })?;
         added.push(f.id);
         out.push(f);
     }
@@ -530,11 +568,9 @@ async fn graph_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
     } else {
         sanitize::lines_to_html(content)
     };
-    let atts = graph_call(state, account_id, Method::GET, &format!("{base}/me/messages/{rid}/attachments?$select=id,name,contentType,isInline"), None, &[PREFER_IMMUTABLE]).await?;
-    let files = atts["value"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let files = graph_send::attachments(state, account_id, &format!("{base}/me/messages/{rid}"), "id,name,contentType,isInline")
+        .await?
+        .iter()
         .filter(|a| a["@odata.type"].as_str().is_none_or(|t| t.ends_with("fileAttachment")))
         .filter_map(|a| {
             let url = format!("{base}/me/messages/{rid}/attachments/{}", a["id"].as_str()?);
@@ -544,6 +580,7 @@ async fn graph_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
                 return None;
             }
             Some(Wanted {
+                id: a["id"].as_str().map(String::from),
                 name: a["name"].as_str().unwrap_or("attachment").to_string(),
                 mime: a["contentType"].as_str().unwrap_or_default().to_string(),
                 cid: inline.then(String::new),
@@ -608,6 +645,7 @@ async fn gmail_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
         .iter()
         .filter(|(cid, _)| shows(cid))
         .map(|(cid, (mime, content, is_id))| Wanted {
+            id: None,
             name: cid.split('@').next().unwrap_or_default().to_string(),
             mime: mime.clone(),
             cid: Some(cid.clone()),
@@ -616,6 +654,7 @@ async fn gmail_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
         .collect();
     files.sort_by(|a, b| a.cid.cmp(&b.cid));
     files.extend(parts.attachments.iter().filter(|a| !parts.shown.iter().any(|(id, cid)| *id == a.id && shows(cid))).map(|a| Wanted {
+        id: None,
         name: a.name.clone(),
         mime: a.content_type.clone(),
         cid: None,

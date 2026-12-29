@@ -867,6 +867,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   let draftCount = 0;
   let folderCount = 0;
   let uploadCount = 0;
+  let attachmentCount = 0;
   let stampSeq = 0;
   /** A lastModifiedDateTime that always moves on, even within a millisecond. */
   const stamp = () => new Date(Date.now() + ++stampSeq).toISOString();
@@ -909,14 +910,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(204, "");
     }
     if (rest === "attachments" && method === "GET") {
-      // Graph pages long lists. Here one a page, for the caller that asks for sizes.
-      const q = new URL(req.url!, origin).searchParams;
-      if (q.get("$select") === "id,name,size") {
-        const at = Number(q.get("$skip") ?? 0);
-        const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$select=id,name,size&$skip=${at + 1}` } : {};
-        return reply(200, { value: d.attachments.slice(at, at + 1).map((a) => ({ id: a.id, name: a.name, size: a.size })), ...next });
-      }
-      return reply(200, { value: d.attachments.map(({ contentBytes, contentId, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
+      // Graph pages long lists. Here one a page.
+      const at = Number(new URL(req.url!, origin).searchParams.get("$skip") ?? 0);
+      const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$skip=${at + 1}` } : {};
+      return reply(200, { ...next, value: d.attachments.slice(at, at + 1).map(({ contentBytes, contentId, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
     }
     if (rest === "attachments" && method === "POST") {
       const b = await readBody(req);
@@ -924,7 +921,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const bytes = Buffer.from(b.contentBytes ?? "", "base64");
       // Graph refuses inline file attachments of 3 MB or more.
       if (bytes.length >= 3 * 1024 * 1024) return graphError(reply, 413, "ErrorRequestEntityTooLarge", "Use an upload session for files of 3 MB or more");
-      const a: FakeAttachment = { id: `${id}-att-${d.attachments.length}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: b.isInline ?? false, contentId: b.contentId, contentBytes: bytes.toString("base64") };
+      const a: FakeAttachment = { id: `${id}-added-${++attachmentCount}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: b.isInline ?? false, contentId: b.contentId, contentBytes: bytes.toString("base64") };
       if (state.config.sentMeanwhile > 0) {
         state.config.sentMeanwhile--;
         state.drafts.delete(id);
@@ -1020,7 +1017,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (u.received < u.size) return reply(200, { nextExpectedRanges: [`${u.received}-`] });
     const d = state.drafts.get(u.draftId)!;
     const data = Buffer.concat(u.chunks);
-    d.attachments.push({ id: `${u.draftId}-att-${d.attachments.length}`, name: u.name, contentType: u.contentType, size: data.length, isInline: u.isInline, contentId: u.contentId, contentBytes: data.toString("base64") });
+    d.attachments.push({ id: `${u.draftId}-added-${++attachmentCount}`, name: u.name, contentType: u.contentType, size: data.length, isInline: u.isInline, contentId: u.contentId, contentBytes: data.toString("base64") });
     state.uploads.delete(sid);
     state.sent.push({ kind: "upload", draftId: u.draftId, name: u.name, chunks: u.ranges.length });
     return reply(201, {});

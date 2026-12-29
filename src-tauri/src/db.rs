@@ -40,6 +40,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0028_mail_partly_checked.sql"),
     include_str!("../migrations/0029_events_outside.sql"),
     include_str!("../migrations/0030_pictures.sql"),
+    include_str!("../migrations/0031_draft_file_remote.sql"),
 ];
 
 pub struct Db {

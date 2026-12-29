@@ -103,6 +103,27 @@ pub fn for_send(conn: &Connection, f: &DraftFile) -> Result<Vec<u8>> {
     data(conn, f.id)?.ok_or_else(|| AppError::Graph { status: 400, message: "an attached file is no longer there".into() })
 }
 
+/// Notes which attachment of Outlook's draft a file is.
+pub fn set_remote(conn: &Connection, id: i64, remote_id: &str) -> Result<()> {
+    conn.execute("UPDATE draft_files SET remote_id = ?2 WHERE id = ?1", params![id, remote_id])?;
+    Ok(())
+}
+
+/// The one of `files` that's attachment `remote_id` of Outlook's draft, called `name` there.
+/// One of the same name that hasn't been there is another file.
+pub fn matching<'a>(conn: &Connection, files: &[&'a DraftFile], remote_id: &str, name: &str) -> Result<Option<&'a DraftFile>> {
+    let mut by_name = None;
+    for f in files {
+        let theirs: Option<String> = conn.query_row("SELECT remote_id FROM draft_files WHERE id = ?1", [f.id], |r| r.get(0)).optional()?.flatten();
+        match theirs.as_deref() {
+            Some("") if f.name == name => by_name = by_name.or(Some(*f)),
+            Some(id) if id == remote_id => return Ok(Some(f)),
+            _ => {}
+        }
+    }
+    Ok(by_name)
+}
+
 /// What's known about these files, in the order given; an error names any that are gone.
 pub fn describe(conn: &Connection, ids: &[i64]) -> Result<Vec<DraftFile>> {
     let mut stmt = conn.prepare_cached("SELECT name, mime, size, content_id FROM draft_files WHERE id = ?1")?;
@@ -175,6 +196,24 @@ mod tests {
         let big = vec![0u8; MAX_TOTAL as usize + 1];
         let err = db.with(|c| add(c, "huge.iso", "", &big)).unwrap_err().to_string();
         assert!(err.contains("huge.iso is 25.0 MB"), "{err}");
+    }
+
+    #[test]
+    fn a_file_is_matched_by_what_it_is_on_the_server_not_by_its_name() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let old = add(c, "plan.pdf", "", b"old")?;
+            set_remote(c, old.id, "A1")?;
+            let corrected = add(c, "plan.pdf", "", b"corrected")?;
+            assert_eq!(matching(c, &[&corrected, &old], "A1", "plan.pdf")?, Some(&old));
+            assert_eq!(matching(c, &[&corrected], "A1", "plan.pdf")?, None);
+            assert_eq!(matching(c, &[&old], "A2", "plan.pdf")?, None, "replaced in Outlook");
+            // From before the ids were noted.
+            set_remote(c, old.id, "")?;
+            assert_eq!(matching(c, &[&corrected, &old], "A1", "plan.pdf")?, Some(&old));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

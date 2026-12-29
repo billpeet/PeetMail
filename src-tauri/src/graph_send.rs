@@ -224,21 +224,31 @@ pub async fn resume(state: &AppState, row: i64, account_id: i64, mut h: Handoff)
 /// A fingerprint of what a draft says, to whom, and its files.
 async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<String> {
     let msg = message_url(draft);
-    let get = async |url: String| match graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await {
-        // Gone since it was last seen. The next attempt finds out where to.
+    let files = known(attachments(state, account_id, &msg, "id,name,size").await)?;
+    // Last: the files can take a while (a busy server), and who it goes to matters most.
+    let url = format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients");
+    let message = known(graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await)?;
+    Ok(fingerprint(&message, &files))
+}
+
+/// Gone since it was last seen: not for good, as the next attempt finds out where to.
+fn known<T>(answer: Result<T>) -> Result<T> {
+    match answer {
         Err(AppError::Graph { status: 404, .. }) => Err(AppError::Other("the draft is no longer there".into())),
         other => other,
-    };
-    let mut files = Vec::new();
-    let mut next = Some(format!("{msg}/attachments?$select=id,name,size"));
+    }
+}
+
+/// All the attachments of the message at `msg`, with the fields in `select`.
+pub async fn attachments(state: &AppState, account_id: i64, msg: &str, select: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut next = Some(format!("{msg}/attachments?$select={select}"));
     while let Some(url) = next {
-        let mut page = get(url).await?;
-        files.append(page["value"].as_array_mut().unwrap_or(&mut Vec::new()));
+        let mut page = graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
+        out.append(page["value"].as_array_mut().unwrap_or(&mut Vec::new()));
         next = page["@odata.nextLink"].as_str().map(String::from);
     }
-    // Last: the files can take a while (a busy server), and who it goes to matters most.
-    let message = get(format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients")).await?;
-    Ok(fingerprint(&message, &files))
+    Ok(out)
 }
 
 fn fingerprint(message: &Value, files: &[Value]) -> String {
@@ -316,8 +326,7 @@ pub fn drafts_on_their_way(conn: &Connection, account_id: i64) -> Result<HashSet
 /// Takes out the forwarded attachments you removed, and adds the files.
 async fn fill(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result<()> {
     if d.kind == DraftKind::Forward && !d.dropped_attachments.is_empty() {
-        let list = graph_call(state, account_id, Method::GET, &format!("{msg}/attachments?$select=id,name,isInline"), None, &[PREFER_IMMUTABLE]).await?;
-        for a in list["value"].as_array().into_iter().flatten() {
+        for a in attachments(state, account_id, msg, "id,name,isInline").await? {
             let name = a["name"].as_str().unwrap_or_default();
             if !a["isInline"].as_bool().unwrap_or(false) && d.dropped_attachments.iter().any(|n| n == name)
                 && let Some(aid) = a["id"].as_str() {
@@ -335,23 +344,24 @@ async fn fill(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result
     Ok(())
 }
 
-/// Attaches one of the composer's files to the message at `msg`.
-pub async fn add_file(state: &AppState, account_id: i64, msg: &str, f: &DraftFile) -> Result<()> {
+/// Attaches one of the composer's files to the message at `msg`. Returns its id there, except
+/// a big one's, which isn't said.
+pub async fn add_file(state: &AppState, account_id: i64, msg: &str, f: &DraftFile) -> Result<Option<String>> {
     let data = state.db.with(|c| draft_files::for_send(c, f))?;
     attach(state, account_id, msg, &f.name, &f.mime, None, &data).await
 }
 
 /// Adds a picture its text shows to the message at `msg`.
 pub async fn add_picture(state: &AppState, account_id: i64, msg: &str, p: &Picture) -> Result<()> {
-    attach(state, account_id, msg, &p.name, &p.mime, Some(&p.cid), &p.data(state)?).await
+    attach(state, account_id, msg, &p.name, &p.mime, Some(&p.cid), &p.data(state)?).await.map(|_| ())
 }
 
-async fn attach(state: &AppState, account_id: i64, msg: &str, name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Result<()> {
+async fn attach(state: &AppState, account_id: i64, msg: &str, name: &str, mime: &str, cid: Option<&str>, data: &[u8]) -> Result<Option<String>> {
     if data.len() >= INLINE_LIMIT {
-        return upload(state, account_id, msg, name, mime, cid, data).await;
+        return upload(state, account_id, msg, name, mime, cid, data).await.map(|_| None);
     }
-    graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&file_attachment(name, mime, cid, data)), &[PREFER_IMMUTABLE]).await?;
-    Ok(())
+    let added = graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&file_attachment(name, mime, cid, data)), &[PREFER_IMMUTABLE]).await?;
+    Ok(added["id"].as_str().map(String::from))
 }
 
 /// An error that leaves it unknown whether Graph acted on the request.
