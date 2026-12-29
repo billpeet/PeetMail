@@ -757,7 +757,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
 
   /**
    * A small KQL subset, as PeetMail sends it: terms joined by AND, NOT before a term,
-   * from: recipients: subject: hasAttachments:true, words and "phrases" (anywhere in the
+   * from: recipients: subject: hasAttachments:true received>=/<=date, words and "phrases" (anywhere in the
    * subject, sender, preview or body).
    */
   function kqlMatcher(param: string): (m: GraphMessage) => boolean {
@@ -768,6 +768,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     const people = (list: GraphMessage["toRecipients"]) => list.map((r) => `${r.emailAddress.name} ${r.emailAddress.address}`).join(" ");
     return (m) =>
       terms.every((t) => {
+        // Whole days, in UTC.
+        const date = t.value.match(/^received(>=|<=)(\d{4}-\d\d-\d\d)$/);
+        if (date) return date[1] === ">=" ? m.receivedDateTime.slice(0, 10) >= date[2] : m.receivedDateTime.slice(0, 10) <= date[2];
         const from = `${m.from.emailAddress.name} ${m.from.emailAddress.address}`;
         const hit =
           t.key === "from" ? from.toLowerCase().includes(t.value)

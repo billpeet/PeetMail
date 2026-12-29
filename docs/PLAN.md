@@ -275,7 +275,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Editable keyboard shortcuts**, stored as overrides on the keymap registry ids.
 
 - **Send later with the PC off.** Scheduled sends wait in the local outbox, so they go only while PeetMail runs. Graph can hold them (`PR_DEFERRED_SEND_TIME` on a draft, then send); Gmail's API has nothing for it, so those would need the sync server.
-- **Search by date**: `before:`, `after:` and `on:` (dates and "last week"), locally and on both servers.
+- [x] **Search by date**: `before:`, `after:` and `on:` (`query.rs`, `period`), on this PC's clock: days, months and years as `2026-10-03`/`2026-10`/`2026`, weekday and month names, `today`, `2w`, `"last week"`. `after:` includes the day named, `before:` doesn't, as in Gmail. Gmail is asked with exact times; Graph's KQL knows whole days, so it's asked for one more at each end and what comes back is checked here (`server_hits`). Not verified on a real mailbox: that Graph takes `received>=` in `$search` (its docs only show `received:`).
 - **Pictures in the text**: pasted images inline rather than attached, and logos in signatures. The editor needs an image node, and sends need `cid:` parts.
 
 ### Tier 3: Outlook and workplace features

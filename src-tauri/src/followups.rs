@@ -283,9 +283,14 @@ pub fn waiting_on(conn: &Connection, account_id: i64, conversation_id: &str) -> 
             |r| r.get(0),
         )
         .optional()?;
-    let people: Vec<Value> = to.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    Ok(to.as_deref().and_then(names))
+}
+
+/// The first person in a stored recipient list, and how many others.
+pub fn names(list: &str) -> Option<String> {
+    let people: Vec<Value> = serde_json::from_str(list).unwrap_or_default();
     let name = |p: &Value| ["name", "address"].iter().find_map(|k| p[*k].as_str().filter(|s| !s.trim().is_empty()).map(String::from));
-    Ok(people.first().and_then(name).map(|n| if people.len() > 1 { format!("{n} +{}", people.len() - 1) } else { n }))
+    people.first().and_then(name).map(|n| if people.len() > 1 { format!("{n} +{}", people.len() - 1) } else { n })
 }
 
 #[cfg(test)]
@@ -369,7 +374,7 @@ mod tests {
             assert_eq!(db::count_threads(c, Mailbox::Inbox.scope(), &compile(""))?, (2, 0));
             let row = &db::list_threads(c, Mailbox::Inbox.scope(), &compile(""), None, 10)?[0];
             assert!(row.no_reply);
-            assert_eq!(row.waiting_on.as_deref(), Some("Priya Nair +1"));
+            assert_eq!(row.sent_to.as_deref(), Some("Priya Nair +1"));
             let toasts = crate::notify::no_reply_toasts(c, &[(a, "q".into())])?;
             assert_eq!((toasts[0].title.as_str(), toasts[0].body.as_str()), ("No reply: Quote?", "Nothing back from Priya Nair +1 yet"));
             let queued: i64 = c.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?;
@@ -517,7 +522,7 @@ mod tests {
             remind(c, a, "q");
             let rows = actions::list_snoozed(c)?;
             assert_eq!(rows.iter().map(|s| (s.thread.conversation_id.as_str(), s.if_no_reply)).collect::<Vec<_>>(), [("q", true), ("chat", false)]);
-            assert_eq!(rows[0].thread.waiting_on.as_deref(), Some("Priya Nair +1"));
+            assert_eq!(rows[0].thread.sent_to.as_deref(), Some("Priya Nair +1"));
             assert!(fire(c, a, "q")?, "u brings it back now");
             assert_eq!(list(c, Mailbox::Inbox), ["q"]);
             Ok(())

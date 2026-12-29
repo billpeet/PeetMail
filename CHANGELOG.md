@@ -12,6 +12,8 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
+- Sent shows who each message went to instead of your own name.
 - Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
 - Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
 - New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.

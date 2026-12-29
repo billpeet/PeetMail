@@ -207,7 +207,7 @@ function payloadOf(m: FakeGmailMessage, format: string): Json {
  * "phrases" (anywhere in the subject, sender, snippet or text), `-` to negate.
  */
 function searchMatcher(q: string): (m: FakeGmailMessage) => boolean {
-  const rest = q.replace(/-?in:\w+/g, "").replace(/after:\d+/g, "");
+  const rest = q.replace(/-?in:\w+/g, "").replace(/(after|before):\d+/g, "");
   const terms = [...rest.matchAll(/(-?)(\{[^}]*\}|(?:(\w+):)?("[^"]*"|\S+))/g)].map((t) => {
     const group = t[2].startsWith("{");
     return { not: t[1] === "-", key: group ? "to" : t[3]?.toLowerCase(), value: (group ? t[2].match(/to:(\S+)/)?.[1] ?? "" : t[4]).replace(/^"|"$/g, "").toLowerCase() };
@@ -433,6 +433,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const label = url.searchParams.get("labelIds");
       const q = url.searchParams.get("q") ?? "";
       const after = Number(q.match(/after:(\d+)/)?.[1] ?? 0) * 1000;
+      const before = Number(q.match(/before:(\d+)/)?.[1] ?? Infinity) * 1000;
       // in:/-in: terms, like Gmail's search (in:drafts is the DRAFT label).
       const inLabel = (name: string) => (name === "drafts" ? "DRAFT" : name.toUpperCase());
       const terms = [...q.matchAll(/(-?)in:(\w+)/g)].map((t) => ({ not: t[1] === "-", label: inLabel(t[2]) }));
@@ -440,7 +441,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const spamTrash = url.searchParams.get("includeSpamTrash") === "true" || label === "SPAM" || label === "TRASH";
       const size = Math.min(Number(url.searchParams.get("maxResults") ?? 100), state.config.pageSize);
       const all = [...state.messages.values()]
-        .filter((m) => (!label || m.labelIds.includes(label)) && m.internalDate > after)
+        .filter((m) => (!label || m.labelIds.includes(label)) && m.internalDate > after && m.internalDate < before)
         .filter((m) => terms.every((t) => m.labelIds.includes(t.label) !== t.not))
         .filter(searchMatcher(q))
         .filter((m) => spamTrash || !m.labelIds.some((l) => l === "SPAM" || l === "TRASH"))

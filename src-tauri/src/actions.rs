@@ -343,7 +343,7 @@ pub fn list_snoozed(conn: &Connection) -> Result<Vec<SnoozedThread>> {
     }
     for (a, conv, until) in followups::list_waiting(conn)? {
         if let Some(mut thread) = db::conversation_row(conn, a, &conv)? {
-            thread.waiting_on = followups::waiting_on(conn, a, &conv)?;
+            thread.sent_to = followups::waiting_on(conn, a, &conv)?;
             out.push(SnoozedThread { thread, until, if_no_reply: true });
         }
     }

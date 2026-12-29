@@ -142,7 +142,7 @@
 </script>
 
 {#snippet who(t: ThreadRow)}
-  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-red-400">Draft</span> {t.draftTo || "(no recipients)"}{:else if t.waitingOn}<span class="text-ink-500">To</span> {t.waitingOn}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
+  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-red-400">Draft</span> {t.draftTo || "(no recipients)"}{:else if t.sentTo}<span class="text-ink-500">To</span> {t.sentTo}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
 {/snippet}
 
 <!-- Why it's here again, or what it's waiting for. -->

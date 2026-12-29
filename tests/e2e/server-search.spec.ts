@@ -87,6 +87,25 @@ test("server results can be triaged, and new search text goes back to local resu
   await expect(page.getByTestId("server-search")).toHaveAttribute("data-state", "offer");
 });
 
+test("a date finds that day's mail on the server, and only that day's", async ({ inbox: page, fake }) => {
+  // Noon, so each is on its own day by this PC's clock; the server is asked for a day more at each end.
+  const noon = (days: number) => { const d = new Date(Date.now() - days * DAY); d.setHours(12, 0, 0, 0); return d; };
+  const iso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  for (const n of [399, 400, 401]) await fake.control("deliver", { subject: `Survey ${n}`, preview: "Day by day.", receivedAt: iso(noon(n)), folder: "archive", conversationId: `conv-survey-${n}` });
+  const d = noon(400);
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  await search(page, `survey on:${day}`);
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByTestId("server-search-found")).toHaveText("1 message found on the server");
+  await expect(page.getByTestId("thread-row")).toHaveCount(1);
+  await expect(row(page, "conv-survey-400")).toBeVisible();
+
+  await page.getByTestId("search-input").fill(`survey before:${day}`);
+  await page.keyboard.press("Control+Enter");
+  await expect(row(page, "conv-survey-401")).toBeVisible();
+  await expect(page.getByTestId("thread-row")).toHaveCount(1);
+});
+
 test("a new server search replaces the last one's results", async ({ inbox: page, fake }) => {
   await deliverOldThread(fake);
   await fake.control("deliver", { subject: "Gym membership renewal", preview: "Renew by Friday.", receivedAt: daysAgo(300), folder: "archive", conversationId: "conv-gym" });
@@ -130,7 +149,7 @@ test("closing the search while the server is still answering leaves nothing behi
 test("a query with nothing the server can search says so", async ({ inbox: page }) => {
   await search(page, "is:focused");
   await page.keyboard.press("Control+Enter");
-  await expect(page.getByTestId("toast")).toContainText("Add words, from:, to: or subject: to search the server.");
+  await expect(page.getByTestId("toast")).toContainText("Add words, from:, to:, subject: or a date to search the server.");
 });
 
 test.describe("Gmail", () => {

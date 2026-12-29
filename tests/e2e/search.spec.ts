@@ -32,6 +32,22 @@ test("query terms filter by sender and type", async ({ inbox: page }) => {
   expect(senders.every((t) => t.includes("GitHub"))).toBe(true);
 });
 
+test("Sent, and searches by date, show what they say", async ({ inbox: page }, testInfo) => {
+  await page.keyboard.press("g");
+  await page.keyboard.press("t");
+  await expect(row(page, "conv-sent-0")).toContainText("To Priya Nair");
+  await snap(page, testInfo, "sent");
+  await page.keyboard.press("g");
+  await page.keyboard.press("i");
+
+  // Your three questions went out 50, 74 and 98 hours ago.
+  await search(page, "\"quick question\" before:1d");
+  await expect(page.getByTestId("thread-count")).toHaveText("3 conversations");
+  await expect(row(page, "conv-sent-0")).not.toContainText("To ");
+  await page.getByTestId("search-input").fill('"quick question" after:1d');
+  await expect(page.getByTestId("thread-row")).toHaveCount(0);
+});
+
 test("Enter moves from the search box to the results", async ({ inbox: page }) => {
   await search(page, "offsite");
   await page.keyboard.press("Enter");

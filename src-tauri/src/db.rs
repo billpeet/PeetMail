@@ -265,9 +265,9 @@ pub struct ThreadRow {
     pub reminder: bool,
     /// Back because nobody replied (followups.rs).
     pub no_reply: bool,
-    /// With that, or while waiting: who hasn't ("Priya Nair +2").
+    /// Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_on: Option<String>,
+    pub sent_to: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1105,6 +1105,7 @@ pub fn list_threads(
 ) -> Result<Vec<ThreadRow>> {
     use rusqlite::types::Value as V;
     let mut params: Vec<V> = Vec::new();
+    let sent = matches!(scope, Scope::Role("sentitems"));
     let scope_sql = scope.sql(conn, &mut params)?;
     params.extend(filter.params.iter().cloned());
     let cursor_sql = match cursor {
@@ -1127,7 +1128,8 @@ pub fn list_threads(
            WINDOW w AS (PARTITION BY account_id, conversation_id ORDER BY received_at DESC, id DESC)
          )
          SELECT id, account_id, conversation_id, subject, from_name, from_address, received_at, preview,
-                cnt, unread, is_flagged, has_attachments, sort_at, {NO_REPLY}
+                cnt, unread, is_flagged, has_attachments, sort_at, {NO_REPLY},
+                COALESCE(NULLIF(to_json, '[]'), cc_json)
          FROM ranked m
          WHERE rn = 1 {cursor_sql}
          ORDER BY sort_at DESC, id DESC
@@ -1152,12 +1154,13 @@ pub fn list_threads(
             reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
             sort_at: r.get(12)?,
             no_reply: r.get(13)?,
-            waiting_on: None,
+            // In Sent, who it went to: from is always you.
+            sent_to: sent.then(|| r.get::<_, Option<String>>(14)).transpose()?.map(|to| to.as_deref().and_then(crate::followups::names).unwrap_or_else(|| "undisclosed recipients".into())),
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<ThreadRow>>>()?;
     for t in rows.iter_mut().filter(|t| t.no_reply) {
-        t.waiting_on = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
+        t.sent_to = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
     }
     Ok(rows)
 }
@@ -1417,7 +1420,7 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
                 reminder: r.get::<_, String>(13)? > r.get::<_, String>(6)?,
                 sort_at: r.get(13)?,
                 no_reply: r.get(14)?,
-                waiting_on: None,
+                sent_to: None,
             },
             opened_at: r.get(12)?,
         })
@@ -1454,7 +1457,7 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
                 reminder: r.get::<_, String>(12)? > r.get::<_, String>(6)?,
                 sort_at: r.get(12)?,
                 no_reply: r.get(13)?,
-                waiting_on: None,
+                sent_to: None,
             })
         })
         .optional()?;
@@ -2350,6 +2353,16 @@ mod tests {
             };
             assert_eq!(convs(Mailbox::Inbox), ["c-inbox"]);
             assert_eq!(convs(Mailbox::Sent), ["c-sent"]);
+            // Sent says who each went to; other lists who it's from.
+            for (id, to, cc, shown) in [
+                ("s1", r#"[{"name":"Priya","address":"p@x.com"},{"name":null,"address":"s@x.com"}]"#, "[]", "Priya +1"),
+                ("s1", "[]", r#"[{"name":null,"address":"s@x.com"}]"#, "s@x.com"),
+                ("s1", "[]", "[]", "undisclosed recipients"),
+            ] {
+                c.execute("UPDATE messages SET to_json = ?2, cc_json = ?3 WHERE remote_id = ?1", params![id, to, cc])?;
+                let to = |m: Mailbox| list_threads(c, m.scope(), &crate::query::compile(""), None, 10).unwrap().into_iter().find(|t| t.conversation_id == "c-sent").unwrap().sent_to;
+                assert_eq!((to(Mailbox::Sent).as_deref(), to(Mailbox::All)), (Some(shown), None));
+            }
             assert_eq!(convs(Mailbox::Done), ["c-done", "c-done-b"]);
             assert_eq!(convs(Mailbox::Trash), ["c-trash"]);
             assert_eq!(convs(Mailbox::Junk), ["c-junk"]);

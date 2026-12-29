@@ -62,8 +62,8 @@ export type ThreadRow = {
   reminder: boolean;
   /** Back because nobody replied by the time you set. */
   noReply: boolean;
-  /** With that, or while waiting for a reply: who hasn't ("Priya Nair +2"). */
-  waitingOn?: string;
+  /** Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet. */
+  sentTo?: string;
   /** A new-message draft shown in the Inbox among the conversations (its local id). */
   draftId?: number;
   /** For a draft row: who it's to. */
