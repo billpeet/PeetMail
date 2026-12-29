@@ -20,6 +20,7 @@ test("out-of-office replies are set in Outlook, and the footer says while they'r
   await page.getByTestId("ooo-save").click();
   await expect(page.getByTestId("ooo-error")).toContainText("Write a message first.");
   await message(page, "ooo-message").fill("Back on Monday. Sam has my jobs.");
+  await expect(page.getByTestId("ooo-error")).toHaveCount(0);
   await page.getByTestId("ooo-separate").check();
   await message(page, "ooo-external").fill("I'm away until Monday.");
   await snap(page, testInfo, "out-of-office");
