@@ -67,6 +67,7 @@ class ChatStore {
   /** What z takes back: the last thing done, whether or not its message still shows. */
   undoable = $state.raw<(() => void) | null>(null);
 
+  #liveHeard = 0;
   #refreshing: Promise<void> | null = null;
   #refreshedAt = 0;
   #toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -113,7 +114,9 @@ class ChatStore {
   /** What's on disk, then what's new. */
   async #begin() {
     const id = this.accountId!;
-    chatApi.live(id).then((s) => this.liveStatus({ accountId: id, ...s }), () => {});
+    const heard = this.#liveHeard;
+    // A change announced while the answer was on its way is the newer of the two.
+    chatApi.live(id).then((s) => { if (heard === this.#liveHeard) this.liveStatus({ accountId: id, ...s }); }, () => {});
     try {
       const { chats, drafts, outbox } = await chatApi.start(id);
       if (id !== this.accountId) return;
@@ -231,7 +234,9 @@ class ChatStore {
   }
 
   liveStatus({ accountId, state, detail }: LiveStatus & { accountId: number }) {
-    if (accountId === this.accountId) this.live = { state, detail };
+    if (accountId !== this.accountId) return;
+    this.#liveHeard++;
+    this.live = { state, detail };
   }
 
   /** Something arrived, and is on disk. */
