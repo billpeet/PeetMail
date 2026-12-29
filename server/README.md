@@ -1,8 +1,10 @@
 # PeetMail sync server
 
-Keeps PeetMail's settings (signatures, snippets, splits and so on) the same on all your devices. You run it yourself. Devices encrypt everything before uploading it, so the server only holds ciphertext it can't read. People sign in with a mail account they already use in PeetMail, so the server stores no passwords and never sends email. The design is in [docs/SYNC.md](../docs/SYNC.md).
+Keeps PeetMail's settings (signatures, snippets, splits and so on) the same on all your devices. You run it yourself. Devices encrypt everything before uploading it, so the server only holds ciphertext it can't read. People sign in with a mail account they already use in PeetMail, so the server stores no passwords and never sends email.
 
-> PeetMail itself can't connect to a sync server yet. That's the next stage of the work.
+It also passes on Teams chat activity: Microsoft calls the server when a chat has something new, and the server tells your devices, so messages show as they arrive. It hears which chats changed and when, never what a message says, and stores none of it. For this Microsoft has to be able to reach the server from the internet over HTTPS.
+
+The design is in [docs/SYNC.md](../docs/SYNC.md).
 
 ## Running it
 
@@ -27,6 +29,8 @@ cd server && ALLOW_REGISTER=@example.com node build
 
 Put it behind a reverse proxy that terminates HTTPS (Caddy, nginx, Traefik…). PeetMail will only connect over plain http to `localhost`.
 
+If the server isn't open to the whole internet, Teams chat needs `POST /v1/hooks/*` to be. The live connection (`GET /v1/live`) stays open for hours and sends something every 25 seconds, so the proxy mustn't cut it off sooner than that or hold its output back. Caddy, Traefik and nginx are fine as they come.
+
 ## Settings
 
 | Variable | Meaning |
@@ -49,7 +53,7 @@ Put it behind a reverse proxy that terminates HTTPS (Caddy, nginx, Traefik…). 
 
 - **Backups:** copy the SQLite file. WAL mode is on, so use `sqlite3 sync.db ".backup copy.db"`, or stop the server and copy the files.
 - **Upgrades:** pull, rebuild and restart. The server migrates its database when it starts.
-- **Logs:** the server logs when an account is created (with its address) or deleted, and any errors. It never logs tokens or item contents.
+- **Logs:** the server logs when an account is created (with its address) or deleted, and any errors. It never logs tokens, item contents or Teams chat activity. Your proxy's access log shows when Microsoft called, but not about what.
 - **Removing someone:** they can delete their sync account from PeetMail. To remove them yourself, delete their row from `users` (the rest goes with it): `DELETE FROM users WHERE id = (SELECT user_id FROM identities WHERE email_hint = 'priya@example.com');`
 
 ## Development
@@ -62,7 +66,8 @@ pnpm --filter peetmail-sync db:generate   # after changing src/lib/server/schema
 ```
 
 - `src/lib/server/service.ts` holds every call's logic, independent of HTTP.
+- `src/lib/server/live.ts` is the live stream.
 - `src/lib/server/oidc.ts` checks id_tokens.
 - `src/routes/v1/` contains thin route handlers.
 - `src/lib/protocol.ts` has the request and response types.
-- `protocol-fixtures/examples.json` holds one example of each request and response. The server's tests check against it, and the Rust client's tests will too.
+- `protocol-fixtures/examples.json` holds one example of each request and response. The server's tests check against it, and so do the Rust client's.

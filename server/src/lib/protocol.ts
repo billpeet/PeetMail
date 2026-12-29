@@ -7,7 +7,8 @@ export const PROTOCOL_VERSION = 1;
 
 export type Provider = "microsoft" | "google";
 
-export type Health = { ok: true; protocol: number; version: string };
+/** `features`: what was added since the first version. "live": hooks and the live stream. */
+export type Health = { ok: true; protocol: number; version: string; features: string[] };
 
 export type SessionRequest = { provider: Provider; idToken: string; deviceName: string };
 /** The key material is opaque to the server: a wrapped key and the KDF's parameters. */
@@ -30,6 +31,21 @@ export type Push = { results: PushResult[] };
 export type Device = { id: number; name: string; createdAt: string; lastSeenAt: string; current: boolean };
 export type KeyRequest = { wrappedKey: string; kdfParams: Record<string, unknown> };
 
+export type HookRequest = { name: string };
+/** Microsoft is to call `/v1/hooks/<id>`, with `secret` as the subscription's clientState. */
+export type Hook = { id: string; secret: string };
+
+/** What the live stream says, one JSON object per server-sent event. */
+export type LiveEvent =
+  /** Something changed: `resource` is Microsoft's name for it, `hook` the hook's name. */
+  | { type: "change"; hook: string; changeType: string; resource: string }
+  /** The hook's subscription needs looking after, or was given up by another device. */
+  | { type: "renew"; hook: string }
+  /** Events may have been missed: look for yourself. */
+  | { type: "gap" }
+  /** What was missed has been said; from here on it's live. */
+  | { type: "ready" };
+
 export type ErrorBody = { error: string; message: string };
 
 export const LIMITS = {
@@ -46,6 +62,11 @@ export const LIMITS = {
   wrappedKey: 4096,
   kdfParams: 1024,
   idToken: 16 * 1024,
+  /** Hooks a user may have: one per mail account. */
+  userHooks: 50,
+  /** Changes in one call from Microsoft, and the characters in the name of one. */
+  notices: 1000,
+  resource: 1024,
 };
 
 // ---------- checks ----------
@@ -124,6 +145,24 @@ export function parsePushRequest(body: unknown): PushRequest {
     return { id, blob: string(it, "blob", LIMITS.blob, BASE64), deleted, baseSeq };
   });
   return { items };
+}
+
+export function parseHookRequest(body: unknown): HookRequest {
+  return { name: string(object(body), "name", LIMITS.itemId, ITEM_ID) };
+}
+
+/** One thing Microsoft says in a call to a hook. */
+export type Notice = { clientState: unknown; lifecycle: boolean; changeType: string; resource: string };
+
+export function parseNotices(body: unknown): Notice[] {
+  const o = object(body);
+  if (!Array.isArray(o.value)) throw badRequest(`"value" must be a list.`);
+  if (o.value.length > LIMITS.notices) throw badRequest(`At most ${LIMITS.notices} changes can go in one call.`);
+  return o.value.map((raw, i) => {
+    const n = object(raw, `value[${i}]`);
+    if (n.lifecycleEvent !== undefined) return { clientState: n.clientState, lifecycle: true, changeType: "", resource: "" };
+    return { clientState: n.clientState, lifecycle: false, changeType: string(n, "changeType", 64), resource: string(n, "resource", LIMITS.resource) };
+  });
 }
 
 /** A whole number from a query parameter, capped at `max`. */
