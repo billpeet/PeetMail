@@ -410,7 +410,7 @@ pub fn undo_group(conn: &mut Connection, group: &UndoGroup) -> Result<()> {
 
 fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
     for m in &entry.before {
-        db::restore_state(tx, m)?;
+        db::restore_state(tx, entry.account_id, m)?;
     }
     if let Some((conversation_id, previous)) = &entry.snooze {
         match previous {
@@ -582,6 +582,31 @@ mod tests {
             assert_eq!(db::list_threads(c, db::Mailbox::Inbox.scope(), &crate::query::compile(""), None, 10)?.len(), 1);
             // Inbox mail has nowhere to go "back to the inbox" from.
             assert!(apply(c, a, "c1", Action::MoveToInbox)?.before.is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undoing_into_a_folder_that_has_gone_asks_the_server_where_the_mail_is() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let listed = db::ListedFolder { remote_id: "clients".into(), name: "Clients".into(), parent_path: String::new(), total: 1, unread: 0 };
+            let clients = db::store_custom_folders(c, a, &[listed])?.due[0].0.id;
+            c.execute("UPDATE messages SET folder_id = ?1 WHERE remote_id = 'm1'", [clients])?;
+            db::set_delta_link(c, inbox, Some("link"))?;
+            let link = |c: &Connection| db::folder_by_role(c, a, "inbox").unwrap().unwrap().delta_link;
+
+            let entry = move_many(c, &[(a, "c1".to_string())], inbox, None)?.1.remove(0);
+            undo(c, &entry)?;
+            assert_eq!(link(c).as_deref(), Some("link"), "the folder's still there: nothing to ask");
+
+            let entry = move_many(c, &[(a, "c1".to_string())], inbox, None)?.1.remove(0);
+            db::finish_removals(c, a, &[clients], &Default::default(), true)?;
+            undo(c, &entry)?;
+            assert!(queued(c).is_empty(), "the move never went out");
+            assert_eq!(c.query_row("SELECT folder_id FROM messages WHERE remote_id = 'm1'", [], |r| r.get::<_, i64>(0))?, inbox);
+            assert_eq!(link(c), None);
             Ok(())
         })
         .unwrap();

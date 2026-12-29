@@ -1105,8 +1105,12 @@ pub fn surface(conn: &Connection, message_id: i64, at: &str) -> Result<()> {
 }
 
 /// Puts a message back as it was. If its folder has gone since (deleted in Outlook, or it
-/// turned out to be the archive), it stays where it is until sync has the server's answer.
-pub fn restore_state(conn: &Connection, s: &MessageState) -> Result<()> {
+/// turned out to be the archive), it stays where it is and the account is fetched afresh:
+/// with its move cancelled, nothing else would say where the server has it.
+pub fn restore_state(conn: &Connection, account_id: i64, s: &MessageState) -> Result<()> {
+    if folder_by_id(conn, account_id, s.folder_id)?.is_none() {
+        resync_account(conn, account_id)?;
+    }
     conn.execute(
         "UPDATE messages SET folder_id = COALESCE((SELECT id FROM folders WHERE id = ?2), folder_id), is_read = ?3, is_flagged = ?4 WHERE id = ?1",
         params![s.id, s.folder_id, s.is_read, s.is_flagged],
