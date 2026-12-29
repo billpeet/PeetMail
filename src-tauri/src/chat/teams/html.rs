@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::chat::model::{Image, Mention};
 
 /// Marks an image PeetMail fetches with the account's token (pasted into Teams).
 const HOSTED: &str = "peetmail-hosted:";
@@ -97,23 +98,6 @@ pub fn editable_text(content: &str, is_html: bool) -> Option<String> {
     }
     out.push_str(&unescape(rest));
     Some(out.trim().to_string())
-}
-
-/// Somebody named with @ in a message being sent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Mention {
-    pub id: String,
-    pub name: String,
-}
-
-/// A pasted picture.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Image {
-    pub content_type: String,
-    /// Base64.
-    pub data: String,
 }
 
 /// What was typed, as a Graph chatMessage: escaped, links and mentions marked up, pictures

@@ -203,7 +203,7 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     state.db.with(|c| db::set_token_blob(c, account_id, &blob))?;
     state.remember_tokens(account_id, tokens).await;
     crate::rooms::forget(account_id);
-    crate::chat::live::wake();
+    crate::chat::teams::live::wake();
 
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -252,15 +252,15 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: i64, everywhere: O
 /// Removes an account and everything kept for it on this PC.
 pub async fn remove_account(state: &AppState, account_id: i64) -> Result<()> {
     // While it can still sign in.
-    crate::chat::live::leave(state, account_id).await;
+    crate::chat::teams::live::leave(state, account_id).await;
     state.forget_tokens(account_id).await;
     let email = state.db.with(|c| db::list_accounts(c))?.into_iter().find(|a| a.id == account_id && a.provider == "microsoft").map(|a| a.email);
     if let Some(email) = email {
-        crate::chat::forget(state, &email);
+        crate::chat::teams::forget(state, &email);
     }
     state.db.with(|c| db::delete_account(c, account_id))?;
     crate::crash::refresh_known(&state.db);
-    crate::chat::live::wake();
+    crate::chat::teams::live::wake();
     Ok(())
 }
 

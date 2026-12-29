@@ -538,7 +538,7 @@ pub fn run() {
             });
 
             sync::engine::start(app.handle(), sync_interval);
-            chat::live::start(app.handle());
+            chat::teams::live::start(app.handle());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

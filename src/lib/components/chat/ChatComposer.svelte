@@ -8,7 +8,7 @@
 
   let { c, input = $bindable() }: { c: Chat; input?: HTMLTextAreaElement } = $props();
 
-  const MAX_BYTES = 3 * 1024 * 1024; // chat/mod.rs has the same limit
+  const MAX_BYTES = 3 * 1024 * 1024; // chat/teams/mod.rs has the same limit
   const editing = $derived(chat.editing);
   const draft = $derived(chat.draft(c.id));
   let editText = $state("");
@@ -112,7 +112,7 @@
   async function addImages(files: File[]) {
     const id = c.id;
     const pictures = files.filter((f) => ["image/png", "image/jpeg", "image/gif"].includes(f.type));
-    if (pictures.length < files.length) chat.show({ text: "Only PNG, JPEG and GIF pictures can be sent from here. Send other files from Teams.", error: true });
+    if (pictures.length < files.length) chat.show({ text: `Only PNG, JPEG and GIF pictures can be sent from here. Send other files from ${chat.service}.`, error: true });
     const added = await Promise.all(pictures.map(async (f) => ({ contentType: f.type, data: await base64(f) })));
     const images = [...chat.draft(id).images, ...added];
     if (images.reduce((n, i) => n + (i.data.length * 3) / 4, 0) > MAX_BYTES) chat.show({ text: "Those pictures are too big: 3 MB at most in one message.", error: true });
