@@ -1,7 +1,7 @@
 <script lang="ts">
   // Slim left sidebar, like Superhuman's: the mailboxes (each across every account), then
-  // the calendar. Icons only; the tooltips name them and their keys.
-  import { CalendarDays, Inbox } from "@lucide/svelte";
+  // the calendar and (Microsoft accounts) Teams chat, which opens its own window. Icons only; the tooltips name them and their keys.
+  import { CalendarDays, Inbox, MessagesSquare } from "@lucide/svelte";
   import { mail } from "#lib/mail.svelte.js";
   import { MAILBOXES, type Mailbox } from "#lib/mailboxes.js";
 
@@ -21,6 +21,7 @@
 
   const mailItems = $derived<Item[]>(MAILBOXES.map(box));
   const calendarItem = $derived<Item>({ id: "calendar", label: "Calendar", key: "2", Icon: CalendarDays, go: () => (mail.view = "calendar"), active: mail.view === "calendar" });
+  const chatItem: Item = { id: "chat", label: "Teams chat", key: "3", Icon: MessagesSquare, go: () => mail.openChat(), active: false };
 </script>
 
 {#snippet button(it: Item)}
@@ -46,4 +47,5 @@
   {#each mailItems as it (it.id)}{@render button(it)}{/each}
   <span class="my-1 h-px w-6 shrink-0 bg-ink-800"></span>
   {@render button(calendarItem)}
+  {#if mail.hasChat}{@render button(chatItem)}{/if}
 </nav>

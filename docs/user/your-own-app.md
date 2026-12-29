@@ -12,7 +12,7 @@ About five minutes.
    - Name: `PeetMail`
    - Supported account types: **Accounts in any organizational directory and personal Microsoft accounts** (or only your organisation, if that's all you need)
    - Redirect URI: platform **Public client/native (mobile & desktop)**, value `http://localhost`. On an existing app this is **Authentication → Add a platform → Mobile and desktop applications → Custom redirect URIs**. Use exactly `http://localhost`, with no port or path, and don't also register it under Web or SPA.
-2. Under **API permissions**, add these Microsoft Graph delegated permissions: `offline_access`, `openid`, `profile`, `email`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `Calendars.ReadWrite`. Optionally `User.ReadBasic.All` (room suggestions in some organisations).
+2. Under **API permissions**, add these Microsoft Graph delegated permissions: `offline_access`, `openid`, `profile`, `email`, `User.Read`, `Mail.ReadWrite`, `Mail.Send`, `Calendars.ReadWrite`. Optionally `User.ReadBasic.All` (room suggestions in some organisations) and, for [Teams chat](chat.md), `Chat.ReadWrite` with `User.ReadBasic.All`.
 3. Copy the **Application (client) ID** from the Overview page into PeetMail.
 
 Things that can trip you up:

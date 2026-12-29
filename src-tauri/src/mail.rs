@@ -74,7 +74,7 @@ async fn graph_get(state: &AppState, account_id: i64, url: &str, prefer: &[&str]
     graph_call(state, account_id, Method::GET, url, None, prefer).await
 }
 
-async fn graph_bytes(state: &AppState, account_id: i64, url: &str) -> Result<Vec<u8>> {
+pub async fn graph_bytes(state: &AppState, account_id: i64, url: &str) -> Result<Vec<u8>> {
     let token = state.access_token(account_id).await?;
     match graph::get_bytes(&state.http, &token, url).await {
         Err(AppError::Graph { status: 401, .. }) => {
@@ -556,7 +556,7 @@ pub async fn message_body_with_images(state: &AppState, message_id: i64) -> Resu
     Ok(sanitize::rewrite_img_src(&html, |src| fetched.get(&src.replace("&amp;", "&")).cloned()))
 }
 
-async fn fetch_image(http: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)> {
+pub async fn fetch_image(http: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)> {
     let res = http.get(url).timeout(std::time::Duration::from_secs(10)).send().await?.error_for_status()?;
     let ct = res
         .headers()

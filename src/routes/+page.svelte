@@ -201,6 +201,7 @@
       { id: "go.calendar", keys: "g c", label: "Go to calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
+      { id: "section.chat", keys: "3", label: "Teams chat (its own window)", group: "Go to", when: () => base() && mail.hasChat, run: () => mail.openChat() },
       { id: "search", keys: "/", label: "Search", group: "Go to", when: base, run: focusSearch },
       { id: "search.server", keys: "ctrl+Enter", label: "Search the server", group: "Go to", when: () => inThreads() && mail.canSearchServer, run: () => mail.searchServer() },
       { id: "calendar.new", keys: "C", label: "New event", group: "Calendar", when: base, run: () => (mail.overlay = "quickadd") },
@@ -540,5 +541,10 @@
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}
 {#if mail.overlay === "editevent" && calendar.editing}<EventEditor />{/if}
-{#if mail.overlay === "snooze"}<SnoozePicker />{/if}
+{#if mail.overlay === "snooze"}
+  {@const targets = mail.snoozeTargets}
+  <SnoozePicker target={targets.length > 1 ? `${targets.length} conversations` : targets[0]?.subject || "(no subject)"} onchoose={(at) => mail.snooze(at)} onclose={() => (mail.overlay = null)}>
+    {#snippet note()} · <kbd>g</kbd> <kbd>h</kbd> shows snoozed mail{/snippet}
+  </SnoozePicker>
+{/if}
 {#if platform === "linux"}<Installation />{/if}

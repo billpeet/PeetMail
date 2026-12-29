@@ -4,6 +4,7 @@ mod android;
 mod auth;
 mod background;
 mod calendar;
+mod chat;
 mod commands;
 mod context;
 mod crash;
@@ -148,21 +149,83 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// A window's webview: every window has to be made with the same profile and browser
+/// arguments, or WebView2 refuses the second one.
+#[cfg(desktop)]
+fn window_builder<'a, M: Manager<tauri::Wry>>(app: &'a M, label: &str, url: tauri::WebviewUrl) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, M> {
+    let mut builder = tauri::WebviewWindowBuilder::new(app, label, url)
+        // The title bar is drawn by the app (TitleBar.svelte); keep the native shadow.
+        .decorations(false)
+        .shadow(true)
+        .background_color(tauri::window::Color(38, 38, 42, 255))
+        // Files dropped on the window reach the page as HTML drag and drop (the composer).
+        .disable_drag_drop_handler();
+    // WebKit can mask the platform in its user agent. Send only the control style.
+    #[cfg(target_os = "linux")]
+    {
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        builder = builder.initialization_script(if kde_session(&desktop) {
+            "window.__PEETMAIL_CONTROLS__ = 'breeze';"
+        } else {
+            "window.__PEETMAIL_CONTROLS__ = 'linux';"
+        });
+    }
+    // A dev build gets a WebView profile (localStorage) of its own, apart from the installed app's.
+    if dev_data() {
+        builder = builder.data_directory(datadir::dev_dir().join("webview"));
+    }
+    // Tests: WebView2's browser arguments (the DevTools port), set on the window itself.
+    // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS can't be relied on: whether WebView2 lets it
+    // override the app's own arguments varies (on CI it never did).
+    if let Some(args) = testenv::get("PEETMAIL_WEBVIEW2_ARGS") {
+        builder = builder.additional_browser_args(&args);
+    }
+    if testenv::flag("PEETMAIL_HEADLESS") {
+        // Never shown: WebView2 keeps rendering (screenshots, input over CDP) for a
+        // hidden window, and nothing flashes up or steals focus.
+        builder = builder.visible(false).focused(false).skip_taskbar(true);
+    }
+    builder
+}
+
+/// Teams chat's window (chat/mod.rs): opens it, or brings it to the front.
+#[cfg(desktop)]
+fn show_chat_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if let Some(w) = app.get_webview_window("chat") {
+        w.unminimize()?;
+        w.show()?;
+        return w.set_focus();
+    }
+    // Wider than the phone layout's limit (layout.svelte.ts), which has no title bar.
+    window_builder(app, "chat", tauri::WebviewUrl::App("chat".into())).title("PeetMail Chat").inner_size(1000.0, 720.0).min_inner_size(700.0, 480.0).build()?;
+    Ok(())
+}
+
 /// Tray icon: click to open; menu with Open, Sync now, Quit.
 #[cfg(desktop)]
 fn create_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open = MenuItem::with_id(app, "open", "Open PeetMail", true, None::<&str>)?;
+    let chat = MenuItem::with_id(app, "chat", "Open Teams chat", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Sync now", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit PeetMail", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &sync, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &chat, &sync, &PredefinedMenuItem::separator(app)?, &quit])?;
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("PeetMail")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id.as_ref() {
             "open" => show_main_window(app),
+            // Off the event loop: making a window from a menu handler deadlocks on Windows.
+            "chat" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = show_chat_window(&app) {
+                        log::error!("chat window: {e}");
+                    }
+                });
+            }
             "sync" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -208,84 +271,52 @@ fn detects_plasma_in_desktop_lists() {
     assert!(!kde_session("notKDE"));
 }
 
-/// `dev_data`: a dev build gets a WebView profile (localStorage) of its own, apart from the
-/// installed app's.
 #[cfg(desktop)]
-fn create_main_window(app: &tauri::App, dev_data: bool) -> tauri::Result<()> {
+fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     let headless = testenv::flag("PEETMAIL_HEADLESS");
     // Started at sign-in (autostart): wait in the tray.
     // A restart to update keeps the old arguments (Linux), but the user just asked for it,
     // so the window shows.
     let after_update = update::after_update(app.handle());
     let minimized = std::env::args().any(|a| a == "--minimized") && !after_update;
-    let mut builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
-        .title("PeetMail")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(900.0, 560.0)
-        // The title bar is drawn by the app (TitleBar.svelte); keep the native shadow.
-        .decorations(false)
-        .shadow(true)
-        .background_color(tauri::window::Color(38, 38, 42, 255))
-        // Files dropped on the window reach the page as HTML drag and drop (the composer).
-        .disable_drag_drop_handler();
-    // WebKit can mask the platform in its user agent. Send only the control style.
-    #[cfg(target_os = "linux")]
-    {
-        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        builder = builder.initialization_script(if kde_session(&desktop) {
-            "window.__PEETMAIL_CONTROLS__ = 'breeze';"
-        } else {
-            "window.__PEETMAIL_CONTROLS__ = 'linux';"
-        });
-    }
-    // Tests: WebView2's browser arguments (the DevTools port), set on the window itself.
-    // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS can't be relied on: whether WebView2 lets it
-    // override the app's own arguments varies (on CI it never did).
-    if dev_data {
-        builder = builder.data_directory(datadir::dev_dir().join("webview"));
-    }
-    if let Some(args) = testenv::get("PEETMAIL_WEBVIEW2_ARGS") {
-        builder = builder.additional_browser_args(&args);
-    }
+    let mut builder = window_builder(app, "main", tauri::WebviewUrl::default()).title("PeetMail").inner_size(1280.0, 820.0).min_inner_size(900.0, 560.0);
     // Tests and the drive CLI: a phone-sized window, so the page lays out compact for good
     // (a viewport override lasts only as long as one DevTools connection).
     if let Some((w, h)) = testenv::window_size() {
         builder = builder.min_inner_size(w, h).inner_size(w, h);
     }
-    builder = if minimized && !headless {
-        builder.visible(false).center()
-    } else if headless {
-        // Never shown: WebView2 keeps rendering (screenshots, input over CDP) for a
-        // hidden window, and nothing flashes up or steals focus.
-        builder.visible(false).focused(false).skip_taskbar(true)
-    } else {
-        builder.center()
-    };
+    if !headless {
+        builder = builder.visible(!minimized).center();
+    }
     builder.build()?;
     Ok(())
 }
 
 /// A phone has one full-screen window: no size, decorations, tray or profile to choose.
 #[cfg(mobile)]
-fn create_main_window(app: &tauri::App, _dev_data: bool) -> tauri::Result<()> {
+fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default()).build()?;
     Ok(())
+}
+
+/// A dev build (`pnpm tauri dev`, which loads the Vite server) works on its own copy of the
+/// installed app's data, so its migrations never lock the installed version out. Test builds
+/// embed the frontend and always pass PEETMAIL_DATA_DIR, so they never do.
+///
+/// A phone running `tauri android dev` has no checkout to keep `.peetmail-dev` in, and no
+/// installed copy beside it to protect: it uses its own app data folder.
+fn dev_data() -> bool {
+    cfg!(desktop) && tauri::is_dev() && testenv::get("PEETMAIL_DATA_DIR").is_none()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let started = std::time::Instant::now();
-    // A dev build (`pnpm tauri dev`, which loads the Vite server) works on its own copy of
-    // the installed app's data, so its migrations never lock the installed version out.
-    // Test builds embed the frontend and always pass PEETMAIL_DATA_DIR, so they never get here.
-    let dev_build = tauri::is_dev();
     let mut data_dir_override = testenv::get("PEETMAIL_DATA_DIR").map(std::path::PathBuf::from);
     let is_test = data_dir_override.is_some();
+    let dev_data = dev_data();
     #[cfg(target_os = "linux")]
-    if !dev_build && !is_test { integration::prepare(); }
-    // A phone running `tauri android dev` has no checkout to keep `.peetmail-dev` in, and no
-    // installed copy beside it to protect: it uses its own app data folder.
-    let dev_data = cfg!(desktop) && dev_build && !is_test;
+    if !tauri::is_dev() && !is_test { integration::prepare(); }
     // Logging isn't up yet: how the copy went is reported in setup.
     let mut dev_seed = Ok(false);
     if dev_data {
@@ -346,13 +377,19 @@ pub fn run() {
             if let tauri::WindowEvent::Focused(true) = event {
                 sync::store::WAKE.notify_one();
             }
-            // Closing the window hides it to the tray (unless that's turned off).
+            // Closing the main window hides it to the tray (unless that's turned off); the
+            // chat window just closes.
             #[cfg(desktop)]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+            {
                 let state = window.app_handle().state::<state::AppState>();
                 if state.preferences().map(|p| p.close_to_tray).unwrap_or(true) {
                     api.prevent_close();
                     let _ = window.hide();
+                } else if let Some(chat) = window.app_handle().get_webview_window("chat") {
+                    // Quitting: PeetMail runs as long as it has a window.
+                    let _ = chat.close();
                 }
             }
         })
@@ -448,7 +485,7 @@ pub fn run() {
             let cache = if is_test || dev_data { dir.clone() } else { app.path().app_cache_dir().unwrap_or_else(|_| dir.clone()) };
             update::init(app.handle(), cache.join("updates"));
             health::start(app.handle());
-            create_main_window(app, dev_data)?;
+            create_main_window(app)?;
             telemetry::record_ms("app.startup", started.elapsed().as_secs_f64() * 1000.0, &[]);
             telemetry::start_sampling(app.handle().clone());
             // Headless test runs mustn't put icons in the user's taskbar.
@@ -459,14 +496,17 @@ pub fn run() {
 
             // Snoozes wake on time: a cheap indexed check each second.
             let snoozer = context::Core::from(app.handle());
+            let chats = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
                     background::wake_snoozes(&snoozer);
+                    chat::live::wake_snoozes(&chats);
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             });
 
             sync::engine::start(app.handle(), sync_interval);
+            chat::live::start(app.handle());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -592,6 +632,31 @@ pub fn run() {
             commands::set_update_channel,
             commands::update_preferences,
             commands::cancel_update,
+            chat::open_chat,
+            chat::chat_accounts,
+            chat::chat_connect,
+            chat::chat_start,
+            chat::chat_refresh,
+            chat::chat_list_more,
+            chat::chat_cached,
+            chat::chat_sync,
+            chat::chat_older,
+            chat::chat_send,
+            chat::chat_retry,
+            chat::chat_discard,
+            chat::chat_draft,
+            chat::chat_edit,
+            chat::chat_delete,
+            chat::chat_react,
+            chat::chat_mark,
+            chat::chat_done,
+            chat::chat_snooze,
+            chat::live::chat_live,
+            chat::live::chat_mute,
+            chat::chat_search,
+            chat::chat_people,
+            chat::chat_create,
+            chat::chat_image,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

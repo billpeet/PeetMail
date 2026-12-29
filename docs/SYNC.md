@@ -119,7 +119,7 @@ JSON (camelCase) over HTTPS, `Authorization: Bearer <device token>` on everythin
 | `GET /v1/devices`, `DELETE /v1/devices/:id` | List (`[{id, name, createdAt, lastSeenAt, current}]`) and revoke devices. Revoking your own signs it out of sync; a revoked device's token gets `401 device_revoked`. |
 | `PUT /v1/key` `{wrappedKey, kdfParams}` | Passphrase change. |
 | `DELETE /v1/users/me` | Deletes the sync account and everything in it. |
-| `POST /v1/hooks` `{name}` | An address for Microsoft to call about a mail account's Teams chats: `{id, secret}`, the same for each of the user's devices. `name` is an HMAC, like an item id. At most 50 per user. |
+| `POST /v1/hooks` `{name}` | An address for Microsoft to call about a mail account's Teams chats ([CHAT.md](CHAT.md) → Live messages): `{id, secret}`, the same for each of the user's devices. `name` is an HMAC, like an item id. At most 50 per user. |
 | `DELETE /v1/hooks/:id` | Gives a hook up. The user's devices hear `renew`. |
 | `POST /v1/hooks/:id` | Microsoft's calls; no sign-in. Answers its check of the address (`?validationToken=…`) with the token as plain text. Otherwise 202, and changes that carry the secret (`clientState`) are passed on. Nothing in them is stored. |
 | `GET /v1/live` | Server-sent events, each a JSON object: `{type: "change", hook, changeType, resource}`, `{type: "renew", hook}`, `{type: "gap"}` (something may have been missed), `{type: "ready"}` (what was missed has been said). `Last-Event-ID` resumes after an event. The last 500 per user are kept, in memory. A comment every 25 seconds keeps the connection open. |

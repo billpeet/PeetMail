@@ -85,7 +85,7 @@ pub struct Toast {
 }
 
 impl Toast {
-    fn new(title: String, body: String, open: Option<(i64, String)>) -> Self {
+    pub fn new(title: String, body: String, open: Option<(i64, String)>) -> Self {
         Self { title, body, open }
     }
 }
@@ -153,9 +153,13 @@ fn app_in_front(_app: &AppHandle) -> bool {
 /// Shows toasts (or, in tests, appends them to PEETMAIL_NOTIFY_LOG as JSON lines). Code
 /// that may run in a background job goes through `Core::notify` instead.
 pub fn show(app: &AppHandle, toasts: Vec<Toast>) {
-    if toasts.is_empty() || app_in_front(app) {
-        return;
+    if !app_in_front(app) {
+        deliver(app, toasts);
     }
+}
+
+/// `show`, whatever window is in front.
+pub fn deliver(app: &AppHandle, toasts: Vec<Toast>) {
     if let Some(path) = crate::testenv::get("PEETMAIL_NOTIFY_LOG") {
         use std::io::Write;
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

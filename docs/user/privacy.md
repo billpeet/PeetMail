@@ -10,7 +10,7 @@ On Windows, uninstalling keeps your data unless you tick **Delete the applicatio
 
 ## What it asks Microsoft and Google for
 
-- **Microsoft**: read and change your mail, send mail as you, read and change your calendar, and your name and address. Room suggestions may ask to see your organisation's directory; your administrator can allow the room list.
+- **Microsoft**: read and change your mail, send mail as you, read and change your calendar, and your name and address. Room suggestions may ask to see your organisation's directory; your administrator can allow the room list. If you connect [Teams chat](chat.md), read and send your chats, and look up people in your organisation; the ones you load are kept on your PC like mail, and removed when you sign the account out. With [settings sync](sync.md) on, Microsoft tells your sync server which chats have something new, never what it says.
 - **Google**: read, label and send Gmail (it can't delete mail permanently), read and change calendar events, and your name and address.
 
 PeetMail talks to Microsoft and Google directly. Your mail never passes through anyone else's servers.

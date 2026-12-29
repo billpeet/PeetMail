@@ -65,3 +65,5 @@ PeetMail syncs a moment after you change something, when you come back to the wi
 ## What the server sees
 
 The server stores your encrypted settings, the address of each account you link (so whoever runs it can tell people apart), and your devices' names, such as your PC's name. It can't see which settings you have or what's in them.
+
+If you've connected [Teams chat](chat.md), Microsoft also tells the server when one of your chats has something new, so the server can tell PeetMail. The server hears which chat it is and when, but not what was written. It passes that on and doesn't store it. This stops when you sign the account out or turn sync off.

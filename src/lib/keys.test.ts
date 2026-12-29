@@ -85,6 +85,7 @@ describe("displayKeys", () => {
     expect(displayKeys("ctrl+shift+u")).toEqual([["Ctrl", "Shift", "u"]]);
     expect(displayKeys("ArrowLeft")).toEqual([["←"]]);
     expect(displayKeys("ctrl+PageDown")).toEqual([["Ctrl", "PgDn"]]);
+    expect(displayKeys("+")).toEqual([["+"]]);
   });
 
   it("shows nothing for a palette-only command", () => {

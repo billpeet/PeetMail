@@ -4,7 +4,7 @@ Keeps PeetMail's settings (signatures, snippets, splits and so on) the same on a
 
 It also passes on Teams chat activity: Microsoft calls the server when a chat has something new, and the server tells your devices, so messages show as they arrive. It hears which chats changed and when, never what a message says, and stores none of it. For this Microsoft has to be able to reach the server from the internet over HTTPS.
 
-The design is in [docs/SYNC.md](../docs/SYNC.md).
+The design is in [docs/SYNC.md](../docs/SYNC.md) and [docs/CHAT.md](../docs/CHAT.md).
 
 ## Running it
 

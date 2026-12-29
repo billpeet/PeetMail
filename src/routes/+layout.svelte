@@ -1,5 +1,6 @@
 <script lang="ts">
   import "../app.css";
+  import { page } from "$app/state";
   import { keymap } from "#lib/keys.svelte.js";
   import TitleBar from "#lib/components/TitleBar.svelte";
   import { api } from "#lib/api.js";
@@ -27,6 +28,6 @@
 
 <div class="flex h-full flex-col">
   <!-- A phone has no window to drag, minimise or close. -->
-  {#if !layout.compact}<TitleBar />{/if}
+  {#if !layout.compact}<TitleBar name={page.route.id === "/chat" ? "Teams chat" : null} />{/if}
   <div class="min-h-0 flex-1">{@render children()}</div>
 </div>

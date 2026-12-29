@@ -31,6 +31,7 @@ Unreleased into that version's section when cutting a stable release.
 - The calendar follows the date: a day or week view left on today moves to the new day after midnight, or when you come back to your PC on a later day.
 - Your settings can follow you between PCs: splits, snippets, signatures and preferences sync through a server you or your organisation runs, encrypted on your PC first so the server can't read them. Turn it on under **Settings → Sync**; see Help (**F1**) → Syncing settings.
 - With settings sync on, an account you add on one PC is offered on your others (**Settings → Accounts → On your other PCs**), and signing an account out asks whether it's for this PC only or everywhere.
+- Early version: read and answer your Microsoft Teams chats in a window of its own. Press **3** and connect a work or school account. Chats open straight from your PC and work like your mail: **e** moves one to Done until somebody writes in it again, **h** snoozes it, and **/** finds chats, people and messages. With settings sync on, new messages show as they arrive and PeetMail notifies you, even with the window closed (**m** mutes a chat). Whoever runs your sync server needs to update it first. Without it, they show when you open the window, come back to it or press **Ctrl+R**. See Help (**F1**) → Teams chat.
 
 ## 0.2.1 — 2026-11-05
 
