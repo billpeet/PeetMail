@@ -62,6 +62,7 @@ pub enum Key {
     Results,
     Binding,
     View,
+    #[cfg(desktop)]
     Channel,
     Code,
     Check,
@@ -89,6 +90,7 @@ impl Key {
             Key::Results => "peetmail.results",
             Key::Binding => "peetmail.binding",
             Key::View => "peetmail.view",
+            #[cfg(desktop)]
             Key::Channel => "peetmail.channel",
             Key::Code => "peetmail.code",
             Key::Check => "peetmail.health.check",

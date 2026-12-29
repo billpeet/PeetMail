@@ -299,9 +299,9 @@ pub fn busy_remote_ids(conn: &Connection, account_id: i64) -> Result<HashSet<Str
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Ops interrupted by a crash or quit go back in the queue.
 /// Sends inside their undo window or going out right now. Scheduled sends don't count:
 /// they wait for their time whether or not PeetMail restarts.
+#[cfg(any(desktop, test))]
 pub fn sends_in_progress(conn: &Connection) -> Result<usize> {
     let inflight: i64 = conn.query_row(
         "SELECT COUNT(*) FROM outbox WHERE status = 'inflight' AND json_extract(op, '$.type') = 'send'",
@@ -312,6 +312,7 @@ pub fn sends_in_progress(conn: &Connection) -> Result<usize> {
     Ok(inflight as usize + waiting)
 }
 
+/// Ops interrupted by a crash or quit go back in the queue.
 pub fn reset_inflight(conn: &Connection) -> Result<()> {
     conn.execute("UPDATE outbox SET status = 'pending' WHERE status = 'inflight'", [])?;
     Ok(())
