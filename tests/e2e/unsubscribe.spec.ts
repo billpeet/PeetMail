@@ -50,16 +50,21 @@ test("a list that turns the request down opens its page, and its redirect isn't 
   expect(lists(fake).map((l) => l.path)).toEqual(["/list/broken"]);
 });
 
-test("a list with an address gets an email, from the list view too", async ({ inbox: page, fake }) => {
-  await newsletter(page, fake, { "List-Unsubscribe": "<mailto:leave@tea.example?subject=remove%20me>" });
+test("a list with an address gets an email, from the list view too", async ({ inbox: page, fake }, testInfo) => {
+  await newsletter(page, fake, { "List-Unsubscribe": "<mailto:leave@tea.example,boss@work.example?subject=remove%20me&body=Token%2042&cc=all@work.example>" });
   await expect(page.getByTestId("mailing-list")).toBeVisible();
   await page.keyboard.press("Escape");
   await page.keyboard.press("Shift+U");
   await expect(page.getByTestId("unsubscribe-how")).toContainText("leave@tea.example");
+  // What goes out in your name shows first, and only to the list.
+  await expect(page.getByTestId("unsubscribe-email")).toContainText(/remove me\s*Token 42/);
+  await snap(page, testInfo, "unsubscribe-email");
   await page.keyboard.press("Enter");
   const mails = () => fake.state.sent.filter((s) => s.kind === "new");
   await expect.poll(() => mails().length, { timeout: 10_000 }).toBe(1);
-  expect(mails()[0]).toMatchObject({ subject: "remove me", to: [{ emailAddress: { address: "leave@tea.example" } }] });
+  expect(mails()[0]).toMatchObject({ subject: "remove me", to: [{ emailAddress: { address: "leave@tea.example" } }], cc: [], bcc: [] });
+  expect(mails()[0].to).toHaveLength(1);
+  expect(mails()[0].html).toContain("Token 42");
   expect(lists(fake)).toEqual([]);
 });
 

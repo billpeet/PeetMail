@@ -81,7 +81,7 @@ const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
   conversationhistory: { id: "AAMkAGI2-history", displayName: "Aufgezeichnete Unterhaltungen" },
 };
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
-type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string };
+type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string; going?: boolean };
 /** An attachment upload session: the chunks received so far. */
 type Upload = { draftId: string; name: string; contentType: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
 type ChangeKind = "upsert" | "partial" | "remove";
@@ -128,6 +128,8 @@ export type FakeConfig = {
   unlisted: string[];
   /** Most messages a fresh message delta with a date filter lists, newest first (Graph: 5,000); 0 = all. */
   deltaCap: number;
+  /** After the next page of an ordinary folder listing, this many of its messages are deleted (one-shot). */
+  tidyWhileListing: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
@@ -138,6 +140,29 @@ export type FakeConfig = {
   failAttachments: number;
   /** The next N draft sends go out, but their response is lost (the connection drops). */
   dropSendResponse: number;
+  /** The next draft send goes out, but answers 503; the N after it are turned down with 429. */
+  busySend: number;
+  /** The next N draft sends answer 503 without going out. */
+  refuseSend: number;
+  /** ...and someone changes the draft in Outlook just then (also with throttleSend): its text
+   * and recipient, or its last file, for another of the same name. */
+  editRefused: "" | "text" | "file";
+  /** The next N draft sends answer 500 and go out a little later: it's still a draft until the
+   * next write to it, which finds it gone. */
+  slowSend: number;
+  /** The next N draft sends are turned down with 429. */
+  throttleSend: number;
+  /** The next N times someone asks whether a message is still a draft fail with a 500. */
+  failDraftLookup: number;
+  /** The next N draft sends lose both the draft (gone, not sent) and their response. */
+  loseSend: number;
+  /** The next N attachments added to a draft fail, as you send it from Outlook just then. */
+  sentMeanwhile: number;
+  /** The next N attachments added to a draft lose their response, and every request after
+   * them fails too until `offline` is false. */
+  offlineAtAttachment: number;
+  /** Every Graph request's connection drops. */
+  offline: boolean;
   /** The account is a personal one (Outlook.com): a short id, and no Teams. */
   personal?: boolean;
 };
@@ -170,7 +195,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -392,6 +417,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     const p = url.pathname.replace(/^\/v1\.0/, "");
     const method = req.method ?? "GET";
     const isWrite = method !== "GET";
+    if (state.config.offline) {
+      req.socket.destroy();
+      return;
+    }
+    if (method === "GET" && state.config.failDraftLookup > 0 && /^\/me\/messages\/[^/]+$/.test(p) && url.searchParams.get("$select")?.startsWith("isDraft")) {
+      state.config.failDraftLookup--;
+      return graphError(reply, 500, "ErrorInternalServerError", "Lookup failed (test)");
+    }
     if (isWrite && state.config.dropWrites > 0) {
       state.config.dropWrites--;
       record(req, url, 0);
@@ -445,7 +478,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const id = `draft-${++draftCount}`;
       state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp(), conversationId: `conv-${id}` });
       state.sent.push({ kind: "draft-create", id });
-      return reply(201, { id, subject: m.subject ?? "", conversationId: `conv-${id}` });
+      return reply(201, { id, subject: m.subject ?? "", conversationId: `conv-${id}`, internetMessageId: `<${id}@fake>` });
     }
     // The Drafts folder, listed (draft sync).
     if (p === "/me/mailFolders/drafts/messages" && method === "GET") {
@@ -456,21 +489,31 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (folderList && method === "GET") {
       const id = folderId(decodeURIComponent(folderList[1]));
       if (!id) return graphError(reply, 404, "ErrorFolderNotFound", "Folder not found");
-      const cutoff = url.searchParams.get("$filter")?.match(/^receivedDateTime ge (\S+)$/)?.[1];
+      const [, cutoff, before] = url.searchParams.get("$filter")?.match(/^receivedDateTime ge (\S+)(?: and receivedDateTime lt (\S+))?$/) ?? [];
       if (!cutoff || url.searchParams.get("$orderby") !== "receivedDateTime desc") return graphError(reply, 400, "BadRequest", "Only receivedDateTime filters, newest first, are supported here");
       const top = Number(url.searchParams.get("$top") ?? 10);
       const skip = Number(url.searchParams.get("$skip") ?? 0);
-      const inside = [...state.messages.values()].filter((m) => m.parentFolderId === id && m.receivedDateTime >= cutoff).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+      const inside = [...state.messages.values()].filter((m) => m.parentFolderId === id && m.receivedDateTime >= cutoff && (!before || m.receivedDateTime < before)).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
       const body: Json = { value: inside.slice(skip, skip + top).map((m) => deltaMessage(m, (url.searchParams.get("$select") ?? "").includes("eventMessage/meetingMessageType"))) };
       if (inside.length > skip + top) {
         const next = new URL(url);
         next.searchParams.set("$skip", String(skip + top));
         body["@odata.nextLink"] = next.toString();
       }
+      for (const m of inside.slice(skip, skip + state.config.tidyWhileListing)) {
+        state.messages.delete(m.id);
+        change(m.id, "remove");
+      }
+      state.config.tidyWhileListing = 0;
       return reply(200, body);
     }
     const draftRoute = p.match(/^\/me\/messages\/(draft-[^/]+)(?:\/(.*))?$/);
-    if (draftRoute) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
+    if (draftRoute?.[2] === "send" && state.config.busySend > 0 && state.messages.has(decodeURIComponent(draftRoute[1]))) {
+      state.config.busySend--;
+      return graphError(reply, 429, "TooManyRequests", "Busy (test)");
+    }
+    // A sent draft keeps its immutable id: from then on it's an ordinary message.
+    if (draftRoute && !state.messages.has(decodeURIComponent(draftRoute[1]))) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
 
     if (method === "POST" && p === "/me/sendMail") {
       const b = await readBody(req);
@@ -517,7 +560,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         const attachments = kind === "forward" ? (msg.attachments ?? []).map((a, i) => ({ ...a, id: `${id}-fwd-${i}` })) : [];
         state.drafts.set(id, { ...fields, attachments, modified: stamp() });
         state.sent.push({ kind: "draft-create", id, from: action[2] });
-        return reply(201, { id, subject: fields.subject, conversationId: fields.conversationId });
+        return reply(201, { id, subject: fields.subject, conversationId: fields.conversationId, internetMessageId: `<${id}@fake>` });
       }
       sendCopy(fields);
       return reply(202, "");
@@ -658,6 +701,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (p === "/me/messages" && method === "GET") {
       const search = url.searchParams.get("$search");
       const filter = url.searchParams.get("$filter") ?? "";
+      const byMessageId = filter.match(/^internetMessageId eq '((?:[^']|'')*)'$/)?.[1];
+      if (byMessageId) return reply(200, { value: [...state.messages.values()].filter((x) => x.internetMessageId === byMessageId).map((x) => ({ id: x.id, isDraft: false })) });
       const conversation = filter.match(/^conversationId eq '((?:[^']|'')*)'$/)?.[1]?.replace(/''/g, "'");
       if (!search && conversation === undefined) return graphError(reply, 400, "BadRequest", "Only $search or a conversationId $filter is supported here");
       const matches = search ? kqlMatcher(search) : (msg: GraphMessage) => msg.conversationId === conversation;
@@ -696,6 +741,13 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
           ...(event ? { event: fullForm(event) } : {}),
         });
       }
+      if (method === "DELETE") {
+        state.messages.delete(msg.id);
+        change(msg.id, "remove");
+        state.sent.push({ kind: "delete-message", messageId: msg.id });
+        return reply(204, "");
+      }
+      if (url.searchParams.get("$select")?.startsWith("isDraft")) return reply(200, { id: msg.id, isDraft: false, sentDateTime: msg.receivedDateTime });
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
       const fields = (url.searchParams.get("$select") ?? "body").split(",");
       return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });
@@ -789,13 +841,24 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   const recipient = (a: string) => ({ emailAddress: { address: a } });
 
   /** /me/messages/{draft-id}/...: attachments, upload sessions, send, delete. */
+  function editInOutlook(d: Draft) {
+    if (state.config.editRefused === "text") Object.assign(d, { to: [recipient("someone.else@contoso.com")], html: "<p>Changed in Outlook</p>" });
+    if (state.config.editRefused === "file") d.attachments.push({ ...d.attachments.pop()!, id: "replaced", contentBytes: "bmV3" });
+    d.modified = stamp();
+  }
+
   async function draftRequest(req: IncomingMessage, method: string, id: string, rest: string, reply: Reply) {
     const d = state.drafts.get(id);
     if (!d) return graphError(reply, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
     const view = () => ({
       id, isDraft: true, subject: d.subject, toRecipients: d.to, ccRecipients: d.cc, bccRecipients: d.bcc,
-      body: { contentType: "html", content: d.html }, lastModifiedDateTime: d.modified ?? "", conversationId: d.conversationId,
+      internetMessageId: `<${id}@fake>`, body: { contentType: "html", content: d.html }, lastModifiedDateTime: d.modified ?? "", conversationId: d.conversationId,
     });
+    if (d.going && method !== "GET") {
+      state.drafts.delete(id);
+      sendCopy({ ...d, id });
+      return graphError(reply, 404, "ErrorItemNotFound", "The specified object was not found in the store.");
+    }
     if (rest === "" && method === "GET") return reply(200, view());
     if (rest === "" && method === "PATCH") {
       const b = await readBody(req);
@@ -814,6 +877,13 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(204, "");
     }
     if (rest === "attachments" && method === "GET") {
+      // Graph pages long lists. Here one a page, for the caller that asks for sizes.
+      const q = new URL(req.url!, origin).searchParams;
+      if (q.get("$select") === "id,name,size") {
+        const at = Number(q.get("$skip") ?? 0);
+        const next = at + 1 < d.attachments.length ? { "@odata.nextLink": `${origin}/v1.0/me/messages/${id}/attachments?$select=id,name,size&$skip=${at + 1}` } : {};
+        return reply(200, { value: d.attachments.slice(at, at + 1).map((a) => ({ id: a.id, name: a.name, size: a.size })), ...next });
+      }
       return reply(200, { value: d.attachments.map(({ contentBytes, ...a }) => ({ "@odata.type": "#microsoft.graph.fileAttachment", ...a })) });
     }
     if (rest === "attachments" && method === "POST") {
@@ -823,6 +893,19 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       // Graph refuses inline file attachments of 3 MB or more.
       if (bytes.length >= 3 * 1024 * 1024) return graphError(reply, 413, "ErrorRequestEntityTooLarge", "Use an upload session for files of 3 MB or more");
       const a: FakeAttachment = { id: `${id}-att-${d.attachments.length}`, name: b.name, contentType: b.contentType ?? "", size: bytes.length, isInline: false, contentBytes: bytes.toString("base64") };
+      if (state.config.sentMeanwhile > 0) {
+        state.config.sentMeanwhile--;
+        state.drafts.delete(id);
+        sendCopy({ ...d, id });
+        req.socket.destroy();
+        return;
+      }
+      if (state.config.offlineAtAttachment > 0) {
+        state.config.offlineAtAttachment--;
+        state.config.offline = true;
+        req.socket.destroy();
+        return;
+      }
       d.attachments.push(a);
       d.modified = stamp();
       return reply(201, a);
@@ -846,8 +929,29 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(201, { uploadUrl: `${origin}/upload/${sid}?authtoken=secret`, expirationDateTime: new Date(Date.now() + 3600_000).toISOString(), nextExpectedRanges: ["0-"] });
     }
     if (rest === "send" && method === "POST") {
+      if (state.config.throttleSend > 0) {
+        state.config.throttleSend--;
+        editInOutlook(d);
+        return graphError(reply, 429, "TooManyRequests", "Too many requests (test)");
+      }
+      if (state.config.slowSend > 0) {
+        state.config.slowSend--;
+        d.going = true;
+        return graphError(reply, 500, "ErrorInternalServerError", "Send failed (test)");
+      }
+      if (state.config.refuseSend > 0) {
+        state.config.refuseSend--;
+        editInOutlook(d);
+        return graphError(reply, 503, "ServiceUnavailable", "Busy (test)");
+      }
       state.drafts.delete(id);
-      sendCopy(d);
+      if (state.config.loseSend > 0) {
+        state.config.loseSend--;
+        req.socket.destroy();
+        return;
+      }
+      sendCopy({ ...d, id });
+      if (state.config.busySend > 0) return graphError(reply, 503, "ServiceUnavailable", "Busy (test)");
       if (state.config.dropSendResponse > 0) {
         state.config.dropSendResponse--;
         req.socket.destroy();
@@ -889,8 +993,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   let sentCount = 0;
   let createdCount = 0;
   /** Puts a copy of something you sent into Sent Items and logs it for assertions. */
-  function sendCopy(s: { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc?: Json[]; attachments?: FakeAttachment[] }) {
-    const id = `msg-sent-new-${++sentCount}`;
+  function sendCopy(s: { id?: string; kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc?: Json[]; attachments?: FakeAttachment[] }) {
+    const id = s.id ?? `msg-sent-new-${++sentCount}`;
     const msg = makeMessage({
       id,
       conversationId: s.conversationId,
@@ -902,6 +1006,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       isRead: true,
       snippet: s.html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
     });
+    msg.internetMessageId = `<${id}@fake>`;
     msg.ccRecipients = s.cc as GraphMessage["ccRecipients"];
     msg.body = { contentType: "html", content: s.html };
     const attachments = s.attachments ?? [];
@@ -1115,7 +1220,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, offline?, tidyWhileListing?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",

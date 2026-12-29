@@ -14,6 +14,9 @@
 use crate::context::Core;
 use crate::{actions, followups, mail, notify, outbox, reminders, telemetry};
 
+/// A conversation that comes back twice within this is announced once.
+const SAME_NEWS: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Brings back the snoozes that are due: the inbox, the server, and a reminder. Run every
 /// second while the app is up (lib.rs), and at the start of each background run.
 pub fn wake_snoozes(core: &Core) {
@@ -33,7 +36,12 @@ pub fn wake_snoozes(core: &Core) {
             }
             if state.preferences().map(|p| p.notify != "off").unwrap_or(true) {
                 match state.db.with(|c| notify::reminder_toasts(c, &woke)) {
-                    Ok(t) => core.notify(t),
+                    Ok(t) => {
+                        core.notify(t);
+                        let mut announced = state.woke.lock().unwrap_or_else(|e| e.into_inner());
+                        announced.retain(|(at, _)| at.elapsed() < SAME_NEWS);
+                        announced.extend(woke.into_iter().map(|w| (std::time::Instant::now(), w)));
+                    }
                     Err(e) => log::error!("reminder notifications: {e}"),
                 }
             }
@@ -58,7 +66,12 @@ pub fn check_followups(core: &Core) {
                 let _ = core.emit(mail::EVENT_MAIL_CHANGED, serde_json::json!({ "accountId": a, "folderId": null }));
             }
             if !done.fired.is_empty() && state.preferences().map(|p| p.notify != "off").unwrap_or(true) {
-                match state.db.with(|c| notify::no_reply_toasts(c, &done.fired)) {
+                // Its snooze and its reminder ended together: one notification says enough.
+                let fired: Vec<_> = {
+                    let announced = state.woke.lock().unwrap_or_else(|e| e.into_inner());
+                    done.fired.into_iter().filter(|f| !announced.iter().any(|(at, w)| w == f && at.elapsed() < SAME_NEWS)).collect()
+                };
+                match state.db.with(|c| notify::no_reply_toasts(c, &fired)) {
                     Ok(t) => core.notify(t),
                     Err(e) => log::error!("no-reply notifications: {e}"),
                 }
@@ -276,6 +289,22 @@ mod tests {
         assert_eq!(toasts[0].title, "Reminder: Lunch");
         assert_eq!(toasts[0].open, Some(notify::Target::Conversation(a, "c1".to_string())), "a tap opens the conversation");
         assert!(core.take_toasts().is_empty(), "handed over once");
+    }
+
+    #[test]
+    fn a_snooze_and_a_reminder_that_end_together_are_announced_once() {
+        let (db, a) = due_snooze();
+        db.with(|c| {
+            followups::set_many(c, &[(a, "c1".into())], Some(chrono::Utc::now() + chrono::Duration::hours(1)))?;
+            c.execute("UPDATE followups SET until = '2000-01-01T00:00:00.000Z'", [])?;
+            db::set_mail_checked(c, a, chrono::Utc::now())
+        })
+        .unwrap();
+        let core = Core::headless(AppState::new(db));
+        wake_snoozes(&core);
+        check_followups(&core);
+        assert!(core.state().db.with(|c| followups::get(c, a, "c1")).unwrap().unwrap().fired_at.is_some());
+        assert_eq!(core.take_toasts().iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), vec!["Reminder: Lunch"]);
     }
 
     #[tokio::test]

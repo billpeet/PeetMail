@@ -169,4 +169,21 @@ test.describe("a folder with more mail than a delta query lists", () => {
     await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS + 1} conversations`);
     expect(fake.requestsSince(before).filter((r) => r.path.endsWith("/messages") && r.path.includes("inbox"))).toEqual([]);
   });
+
+  test("misses nothing when mail is deleted while it's being listed", async ({ page, fake }) => {
+    // The page after the first starts here; by position, it would start ten messages further on.
+    const inbox = [...fake.state.messages.values()].filter((m) => m.parentFolderId === "AAMkAGI2-inbox").sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+    const next = inbox.slice(100, 110);
+    expect(next.at(-1)!.receivedDateTime > new Date(Date.now() - 90 * 86_400_000).toISOString()).toBe(true);
+    await fake.control("config", { deltaCap: 20, tidyWhileListing: 10 });
+    await signIn(page, fake.clientId);
+    await waitForSyncIdle(page);
+    expect(fake.state.config.tidyWhileListing).toBe(0);
+    const here = await page.evaluate(
+      (ids) => Promise.all(ids.map((conversationId) => (window as any).__TAURI_INTERNALS__.invoke("get_thread", { accountId: 1, conversationId, from: null }))),
+      next.map((m) => m.conversationId),
+    );
+    const missing = next.filter((m, i) => !here[i].some((x: { receivedAt: string }) => Date.parse(x.receivedAt) === Date.parse(m.receivedDateTime)));
+    expect(missing.map((m) => m.subject)).toEqual([]);
+  });
 });

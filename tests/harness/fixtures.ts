@@ -47,6 +47,7 @@ export type GraphMessage = {
   body: { contentType: "html" | "text"; content: string };
   /** Only when asked for by name, on a single message. */
   internetMessageHeaders?: { name: string; value: string }[];
+  internetMessageId?: string;
   /** Not part of Graph's message payload; served from /attachments. */
   attachments?: FakeAttachment[];
   /** Meeting invites: the calendar event behind the message (served via $expand). */

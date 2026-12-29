@@ -474,23 +474,20 @@ pub fn snooze_thread(
     conversation_id: String,
     until: String,
     folder_id: Option<i64>,
+    in_snoozed: Option<bool>,
 ) -> Result<ActionOutcome> {
-    let until = parse_snooze_time(&until)?;
-    let entry = state.db.with(|c| actions::snooze(c, account_id, &conversation_id, until, folder_id))?;
-    let changed = !entry.is_empty() as usize;
-    if changed > 0 {
-        push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
-    }
-    after_triage(&app, &state, [account_id]);
-    Ok(ActionOutcome { label: (changed > 0).then(|| "Snoozed".into()), changed })
+    snooze_threads(app, state, vec![ThreadRef { account_id, conversation_id }], until, folder_id, in_snoozed)
 }
 
-/// Snoozes several conversations until `until`, as one undo step.
+/// Snoozes several conversations until `until`, as one undo step. `in_snoozed`: they were
+/// picked in the Snoozed view.
 #[tauri::command]
-pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>) -> Result<ActionOutcome> {
+pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>, in_snoozed: Option<bool>) -> Result<ActionOutcome> {
     let until = parse_snooze_time(&until)?;
     let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::snooze_many(c, &targets, until, folder_id))?;
+    let entries = state.db.with(|c| {
+        if in_snoozed.unwrap_or(false) { actions::snooze_again(c, &targets, until) } else { actions::snooze_many(c, &targets, until, folder_id) }
+    })?;
     let changed = entries.len();
     let label = (changed > 0).then(|| actions::batch_label("Snoozed", changed));
     if let Some(label) = &label {
@@ -534,14 +531,14 @@ pub fn unsnooze_thread(app: AppHandle, state: State<'_, AppState>, account_id: i
 
 /// How to leave the mailing list a message came from (None: it isn't from one).
 #[tauri::command]
-pub async fn unsubscribe_way(state: State<'_, AppState>, message_id: i64) -> Result<Option<crate::unsubscribe::Way>> {
-    crate::unsubscribe::find(&state, message_id).await
+pub async fn unsubscribe_way(state: State<'_, AppState>, account_id: i64, message_id: i64) -> Result<Option<crate::unsubscribe::Way>> {
+    crate::unsubscribe::find(&state, account_id, message_id).await
 }
 
 /// Leaves it with a one-click request. False: the list turned it down.
 #[tauri::command]
-pub async fn unsubscribe_one_click(state: State<'_, AppState>, message_id: i64) -> Result<bool> {
-    crate::unsubscribe::one_click(&state, message_id).await
+pub async fn unsubscribe_one_click(state: State<'_, AppState>, account_id: i64, message_id: i64) -> Result<bool> {
+    crate::unsubscribe::one_click(&state, account_id, message_id).await
 }
 
 // ---------- desktop: start with Windows, quit ----------
@@ -1133,29 +1130,7 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         // draft without its send.
         let tx = conn.transaction()?;
         let c = &tx;
-        let draft_id = match input.draft_id {
-            Some(d) => d,
-            None => {
-                let doc = drafts::DraftDoc {
-                    kind: draft.kind,
-                    reference_message_id: draft.reference_message_id,
-                    conversation_id: input.conversation_id.clone(),
-                    to: draft.to.join(", "),
-                    cc: draft.cc.join(", "),
-                    bcc: draft.bcc.join(", "),
-                    subject: draft.subject.clone(),
-                    body: draft.body.clone(),
-                    html: draft.html.clone(),
-                    attachments: draft.attachments.clone(),
-                    dropped_attachments: draft.dropped_attachments.clone(),
-                    remind_at: draft.remind_at.clone(),
-                    imported: false,
-                };
-                drafts::save(c, None, input.account_id, &doc)?.id
-            }
-        };
-        drafts::set_hidden(c, draft_id, true)?;
-        draft.draft_id = Some(draft_id);
+        draft.draft_id = Some(keep_as_draft(c, input.account_id, input.conversation_id.clone(), &draft)?);
         let id = outbox::enqueue_at(c, input.account_id, reference.as_deref(), &Op::Send(draft.clone()), at)?;
         tx.commit()?;
         Ok(id)
@@ -1164,6 +1139,33 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
     outbox::kick(&app);
     let _ = app.emit(EVENT_SCHEDULED, ());
     Ok(SendOutcome { id, send_at: at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), scheduled: when.is_some() })
+}
+
+/// Saves a message about to be sent as a hidden draft, exactly as it goes: what was last
+/// typed may not have been saved yet. Returns the draft's id.
+fn keep_as_draft(c: &rusqlite::Connection, account_id: i64, conversation_id: Option<String>, d: &Draft) -> Result<i64> {
+    let before = d.draft_id.map(|id| drafts::get(c, id)).transpose()?.flatten();
+    let doc = drafts::DraftDoc {
+        kind: d.kind,
+        reference_message_id: d.reference_message_id,
+        conversation_id: conversation_id.or(before.as_ref().and_then(|b| b.doc.conversation_id.clone())),
+        to: d.to.join(", "),
+        cc: d.cc.join(", "),
+        bcc: d.bcc.join(", "),
+        subject: d.subject.clone(),
+        body: d.body.clone(),
+        html: d.html.clone(),
+        attachments: d.attachments.clone(),
+        dropped_attachments: d.dropped_attachments.clone(),
+        remind_at: d.remind_at.clone(),
+        imported: before.is_some_and(|b| b.doc.imported),
+    };
+    let saved = drafts::save(c, d.draft_id, account_id, &doc)?;
+    if let Some((old_account, remote_id)) = saved.moved_from {
+        outbox::enqueue(c, old_account, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
+    }
+    drafts::set_hidden(c, saved.id, true)?;
+    Ok(saved.id)
 }
 
 /// Takes a file the composer picked, dropped or pasted. The bytes are the raw request body
@@ -1257,6 +1259,7 @@ pub fn cancel_send(app: AppHandle, state: State<'_, AppState>, id: i64) -> Resul
         Ok(taken)
     })?;
     outbox::emit_status(&app, &state);
+    outbox::kick(&app); // what it had made on the server goes
     let _ = app.emit(EVENT_SCHEDULED, ());
     Ok(taken)
 }
@@ -1743,6 +1746,33 @@ mod tests {
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!([1, 2, 255]))).as_deref(), Some(&[1u8, 2, 255][..]));
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!([1, 256]))), None, "not bytes");
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!({ "a": 1 }))), None);
+    }
+
+    #[test]
+    fn a_send_keeps_exactly_what_goes_out_in_its_draft() {
+        use crate::drafts::{self, DraftDoc};
+        use crate::outbox::{Draft, DraftKind};
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            // Written in Outlook, opened here, and changed after the last save.
+            let doc = DraftDoc { subject: "Plan".into(), body: "old".into(), imported: true, conversation_id: Some("c1".into()), ..Default::default() };
+            let id = drafts::apply_remote(c, a, "R1", "v1", &Default::default(), &doc)?.unwrap();
+            let going = Draft { kind: DraftKind::New, to: vec!["p@x.com".into(), "s@x.com".into()], subject: "Plan B".into(), body: "new".into(), draft_id: Some(id), ..Default::default() };
+            assert_eq!(super::keep_as_draft(c, a, None, &going)?, id);
+            let row = drafts::get(c, id)?.unwrap();
+            assert_eq!((row.hidden, row.dirty, row.remote_id.as_deref()), (true, true, Some("R1")));
+            assert_eq!((row.doc.to.as_str(), row.doc.subject.as_str(), row.doc.body.as_str()), ("p@x.com, s@x.com", "Plan B", "new"));
+            assert_eq!((row.doc.imported, row.doc.conversation_id.as_deref()), (true, Some("c1")), "still sent through Outlook's copy");
+
+            // One that was discarded meanwhile, or never saved, gets a draft of its own.
+            drafts::delete(c, id, true)?;
+            let again = super::keep_as_draft(c, a, Some("c2".into()), &going)?;
+            assert_ne!(again, id);
+            assert_eq!(drafts::list(c)?, [], "out of the list while it's on its way");
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

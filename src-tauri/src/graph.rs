@@ -49,7 +49,18 @@ pub async fn request(
     body: Option<&Value>,
     prefer: &[&str],
 ) -> Result<Value> {
-    let res = send(http, token, method, url, body, prefer).await?;
+    let res = send(http, token, method, url, body, prefer, true).await?;
+    body_of(res).await
+}
+
+/// `request`, asking only once. For what mustn't happen twice: a busy server (503) may have
+/// done it all the same, and only the first answer says so. Nor is a 429
+/// waited out here: the draft may have been changed by the time it's asked again.
+pub async fn request_once(http: &reqwest::Client, token: &str, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
+    body_of(send(http, token, method, url, body, prefer, false).await?).await
+}
+
+async fn body_of(res: reqwest::Response) -> Result<Value> {
     let text = res.text().await?;
     if text.trim().is_empty() {
         return Ok(Value::Null);
@@ -59,7 +70,7 @@ pub async fn request(
 
 /// GET returning raw bytes (attachment `$value`, images).
 pub async fn get_bytes(http: &reqwest::Client, token: &str, url: &str) -> Result<Vec<u8>> {
-    let res = send(http, token, Method::GET, url, None, &[]).await?;
+    let res = send(http, token, Method::GET, url, None, &[], true).await?;
     Ok(res.bytes().await?.to_vec())
 }
 
@@ -84,6 +95,7 @@ async fn send(
     url: &str,
     body: Option<&Value>,
     prefer: &[&str],
+    again: bool,
 ) -> Result<reqwest::Response> {
     let method_name: &'static str = match method {
         Method::GET => "GET",
@@ -94,7 +106,7 @@ async fn send(
         _ => "OTHER",
     };
     let attrs = vec![attr(Key::Method, method_name), attr(Key::Route, telemetry::route_template(url)), attr(Key::Provider, api_of(url))];
-    telemetry::traced("http.request", attrs, send_with_retries(http, token, method, url, body, prefer)).await
+    telemetry::traced("http.request", attrs, send_with_retries(http, token, method, url, body, prefer, again)).await
 }
 
 async fn send_with_retries(
@@ -104,6 +116,7 @@ async fn send_with_retries(
     url: &str,
     body: Option<&Value>,
     prefer: &[&str],
+    again: bool,
 ) -> Result<reqwest::Response> {
     let mut attempt = 0;
     loop {
@@ -131,7 +144,7 @@ async fn send_with_retries(
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let throttled = status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE;
-        if throttled && attempt < MAX_RETRIES {
+        if again && throttled && attempt < MAX_RETRIES {
             let wait = retry_after.unwrap_or(2u64.pow(attempt));
             telemetry::count("peetmail.http.throttled", 1, &[attr(Key::Provider, api_of(url)), attr(Key::Status, status.as_u16())]);
             log::warn!("throttled ({status}), retrying in {wait}s");
@@ -143,7 +156,7 @@ async fn send_with_retries(
         let body: Value = res.json().await.unwrap_or_default();
         let message = body["error"]["message"].as_str().unwrap_or("unknown error").to_string();
         // Google reports quota as 403 (rateLimitExceeded / "Quota exceeded"): wait longer.
-        if status == StatusCode::FORBIDDEN && is_quota_error(&body) && attempt < QUOTA_RETRIES {
+        if again && status == StatusCode::FORBIDDEN && is_quota_error(&body) && attempt < QUOTA_RETRIES {
             let wait = retry_after.unwrap_or(5 * 2u64.pow(attempt)).min(60);
             log::warn!("quota exceeded, retrying in {wait}s: {message}");
             tokio::time::sleep(Duration::from_secs(wait)).await;

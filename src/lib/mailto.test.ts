@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMailto, parseMailto } from "./mailto";
+import { isMailto, parseMailto, unsubscribeMail } from "./mailto";
 
 const empty = { to: "", cc: "", bcc: "", subject: "", body: "" };
 
@@ -44,4 +44,11 @@ describe("parseMailto", () => {
 it("knows an email link", () => {
   expect(isMailto("mailto:a@x.com")).toBe(true);
   expect(isMailto("https://x.com/?mailto:a")).toBe(false);
+});
+
+it("an unsubscribe email goes to one address, and stays short", () => {
+  expect(unsubscribeMail("mailto:leave@list.example")).toEqual({ to: "leave@list.example", subject: "unsubscribe", body: "unsubscribe" });
+  expect(unsubscribeMail("mailto:leave@list.example,boss@x.com?cc=all@x.com&subject=Remove&body=42")).toEqual({ to: "leave@list.example", subject: "Remove", body: "42" });
+  const long = unsubscribeMail(`mailto:leave@list.example?subject=${"s".repeat(5000)}&body=${"b".repeat(5000)}`);
+  expect([long.subject.length, long.body.length]).toEqual([200, 1000]);
 });

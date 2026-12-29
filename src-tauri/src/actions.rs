@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{self, MessageState, JUNK_ROLE};
 use crate::error::{AppError, Result};
-use crate::followups::{self, Followup};
+use crate::followups;
 use crate::outbox::{self, Op, GRACE};
 
 /// What an action does to one message in SQLite.
@@ -60,8 +60,8 @@ pub struct UndoEntry {
     pub ops: Vec<(i64, String, Op)>,
     /// A snooze this action set: (conversation id, the snooze it replaced, if any).
     pub snooze: Option<(String, Option<String>)>,
-    /// A "no reply" reminder this action changed: (conversation id, what it was, if any).
-    pub followup: Option<(String, Option<Followup>)>,
+    /// A "no reply" reminder this action changed.
+    pub followup: Option<followups::Change>,
 }
 
 impl UndoEntry {
@@ -95,6 +95,7 @@ fn now_iso() -> String {
 /// Snoozes a conversation until `until`: its inbox messages (and those in the custom folder
 /// it was snoozed from, `view`) move to the Snoozed folder now and come back to the inbox
 /// (unread, on top) when it's due. Snoozing an already snoozed conversation just changes the time.
+#[cfg(test)]
 pub fn snooze(conn: &mut Connection, account_id: i64, conversation_id: &str, until: chrono::DateTime<chrono::Utc>, view: Option<i64>) -> Result<UndoEntry> {
     let tx = conn.transaction()?;
     let entry = snooze_in(&tx, account_id, conversation_id, until, view)?;
@@ -201,6 +202,37 @@ pub fn snooze_many(conn: &mut Connection, targets: &[(i64, String)], until: chro
     Ok(out)
 }
 
+/// Snoozes conversations picked in the Snoozed view. One that's there because it waits for a
+/// reply keeps doing that until the new time; its mail stays where it is.
+pub fn snooze_again(conn: &mut Connection, targets: &[(i64, String)], until: chrono::DateTime<chrono::Utc>) -> Result<Vec<UndoEntry>> {
+    let tx = conn.transaction()?;
+    let mut out = Vec::new();
+    for (account_id, conversation_id) in targets {
+        let entry = match followups::get(&tx, *account_id, conversation_id)? {
+            Some(f) if !is_snoozed(&tx, *account_id, conversation_id)? => {
+                let followup = Some(followups::put_off(&tx, *account_id, conversation_id, f, until)?);
+                UndoEntry { label: "Snoozed".into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup }
+            }
+            _ if is_snoozed(&tx, *account_id, conversation_id)? => snooze_in(&tx, *account_id, conversation_id, until, None)?,
+            // Not there any more: an answer came while the time was being picked.
+            _ => continue,
+        };
+        if !entry.is_empty() {
+            out.push(entry);
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+fn is_snoozed(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM snoozes WHERE account_id = ?1 AND conversation_id = ?2)",
+        params![account_id, conversation_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// `snooze` inside the caller's transaction.
 fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chrono::DateTime<chrono::Utc>, view: Option<i64>) -> Result<UndoEntry> {
     let mut origin = origins(tx, account_id, &["inbox"])?;
@@ -214,8 +246,8 @@ fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chr
     if targets.is_empty() && previous.is_none() {
         // Here because nobody replied: the reminder is all there is to put off.
         if let Some(f) = followups::get(tx, account_id, conversation_id)? {
-            followups::put_off(tx, account_id, conversation_id, &f, until)?;
-            return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup: Some((conversation_id.into(), Some(f))) });
+            let followup = Some(followups::put_off(tx, account_id, conversation_id, f, until)?);
+            return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup });
         }
         return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None });
     }
@@ -360,14 +392,21 @@ pub fn apply_many(conn: &mut Connection, targets: &[(i64, String)], action: Acti
 
 /// Takes a conversation's "no reply" reminder off if it has come up, or in any case (`all`),
 /// and gives what undoes it.
-fn settle(tx: &Connection, account_id: i64, conversation_id: &str, all: bool) -> Result<Option<(String, Option<Followup>)>> {
+fn settle(tx: &Connection, account_id: i64, conversation_id: &str, all: bool) -> Result<Option<followups::Change>> {
     let Some(f) = followups::get(tx, account_id, conversation_id)?.filter(|f| all || f.fired_at.is_some()) else { return Ok(None) };
     followups::replace(tx, account_id, conversation_id, None)?;
-    Ok(Some((conversation_id.into(), Some(f))))
+    Ok(Some(followups::Change { conversation_id: conversation_id.into(), before: Some(f), after: None }))
 }
 
 /// `apply` inside the caller's transaction.
 fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action: Action, view: Option<i64>) -> Result<UndoEntry> {
+    // In the Snoozed view only because it waits for a reply: that's all there is to end. Its
+    // mail isn't what's listed there, and may well still be in the inbox.
+    if action == Action::ArchiveSnoozed && !is_snoozed(tx, account_id, conversation_id)? {
+        // Without one either, an answer has just taken it out of there: that isn't what you archived.
+        let followup = settle(tx, account_id, conversation_id, true)?;
+        return Ok(UndoEntry { label: followups::REMOVED.into(), account_id, before: vec![], ops: vec![], snooze: None, followup });
+    }
     let all = db::conversation_states(tx, account_id, conversation_id, None)?;
 
     // Moves: which folders the messages come from and go to. Each move's undo sends a message
@@ -499,8 +538,8 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
             None => tx.execute("DELETE FROM snoozes WHERE account_id = ?1 AND conversation_id = ?2", params![entry.account_id, conversation_id])?,
         };
     }
-    if let Some((conversation_id, previous)) = &entry.followup {
-        followups::replace(tx, entry.account_id, conversation_id, previous.as_ref())?;
+    if let Some(change) = &entry.followup {
+        followups::undo(tx, entry.account_id, change)?;
     }
     // Back in Snoozed after its snooze ran out (which left it where it had been moved to): it's
     // due, so the next `wake` brings it to the inbox.

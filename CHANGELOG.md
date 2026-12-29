@@ -30,6 +30,8 @@ Unreleased into that version's section when cutting a stable release.
 - Leave a mailing list with `U` (or **Unsubscribe** at the top of its messages). PeetMail says how it will do it, then sends the request, writes the email or opens the list's page for you.
 - If a message you're sending mentions an attachment and has none, PeetMail asks before it goes. Press **Ctrl+Enter** again to send it anyway.
 - Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
+- If the connection drops while an Outlook message with files is being sent, it no longer goes out twice, counts as sent when it wasn't, or leaves a copy in Drafts. When PeetMail can't find out whether it went, it says so and puts the message back in Drafts.
+- A message you take back, or that the mail server refuses, is back in Drafts exactly as you sent it. The last words typed before sending could be missing.
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 
 - On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.

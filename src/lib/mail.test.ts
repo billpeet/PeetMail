@@ -5,23 +5,29 @@ let resolveRows: (rows: unknown[]) => void = () => {};
 const removed: number[] = [];
 const saved: { id: number | null; draft: Record<string, unknown> & { body: string } }[] = [];
 const deleted: number[] = [];
+/** A save doesn't answer until this has. */
+let slowSave: Promise<void> = Promise.resolve();
 const sentInputs: { draftId?: number | null }[] = [];
 let listDrafts: () => Promise<unknown[]> = () => Promise.resolve([]);
 vi.mock("./api", () => ({
   api: {
     listSplits: () => Promise.resolve([]),
     listThreads: () => new Promise((r) => (resolveRows = r)),
+    listSnoozed: () => Promise.resolve([]),
+    getThread: (_account: number, id: string) => Promise.resolve([{ id: 1, subject: id }]),
+    recordOpen: () => Promise.resolve(),
+    fetchConversation: () => Promise.resolve(null),
     recentOpens: () => Promise.resolve([]),
     removeDraftFiles: (ids: number[]) => (removed.push(...ids), Promise.resolve()),
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
-    saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), Promise.resolve(id ?? 100 + saved.length)),
+    saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), slowSave.then(() => id ?? 100 + saved.length)),
     deleteDraft: (id: number) => (deleted.push(id), Promise.resolve()),
     listDrafts: () => listDrafts(),
     scheduledSends: () => Promise.resolve([]),
   },
 }));
 vi.mock("./bodies", () => ({ prefetchBody: () => Promise.resolve() }));
-vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve() } }));
+vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve(), clearContext: () => {} } }));
 vi.mock("./accounts.svelte", () => ({ visibility: { among: () => [] } }));
 
 const { mail, worthKeeping, withDraftRows } = await import("./mail.svelte");
@@ -93,6 +99,14 @@ describe("drafts", () => {
     await mail.refreshDrafts();
   });
 
+  it("sent twice before the first is through, it goes once", async () => {
+    reset();
+    const before = sentInputs.length;
+    mail.composer = composer({ to: "p@x.com", body: "once" });
+    await Promise.all([mail.send(), mail.send()]);
+    expect(sentInputs.length).toBe(before + 1);
+  });
+
   it("closing an empty one leaves nothing behind", async () => {
     reset();
     mail.composer = composer({ kind: "reply", to: "a@b.c", subject: "RE: x" });
@@ -119,6 +133,43 @@ describe("drafts", () => {
     expect(saved).toEqual([]);
   });
 
+  it("thrown away while it's being saved for the first time, its conversation doesn't open it again", async () => {
+    reset();
+    const answer = { kind: "reply" as const, conversationId: "a", to: "p@x.com", body: "never mind" };
+    mail.threads = [row("a")];
+    mail.selected = 0;
+    mail.view = "reader";
+    mail.threadFor = "a";
+    let answerSave = () => {};
+    slowSave = new Promise((r) => (answerSave = r));
+    // The list has the draft from its save until it's deleted.
+    listDrafts = () => Promise.resolve(deleted.includes(101) ? [] : [{ id: 101, accountId: 1, updatedAt: "2026-10-28T00:00:00Z", draft: composer(answer) }]);
+    mail.composer = composer(answer);
+    mail.autosave(mail.composer!);
+    await settle();
+    const gone = mail.discardComposer();
+    // Saved, but the composer doesn't know its draft yet.
+    await mail.refreshDrafts();
+    mail.followScreen();
+    expect(mail.composer).toBeNull();
+    answerSave();
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+      await mail.refreshDrafts(); // the backend says so after each save
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+    }
+    await gone;
+    await settle();
+    mail.followScreen();
+    expect(mail.composer).toBeNull();
+    expect(deleted).toEqual([101]);
+    slowSave = Promise.resolve();
+    listDrafts = () => Promise.resolve([]);
+    mail.view = "list";
+    mail.threadFor = null;
+  });
+
   it("sending hands the files to the outbox and removes the draft, without saving it again", async () => {
     reset();
     const c = composer({ to: "p@x.com", body: "go", draftId: 7, attachments: [file(5)] });
@@ -132,6 +183,79 @@ describe("drafts", () => {
     expect(removed).toEqual([]);
     expect(saved).toEqual([]); // not even the one queued just before: the send removes the draft
   });
+
+  it("sent or thrown away, its conversation doesn't open it again from the list as it was", async () => {
+    for (const done of [() => mail.send(), () => mail.discardComposer()]) {
+      reset();
+      const answer = { kind: "reply" as const, conversationId: "a", to: "p@x.com" };
+      const stale = [{ id: 17, accountId: 1, updatedAt: "2026-10-28T00:00:00Z", draft: composer({ ...answer, body: "old" }) }] as never;
+      mail.threads = [row("a")];
+      mail.selected = 0;
+      mail.view = "reader";
+      mail.threadFor = "a";
+      mail.composer = composer({ ...answer, body: "final", draftId: 17 });
+      mail.drafts = stale;
+      // A list asked for just before still has it, and arrives after.
+      let late: (list: unknown[]) => void = () => {};
+      listDrafts = () => new Promise((r) => (late = r));
+      const refreshing = mail.refreshDrafts();
+      const lists: ((list: unknown[]) => void)[] = [];
+      listDrafts = () => new Promise((r) => lists.push(r));
+      await done();
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+      late(stale);
+      await refreshing;
+      mail.followScreen();
+      expect(mail.composer).toBeNull();
+      lists.forEach((r) => r([]));
+      await settle();
+      listDrafts = () => Promise.resolve([]);
+      mail.view = "list";
+      mail.threadFor = null;
+    }
+  });
+});
+
+it("a conversation from Recent Opens isn't in the mailbox behind it, so e and # do what they do in the inbox", () => {
+  const { mailbox } = mail;
+  for (const [box, action, there] of [["snoozed", "archive", "archiveSnoozed"], ["done", "archive", "moveToInbox"], ["trash", "trash", "moveToInbox"], ["junk", "spam", "notSpam"]] as const) {
+    mail.mailbox = box;
+    mail.pinned = null;
+    expect(mail.triageFor(action)).toBe(there);
+    mail.pinned = row("elsewhere");
+    expect(mail.triageFor(action)).toBe(action);
+  }
+  mail.pinned = null;
+  mail.mailbox = mailbox;
+});
+
+it("opened from Recent Opens during a search in Snoozed, a conversation found by it isn't taken for a snoozed one", async () => {
+  mail.mailbox = "snoozed";
+  mail.search = "plans";
+  mail.threads = [row("found")];
+  await mail.openRecent(row("found"));
+  expect(mail.pinned).not.toBeNull();
+  expect(mail.triageFor("archive")).toBe("archive");
+  mail.back();
+  mail.mailbox = "inbox";
+});
+
+it("back from the calendar, the reading pane shows the list's conversation, not one opened from Recent Opens", async () => {
+  const { boot } = mail;
+  mail.boot = { ...(boot as object), preferences: { layout: "preview" } } as never;
+  mail.threads = [row("listed")];
+  mail.selected = 0;
+  for (const back of [() => mail.showMail(), () => mail.back()]) {
+    await mail.openRecent(row("elsewhere"));
+    expect(mail.threadFor).toBe("elsewhere");
+    mail.view = "calendar";
+    back();
+    await vi.waitFor(() => expect(mail.threadFor).toBe("listed"));
+  }
+  mail.boot = boot;
+  mail.view = "list";
+  mail.threadFor = null;
 });
 
 describe("sending", () => {

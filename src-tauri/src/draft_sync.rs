@@ -23,7 +23,7 @@ use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::mail::graph_call;
 use crate::outbox::{Draft, DraftKind};
 use crate::state::AppState;
-use crate::{gmail, gmail_send, sanitize};
+use crate::{gmail, gmail_send, graph_send, sanitize};
 
 pub const EVENT_DRAFTS_CHANGED: &str = "drafts-changed";
 
@@ -252,22 +252,35 @@ async fn gmail_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
 
 // ---------- delete and send ----------
 
-/// Deletes a server draft (gone already is fine).
-pub async fn delete_remote(state: &AppState, account_id: i64, rid: &str) -> Result<()> {
+/// Deletes a server draft (gone already is fine). Not one that has been sent since: in Outlook
+/// the sent message keeps the draft's id, and this would delete it.
+pub async fn delete_remote(state: &AppState, account_id: i64, rid: &str) -> Result<Deleted> {
     let result = if is_google(state, account_id)? {
         gmail::call(state, account_id, Method::DELETE, &format!("{}/drafts/{rid}", gmail::base()), None).await
     } else {
-        graph_call(state, account_id, Method::DELETE, &format!("{}/me/messages/{rid}", graph::base()), None, &[PREFER_IMMUTABLE]).await
+        let msg = format!("{}/me/messages/{rid}", graph::base());
+        match graph_call(state, account_id, Method::GET, &format!("{msg}?$select=isDraft"), None, &[PREFER_IMMUTABLE]).await {
+            Ok(v) if v["isDraft"] == json!(false) => return Ok(Deleted::WasSent),
+            Ok(_) => graph_call(state, account_id, Method::DELETE, &msg, None, &[PREFER_IMMUTABLE]).await,
+            Err(e) => Err(e),
+        }
     };
     match result {
-        Ok(_) | Err(AppError::Graph { status: 404, .. }) => Ok(()),
+        Ok(_) | Err(AppError::Graph { status: 404, .. }) => Ok(Deleted::Gone),
         Err(e) => Err(e),
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Deleted {
+    Gone,
+    /// Left alone: it's a sent message now.
+    WasSent,
+}
+
 /// Sends a draft started elsewhere through its server copy, after putting the final
-/// content there.
-pub async fn send_server_copy(state: &AppState, account_id: i64, d: &Draft) -> Result<Value> {
+/// content there. `outbox_row`: the send's row, which notes what Graph was asked to send.
+pub async fn send_server_copy(state: &AppState, outbox_row: i64, account_id: i64, d: &Draft) -> Result<Value> {
     let _lock = state.drafts_lock.lock().await;
     let id = d.draft_id.ok_or_else(|| AppError::Other("not a draft".into()))?;
     let row = state.db.with(|c| drafts::get(c, id))?.ok_or_else(|| AppError::Graph { status: 400, message: "the draft is gone".into() })?;
@@ -285,14 +298,10 @@ pub async fn send_server_copy(state: &AppState, account_id: i64, d: &Draft) -> R
     if is_google(state, account_id)? {
         gmail::call(state, account_id, Method::POST, &format!("{}/drafts/send", gmail::base()), Some(&json!({ "id": rid }))).await
     } else {
-        let msg = format!("{}/me/messages/{rid}", graph::base());
         // Which conversation it's in, for its "no reply" reminder: sending doesn't say.
-        let known = match d.remind_at {
-            Some(_) => graph_call(state, account_id, Method::GET, &format!("{msg}?$select=conversationId"), None, &[PREFER_IMMUTABLE]).await?,
-            None => Value::Null,
-        };
-        graph_call(state, account_id, Method::POST, &format!("{msg}/send"), Some(&json!({})), &[PREFER_IMMUTABLE]).await?;
-        Ok(known)
+        let url = format!("{}/me/messages/{rid}?$select=id,conversationId,internetMessageId", graph::base());
+        let known = graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
+        graph_send::deliver(state, outbox_row, account_id, graph_send::Handoff::new(&known, false)?).await
     }
 }
 
@@ -321,13 +330,13 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
     let _lock = state.drafts_lock.lock().await;
     let listed = if google { gmail_list(state, account_id).await? } else { graph_list(state, account_id).await? };
     let Some(listed) = listed else { return Ok(false) };
-    let transient = state.transient_drafts.lock().expect("transient drafts").clone();
+    let on_their_way = state.db.with(|c| graph_send::drafts_on_their_way(c, account_id))?;
     let deleting = state.db.with(|c| crate::outbox::drafts_being_deleted(c, account_id))?;
     let locals = state.db.with(|c| drafts::with_remote(c, account_id))?;
     let mut changed = false;
 
     for (rid, version) in &listed {
-        if transient.contains(rid) || deleting.contains(rid) {
+        if on_their_way.contains(rid) || deleting.contains(rid) {
             continue;
         }
         let local = locals.iter().find(|l| l.remote_id.as_deref() == Some(rid.as_str()));
@@ -458,13 +467,15 @@ async fn graph_fetch(state: &AppState, account_id: i64, rid: &str) -> Result<Opt
         state,
         account_id,
         Method::GET,
-        &format!("{base}/me/messages/{rid}?$select=subject,toRecipients,ccRecipients,bccRecipients,body,conversationId"),
+        &format!("{base}/me/messages/{rid}?$select=isDraft,subject,toRecipients,ccRecipients,bccRecipients,body,conversationId"),
         None,
         &[PREFER_IMMUTABLE],
     )
     .await
     {
         Err(AppError::Graph { status: 404, .. }) => return Ok(None),
+        // Sent since it was listed (it keeps its id).
+        Ok(m) if m["isDraft"] == json!(false) => return Ok(None),
         other => other?,
     };
     let content = m["body"]["content"].as_str().unwrap_or_default();

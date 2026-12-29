@@ -15,11 +15,14 @@ use crate::error::{AppError, Result};
 use crate::graph::{self, PREFER_IMMUTABLE};
 use crate::state::AppState;
 use crate::draft_files::DraftFile;
+use crate::graph_send::Handoff;
 use crate::{mail, sanitize};
 
 /// Triage ops wait this long before going out, so a quick undo never touches the server.
 pub const GRACE: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: i64 = 8;
+/// The same for a send that may have gone already, where an attempt first asks what became of it.
+const MAX_LOOKS: i64 = 40;
 
 pub const EVENT_OUTBOX: &str = "outbox-changed";
 
@@ -224,6 +227,9 @@ struct Row {
     remote_id: Option<String>,
     op: Op,
     attempts: i64,
+    created_at: String,
+    /// What an earlier attempt of this send left on the server.
+    handoff: Option<Handoff>,
 }
 
 // ---------- storage ----------
@@ -295,10 +301,25 @@ pub fn queued_sends(conn: &Connection, scheduled_only: bool) -> Result<Vec<Queue
 }
 
 /// Takes a send back out of the queue before it goes. None if it has already started
-/// (or doesn't exist).
+/// (or doesn't exist). Waiting for another attempt is still in time, unless the server was
+/// asked to send it: then it may have gone.
 pub fn take_send(conn: &Connection, id: i64) -> Result<Option<QueuedSend>> {
     let Some(q) = queued_sends(conn, false)?.into_iter().find(|q| q.id == id) else { return Ok(None) };
-    Ok(cancel(conn, id)?.then_some(q))
+    let handoff = crate::graph_send::handoff(conn, id)?;
+    if handoff.as_ref().is_some_and(|h| h.asked_at.is_some()) || !cancel(conn, id)? {
+        return Ok(None);
+    }
+    delete_leftover(conn, q.account_id, handoff.as_ref())?;
+    Ok(Some(q))
+}
+
+/// Queues the removal of the draft a send had made on the server. Not once Graph was asked to
+/// send it, or someone changed it.
+fn delete_leftover(conn: &Connection, account_id: i64, handoff: Option<&Handoff>) -> Result<()> {
+    if let Some(h) = handoff.filter(|h| h.is_ours()) {
+        enqueue(conn, account_id, Some(&h.draft), &Op::DeleteDraft, Duration::ZERO)?;
+    }
+    Ok(())
 }
 
 /// Deletes a queued op if it hasn't started. Returns true if it was cancelled.
@@ -405,18 +426,18 @@ fn take_due(conn: &Connection) -> Result<Option<Row>> {
     let row = conn
         .query_row(
             &format!(
-                "SELECT id, account_id, remote_id, op, attempts FROM outbox o
+                "SELECT id, account_id, remote_id, op, attempts, server_draft, created_at FROM outbox o
                  WHERE status = 'pending' AND not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                    AND {NOT_HELD_BACK}
                  ORDER BY id LIMIT 1"
             ),
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?, r.get(6)?)),
         )
         .optional()?;
-    let Some((id, account_id, remote_id, op, attempts)) = row else { return Ok(None) };
+    let Some((id, account_id, remote_id, op, attempts, handoff, created_at)) = row else { return Ok(None) };
     conn.execute("UPDATE outbox SET status = 'inflight' WHERE id = ?1", [id])?;
-    Ok(Some(Row { id, account_id, remote_id, op: serde_json::from_str(&op)?, attempts }))
+    Ok(Some(Row { id, account_id, remote_id, op: serde_json::from_str(&op)?, attempts, created_at, handoff: handoff.map(|h| serde_json::from_str(&h)).transpose()? }))
 }
 
 /// How long until `take_due` has something. Held-back ops don't count (their own time may be
@@ -475,6 +496,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
         };
 
+        let began = chrono::Utc::now();
         let result = execute(state, &row).await;
         // Either way a creation changes the calendar: the real event, or the placeholder removed.
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
@@ -482,15 +504,30 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         let mut lost_move = false;
         let mut drafts_touched = false;
         let mut reminders_touched = false;
-        state.db.with(|c| {
+        state.db.with(|conn| {
+            // All or nothing: a draft handed back mustn't still have its send waiting.
+            let tx = conn.transaction()?;
+            let c = &tx;
             if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
                 state.settled.change_landed(c, row.account_id, id, &row.op)?;
             }
-            let finished = result.is_ok() || result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS);
+            // A send that may have gone is asked about for longer: giving up leaves it to the
+            // user to find out.
+            let handoff = crate::graph_send::handoff(c, row.id)?;
+            let uncertain = handoff.as_ref().is_some_and(|h| h.asked_at.is_some());
+            let given_up = result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= if uncertain { MAX_LOOKS } else { MAX_ATTEMPTS });
+            let finished = result.is_ok() || given_up;
+            if given_up {
+                delete_leftover(c, row.account_id, handoff.as_ref().filter(|h| !h.hands_off()))?;
+            }
             if let (Op::Send(d), true) = (&row.op, finished) {
                 // Failed for good: back in Drafts, files and all, to fix and send again.
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
                 if back_to_drafts {
+                    // Outlook's copy stays as it is: saving this one mustn't go over it.
+                    if let Some(h) = handoff.as_ref().filter(|h| h.hands_off()) {
+                        crate::drafts::detach(c, d.draft_id.unwrap_or_default(), &h.draft)?;
+                    }
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
                     drafts_touched = true;
                 } else {
@@ -515,7 +552,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                 Ok(response) => {
                     if let Op::Send(d) = &row.op {
                         // It has gone: trouble here mustn't send it again.
-                        reminders_touched = crate::followups::sent(c, row.account_id, d, response).unwrap_or_else(|e| {
+                        reminders_touched = crate::followups::sent(c, row.account_id, d, response, send_times(&row, d, response, began)).unwrap_or_else(|e| {
                             log::error!("couldn't set the reminder of a sent message: {e}");
                             false
                         });
@@ -530,7 +567,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     log::warn!("outbox op {} target vanished, dropping", row.id);
                     c.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
                 }
-                Err(e) if is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS => {
+                Err(e) if given_up => {
                     log::error!("outbox op {} failed permanently: {e}", row.id);
                     // A rejected creation mustn't leave its placeholder in the calendar.
                     if let (Op::CreateEvent(_), Some(local)) = (&row.op, row.remote_id.as_deref()) {
@@ -543,7 +580,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     }
                     c.execute(
                         "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
-                        params![row.id, e.to_string()],
+                        params![row.id, if uncertain { format!("a message may have been sent: look in Sent before you send it again ({e})") } else { e.to_string() }],
                     )?;
                 }
                 Err(e) => {
@@ -556,6 +593,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     )?;
                 }
             }
+            tx.commit()?;
             Ok(())
         })?;
         sent_any |= result.is_ok() || lost_move;
@@ -584,6 +622,15 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         sync_soon(app);
     }
     Ok(())
+}
+
+/// When a send was meant to go, and when it did. `began`: this attempt.
+fn send_times(row: &Row, d: &Draft, response: &Value, began: chrono::DateTime<chrono::Utc>) -> crate::followups::Times {
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.with_timezone(&chrono::Utc));
+    // An earlier attempt may have been the one that got it out (graph_send.rs).
+    let went = response["sentAt"].as_str().and_then(time).unwrap_or(began);
+    let planned = d.send_at.as_deref().and_then(time).or_else(|| time(&row.created_at)).unwrap_or(went);
+    crate::followups::Times { planned, went }
 }
 
 /// Pulls the server's view (sent copies, moved folders) promptly after ops went out.
@@ -641,9 +688,14 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
             let rid = row.remote_id.as_deref().ok_or_else(|| AppError::Other("op has no draft".into()))?;
             return crate::draft_sync::delete_remote(state, row.account_id, rid).await.map(|_| Value::Null);
         }
+        // An earlier attempt may have sent it: that comes first.
+        Op::Send(_) if row.handoff.as_ref().is_some_and(|h| h.finished() && !h.own) => {
+            let _lock = state.drafts_lock.lock().await;
+            return crate::graph_send::resume(state, row.id, row.account_id, row.handoff.clone().unwrap_or_default()).await;
+        }
         // A draft started elsewhere goes through the server's copy, keeping its threading.
         Op::Send(d) if crate::draft_sync::server_copy_to_send(state, d)?.is_some() => {
-            return crate::draft_sync::send_server_copy(state, row.account_id, d).await;
+            return crate::draft_sync::send_server_copy(state, row.id, row.account_id, d).await;
         }
         _ => {}
     }
@@ -682,7 +734,9 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             (Method::POST, format!("{}/move", msg_url(rid()?)), json!({ "destinationId": destination }))
         }
         // The one-call send doesn't say which conversation the message is in.
-        Op::Send(d) if d.has_file_changes() || d.remind_at.is_some() => return crate::graph_send::send(state, row.account_id, row.remote_id.as_deref(), d).await,
+        Op::Send(d) if d.has_file_changes() || d.remind_at.is_some() => {
+            return crate::graph_send::send(state, row.id, row.account_id, row.remote_id.as_deref(), d, row.handoff.clone()).await;
+        }
         Op::Send(d) => send_request(base, row.remote_id.as_deref(), d)?,
         Op::Respond { response } => (
             Method::POST,
@@ -980,6 +1034,32 @@ mod tests {
             assert_eq!(take_due(c)?.map(|r| r.id), Some(scheduled));
             assert_eq!(sends_in_progress(c)?, 1, "a send going out right now counts");
             assert!(take_send(c, scheduled)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_send_waiting_for_another_attempt_can_be_taken_back_only_if_it_cant_have_gone() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let send = || Op::Send(Draft { to: vec!["p@x.com".into()], subject: "Hi".into(), ..Default::default() });
+            let queue = |c: &Connection, server_draft: &str| -> Result<i64> {
+                let id = enqueue(c, a, None, &send(), Duration::from_secs(60))?;
+                c.execute("UPDATE outbox SET server_draft = ?2, attempts = 1 WHERE id = ?1", params![id, server_draft])?;
+                Ok(id)
+            };
+            let asked = queue(c, r#"{"draft":"D1","own":true,"askedAt":"2026-12-29T01:00:00.000Z"}"#)?;
+            let half_built = queue(c, r#"{"draft":"D2","own":true}"#)?;
+            let yours = queue(c, r#"{"draft":"D3","own":false}"#)?;
+            // A draft sync leaves the ones made for a send alone.
+            assert_eq!(crate::graph_send::drafts_on_their_way(c, a)?, HashSet::from(["D1".to_string(), "D2".to_string()]));
+
+            assert!(take_send(c, asked)?.is_none(), "it may have gone");
+            assert!(take_send(c, half_built)?.is_some());
+            assert!(take_send(c, yours)?.is_some());
+            assert_eq!(drafts_being_deleted(c, a)?, HashSet::from(["D2".to_string()]), "the half-built one goes from the server");
             Ok(())
         })
         .unwrap();

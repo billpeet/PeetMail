@@ -1,4 +1,4 @@
-import { test, expect, row, selectWithKeys, selectedRow, snap, syncNow, toasts, waitForSyncIdle, openSettings, showSettingsPage } from "./fixtures";
+import { test, expect, row, selectWithKeys, selectedRow, showRecentPane, snap, syncNow, toasts, waitForSyncIdle, openSettings, showSettingsPage } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { GMAIL_ACCOUNT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } from "../harness/fake-gmail.ts";
 
@@ -84,6 +84,49 @@ test("a message sent with a reminder waits in Snoozed, and comes back when nobod
   await syncNow(page, fake);
   await expect(row(page, conversation)).toContainText("Priya Nair");
   await expect(row(page, conversation).getByTestId("thread-no-reply")).toHaveCount(0);
+});
+
+test("in Snoozed, h and e change the reminder and leave the mail in the inbox", async ({ inbox: page }) => {
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("H");
+  await preset(page, "week").click();
+  await expect(page.getByTestId("toast")).toContainText("You'll be reminded");
+  await go(page, "h", "snoozed");
+  await expect(row(page, "conv-plain").getByTestId("thread-if-no-reply")).toBeVisible();
+  await page.keyboard.press("h");
+  await page.getByTestId("snooze-input").fill("in 3 hours");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("toast")).toContainText("Snoozed until");
+  await expect(row(page, "conv-plain").getByTestId("thread-if-no-reply")).toBeVisible();
+  await page.keyboard.press("e");
+  await expect(page.getByTestId("toast")).toContainText("Reminder removed");
+  await expect(row(page, "conv-plain")).toHaveCount(0);
+  await goInbox(page);
+  await expect(row(page, "conv-plain")).toBeVisible();
+});
+
+test("with Snoozed behind it, a conversation from Recent Opens is archived and snoozed like any other", async ({ inbox: page }) => {
+  for (const id of ["conv-plain", "conv-hostile"]) {
+    await row(page, id).click();
+    await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", id);
+    await page.getByTestId("reader-back").click();
+  }
+  await go(page, "h", "snoozed");
+  await showRecentPane(page);
+  const recent = (id: string) => page.locator(`[data-testid=recent-item][data-conversation-id="${id}"]`);
+  await recent("conv-plain").click();
+  await expect(page.getByTestId("reader-toolbar")).toContainText("From Recent Opens");
+  await page.keyboard.press("e");
+  await expect(page.getByTestId("toast")).toContainText("Archived");
+  await recent("conv-hostile").click();
+  await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", "conv-hostile");
+  await page.keyboard.press("h");
+  await page.getByTestId("snooze-input").fill("in 3 hours");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("toast")).toContainText("Snoozed until");
+  await goInbox(page);
+  await expect(row(page, "conv-plain")).toHaveCount(0);
+  await expect(row(page, "conv-hostile")).toHaveCount(0);
 });
 
 test("H sets, changes and removes a conversation's reminder, and leaves it where it is", async ({ inbox: page }, testInfo) => {
