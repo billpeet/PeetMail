@@ -1,4 +1,4 @@
-import { test, expect, row, selectWithKeys, selectedRow, snap, waitForSyncIdle, showCalendarPane, openSettings, showSettingsPage } from "./fixtures";
+import { closed, test, expect, row, selectWithKeys, selectedRow, snap, waitForSyncIdle, showCalendarPane, openSettings, showSettingsPage } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { GMAIL_ACCOUNT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } from "../harness/fake-gmail.ts";
 
@@ -239,6 +239,7 @@ test("editing and deleting Google events: PATCH with only the changes; a guest r
   await page.getByTestId("editor-title").fill("Dentist (check-up)");
   await page.getByTestId("editor-show-as").selectOption("oof");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "event-editor");
   await expect.poll(() => gmail.state.sent.filter((s) => s.kind === "update-event"), { timeout: 10_000 }).toEqual([
     { kind: "update-event", id: "gcal-dentist", sendUpdates: "all", body: { summary: "Dentist (check-up)", transparency: "opaque" } },
   ]);
@@ -263,6 +264,7 @@ test("a Google event can get a Meet link, and a calendar without Meet offers non
   await expect(page.getByTestId("editor-online")).toContainText("Google Meet");
   await page.keyboard.press("Control+m");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "event-editor");
   // Google only makes the meeting when the request says conferenceDataVersion=1 (the fake drops it otherwise).
   await expect.poll(() => gmail.state.events.get("gcal-dentist")?.hangoutLink, { timeout: 10_000 }).toMatch(/^https:\/\/meet\.google\.com\//);
   const sent = gmail.state.sent.find((s) => s.kind === "update-event")!;

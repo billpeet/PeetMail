@@ -57,6 +57,12 @@ test("new mail appears after Ctrl+R", async ({ inbox: page, fake }) => {
 
 Drive the app the way a user does: keyboard first (`page.keyboard.press("j")`), selectors by `data-testid`. Wait on observable state (`toHaveAttribute("data-state", "idle")`, a visible element) before the next step, since saves and syncs are async.
 
+Three waits that are easy to miss, and only fail now and then:
+
+- The fake server has a send or a save a moment before the app closes the window it came from. Before pressing another key, wait with `closed(page, "composer")` or `closed(page, "event-editor")`.
+- A file the app writes can be read half-written. Read notifications with `toasts(app)`, and treat a file that doesn't parse yet as not there yet.
+- The editor hears of a new selection just after it's made. Check `getSelection()` before clicking a toolbar button.
+
 The launcher waits until WebView2 actually delivers keyboard input before handing the page over: on the first launches of a freshly built exe it silently drops keys sent over DevTools for a few hundred milliseconds.
 
 Every test attaches `final-screen.png`, `app.log` and `console.log` to the report. On failure, read `test-results/e2e/<test>/error-context.md` for the error and an accessibility snapshot, or open `test-results/e2e-report/index.html`.
@@ -87,6 +93,6 @@ pnpm drive stop
 
 `POST /_test/<route>` with JSON. `GET /_test` lists them all. The main ones: `deliver` (with optional `to`, `cc`, `folder`, `inference`), `update` (partial change such as `isRead`), `move`, `remove`, `throttle`, `config` (`rejectDeltaFilter`, `expireDelta`, `tokenTtl`, `latencyMs`, `failBody`, `failInvite`, `failWrites`), `expire-tokens`, `reset`, `requests`, `sent`, `message?id=`. Anything under `/img/` on the fake returns a PNG, standing in for a sender's image host.
 
-Teams chats are in `fake-chat.ts`: `POST /_test/chat` with `{ "text": "<p>Hi</p>" }` is someone writing (`fake.chats` in tests, which can also edit and react as someone else). Setting `fake.state.config.hold` to a promise stops Graph answering until it settles. The chat window is a second page; `tests/e2e/chat.spec.ts` shows how to reach it.
+Teams chats are in `fake-chat.ts`: `POST /_test/chat` with `{ "text": "<p>Hi</p>" }` is someone writing (`fake.chats` in tests, which can also edit and react as someone else). Setting `fake.state.config.hold` to a promise stops Graph answering until it settles. `lateAnswers: { only, until }` carries matching requests out at once but holds their answers back until `until` settles, for an answer that's out of date when it arrives. The chat window is a second page; `tests/e2e/chat.spec.ts` shows how to reach it.
 
 When the app starts calling a new Graph endpoint, add it to `fake-graph.ts` with the real API's semantics, including its error cases, then test it through the app.

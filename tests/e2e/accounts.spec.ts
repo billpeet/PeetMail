@@ -1,4 +1,4 @@
-import { test, expect, row, snap, syncNow, waitForSyncIdle, openSettings } from "./fixtures";
+import { closed, test, expect, row, snap, syncNow, waitForSyncIdle, openSettings } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { WORK_ACCOUNT } from "../harness/fake-pair.ts";
 
@@ -77,6 +77,7 @@ test("replies go from the account the mail came to; new mail can pick its From",
   await expect(page.getByTestId("compose-to")).toHaveValue("legal@work.example");
   await page.keyboard.type("Signed and attached.");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
   await expect.poll(() => sentOf(pair.second, "reply").length, { timeout: 10_000 }).toBe(1);
   expect(sentOf(pair.second, "reply")[0].messageId).toBe("work-1");
   expect(sentOf(pair, "reply")).toEqual([]);

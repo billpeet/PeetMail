@@ -1,4 +1,4 @@
-import { test, expect, row, syncNow } from "./fixtures";
+import { closed, test, expect, row, syncNow } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Sent = Record<string, any>;
@@ -50,6 +50,7 @@ test("sending a draft takes it out of Outlook's Drafts too", async ({ inbox: pag
   await page.getByTestId("compose-body").click();
   await page.keyboard.type("Sent from a draft");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
   await expect.poll(() => serverDrafts(fake).length, { timeout: 10_000 }).toBe(0);
   await syncNow(page, fake);
@@ -100,6 +101,7 @@ test("closing a draft without changing it doesn't save over a newer edit from Ou
   const { id } = await fake.control("draft", { subject: "Shared", html: "<div>v1</div>", to: ["priya@fabrikam.io"] });
   await syncNow(page, fake);
   await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1); // Enter opens nothing while the list is empty
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("compose-subject")).toHaveValue("Shared");
   await fake.control("draft-update", { id, html: "<div>v2 from Outlook</div>" });
@@ -114,6 +116,7 @@ test("the last save wins: an edit here beats an older edit in Outlook", async ({
   const { id } = await fake.control("draft", { subject: "Race", html: "<div>start</div>", to: ["priya@fabrikam.io"] });
   await syncNow(page, fake);
   await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1); // Enter opens nothing while the list is empty
   await page.keyboard.press("Enter");
   await fake.control("draft-update", { id, html: "<div>outlook's edit</div>" });
   await page.getByTestId("compose-body").click();
@@ -130,6 +133,7 @@ test("a draft from Outlook is sent through Outlook's copy", async ({ inbox: page
   const { id } = await fake.control("draft", { subject: "Outlook started this", html: "<div>Hi Priya</div>", to: ["priya@fabrikam.io"] });
   await syncNow(page, fake);
   await goToDrafts(page);
+  await expect(draftRows(page)).toHaveCount(1); // Enter opens nothing while the list is empty
   await page.keyboard.press("Enter");
   await page.getByTestId("compose-body").click();
   await page.keyboard.press("End");

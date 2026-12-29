@@ -108,6 +108,8 @@ export type FakeConfig = {
   hold?: Promise<void> | null;
   /** Only requests whose path matches wait for it. */
   holdOnly?: RegExp | null;
+  /** Requests whose path matches are carried out at once, but the answer travels until this settles. */
+  lateAnswers?: { only: RegExp; until: Promise<void> } | null;
   /** The next N writes get their connection cut with no response, like a dropped socket. */
   dropWrites: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
@@ -219,7 +221,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     const p = url.pathname;
     const reply = ((status, body, headers) => {
       if (!p.startsWith("/_test")) record(req, url, status);
-      send(res, status, body, headers);
+      const late = state.config.lateAnswers;
+      if (late?.only.test(req.url ?? "")) void late.until.then(() => send(res, status, body, headers));
+      else send(res, status, body, headers);
     }) as Reply;
     reply.bytes = (status, bytes, contentType) => {
       record(req, url, status);

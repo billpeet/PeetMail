@@ -1,4 +1,4 @@
-import { test, expect, row, snap, openSettings, showSettingsPage, waitForSyncIdle } from "./fixtures";
+import { closed, test, expect, row, snap, openSettings, showSettingsPage, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { GMAIL_ACCOUNT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, leaves, parseMime } from "../harness/fake-gmail.ts";
 
@@ -53,6 +53,7 @@ test("a signature made in Settings goes under a new message, and can be edited t
   await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", "Thai on Friday?\n\n-- \nBoris Dragon\nPeet Software (on leave from Monday)");
   await snap(page, testInfo, "composer-signature");
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
 
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
   expect(sentOfKind(fake, "new")[0].html).toContain(`<div>Thai on Friday?</div>${SENT_SIG} (on leave from Monday)</div></div>`);

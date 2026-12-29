@@ -59,6 +59,7 @@ pub const DEFAULT_BODY_CACHE_MB: i64 = if cfg!(target_os = "android") { 100 } el
 
 pub(crate) static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static OUTBOX_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SETTLED: crate::outbox::Settled = crate::outbox::Settled::new();
 
 pub struct AppState {
     pub db: Db,
@@ -74,6 +75,9 @@ pub struct AppState {
     /// Held while the outbox worker drains, so only one drain runs (per process, as above:
     /// two drains could send the same message twice).
     pub outbox_lock: &'static tokio::sync::Mutex<()>,
+    /// Changes that reached the server lately, which an older answer mustn't undo (per
+    /// process, as above).
+    pub settled: &'static crate::outbox::Settled,
     /// Most recent undoable actions, newest last.
     pub undo: std::sync::Mutex<Vec<crate::actions::UndoGroup>>,
     /// Held while bodies are prefetched in the background, so runs don't pile up.
@@ -160,6 +164,7 @@ impl AppState {
             sync_lock: &SYNC_LOCK,
             sign_in_cancel: Default::default(),
             outbox_lock: &OUTBOX_LOCK,
+            settled: &SETTLED,
             undo: Default::default(),
             prefetch_lock: Default::default(),
             drafts_lock: Default::default(),

@@ -1,4 +1,4 @@
-import { test, expect, row, snap } from "./fixtures";
+import { closed, test, expect, row, snap } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Sent = Record<string, any>;
@@ -44,6 +44,7 @@ test("files picked, dropped and pasted are sent with a new message; a removed on
   await expect(chips).toHaveCount(3);
   await page.getByTestId("compose-body").focus();
   await page.keyboard.press("Control+Enter");
+  await closed(page, "composer");
 
   await expect.poll(() => sentOfKind(fake, "new").length, { timeout: 10_000 }).toBe(1);
   const sent = sentOfKind(fake, "new")[0];

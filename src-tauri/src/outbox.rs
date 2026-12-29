@@ -299,6 +299,33 @@ pub fn busy_remote_ids(conn: &Connection, account_id: i64) -> Result<HashSet<Str
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Messages whose change reached the server lately. An answer the server gave before a
+/// change can arrive after it: by then the change is no longer busy (`busy_remote_ids`), but
+/// what the answer says about the message is out of date. Read and written with the database
+/// lock held, so a change is always in one of the two.
+pub struct Settled(std::sync::Mutex<Vec<(std::time::Instant, i64, String)>>);
+
+/// Longer than any request takes.
+const SETTLED_KEPT: Duration = Duration::from_secs(600);
+
+impl Settled {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(Vec::new()))
+    }
+
+    pub fn note(&self, account_id: i64, remote_id: &str) {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|(at, ..)| at.elapsed() < SETTLED_KEPT);
+        list.push((std::time::Instant::now(), account_id, remote_id.to_string()));
+    }
+
+    /// The ones that settled after a request went out at `asked`.
+    pub fn since(&self, account_id: i64, asked: std::time::Instant) -> HashSet<String> {
+        let list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().filter(|(at, a, _)| *a == account_id && *at >= asked).map(|(.., id)| id.clone()).collect()
+    }
+}
+
 /// Sends inside their undo window or going out right now. Scheduled sends don't count:
 /// they wait for their time whether or not PeetMail restarts.
 #[cfg(any(desktop, test))]
@@ -423,13 +450,18 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         // Either way a creation changes the calendar: the real event, or the placeholder removed.
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
+        let mut drafts_touched = false;
         state.db.with(|c| {
+            if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
+                state.settled.note(row.account_id, id);
+            }
             let finished = result.is_ok() || result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= MAX_ATTEMPTS);
             if let (Op::Send(d), true) = (&row.op, finished) {
                 // Failed for good: back in Drafts, files and all, to fix and send again.
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
                 if back_to_drafts {
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
+                    drafts_touched = true;
                 } else {
                     // A send's files are done with once it has gone.
                     let ids: Vec<i64> = d.attachments.iter().map(|f| f.id).collect();
@@ -480,6 +512,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             Ok(())
         })?;
         sent_any |= result.is_ok();
+        if drafts_touched {
+            let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+        }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
         }
