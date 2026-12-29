@@ -1,15 +1,9 @@
-import { test, expect, syncNow, openSettings } from "./fixtures";
+import { test, expect, syncNow, openSettings, toasts } from "./fixtures";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 
 type App = Parameters<Parameters<typeof test>[2]>[0]["app"];
-
-/** Toasts the app would have shown (PEETMAIL_NOTIFY_LOG). */
-async function toasts(app: App): Promise<{ title: string; body: string }[]> {
-  const raw = await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "");
-  return raw.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-}
 
 async function setNotify(page: Page, value: string) {
   await openSettings(page, "notifications");

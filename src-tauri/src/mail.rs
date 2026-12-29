@@ -1,6 +1,8 @@
 //! Mail sync against Microsoft Graph. Incremental via delta links, so steady-state
 //! polls are one cheap request per folder.
 
+use std::time::Instant;
+
 use chrono::{Duration, Utc};
 use reqwest::Method;
 use serde::Serialize;
@@ -262,8 +264,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
     let mut restarted = false;
     let mut first_page = true;
     let (mut pages, mut changes) = (0usize, 0usize);
+    let mut outdated = false;
 
     loop {
+        let asked = Instant::now();
         let page = match graph_get(state, account_id, &url, &[PREFER_IMMUTABLE, PAGE_SIZE]).await {
             Ok(p) => p,
             Err(AppError::Graph { status: 400, message }) if first_page && full_sync && meeting_field => {
@@ -293,29 +297,7 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         pages += 1;
         changes += items.len();
         if !items.is_empty() {
-            state.db.with(|c| {
-                // Messages with unsent local changes keep their local state until the outbox
-                // catches up; the next delta after that reflects the server's truth.
-                let busy = outbox::busy_remote_ids(c, account_id)?;
-                let tx = c.transaction()?;
-                for item in &items {
-                    let Some(remote_id) = item["id"].as_str() else { continue };
-                    if busy.contains(remote_id) {
-                        continue;
-                    }
-                    if item.get("@removed").is_some() {
-                        db::delete_message_in_folder(&tx, account_id, folder.id, remote_id)?;
-                        continue;
-                    }
-                    let m = parse_message(item);
-                    if filter_locally && m.received_at.as_deref().is_some_and(|at| at < cutoff.as_str()) {
-                        continue;
-                    }
-                    db::upsert_message(&tx, account_id, folder.id, &m)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })?;
+            outdated |= store_page(state, account_id, folder.id, &items, asked, filter_locally.then_some(cutoff.as_str()))?;
             let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
         }
 
@@ -324,7 +306,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
             continue;
         }
         let delta = page["@odata.deltaLink"].as_str();
-        state.db.with(|c| db::set_delta_link(c, folder.id, delta))?;
+        // With an outdated answer in it, the same changes are asked for again next time.
+        if !outdated || full_sync || restarted {
+            state.db.with(|c| db::set_delta_link(c, folder.id, delta))?;
+        }
         break;
     }
 
@@ -337,6 +322,40 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
     }
     Ok(())
+}
+
+/// Stores one page of a folder's changes, asked for at `asked`. Mail older than `cutoff` is
+/// left out. Returns whether the page was out of date about a message changed here meanwhile.
+fn store_page(state: &AppState, account_id: i64, folder_id: i64, items: &[Value], asked: Instant, cutoff: Option<&str>) -> Result<bool> {
+    state.db.with(|c| {
+        // Messages with unsent local changes keep their local state until the outbox
+        // catches up; the next delta after that reflects the server's truth.
+        let busy = outbox::busy_remote_ids(c, account_id)?;
+        let settled = state.settled.since(account_id, asked);
+        let mut outdated = false;
+        let tx = c.transaction()?;
+        for item in items {
+            let Some(remote_id) = item["id"].as_str() else { continue };
+            if busy.contains(remote_id) {
+                continue;
+            }
+            if settled.contains(remote_id) {
+                outdated = true;
+                continue;
+            }
+            if item.get("@removed").is_some() {
+                db::delete_message_in_folder(&tx, account_id, folder_id, remote_id)?;
+                continue;
+            }
+            let m = parse_message(item);
+            if cutoff.is_some_and(|cutoff| m.received_at.as_deref().is_some_and(|at| at < cutoff)) {
+                continue;
+            }
+            db::upsert_message(&tx, account_id, folder_id, &m)?;
+        }
+        tx.commit()?;
+        Ok(outdated)
+    })
 }
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
@@ -757,6 +776,33 @@ mod tests {
         assert_eq!(risky_extension("Q4 plan.pdf"), None);
         assert_eq!(risky_extension("Budget.xlsx"), None);
         assert_eq!(risky_extension("README"), None);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_message_came_back_doesnt_take_it_away() {
+        let db = db::Db::open_in_memory().unwrap();
+        let (a, inbox) = db
+            .with(|c| {
+                let a = db::upsert_account(c, "microsoft", "boris@x.com", None, b"t")?.id;
+                Ok((a, db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id))
+            })
+            .unwrap();
+        let state = AppState::new(db);
+        let count = || state.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let message = [json!({ "id": "woken", "conversationId": "c", "receivedDateTime": "2026-10-20T08:00:00Z" })];
+        let gone = [json!({ "id": "woken", "@removed": { "reason": "deleted" } })];
+        assert!(!store_page(&state, a, inbox, &message, Instant::now(), None).unwrap());
+
+        // Asked while it was snoozed; it came back here and on the server before the answer.
+        let asked = Instant::now();
+        state.settled.note(a, "woken");
+        assert!(store_page(&state, a, inbox, &gone, asked, None).unwrap(), "the answer is out of date");
+        assert_eq!(count(), 1);
+
+        // Asked since: it really is gone.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!store_page(&state, a, inbox, &gone, Instant::now(), None).unwrap());
+        assert_eq!(count(), 0);
     }
 
     #[test]

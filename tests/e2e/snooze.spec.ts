@@ -1,4 +1,4 @@
-import { test, expect, row, selectedRow, selectWithKeys, snap, syncNow } from "./fixtures";
+import { test, expect, row, selectedRow, selectWithKeys, snap, syncNow, toasts, waitForQuiet } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
@@ -156,3 +156,26 @@ async function selectedIndex(page: Page) {
   const sel = await selectedRow(page).getAttribute("data-conversation-id");
   return ids.indexOf(sel);
 }
+
+test("an answer the server gave before a conversation came back doesn't make it new mail", async ({ inbox: page, fake, app }) => {
+  // The sync after the snooze is told "no longer in the inbox", but only hears it once the
+  // conversation is back.
+  let arrive = () => {};
+  fake.state.config.lateAnswers = { only: /inbox\/messages\/delta/, until: new Promise<void>((done) => (arrive = done)) };
+  const since = fake.state.requests.length;
+  await snoozeFor(page, "conv-plain", 3_600_000);
+  await expect.poll(() => folderOf(fake, "msg-plain"), { timeout: 10_000 }).toBe("folder-1");
+  await expect.poll(() => fake.state.requests.slice(since).filter((r) => /inbox\/messages\/delta/.test(r.path)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("unsnooze_thread", { accountId: 1, conversationId: "conv-plain" }));
+  await expect.poll(() => fake.state.messages.get("msg-plain")!.parentFolderId, { timeout: 10_000 }).toMatch(/inbox/);
+  await expect.poll(() => fake.state.messages.get("msg-plain")!.isRead, { timeout: 10_000 }).toBe(false);
+  await waitForQuiet(fake);
+
+  fake.state.config.lateAnswers = null;
+  arrive();
+  await waitForQuiet(fake);
+  await syncNow(page, fake);
+  // Still on top, where coming back put it, and announced by nothing.
+  await expect(page.getByTestId("thread-row").first()).toHaveAttribute("data-conversation-id", "conv-plain");
+  expect(await toasts(app)).toEqual([]);
+});

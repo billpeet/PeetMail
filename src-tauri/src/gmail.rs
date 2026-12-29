@@ -16,6 +16,7 @@
 //! are Gmail's own threadId. Triage ops become label changes (archive = remove INBOX).
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -619,10 +620,11 @@ async fn list_ids(state: &AppState, account_id: i64, listing: &str, after: i64) 
 async fn fetch_and_store(app: &Core, state: &AppState, account_id: i64, ids: &[String]) -> Result<usize> {
     let mut failed = 0;
     for chunk in ids.chunks(50) {
+        let asked = Instant::now();
         let fetched = fetch_many(app, account_id, chunk.to_vec()).await;
-        let (changed, f) = store(state, account_id, &fetched)?;
-        failed += f;
-        if changed {
+        let stored = store(state, account_id, &fetched, asked)?;
+        failed += stored.failed;
+        if stored.changed {
             changed_event(app, account_id);
         }
     }
@@ -679,21 +681,35 @@ async fn fetch_many(app: &Core, account_id: i64, ids: Vec<String>) -> Vec<(Strin
 /// A fetched message parsed (its folder role and row), or why its fetch failed.
 type ParsedMessage<'a> = std::result::Result<(Option<&'static str>, MessageUpsert), &'a AppError>;
 
+/// What storing fetched messages did.
+#[derive(Default)]
+struct Stored {
+    changed: bool,
+    /// Fetches that failed.
+    failed: usize,
+    /// Some were out of date: the message was changed here after it was asked for.
+    outdated: bool,
+}
+
 /// Writes fetched messages into their folders. Mail older than the window (history reports
 /// label changes on old mail too) goes again in the prune that ends each sync.
-/// Returns (anything changed, how many fetches failed).
-fn store(state: &AppState, account_id: i64, fetched: &[(String, Result<Value>)]) -> Result<(bool, usize)> {
+/// They were asked for at `asked`.
+fn store(state: &AppState, account_id: i64, fetched: &[(String, Result<Value>)], asked: Instant) -> Result<Stored> {
     let snooze = state.db.with(|c| db::get_setting(c, &snooze_label_key(account_id)))?;
     // Parse before taking the database lock: no parsing bug can hold (or poison) it.
     let parsed: Vec<(&String, ParsedMessage<'_>)> =
         fetched.iter().map(|(id, r)| (id, r.as_ref().map(|v| parse_message(v, snooze.as_deref())))).collect();
     state.db.with(|c| {
         let busy = outbox::busy_remote_ids(c, account_id)?;
+        let settled = state.settled.since(account_id, asked);
         let tx = c.transaction()?;
-        let mut changed = false;
-        let mut failed = 0;
+        let Stored { mut changed, mut failed, mut outdated } = Stored::default();
         for (id, r) in parsed {
             if busy.contains(id) {
+                continue;
+            }
+            if settled.contains(id) {
+                outdated = true;
                 continue;
             }
             match r {
@@ -726,7 +742,7 @@ fn store(state: &AppState, account_id: i64, fetched: &[(String, Result<Value>)])
             }
         }
         tx.commit()?;
-        Ok((changed, failed))
+        Ok(Stored { changed, failed, outdated })
     })
 }
 
@@ -786,6 +802,7 @@ fn keep_search_results(state: &AppState, account_id: i64, fetched: &[(String, Re
 }
 
 async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
+    let asked = Instant::now();
     // The historyId from before listing, so anything that changes meanwhile shows up next time.
     let profile = get(state, account_id, &format!("{}/profile", base())).await?;
     let history = profile["historyId"].as_str().map(String::from).ok_or_else(|| AppError::Other("Gmail profile has no historyId".into()))?;
@@ -809,7 +826,8 @@ async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
     // A resync after expired history: drop local mail the server no longer has in the window
     // (snoozed mail is left to the snooze bookkeeping).
     state.db.with(|c| {
-        let busy = outbox::busy_remote_ids(c, account_id)?;
+        let mut busy = outbox::busy_remote_ids(c, account_id)?;
+        busy.extend(state.settled.since(account_id, asked));
         let mut stmt = c.prepare(
             "SELECT m.remote_id FROM messages m JOIN folders f ON f.id = m.folder_id
              WHERE m.account_id = ?1 AND f.role IN ('inbox', 'sentitems', 'archive', 'deleteditems', 'junkemail')
@@ -835,6 +853,7 @@ async fn incremental(app: &Core, state: &AppState, account_id: i64, start: &str)
     let mut deleted = HashSet::new();
     let mut token: Option<String> = None;
     let mut newest = start.to_string();
+    let asked = Instant::now();
     loop {
         let mut url = format!("{}/history?startHistoryId={start}&maxResults=500", base());
         if let Some(t) = &token {
@@ -865,10 +884,11 @@ async fn incremental(app: &Core, state: &AppState, account_id: i64, start: &str)
         }
     }
 
-    let mut any = false;
+    let (mut any, mut outdated) = (false, false);
     if !deleted.is_empty() {
         any |= state.db.with(|c| {
-            let busy = outbox::busy_remote_ids(c, account_id)?;
+            let mut busy = outbox::busy_remote_ids(c, account_id)?;
+            busy.extend(state.settled.since(account_id, asked));
             let mut n = 0;
             for id in deleted.iter().filter(|id| !busy.contains(*id)) {
                 n += c.execute("DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?2", rusqlite::params![account_id, id])?;
@@ -879,10 +899,12 @@ async fn incremental(app: &Core, state: &AppState, account_id: i64, start: &str)
     let to_fetch: Vec<String> = changed.into_iter().filter(|id| !deleted.contains(id)).collect();
     let mut failed = 0;
     for chunk in to_fetch.chunks(50) {
+        let asked = Instant::now();
         let fetched = fetch_many(app, account_id, chunk.to_vec()).await;
-        let (changed, f) = store(state, account_id, &fetched)?;
-        any |= changed;
-        failed += f;
+        let stored = store(state, account_id, &fetched, asked)?;
+        any |= stored.changed;
+        failed += stored.failed;
+        outdated |= stored.outdated;
     }
     if any {
         changed_event(app, account_id);
@@ -891,7 +913,10 @@ async fn incremental(app: &Core, state: &AppState, account_id: i64, start: &str)
         // Keep the old historyId: the next sync replays these changes.
         return Err(incomplete(failed));
     }
-    state.db.with(|c| db::set_setting(c, &history_key(account_id), &newest))?;
+    // The same goes for changes that were out of date.
+    if !outdated {
+        state.db.with(|c| db::set_setting(c, &history_key(account_id), &newest))?;
+    }
     prune(app, state, account_id)?;
     Ok(())
 }
@@ -1051,6 +1076,27 @@ mod tests {
         assert!(t.elapsed().as_millis() >= 450, "waited {:?}", t.elapsed());
         assert!(!in_background());
         assert!(background(async { in_background() }).await);
+    }
+
+    #[test]
+    fn an_answer_from_before_a_message_came_back_doesnt_take_it_away() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let a = db.with(|c| Ok(db::upsert_account(c, "google", "boris@x.com", None, b"t")?.id)).unwrap();
+        let state = AppState::new(db);
+        let count = || state.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        let answer = |labels: Value| vec![("g-woken".to_string(), Ok(json!({ "id": "g-woken", "threadId": "t", "labelIds": labels, "internalDate": "1792483200000" })))];
+        assert!(!store(&state, a, &answer(json!(["INBOX"])), Instant::now()).unwrap().outdated);
+        assert_eq!(count(), 1);
+
+        // Asked before it was changed here, in a folder PeetMail doesn't keep.
+        let asked = Instant::now();
+        state.settled.note(a, "g-woken");
+        assert!(store(&state, a, &answer(json!(["DRAFT"])), asked).unwrap().outdated);
+        assert_eq!(count(), 1);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!store(&state, a, &answer(json!(["DRAFT"])), Instant::now()).unwrap().outdated);
+        assert_eq!(count(), 0);
     }
 
     #[test]

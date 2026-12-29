@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
 - Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
 
 - On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.
