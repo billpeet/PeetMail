@@ -852,7 +852,7 @@
         <span class="min-w-0 flex-1">You mention an attachment, but nothing is attached.</span>
         <button data-testid="compose-forgot-attach" onclick={pickFiles} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">Attach files</button>
         <button data-testid="compose-forgot-send" onclick={() => send()} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">
-          {forgot.at ? "Schedule anyway" : "Send anyway"}{#if !layout.compact} <kbd>Ctrl</kbd> <kbd>Enter</kbd>{/if}
+          {forgot.at ? "Schedule anyway" : "Send anyway"}{#if !layout.compact}<span class="ml-2"><kbd>Ctrl</kbd> <kbd>Enter</kbd></span>{/if}
         </button>
       </div>
     {/if}

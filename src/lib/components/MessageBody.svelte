@@ -56,7 +56,8 @@
   let quoteShown = false;
   $effect(() => {
     quoteShown = quotes;
-    showQuote?.(quotes);
+    // Only q runs this: showing it measures the height, and a new height mustn't undo a click.
+    untrack(() => showQuote?.(quoteShown));
   });
 
   $effect(() => {
