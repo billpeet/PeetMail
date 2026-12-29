@@ -84,6 +84,7 @@ CREATE TABLE sync_items (
 users       (id, created_at, wrapped_key, kdf_params, seq)          -- seq: the last version handed out
 identities  (id, user_id, kind, subject, email_hint, linked_at)   UNIQUE (kind, subject)
 devices     (id, user_id, name, token_hash, created_at, last_seen_at, revoked_at)
+hooks       (id, user_id, name, secret, created_at)           UNIQUE (user_id, name)
 items       (user_id, item_id, seq, blob, deleted, updated_at)    PRIMARY KEY (user_id, item_id)
 ```
 
@@ -107,7 +108,7 @@ JSON (camelCase) over HTTPS, `Authorization: Bearer <device token>` on everythin
 
 | Call | Does |
 |---|---|
-| `GET /v1/health` | `{ok, protocol, version}`, so PeetMail can check a URL before signing in. |
+| `GET /v1/health` | `{ok, protocol, version, features}`, so PeetMail can check a URL before signing in. `features` names what was added since the first version: `"live"` is the hooks and the live stream. |
 | `POST /v1/session` `{provider, idToken, deviceName}` | Verifies the token, finds the user by identity, signs a new device in. Returns `{deviceId, deviceToken, wrappedKey, kdfParams}`, or `404 no_user` if the identity isn't linked (never a new user). |
 | `POST /v1/users` `{provider, idToken, deviceName, wrappedKey, kdfParams}` | Creates a sync account with this identity and signs the device in. `403 registration_closed` unless `ALLOW_REGISTER` lets the identity in; `409 already_registered` if it's already linked. |
 | `GET /v1/identities` | The linked mail accounts: `[{id, provider, email, linkedAt}]`. |
@@ -118,6 +119,10 @@ JSON (camelCase) over HTTPS, `Authorization: Bearer <device token>` on everythin
 | `GET /v1/devices`, `DELETE /v1/devices/:id` | List (`[{id, name, createdAt, lastSeenAt, current}]`) and revoke devices. Revoking your own signs it out of sync; a revoked device's token gets `401 device_revoked`. |
 | `PUT /v1/key` `{wrappedKey, kdfParams}` | Passphrase change. |
 | `DELETE /v1/users/me` | Deletes the sync account and everything in it. |
+| `POST /v1/hooks` `{name}` | An address for Microsoft to call about a mail account's Teams chats: `{id, secret}`, the same for each of the user's devices. `name` is an HMAC, like an item id. At most 50 per user. |
+| `DELETE /v1/hooks/:id` | Gives a hook up. The user's devices hear `renew`. |
+| `POST /v1/hooks/:id` | Microsoft's calls; no sign-in. Answers its check of the address (`?validationToken=…`) with the token as plain text. Otherwise 202, and changes that carry the secret (`clientState`) are passed on. Nothing in them is stored. |
+| `GET /v1/live` | Server-sent events, each a JSON object: `{type: "change", hook, changeType, resource}`, `{type: "renew", hook}`, `{type: "gap"}` (something may have been missed), `{type: "ready"}` (what was missed has been said). `Last-Event-ID` resumes after an event. The last 500 per user are kept, in memory. A comment every 25 seconds keeps the connection open. |
 
 Errors are `{error, message}`: a stable code for the client and a sentence it can show. Device tokens are `pmd_` plus 32 random bytes, stored as SHA-256 hashes.
 
@@ -125,7 +130,7 @@ On a conflict the client decrypts the server's copy, keeps whichever has the lat
 
 Older clients keep items they don't understand (an unknown key or a newer `v`) and never delete them. A newer schema for an existing key means a new key name (`snippet2:<id>`), so old clients keep working with the old one.
 
-Sync runs in the existing 60s poll, on window focus, and 2s after a local change. Server-sent events can come later if that feels slow.
+Sync runs in the existing 60s poll, on window focus, and 2s after a local change. The live stream could carry settings changes as well if that feels slow.
 
 ## Several mail accounts
 

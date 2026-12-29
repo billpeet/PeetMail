@@ -28,6 +28,7 @@ export function route(fn: (event: RequestEvent) => unknown): RequestHandler {
   return async (event) => {
     try {
       const result = await fn(event);
+      if (result instanceof Response) return result;
       return result === undefined ? new Response(null, { status: 204 }) : json(result);
     } catch (e) {
       if (e instanceof SyncError) return json({ error: e.code, message: e.message } satisfies ErrorBody, { status: e.status });

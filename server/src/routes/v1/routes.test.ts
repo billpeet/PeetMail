@@ -5,16 +5,19 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { RequestEvent, RequestHandler } from "@sveltejs/kit";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
-import { parseKeyRequest, parseLinkRequest, parsePushRequest, parseRegisterRequest, parseSessionRequest } from "#lib/protocol.js";
+import { parseHookRequest, parseKeyRequest, parseLinkRequest, parsePushRequest, parseRegisterRequest, parseSessionRequest } from "#lib/protocol.js";
 import { resetService } from "#lib/server/http.js";
 import { startIssuer, TEST_GOOGLE_APP, TEST_MS_APP, type Issuer } from "#lib/server/testing/issuer.js";
 import * as devices from "./devices/+server.js";
-import * as device from "./devices/[id]/+server.js";
+import * as device_ from "./devices/[id]/+server.js";
 import * as health from "./health/+server.js";
+import * as hooks from "./hooks/+server.js";
+import * as hook from "./hooks/[id]/+server.js";
 import * as identities from "./identities/+server.js";
 import * as identity from "./identities/[id]/+server.js";
 import * as items from "./items/+server.js";
 import * as key from "./key/+server.js";
+import * as live from "./live/+server.js";
 import * as session from "./session/+server.js";
 import * as users from "./users/+server.js";
 import * as me from "./users/me/+server.js";
@@ -63,6 +66,7 @@ test("the example requests are accepted as they are", () => {
   expect(parseLinkRequest(examples["identities.request"])).toEqual(examples["identities.request"]);
   expect(parsePushRequest(examples["items.push.request"])).toEqual(examples["items.push.request"]);
   expect(parseKeyRequest(examples["key.request"])).toEqual(examples["key.request"]);
+  expect(parseHookRequest(examples["hooks.request"])).toEqual(examples["hooks.request"]);
 });
 
 test("a whole sync account's life over the routes", async () => {
@@ -102,12 +106,84 @@ test("a whole sync account's life over the routes", async () => {
   expect(list.body).toHaveLength(2);
 
   expect((await call(key.PUT, { method: "PUT", token, body: examples["key.request"] })).status).toBe(204);
-  expect((await call(device.DELETE, { method: "DELETE", token, params: { id: String(laptop.body.deviceId) } })).status).toBe(204);
+  expect((await call(device_.DELETE, { method: "DELETE", token, params: { id: String(laptop.body.deviceId) } })).status).toBe(204);
   expect((await call(devices.GET, { token: laptop.body.deviceToken })).body.error).toBe("device_revoked");
   expect((await call(identity.DELETE, { method: "DELETE", token, params: { id: String(linked.body.id) } })).status).toBe(204);
 
   expect((await call(me.DELETE, { method: "DELETE", token })).status).toBe(204);
   expect((await call(devices.GET, { token })).status).toBe(401);
+});
+
+/** Calls a handler that doesn't answer in JSON. */
+async function raw(handler: RequestHandler, path: string, init: RequestInit & { params?: Record<string, string> } = {}): Promise<Response> {
+  const url = new URL(path, "http://sync.test");
+  return handler({ request: new Request(url, init), url, params: init.params ?? {} } as unknown as RequestEvent) as Promise<Response>;
+}
+
+test("Microsoft's calls to a hook reach the user's devices, and nobody else can make one", async () => {
+  const device = async (oid: string, name: string) => {
+    const signIn = { provider: "microsoft", idToken: await issuer.microsoft({ oid, preferred_username: `${oid}@fabrikam.io` }), deviceName: name };
+    const known = await call(session.POST, { method: "POST", body: signIn });
+    return (known.status === 200 ? known : await call(users.POST, { method: "POST", body: { ...signIn, wrappedKey: "AA", kdfParams: {} } })).body as { deviceId: number; deviceToken: string };
+  };
+  const [desk, laptop, stranger] = [await device("live1", "Desk"), await device("live1", "Laptop"), await device("live2", "Desk")];
+  const open = async (token: string, lastId?: string) => {
+    const res = await raw(live.GET, "/v1/live", { headers: { authorization: `Bearer ${token}`, ...(lastId && { "last-event-id": lastId }) } });
+    expect(res.headers.get("content-type")).toBe("text/event-stream");
+    const reader = res.body!.getReader();
+    return async () => {
+      const { value, done } = await reader.read();
+      return done ? null : new TextDecoder().decode(value);
+    };
+  };
+  const events = (text: string | null) => [...(text ?? "").matchAll(/^data: (.+)$/gm)].map((m) => JSON.parse(m[1]));
+
+  // One hook per name, whichever device asks.
+  const made = await call(hooks.POST, { method: "POST", token: desk.deviceToken, body: examples["hooks.request"] });
+  like(made.body, "hook.response");
+  expect((await call(hooks.POST, { method: "POST", token: laptop.deviceToken, body: examples["hooks.request"] })).body).toEqual(made.body);
+  expect((await call(hooks.POST, { method: "POST", token: stranger.deviceToken, body: examples["hooks.request"] })).body.id).not.toBe(made.body.id);
+  expect((await call(hooks.POST, { method: "POST", body: examples["hooks.request"] })).status).toBe(401);
+  const { id, secret } = made.body as { id: string; secret: string };
+
+  // The handshake: the token back, decoded, as plain text (never as a page).
+  const shake = await raw(hook.POST, `/v1/hooks/${id}?validationToken=Validation%3a+%3Cb%3Ehi%3C%2Fb%3E`, { method: "POST", params: { id } });
+  expect([shake.status, shake.headers.get("content-type"), await shake.text()]).toEqual([200, "text/plain; charset=utf-8", "Validation: <b>hi</b>"]);
+  expect((await raw(hook.POST, "/v1/hooks/other?validationToken=x", { method: "POST", params: { id: "other" } })).status).toBe(404);
+
+  const [onDesk, onStranger] = [await open(desk.deviceToken), await open(stranger.deviceToken)];
+  const hello = events(await onDesk());
+  await onStranger();
+  const resource = "chats('19:sam@unq.gbl.spaces')/messages('1796083200000')";
+  const notice = { subscriptionId: "s", changeType: "created", tenantId: "t", clientState: secret, resource, resourceData: { id: "1796083200000" } };
+  const tell = (value: unknown[], to = id) => raw(hook.POST, `/v1/hooks/${to}`, { method: "POST", params: { id: to }, body: JSON.stringify({ value }) });
+  // Without the secret it's answered, and goes nowhere.
+  expect((await tell([{ ...notice, clientState: "guess", resource: "chats('x')/messages('1')" }, { ...notice, clientState: undefined }, notice])).status).toBe(202);
+  const change = await onDesk();
+  await tell([{ subscriptionId: "s", clientState: secret, lifecycleEvent: "reauthorizationRequired" }]);
+  const said = [...hello, ...events(change), ...events(await onDesk())];
+  expect(said).toEqual(examples["live.events"]);
+  expect((await tell([notice], "other")).status).toBe(404);
+  expect((await tell([{ clientState: secret, changeType: "created", resource: "x".repeat(5000) }])).status).toBe(400);
+
+  // Coming back after the change, the laptop hears only what followed it.
+  const lastId = change!.match(/^id: (.+)$/m)![1];
+  const onLaptop = await open(laptop.deviceToken, lastId);
+  expect(events(await onLaptop()).map((e) => e.type)).toEqual(["renew", "ready"]);
+
+  // One device giving the hook up tells the rest to make another. A stranger can't.
+  expect((await call(hook.DELETE, { method: "DELETE", token: stranger.deviceToken, params: { id } })).status).toBe(404);
+  expect((await call(hook.DELETE, { method: "DELETE", token: desk.deviceToken, params: { id } })).status).toBe(204);
+  expect(events(await onLaptop())).toEqual([{ type: "renew", hook: "Vb3nQ0sTzYk1" }]);
+  expect((await tell([notice])).status).toBe(404);
+
+  // Signed out, a device stops hearing at once.
+  await call(device_.DELETE, { method: "DELETE", token: desk.deviceToken, params: { id: String(laptop.deviceId) } });
+  expect(await onLaptop()).toBeNull();
+  await onDesk();
+  await call(me.DELETE, { method: "DELETE", token: desk.deviceToken });
+  expect(await onDesk()).toBeNull();
+  expect((await raw(live.GET, "/v1/live", { headers: { authorization: `Bearer ${desk.deviceToken}` } })).status).toBe(401);
 });
 
 test("bad requests get a clear error, not a crash", async () => {
@@ -116,7 +192,7 @@ test("bad requests get a clear error, not a crash", async () => {
   expect((await call(session.POST, { method: "POST", body: { provider: "yahoo", idToken: "x", deviceName: "d" } })).body.message).toMatch(/provider/);
   expect((await call(items.GET, { path: "/v1/items?since=-1", token: "pmd_x" })).status).toBe(401);
   expect((await call(devices.GET)).body.error).toBe("unauthorized");
-  expect((await call(device.DELETE, { method: "DELETE", token: "pmd_x", params: { id: "abc" } })).status).toBe(401);
+  expect((await call(device_.DELETE, { method: "DELETE", token: "pmd_x", params: { id: "abc" } })).status).toBe(401);
   const refused = await call(session.POST, { method: "POST", body: { provider: "microsoft", idToken: "not.a.jwt", deviceName: "d" } });
   expect(refused.status).toBe(401);
   // Registration is limited to fabrikam.io.
