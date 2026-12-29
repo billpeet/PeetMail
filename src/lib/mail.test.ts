@@ -6,6 +6,7 @@ const removed: number[] = [];
 const saved: { id: number | null; draft: Record<string, unknown> & { body: string } }[] = [];
 const deleted: number[] = [];
 const sentInputs: { draftId?: number | null }[] = [];
+let listDrafts: () => Promise<unknown[]> = () => Promise.resolve([]);
 vi.mock("./api", () => ({
   api: {
     listSplits: () => Promise.resolve([]),
@@ -15,7 +16,7 @@ vi.mock("./api", () => ({
     sendMessage: (input: { draftId?: number | null }) => (sentInputs.push(input), Promise.resolve({ id: 1, sendAt: new Date().toISOString(), scheduled: false })),
     saveDraft: (id: number | null, _account: number, draft: never) => (saved.push({ id, draft }), Promise.resolve(id ?? 100 + saved.length)),
     deleteDraft: (id: number) => (deleted.push(id), Promise.resolve()),
-    listDrafts: () => Promise.resolve([]),
+    listDrafts: () => listDrafts(),
     scheduledSends: () => Promise.resolve([]),
   },
 }));
@@ -76,6 +77,20 @@ describe("drafts", () => {
     expect(saved).toHaveLength(1);
     expect(saved[0].draft.body).toBe("half a thought");
     expect(removed).toEqual([]);
+  });
+
+  it("an older list that arrives late doesn't replace a newer one", async () => {
+    const answers: ((rows: unknown[]) => void)[] = [];
+    listDrafts = () => new Promise((r) => answers.push(r));
+    const older = mail.refreshDrafts();
+    const newer = mail.refreshDrafts();
+    answers[1]([{ id: 5, accountId: 1, updatedAt: "2026-10-28T00:00:00Z", draft: composer({ to: "p@x.com" }) }]);
+    await newer;
+    answers[0]([]);
+    await older;
+    listDrafts = () => Promise.resolve([]);
+    expect(mail.drafts.map((d) => d.id)).toEqual([5]);
+    await mail.refreshDrafts();
   });
 
   it("closing an empty one leaves nothing behind", async () => {

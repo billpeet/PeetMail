@@ -450,6 +450,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         // Either way a creation changes the calendar: the real event, or the placeholder removed.
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
+        let mut drafts_touched = false;
         state.db.with(|c| {
             if let (Ok(_), Some(id)) = (&result, row.remote_id.as_deref()) {
                 state.settled.note(row.account_id, id);
@@ -460,6 +461,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
                 if back_to_drafts {
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
+                    drafts_touched = true;
                 } else {
                     // A send's files are done with once it has gone.
                     let ids: Vec<i64> = d.attachments.iter().map(|f| f.id).collect();
@@ -510,6 +512,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             Ok(())
         })?;
         sent_any |= result.is_ok();
+        if drafts_touched {
+            let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+        }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
         }
