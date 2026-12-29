@@ -71,7 +71,7 @@ windows = { version = "0.62", features = ["Networking_Connectivity"] }
 secret-service = { version = "5.2", features = ["rt-async-io-crypto-rust"] }
 zbus = "5"
 tempfile = "3"
-glib = "0.18"
+glib = "0.22"
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2"
