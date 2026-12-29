@@ -32,6 +32,7 @@ import type { HelpPage } from "./docs";
 import { getBody, prefetchBody } from "./bodies";
 import type { Snippet } from "./snippets";
 import { hasOwnText, startingSignature, withSignature } from "./signatures";
+import { mergeFiles } from "./draftFiles";
 import { attached, going } from "./pictures";
 import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
@@ -1553,12 +1554,33 @@ class MailStore {
     } catch {
       return;
     }
+    this.#takeFiles();
     // The Inbox's draft rows follow, the selection staying where it was.
     if (this.#draftRowsHere || this.threads.some((t) => t.draftId !== undefined)) {
       const keep = this.current;
       this.threads = this.#mergeDrafts(this.threads, this.#exhausted);
       const idx = keep ? this.threads.findIndex((t) => t.accountId === keep.accountId && t.conversationId === keep.conversationId) : -1;
       this.selected = idx >= 0 ? idx : Math.min(this.selected, Math.max(0, this.threads.length - 1));
+    }
+  }
+
+  /** A file attached to the open draft in Outlook or Gmail shows here too. Without this the next
+   * save, which doesn't have it, would take it out there. */
+  #takeFiles() {
+    const c = this.#composer;
+    const last = c && lastSaved.get(c);
+    const d = this.drafts.find((x) => x.id === c?.draftId && x.accountId === c.accountId);
+    if (!c || !last || !d || this.#sending === c) return;
+    const [account, doc] = JSON.parse(last) as [number, DraftDoc];
+    const merged = mergeFiles(c.attachments, doc.attachments, d.draft.attachments);
+    if (!merged) return;
+    const unchanged = JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) === last;
+    c.attachments = merged.files;
+    // With nothing else to save this isn't an edit: what was written there meanwhile stays.
+    lastSaved.set(c, JSON.stringify([account, { ...doc, attachments: unchanged ? merged.files : d.draft.attachments }]));
+    if (merged.came.length) {
+      const where = this.accountOf(c.accountId)?.provider === "google" ? "Gmail" : "Outlook";
+      this.showToast({ text: `Attached in ${where}: ${merged.came.map((f) => f.name).join(", ")}` });
     }
   }
 

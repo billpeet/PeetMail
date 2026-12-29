@@ -707,7 +707,12 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
         const mid = state.drafts.get(b.id);
         const old = mid && state.messages.get(mid);
         if (!old) return reply(404, { error: "no such draft" });
-        return reply(200, putDraft(b.id, { ...old, ...(b.subject !== undefined ? { subject: b.subject } : {}), ...(b.html !== undefined ? { html: b.html } : {}) }));
+        return reply(200, putDraft(b.id, {
+          ...old,
+          ...(b.subject !== undefined ? { subject: b.subject } : {}),
+          ...(b.html !== undefined ? { html: b.html } : {}),
+          ...(b.attachments ? { attachments: (b.attachments as { name: string; text: string }[]).map((a) => ({ filename: a.name, mimeType: "text/plain", data: Buffer.from(a.text) })) } : {}),
+        }));
       }
       case "draft-remove": {
         const mid = state.drafts.get(b.id);

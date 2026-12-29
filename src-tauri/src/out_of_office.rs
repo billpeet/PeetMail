@@ -54,7 +54,8 @@ pub struct Change {
     /// People outside get the same message.
     pub same: bool,
     pub external_message: Option<String>,
-    pub external: Audience,
+    /// Left out: as it is on the server.
+    pub external: Option<Audience>,
 }
 
 #[derive(Debug, Serialize)]
@@ -232,15 +233,17 @@ fn graph_body(current: &Value, c: &Change, now: DateTime<Utc>) -> Result<Value> 
     let external = if c.same { internal.clone() } else { message(&c.external_message, &current["externalReplyMessage"]) };
     let mut body = json!({ "status": "disabled", "internalReplyMessage": internal, "externalReplyMessage": external });
     // Unless it's changed it goes back as it was, also when this can't show it.
-    body["externalAudience"] = if parse(current, false, now).external == c.external && current["externalAudience"].is_string() {
+    let now_for = parse(current, false, now).external;
+    let audience = c.external.unwrap_or(now_for);
+    body["externalAudience"] = if now_for == audience && current["externalAudience"].is_string() {
         current["externalAudience"].clone()
     } else {
-        json!(match c.external { Audience::None => "none", Audience::Contacts => "contactsOnly", Audience::All => "all" })
+        json!(match audience { Audience::None => "none", Audience::Contacts => "contactsOnly", Audience::All => "all" })
     };
     if !c.on {
         return Ok(body);
     }
-    if blank(&internal) || (c.external != Audience::None && blank(&external)) {
+    if blank(&internal) || (audience != Audience::None && blank(&external)) {
         return Err(AppError::Other("Write a message first.".into()));
     }
     body["status"] = json!("alwaysEnabled");
@@ -262,9 +265,9 @@ fn google_body(current: &Value, c: &Change, now: DateTime<Utc>) -> Result<Value>
         body["responseBodyPlainText"] = json!("");
     }
     // Only when it's changed: both can be on.
-    if parse(current, true, now).external != c.external {
-        body["restrictToDomain"] = json!(c.external == Audience::None);
-        body["restrictToContacts"] = json!(c.external == Audience::Contacts);
+    if let Some(audience) = c.external.filter(|a| *a != parse(current, true, now).external) {
+        body["restrictToDomain"] = json!(audience == Audience::None);
+        body["restrictToContacts"] = json!(audience == Audience::Contacts);
     }
     if !c.on {
         return Ok(body);
@@ -292,7 +295,7 @@ mod tests {
     }
 
     fn on(message: Option<&str>) -> Change {
-        Change { on: true, start: None, end: None, message: message.map(String::from), same: true, external_message: None, external: Audience::All }
+        Change { on: true, start: None, end: None, message: message.map(String::from), same: true, external_message: None, external: Some(Audience::All) }
     }
 
     #[test]
@@ -311,7 +314,7 @@ mod tests {
         assert!(!parse(&server, false, instant("2027-01-06T00:00:00Z").unwrap()).on);
 
         // Turned off without touching the messages: they stay as they were, to the letter.
-        let off = Change { on: false, start: None, end: None, message: None, same: false, external_message: None, external: Audience::Contacts };
+        let off = Change { on: false, start: None, end: None, message: None, same: false, external_message: None, external: Some(Audience::Contacts) };
         let body = graph_body(&server, &off, now()).unwrap();
         assert_eq!((&body["status"], &body["internalReplyMessage"], &body["externalReplyMessage"]), (&json!("disabled"), &server["internalReplyMessage"], &server["externalReplyMessage"]));
 
@@ -347,16 +350,22 @@ mod tests {
         let s = parse(&server, false, now());
         assert_eq!((s.on, s.external), (true, Audience::None));
         assert_eq!(parse(&json!({ "externalAudience": "someNewOne" }), false, now()).external, Audience::None);
-        let save = |external| Change { external, ..on(None) };
+        let save = |external| Change { external: Some(external), ..on(None) };
         assert_eq!(graph_body(&server, &save(Audience::None), now()).unwrap()["externalAudience"], "None");
         let new = json!({ "externalAudience": "someNewOne", "internalReplyMessage": "<p>Away</p>" });
         assert_eq!(graph_body(&new, &save(Audience::None), now()).unwrap()["externalAudience"], "someNewOne");
         assert_eq!(graph_body(&server, &save(Audience::Contacts), now()).unwrap()["externalAudience"], "contactsOnly");
+        // Narrowed in Outlook while the form was open, and not changed in it.
+        let kept = graph_body(&server, &Change { external: None, ..on(None) }, now()).unwrap();
+        assert_eq!((&kept["externalAudience"], &kept["status"]), (&json!("None"), &json!("alwaysEnabled")));
+        let away = json!({ "externalAudience": "all", "internalReplyMessage": "<p>Away</p>", "externalReplyMessage": "" });
+        assert!(graph_body(&away, &Change { external: None, same: false, ..on(None) }, now()).is_err(), "people outside would get an empty one");
 
         // Gmail: only contacts who are in the organisation too.
         let both = json!({ "enableAutoReply": true, "responseBodyHtml": "<p>Away</p>", "restrictToContacts": true, "restrictToDomain": true });
         let body = google_body(&both, &save(parse(&both, true, now()).external), now()).unwrap();
         assert_eq!((&body["restrictToContacts"], &body["restrictToDomain"]), (&json!(true), &json!(true)));
+        assert_eq!(google_body(&both, &Change { external: None, ..on(None) }, now()).unwrap()["restrictToContacts"], true);
         let body = google_body(&both, &save(Audience::All), now()).unwrap();
         assert_eq!((&body["restrictToContacts"], &body["restrictToDomain"]), (&json!(false), &json!(false)));
     }

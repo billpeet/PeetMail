@@ -19,6 +19,7 @@ DROP TABLE draft_files;
 ALTER TABLE draft_files_new RENAME TO draft_files;
 
 -- Drafts from Outlook and Gmail came in without the pictures in their text until now: they're
--- brought in again (unless they were changed here since).
-UPDATE drafts SET remote_version = NULL
+-- brought in again (unless they were changed here since). '?': the version is one no draft has,
+-- but still says whether it was changed there since (draft_sync.rs).
+UPDATE drafts SET remote_version = '?' || remote_version
 WHERE dirty = 0 AND hidden = 0 AND json_valid(data) AND json_extract(data, '$.imported');

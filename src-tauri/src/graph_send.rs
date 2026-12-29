@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::draft_files::{self, DraftFile};
 use crate::draft_sync::{self, Deleted};
 use crate::error::{AppError, Result};
-use crate::graph::{self, PREFER_IMMUTABLE};
-use crate::mail::{graph_call, graph_call_once};
+use crate::graph::{self, Again, PREFER_IMMUTABLE};
+use crate::mail::{graph_call, graph_call_again};
 use crate::outbox::{send_request, Draft, DraftKind};
 use crate::pictures::{self, Picture};
 use crate::state::AppState;
@@ -183,8 +183,9 @@ pub async fn deliver(state: &AppState, row: i64, account_id: i64, mut h: Handoff
     }
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;
     // An empty JSON body rather than none, so the POST carries a Content-Length.
-    // Once: after a 503 that sent it all the same, asking again would get another answer.
-    match graph_call_once(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE]).await {
+    // Once: after a 503 that sent it all the same, asking again would get another answer. Nor
+    // is a 429 waited out here: the draft may have been changed by the time it's asked again.
+    match graph_call_again(state, account_id, Method::POST, &format!("{}/send", message_url(&h.draft)), Some(&json!({})), &[PREFER_IMMUTABLE], Again::Never).await {
         Ok(_) => Ok(h.sent_at(Some(&now))),
         // No answer (or a server error, or no such draft any more): Graph may have sent it.
         Err(e) if outcome_unknown(&e) => match whereabouts(state, account_id, &h).await {
@@ -360,7 +361,8 @@ async fn attach(state: &AppState, account_id: i64, msg: &str, name: &str, mime: 
     if data.len() >= INLINE_LIMIT {
         return upload(state, account_id, msg, name, mime, cid, data).await.map(|_| None);
     }
-    let added = graph_call(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&file_attachment(name, mime, cid, data)), &[PREFER_IMMUTABLE]).await?;
+    let body = file_attachment(name, mime, cid, data);
+    let added = graph_call_again(state, account_id, Method::POST, &format!("{msg}/attachments"), Some(&body), &[PREFER_IMMUTABLE], Again::TurnedDown).await?;
     Ok(added["id"].as_str().map(String::from))
 }
 

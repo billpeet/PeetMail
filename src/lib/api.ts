@@ -331,7 +331,7 @@ export type OutOfOffice = {
   external: Audience;
 };
 
-/** A null message stays as it is on the server. */
+/** A null message or audience stays as it is on the server. */
 export type OutOfOfficeChange = {
   on: boolean;
   start: string | null;
@@ -339,7 +339,7 @@ export type OutOfOfficeChange = {
   message: string | null;
   same: boolean;
   externalMessage: string | null;
-  external: Audience;
+  external: Audience | null;
 };
 
 export const api = {

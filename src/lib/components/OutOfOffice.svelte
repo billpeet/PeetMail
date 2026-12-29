@@ -25,6 +25,7 @@
       same: s.externalMessage === null,
       externalMessage: null as string | null,
       external: s.external,
+      was: s.external,
     };
   }
 
@@ -77,7 +78,7 @@
         message: f.message,
         same: google || f.same,
         externalMessage: f.externalMessage,
-        external: f.external,
+        external: f.external === f.was ? null : f.external,
       });
       form = null;
       saved = true;

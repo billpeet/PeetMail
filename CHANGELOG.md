@@ -15,6 +15,10 @@ Unreleased into that version's section when cutting a stable release.
 - Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
 - In a draft started in Outlook, a file you swap for another of the same name is the one that's sent. Before, the old one went.
 - Editing or sending a draft started in Outlook no longer drops what PeetMail can't show, such as an attached email.
+- If a file is attached in Outlook to a draft that's waiting to be sent from PeetMail, it isn't sent unseen: the draft is back in Drafts with the file, to look at and send again.
+- A file attached in Outlook or Gmail to a draft you have open in PeetMail shows up in it.
+- A file replaced in Gmail by another of the same name comes in with its draft. Before, PeetMail could keep the old one.
+- A draft started in Outlook or Gmail stays in its conversation when you take back its send and send it again.
 - Setting a link in a signature no longer saves the signature before you're done.
 - Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.
 - Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.

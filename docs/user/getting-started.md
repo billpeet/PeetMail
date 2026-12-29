@@ -75,7 +75,7 @@ A reply or forward opens under the conversation you're reading, so the messages 
 
 What you write is saved as you type, so nothing is lost if you close the message or PeetMail closes unexpectedly. A message you close without sending stays as a draft: a new message shows at the top of your Inbox marked **Draft**, and a reply stays with the conversation it answers. Move on to another conversation mid-reply and the reply waits there; come back and it's under the messages again (press **r** to carry on with it). **Drafts** (**g d**) lists them all: **Enter** opens one, **#** throws it away. **Ctrl+Shift+D** (or the bin at the bottom of the message) throws away the message you're writing.
 
-Drafts are the same as in Outlook and Gmail: one you start here shows up there a few seconds later, and ones you start there show up here. If a draft is changed in both places, the last change wins.
+Drafts are the same as in Outlook and Gmail: one you start here shows up there a few seconds later, and ones you start there show up here. If a draft is changed in both places, the last change wins. If something is attached in Outlook to a draft that's waiting to be sent from here, it isn't sent: it's back in Drafts for you to check.
 
 Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and underline, **Ctrl+K** to make a link, or the buttons at the bottom of the message. Markdown works as you type, too: `**bold**`, `*italic*`, a line starting with `- ` or `1. ` for a list, `> ` for a quote. Formatting pasted from documents and web pages is kept (pictures in it are left out; copy and paste those on their own).
 

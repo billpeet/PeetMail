@@ -1711,7 +1711,8 @@ mod tests {
         assert_eq!(crate::draft_files::add(&c, "c.txt", "", b"x").unwrap().id, 10);
         // Its pictures were left out: an unchanged one from Outlook is fetched again.
         let versions: Vec<Option<String>> = c.prepare("SELECT remote_version FROM drafts ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(|v| v.unwrap()).collect();
-        assert_eq!(versions, [None, Some("v".into()), Some("v".into()), Some("v".into())]);
+        assert_eq!(versions[0], Some(crate::drafts::unnoted("v")));
+        assert_eq!(versions[1..], [Some("v".into()), Some("v".into()), Some("v".into())]);
     }
 
     #[test]

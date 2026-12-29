@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::db::{self, Account, Folder, MessageUpsert};
 use crate::error::{AppError, Result};
-use crate::graph::{self, PREFER_IMMUTABLE};
+use crate::graph::{self, Again, PREFER_IMMUTABLE};
 use crate::{outbox, sanitize};
 use crate::state::AppState;
 
@@ -77,15 +77,16 @@ pub async fn graph_call(
     }
 }
 
-/// `graph_call`, asking only once (`graph::request_once`). A 401 is a clear no, so that one
-/// is asked again.
-pub async fn graph_call_once(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str]) -> Result<Value> {
+/// `graph_call`, for what mustn't happen twice: `again` says what it may ask again after. (A
+/// 401 always: that's a clear no.)
+#[allow(clippy::too_many_arguments)]
+pub async fn graph_call_again(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str], again: Again) -> Result<Value> {
     let token = state.access_token(account_id).await?;
-    match graph::request_once(&state.http, &token, method.clone(), url, body, prefer).await {
+    match graph::request_again(&state.http, &token, method.clone(), url, body, prefer, again).await {
         Err(AppError::Graph { status: 401, .. }) => {
             state.invalidate_access_token(account_id).await;
             let token = state.access_token(account_id).await?;
-            graph::request_once(&state.http, &token, method, url, body, prefer).await
+            graph::request_again(&state.http, &token, method, url, body, prefer, again).await
         }
         other => other,
     }
