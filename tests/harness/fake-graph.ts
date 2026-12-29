@@ -126,6 +126,8 @@ export type FakeConfig = {
   throttleBatched: number;
   /** Messages a fresh message delta leaves out, though they're there (Graph lists 5,000 at most). */
   unlisted: string[];
+  /** Most messages a fresh message delta with a date filter lists, newest first (Graph: 5,000); 0 = all. */
+  deltaCap: number;
   /** Next calendar delta-link request returns 410 (one-shot). */
   expireCalendarDelta: boolean;
   /** Message delta leaves out "@odata.type" (the app must rely on meetingMessageType). */
@@ -168,7 +170,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0 } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     eventSeq: 0,
@@ -439,6 +441,24 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     // The Drafts folder, listed (draft sync).
     if (p === "/me/mailFolders/drafts/messages" && method === "GET") {
       return reply(200, { value: [...state.drafts.entries()].map(([id, d]) => ({ id, lastModifiedDateTime: d.modified ?? "" })) });
+    }
+    // A folder's messages since a date, newest first, in pages.
+    const folderList = p.match(/^\/me\/mailFolders\/([^/]+)\/messages$/);
+    if (folderList && method === "GET") {
+      const id = folderId(decodeURIComponent(folderList[1]));
+      if (!id) return graphError(reply, 404, "ErrorFolderNotFound", "Folder not found");
+      const cutoff = url.searchParams.get("$filter")?.match(/^receivedDateTime ge (\S+)$/)?.[1];
+      if (!cutoff || url.searchParams.get("$orderby") !== "receivedDateTime desc") return graphError(reply, 400, "BadRequest", "Only receivedDateTime filters, newest first, are supported here");
+      const top = Number(url.searchParams.get("$top") ?? 10);
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const inside = [...state.messages.values()].filter((m) => m.parentFolderId === id && m.receivedDateTime >= cutoff).sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime));
+      const body: Json = { value: inside.slice(skip, skip + top).map((m) => deltaMessage(m, (url.searchParams.get("$select") ?? "").includes("eventMessage/meetingMessageType"))) };
+      if (inside.length > skip + top) {
+        const next = new URL(url);
+        next.searchParams.set("$skip", String(skip + top));
+        body["@odata.nextLink"] = next.toString();
+      }
+      return reply(200, body);
     }
     const draftRoute = p.match(/^\/me\/messages\/(draft-[^/]+)(?:\/(.*))?$/);
     if (draftRoute) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
@@ -1018,6 +1038,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       items = [...state.messages.values()]
         .filter((m) => m.parentFolderId === folder && !state.config.unlisted.includes(m.id) && (!cutoff || m.receivedDateTime >= cutoff))
         .sort((a, b) => b.receivedDateTime.localeCompare(a.receivedDateTime))
+        .slice(0, cutoff && state.config.deltaCap ? state.config.deltaCap : undefined)
         .map((m) => deltaMessage(m, withMeeting));
     }
 
@@ -1084,7 +1105,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text}]}   POST /_test/draft-update {id, subject?, html?}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",

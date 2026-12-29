@@ -151,3 +151,22 @@ test("if Graph rejects the delta date filter, sync falls back to local filtering
   const firstOk = inboxDeltas.find((r) => r.status === 200)!;
   expect(firstOk.query).not.toContain("filter");
 });
+
+test.describe("a folder with more mail than a delta query lists", () => {
+  test.use({ appEnv: { PEETMAIL_DELTA_LIMIT: "20" } });
+
+  test("gets the rest at the first sync, and changes to it later", async ({ page, fake }) => {
+    await fake.control("config", { deltaCap: 20 });
+    await signIn(page, fake.clientId);
+    await waitForSyncIdle(page);
+    await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS} conversations`);
+    // Paged to the end.
+    expect(fake.state.requests.filter((r) => r.path.endsWith("/AAMkAGI2-inbox/messages")).length).toBeGreaterThan(1);
+    // The next sync is an ordinary one.
+    const before = fake.state.requests.length;
+    await fake.control("deliver", { subject: "One more" });
+    await syncNow(page, fake);
+    await expect(page.getByTestId("thread-count")).toHaveText(`${DEFAULT_CONVERSATIONS + 1} conversations`);
+    expect(fake.requestsSince(before).filter((r) => r.path.endsWith("/messages") && r.path.includes("inbox"))).toEqual([]);
+  });
+});

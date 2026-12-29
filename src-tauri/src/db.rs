@@ -32,6 +32,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_event_reminders.sql"),
     include_str!("../migrations/0021_custom_folders.sql"),
     include_str!("../migrations/0022_ids_never_reused.sql"),
+    include_str!("../migrations/0023_folders_cut_off.sql"),
 ];
 
 pub struct Db {
@@ -1574,6 +1575,30 @@ mod tests {
         }
         migrate(&mut c).unwrap();
         c
+    }
+
+    #[test]
+    fn folders_that_may_have_been_cut_off_are_listed_again() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate_to(&mut c, 22).unwrap();
+        let folder = |c: &Connection, provider: &str, name: &str, messages: i64| {
+            c.execute("INSERT INTO accounts (provider, email) VALUES (?1, ?2)", [provider, name]).unwrap();
+            let a = c.last_insert_rowid();
+            let f = insert_folder(c, a, name, "inbox", "Inbox").unwrap().id;
+            set_delta_link(c, f, Some("link")).unwrap();
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+                 INSERT INTO messages (account_id, folder_id, remote_id, conversation_id, subject, received_at)
+                 SELECT ?1, ?2, 'm' || i, 'c' || i, '', '2026-10-20T10:00:00Z' FROM n",
+                params![a, f, messages],
+            )
+            .unwrap();
+            f
+        };
+        let (big, small, gmail) = (folder(&c, "microsoft", "big", 5000), folder(&c, "microsoft", "small", 4000), folder(&c, "google", "gmail", 5000));
+        migrate(&mut c).unwrap();
+        let link = |f: i64| c.query_row("SELECT delta_link FROM folders WHERE id = ?1", [f], |r| r.get::<_, Option<String>>(0)).unwrap();
+        assert_eq!((link(big), link(small).as_deref(), link(gmail).as_deref()), (None, Some("link"), Some("link")));
     }
 
     #[test]

@@ -181,7 +181,7 @@ Release builds sign in with PeetMail's own apps. Registering your own (for local
 ## Risks and open questions
 
 - **Delta and the date filter.** It's unverified whether Graph accepts a `receivedDateTime ge` filter on message delta for both M365 and Outlook.com accounts. If it returns 400, sync falls back to fetching everything and filtering locally, which is correct but slower on the first sync. Check the logs on first sync.
-- **More than 5,000 messages in the mail window.** Graph lists at most 5,000 in a delta query with a date filter, so the first sync of a folder with more than that in the window misses some, without saying so. A resync keeps what's already here (`note_unlisted`). To fix: page through an ordinary filtered listing when a first sync reaches 5,000.
+- **More than 5,000 messages in the mail window.** Graph lists at most 5,000 in a delta query with a date filter, without saying it left some out. A fresh listing of 4,500 or more is followed by an ordinary filtered listing of the folder, paged to the end (`list_rest`), before its delta link is saved. Migration 0023 has folders that may have been cut off listed again. Not verified against a real mailbox: that Graph's delta link then reports changes to messages beyond the 5,000.
 - **WebView2 memory.** Expect roughly 100 to 150 MB. Watch it as features land, and keep the DOM small (the virtual list, collapsed messages).
 - **Single DB mutex.** Fine while queries take microseconds. If sync writes ever cause visible UI stalls, split into a writer connection and a read pool.
 - **Calendar scope.** Outlook-style calendars get feature-heavy fast. Hold the line on minimal.

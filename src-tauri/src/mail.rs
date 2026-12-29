@@ -24,6 +24,9 @@ bodyPreview,isRead,flag,hasAttachments,importance,inferenceClassification";
 /// responses even when the response omits `@odata.type`.
 const MEETING_FIELD: &str = "microsoft.graph.eventMessage/meetingMessageType";
 const PAGE_SIZE: &str = "odata.maxpagesize=100";
+/// A delta query with a date filter lists at most 5,000 messages, and doesn't say when it has
+/// left some out. A listing this long gets the rest from an ordinary one (`list_rest`).
+const DELTA_LIMIT: usize = 4_500;
 
 pub const EVENT_MAIL_CHANGED: &str = "mail-changed";
 pub const EVENT_SYNC_STATUS: &str = "sync-status";
@@ -326,14 +329,56 @@ async fn ensure_folder(state: &AppState, account_id: i64, role: &str, default_na
     })
 }
 
+fn select_fields(meeting_field: bool) -> String {
+    if meeting_field { format!("{MESSAGE_FIELDS},{MEETING_FIELD}") } else { MESSAGE_FIELDS.to_string() }
+}
+
 fn initial_delta_url(folder: &Folder, since: Option<&str>, meeting_field: bool) -> String {
     let base = format!("{}/me/mailFolders/{}/messages/delta", graph::base(), folder.remote_id);
-    let select = if meeting_field { format!("{MESSAGE_FIELDS},{MEETING_FIELD}") } else { MESSAGE_FIELDS.to_string() };
-    let mut params = vec![("$select", select)];
+    let mut params = vec![("$select", select_fields(meeting_field))];
     if let Some(since) = since {
         params.push(("$filter", format!("receivedDateTime ge {since}")));
     }
     Url::parse_with_params(&base, &params).expect("valid url").to_string()
+}
+
+fn delta_limit() -> usize {
+    crate::testenv::get("PEETMAIL_DELTA_LIMIT").and_then(|v| v.parse().ok()).unwrap_or(DELTA_LIMIT)
+}
+
+/// Lists a folder's messages since `cutoff` the ordinary way and stores the ones not in
+/// `listed`, for a folder with more than a delta query gives.
+async fn list_rest(app: &Core, state: &AppState, account_id: i64, folder: &Folder, cutoff: &str, meeting_field: bool, listed: &mut HashSet<String>) -> Result<()> {
+    let mut url = Url::parse_with_params(
+        &format!("{}/me/mailFolders/{}/messages", graph::base(), folder.remote_id),
+        &[
+            ("$select", select_fields(meeting_field)),
+            ("$filter", format!("receivedDateTime ge {cutoff}")),
+            ("$orderby", "receivedDateTime desc".to_string()),
+            ("$top", "100".to_string()),
+        ],
+    )
+    .expect("valid url")
+    .to_string();
+    let mut added = 0;
+    loop {
+        let asked = Instant::now();
+        let page = graph_get(state, account_id, &url, &[PREFER_IMMUTABLE]).await?;
+        let mut items = page["value"].as_array().cloned().unwrap_or_default();
+        items.retain(|i| i["id"].as_str().is_some_and(|id| listed.insert(id.to_string())));
+        if !items.is_empty() {
+            added += items.len();
+            // Out of date about a message only if it was changed here, so it's here already.
+            store_page(state, account_id, folder.id, &items, asked, None)?;
+            let _ = app.emit(EVENT_MAIL_CHANGED, MailChanged { account_id, folder_id: folder.id });
+        }
+        match page["@odata.nextLink"].as_str() {
+            Some(next) => url = next.to_string(),
+            None => break,
+        }
+    }
+    log::info!("folder {}: {added} messages more than a delta query lists", folder.id);
+    Ok(())
 }
 
 /// `began`: `db::resyncs` from before `folder` was read. Returns false if something has to be
@@ -397,6 +442,10 @@ async fn sync_folder(app: &Core, state: &AppState, account_id: i64, folder: &Fol
         if let Some(next) = page["@odata.nextLink"].as_str() {
             url = next.to_string();
             continue;
+        }
+        // It may have left some out. Without the date filter there's no limit.
+        if (full_sync || restarted) && !filter_locally && listed.len() >= delta_limit() {
+            list_rest(app, state, account_id, folder, &cutoff, meeting_field, &mut listed).await?;
         }
         // A fresh listing doesn't say what has gone since the last one.
         if (full_sync || restarted) && !note_unlisted(state, account_id, folder, &cutoff, &listed).await? {
