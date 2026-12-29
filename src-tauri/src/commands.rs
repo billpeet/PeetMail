@@ -1155,9 +1155,9 @@ pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput
         let tx = conn.transaction()?;
         let c = &tx;
         if let (Some(id), Some(had)) = (draft.draft_id, &input.had) {
-            let (came, _) = drafts::files_since(c, id, input.account_id, had)?;
-            if let Some(f) = came.first() {
-                return Err(AppError::Other(format!("{} was attached to this draft somewhere else just now. Check it, then send again.", f.name)));
+            let (came, went) = drafts::files_since(c, id, input.account_id, had, &draft.attachments)?;
+            if let Some((f, what)) = came.first().map(|f| (f, "attached to")).or(went.first().map(|f| (f, "taken out of"))) {
+                return Err(AppError::Other(format!("{} was {what} this draft somewhere else just now. Check it, then send again.", f.name)));
             }
         }
         draft.draft_id = Some(keep_as_draft(c, input.account_id, input.conversation_id.clone(), &draft)?);
@@ -1253,8 +1253,8 @@ pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, a
         let tx = conn.transaction()?;
         let c = &tx;
         if let (Some(id), Some(had)) = (id, had) {
-            let (came, went) = drafts::files_since(c, id, account_id, &had)?;
-            draft.attachments.retain(|f| f.content_id.is_some() || !went.contains(&f.id));
+            let (came, went) = drafts::files_since(c, id, account_id, &had, &draft.attachments)?;
+            draft.attachments.retain(|f| !went.contains(f));
             draft.attachments.extend(came);
         }
         let saved = drafts::save(c, id, account_id, &draft)?;
@@ -1278,17 +1278,24 @@ pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>
 }
 
 /// Discards a draft and its attached files. `keep_files`: the composer still has them (Ctrl+Z
-/// can bring a picture back).
+/// can bring a picture back). `had`: it's only that nothing is left in the composer, which had
+/// these files. With one attached elsewhere since, the draft stays, with that. Returns whether it went.
 #[tauri::command]
-pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64, keep_files: Option<bool>) -> Result<()> {
-    state.db.with(|c| {
-        if let Some((account_id, remote_id)) = drafts::delete(c, id, keep_files.unwrap_or(false))? {
+pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64, keep_files: Option<bool>, had: Option<Vec<i64>>) -> Result<bool> {
+    let gone = state.db.with(|conn| {
+        let tx = conn.transaction()?;
+        let c = &tx;
+        let kept = had.map(|had| drafts::keep_for_files(c, id, &had)).transpose()?.flatten();
+        if let Some(account_id) = kept {
+            outbox::enqueue_push_draft(c, account_id, id)?;
+        } else if let Some((account_id, remote_id)) = drafts::delete(c, id, keep_files.unwrap_or(false))? {
             outbox::enqueue(c, account_id, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
         }
-        Ok(())
+        tx.commit()?;
+        Ok(kept.is_none())
     })?;
     outbox::kick(&app);
-    Ok(())
+    Ok(gone)
 }
 
 /// Forgets files the composer no longer wants (removed, or the message discarded).

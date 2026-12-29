@@ -467,7 +467,10 @@ export const api = {
   saveDraft: (id: number | null, accountId: number, draft: DraftDoc, had: number[] | null) => invoke<number>("save_draft", { id, accountId, draft, had }),
   listDrafts: () => invoke<SavedDraft[]>("list_drafts"),
   /** Discards a draft and its files. */
-  deleteDraft: (id: number, keepFiles = false) => invoke<void>("delete_draft", { id, keepFiles }),
+  deleteDraft: (id: number) => invoke<boolean>("delete_draft", { id }),
+  /** Removes a draft with nothing left in it, but not its files. `had` as for `saveDraft`: with a file
+   * attached elsewhere since, it stays. Returns whether it went. */
+  dropEmptyDraft: (id: number, had: number[] | null) => invoke<boolean>("delete_draft", { id, keepFiles: true, had }),
   cancelSend: (id: number) => invoke<QueuedSend | null>("cancel_send", { id }),
   scheduledSends: () => invoke<QueuedSend[]>("scheduled_sends"),
   suggestContacts: (prefix: string) => invoke<Contact[]>("suggest_contacts", { prefix }),

@@ -157,14 +157,29 @@ pub fn save(conn: &Connection, id: Option<i64>, account_id: i64, doc: &DraftDoc)
 }
 
 /// What happened to a draft's attachments elsewhere since the composer last knew them (`had`):
-/// the files a pull brought in, and the ids of the ones it took out. A composer that hasn't
-/// heard of it yet mustn't undo it. (Pictures go with the text.)
-pub fn files_since(conn: &Connection, id: i64, account_id: i64, had: &[i64]) -> Result<(Vec<DraftFile>, Vec<i64>)> {
+/// the files a pull brought in that it doesn't show (`mine`: what it does), and the ones it shows
+/// that a pull took out. A composer that hasn't heard of it yet mustn't undo it. (Pictures go
+/// with the text.)
+pub fn files_since(conn: &Connection, id: i64, account_id: i64, had: &[i64], mine: &[DraftFile]) -> Result<(Vec<DraftFile>, Vec<DraftFile>)> {
     let Some(row) = get(conn, id)?.filter(|r| r.account_id == account_id) else { return Ok(Default::default()) };
-    let mut now = row.doc.attachments;
-    let went = had.iter().filter(|id| !now.iter().any(|f| f.id == **id)).copied().collect();
-    now.retain(|f| f.content_id.is_none() && !had.contains(&f.id));
-    Ok((now, went))
+    let has = |list: &[DraftFile], id: i64| list.iter().any(|f| f.id == id);
+    let mut came = row.doc.attachments;
+    let mut went = mine.to_vec();
+    went.retain(|f| f.content_id.is_none() && had.contains(&f.id) && !has(&came, f.id));
+    came.retain(|f| f.content_id.is_none() && !had.contains(&f.id) && !has(mine, f.id));
+    Ok((came, went))
+}
+
+/// For a draft with nothing left in its composer, which `had` these files: if one was attached
+/// elsewhere since, the draft is left with that. Returns its account then.
+pub fn keep_for_files(conn: &Connection, id: i64, had: &[i64]) -> Result<Option<i64>> {
+    let Some(row) = get(conn, id)? else { return Ok(None) };
+    let (came, _) = files_since(conn, id, row.account_id, had, &[])?;
+    if came.is_empty() {
+        return Ok(None);
+    }
+    save(conn, Some(id), row.account_id, &DraftDoc { attachments: came, ..row.doc })?;
+    Ok(Some(row.account_id))
 }
 
 /// Removes a draft deleted on the server, unless it was changed here (or is being sent)
@@ -429,9 +444,18 @@ mod tests {
             let (kept, went, came) = (draft_files::add(c, "a", "", b"a")?, draft_files::add(c, "b", "", b"b")?, draft_files::add(c, "c", "", b"c")?);
             let picture = draft_files::add_with(c, "p.png", "image/png", b"p", Some("p@x"))?;
             let id = save(c, None, a, &DraftDoc { attachments: vec![kept.clone(), came.clone(), picture], ..doc("x") })?.id;
-            assert_eq!(files_since(c, id, a, &[kept.id, went.id])?, (vec![came.clone()], vec![went.id]));
-            assert_eq!(files_since(c, id, a, &[kept.id, came.id])?, (vec![], vec![]));
-            assert_eq!(files_since(c, id, a + 1, &[])?, (vec![], vec![]), "moved to another account");
+            let had = [kept.id, went.id];
+            let nothing = (vec![], vec![]);
+            assert_eq!(files_since(c, id, a, &had, &[kept.clone(), went.clone()])?, (vec![came.clone()], vec![went.clone()]));
+            assert_eq!(files_since(c, id, a, &had, &[])?, (vec![came.clone()], vec![]), "both taken out here");
+            assert_eq!(files_since(c, id, a, &had, &[kept.clone(), came.clone()])?, nothing, "shown already");
+            assert_eq!(files_since(c, id, a, &[kept.id, came.id], std::slice::from_ref(&kept))?, nothing, "taken out here");
+            assert_eq!(files_since(c, id, a + 1, &[], &[])?, nothing, "moved to another account");
+            // Emptied here: it's left with what came.
+            assert_eq!(keep_for_files(c, id, &had)?, Some(a));
+            let left = get(c, id)?.unwrap();
+            assert_eq!((left.doc.attachments, left.dirty), (vec![came.clone()], true));
+            assert_eq!(keep_for_files(c, id, &[came.id])?, None);
             Ok(())
         })
         .unwrap();

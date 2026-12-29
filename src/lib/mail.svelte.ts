@@ -1468,7 +1468,7 @@ class MailStore {
       if (this.#sending === c) return;
       if (!worthKeeping(c)) {
         // Its files are pictures taken out of the text: Ctrl+Z can bring them back while it's open.
-        if (c.draftId !== null) await api.deleteDraft(c.draftId, true);
+        if (c.draftId !== null && !(await api.dropEmptyDraft(c.draftId, hadFiles(c)))) return;
         c.draftId = null;
         lastSaved.delete(c);
         return;
@@ -1579,9 +1579,17 @@ class MailStore {
     if (!c || !last || !d || this.#sending === c) return;
     const [account, doc] = JSON.parse(last) as [number, DraftDoc];
     const merged = mergeFiles(c.attachments, doc.attachments, d.draft.attachments);
-    if (!merged) return;
+    if (!merged) {
+      // Shown already, but a save from before it came has just finished: it's known now, so taking
+      // it out here counts.
+      if (d.draft.attachments.some((f) => !doc.attachments.some((x) => x.id === f.id))) {
+        lastSaved.set(c, JSON.stringify([account, { ...doc, attachments: d.draft.attachments }]));
+      }
+      return;
+    }
     // Nothing of yours is left in it, and saving that would delete the draft: show what's there now.
     if (!worthKeeping({ ...c, attachments: merged.files })) {
+      if (this.pendingFiles > 0) return; // but something is on its way into it
       this.#composer = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id };
       lastSaved.set(this.#composer!, JSON.stringify([d.accountId, draftDoc(this.#composer!)]));
       return;
