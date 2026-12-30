@@ -4,7 +4,7 @@
   // between mail, calendar, search and settings; the mailboxes in a drawer. Every control
   // calls what a keymap binding calls, so the keyboard (DeX, a Chromebook) still works.
   import { tick } from "svelte";
-  import { AlertCircle, Archive, CalendarDays, LoaderCircle, Mail as MailIcon, Folder, FolderInput, MailOpen, Menu, AlarmClock, Search, Settings as SettingsIcon, SquarePen, Trash2, X, CircleHelp } from "@lucide/svelte";
+  import { AlertCircle, Archive, CalendarDays, LoaderCircle, Mail as MailIcon, Folder, FolderInput, MailCheck, MailOpen, Menu, AlarmClock, Search, Settings as SettingsIcon, SquarePen, Trash2, X, CircleHelp } from "@lucide/svelte";
   import { mail, type MailView } from "#lib/mail.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
   import { count } from "#lib/format.js";
@@ -119,6 +119,9 @@
           <span data-testid="compact-sync" data-state={mail.sync.state} title={syncTitle} class={["grid size-11 place-items-center", mail.sync.state === "error" ? "text-red-300" : "text-ink-500"]}>
             {#if mail.sync.state === "syncing"}<LoaderCircle size={18} class="animate-spin" />{:else}<AlertCircle size={18} />{/if}
           </span>
+        {/if}
+        {#if !inCalendar && mail.hasUnread}
+          <button data-testid="mark-view-read" aria-label="Mark everything here as read" onclick={() => mail.markViewRead()} class="icon-btn size-11"><MailCheck size={20} /></button>
         {/if}
         {#if !inCalendar}
           <button data-testid="header-search" aria-label="Search" onclick={startSearch} class="icon-btn size-11"><Search size={20} /></button>

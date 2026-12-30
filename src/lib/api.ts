@@ -222,6 +222,8 @@ export type Preferences = {
   weekStartsOn: number;
   /** Seconds a sent message waits so it can be undone (0: at once). */
   undoSendSecs: number;
+  /** What shows once the open conversation is archived, deleted or moved. */
+  afterTriage: "next" | "previous" | "list";
   /** New-mail notifications. */
   notify: "off" | "focused" | "all";
   /** New-mail notifications also for mail that arrives in a custom folder. */
@@ -235,6 +237,9 @@ export type Preferences = {
   /** Notifications for Teams chats. */
   notifyChat: boolean;
 };
+
+/** Addresses are lowercase. */
+export type MailRules = { blocked: string[]; images: string[]; muted: ThreadRef[] };
 
 export type CheckMail = "15" | "60" | "open";
 
@@ -450,6 +455,17 @@ export const api = {
     invoke<ActionOutcome>("thread_action", { accountId, conversationId, action, undoable, folderId }),
   /** Acts on several conversations (a selection) as one undo step. */
   threadsAction: (targets: ThreadRef[], action: Action, folderId: number | null = null) => invoke<ActionOutcome>("threads_action", { targets, action, folderId }),
+  /** Marks every conversation in a view (what `listThreads` lists for the same arguments) as read, as one undo step. */
+  markViewRead: (mailbox: Mailbox | null, query: string, split: number | null, hidden: number[], withServer: boolean, folderId: number | null = null) =>
+    invoke<ActionOutcome>("mark_view_read", { mailbox, query, split, hidden, withServer, folderId }),
+  /** Blocked senders, muted conversations, and senders whose pictures always load. */
+  mailRules: () => invoke<MailRules>("mail_rules"),
+  /** Mutes conversations (archiving them) or unmutes them, as one undo step. */
+  muteThreads: (targets: ThreadRef[], on: boolean, folderId: number | null = null) => invoke<ActionOutcome>("mute_threads", { targets, on, folderId }),
+  /** Blocks a message's sender, whose mail goes to Junk. Returns their address. */
+  blockSender: (accountId: number, messageId: number) => invoke<string>("block_sender", { accountId, messageId }),
+  unblockSender: (address: string) => invoke<void>("unblock_sender", { address }),
+  alwaysLoadImages: (address: string, on: boolean) => invoke<void>("always_load_images", { address, on }),
   undo: () => invoke<string | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
   sendMessage: (input: SendInput) => invoke<SendOutcome>("send_message", { input }),

@@ -20,7 +20,7 @@
   import Composer from "#lib/components/Composer.svelte";
   import Palette from "#lib/components/Palette.svelte";
   import { count } from "#lib/format.js";
-  import { Columns2, PanelRight, Plane, Rows3, Search, Settings as SettingsIcon, SquarePen, X } from "@lucide/svelte";
+  import { Columns2, MailCheck, PanelRight, Plane, Rows3, Search, Settings as SettingsIcon, SquarePen, X } from "@lucide/svelte";
   import WeekView from "#lib/components/WeekView.svelte";
   import Rail from "#lib/components/Rail.svelte";
   import EventDetails from "#lib/components/EventDetails.svelte";
@@ -42,6 +42,7 @@
   import { startHandoff } from "#lib/handoff.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { outOfOffice } from "#lib/outOfOffice.svelte.js";
+  import { find } from "#lib/find.svelte.js";
 
   // `base`: signed in, nothing modal open (global keys). `ready`: base, in the mail views
   // (every mail binding hangs off it, so mail keys don't act on a hidden conversation
@@ -67,6 +68,12 @@
   const hasThread = () => ready() && !!mail.current;
   /** One conversation is on screen to answer: not while a selection covers the reading pane. */
   const hasOne = () => hasThread() && !mail.batching;
+  /** A conversation is on screen, in the reader or the reading pane. */
+  const reading = () => hasOne() && (mail.view === "reader" || mail.previewing);
+  /** One with several messages to move between. */
+  const between = () => reading() && mail.thread.length > 1;
+  /** ctrl+f finds in the conversation on screen, also while you're answering it. */
+  const canFind = () => !!mail.current && !mail.batching && mail.overlay === null && (mail.view === "reader" || (mail.view === "list" && mail.previewing)) && (!mail.composerActive || mail.composerInline) && !!mail.thread.length;
   const inInbox = () => ready() && mail.search === null && mail.mailbox === "inbox";
   /** Focus is in a text field (the search box). */
   const typing = () => {
@@ -193,6 +200,8 @@
       { id: "list.down.arrow", keys: "ArrowDown", label: "Next conversation", group: "Navigate", when: inList, run: () => mail.move(1) },
       { id: "list.up.arrow", keys: "ArrowUp", label: "Previous conversation", group: "Navigate", when: inList, run: () => mail.move(-1) },
       { id: "list.open", keys: "Enter", label: "Open conversation", group: "Navigate", when: inList, run: () => mail.open() },
+      // Before reader.back: Esc closes the find box first.
+      { id: "find.close", keys: "Escape", label: "Close find", group: "Read", when: () => find.open && canFind(), run: () => find.close() },
       { id: "reader.back", keys: "Escape", label: "Back to list", group: "Navigate", when: inReader, run: () => mail.back() },
       // Before search.clear: Esc lets go of a selection first, then closes the search.
       { id: "select.clear", keys: "Escape", label: "Clear selection", group: "Select", when: () => inList() && mail.batching, run: () => mail.clearChecked() },
@@ -238,9 +247,12 @@
       { id: "triage.spam", keys: "!", label: "Spam (in Junk: not spam)", group: "Triage", when: hasThread, run: () => mail.triage(mail.triageFor("spam")) },
       { id: "triage.read", keys: "u", label: "Toggle read", group: "Triage", when: () => hasThread() && !inSnoozed(), run: () => mail.toggleRead() },
       { id: "snoozed.wake", keys: "u", label: "Back to inbox now (in Snoozed)", group: "Triage", when: () => hasThread() && inSnoozed(), run: () => mail.unsnooze() },
+      { id: "triage.readAll", keys: "ctrl+u", label: "Mark everything in this view as read", group: "Triage", when: () => inList() && !inSnoozed() && !typing(), run: () => mail.markViewRead() },
       { id: "triage.flag", keys: "s", label: "Toggle flag", group: "Triage", when: hasThread, run: () => mail.toggleFlag() },
       { id: "triage.snooze", keys: "h", label: "Snooze", group: "Triage", when: hasThread, run: () => mail.startSnooze() },
       { id: "triage.remind", keys: "H", label: "Remind me if nobody replies", group: "Triage", when: hasThread, run: () => mail.startRemind() },
+      { id: "triage.mute", keys: "M", label: "Mute or unmute conversation", group: "Triage", when: hasThread, run: () => mail.toggleMute() },
+      { id: "triage.block", keys: "B", label: "Block or unblock sender", group: "Triage", when: hasOne, run: () => mail.toggleBlock() },
       { id: "triage.move", keys: "l", label: "Move to folder", group: "Triage", when: hasThread, run: () => mail.startMove() },
       { id: "triage.unsubscribe", keys: "U", label: "Unsubscribe from mailing list", group: "Triage", when: hasOne, run: () => mail.startUnsubscribe() },
       { id: "triage.undo", keys: "z", label: "Undo", group: "Triage", when: ready, run: () => mail.undo() },
@@ -256,7 +268,17 @@
       { id: "invite.accept", keys: "y", label: "Accept invite", group: "Calendar", when: hasInvite, run: () => mail.rsvp("accept") },
       { id: "invite.maybe", keys: "m", label: "Maybe (tentative)", group: "Calendar", when: hasInvite, run: () => mail.rsvp("tentative") },
       { id: "invite.decline", keys: "n", label: "Decline invite", group: "Calendar", when: hasInvite, run: () => mail.rsvp("decline") },
+      // Not n and p: with an invitation on screen, n declines it.
+      { id: "reader.message.next", keys: ".", label: "Next message in the conversation", group: "Read", when: between, run: () => mail.stepMessage(1) },
+      { id: "reader.message.prev", keys: ",", label: "Previous message in the conversation", group: "Read", when: between, run: () => mail.stepMessage(-1) },
+      { id: "reader.message.toggle", keys: "o", label: "Open or fold the message", group: "Read", when: between, run: () => mail.toggleFocused() },
+      { id: "reader.message.all", keys: "O", label: "Open or fold every message", group: "Read", when: between, run: () => mail.toggleAllMessages() },
+      { id: "find.open", keys: "ctrl+f", label: "Find in the conversation", group: "Read", when: canFind, run: () => find.start() },
+      { id: "find.next", keys: "F3", label: "Next match", group: "Read", when: () => find.open && canFind(), run: () => find.step(1) },
+      { id: "find.prev", keys: "shift+F3", label: "Previous match", group: "Read", when: () => find.open && canFind(), run: () => find.step(-1) },
+      { id: "find.list", keys: "ctrl+f", label: "Search", group: "Go to", when: () => inList() && !canFind(), run: focusSearch },
       { id: "reader.images", keys: "i", label: "Load images", group: "Read", when: inReader, run: () => (mail.imagesFor = mail.threadFor) },
+      { id: "reader.images.always", keys: "I", label: "Always load images from this sender, or stop", group: "Read", when: reading, run: () => mail.toggleSenderImages() },
       { id: "reader.quotes", keys: "q", label: "Show or hide quoted text", group: "Read", when: () => inReader() || (inThreads() && mail.previewing), run: () => mail.toggleQuotes() },
 
       { id: "app.palette", keys: "ctrl+k", label: "Command palette", group: "App", when: () => !!mail.account && !mail.composerActive && mail.overlay !== "palette", run: () => (mail.overlay = "palette") },
@@ -390,6 +412,9 @@
       {/if}
       <span class="ml-auto flex items-center gap-1 pl-4">
         <button data-testid="header-compose" title="Compose (C)" aria-label="Compose" onclick={() => mail.compose()} class="icon-btn"><SquarePen size={17} /></button>
+        {#if mail.hasUnread}
+          <button data-testid="mark-view-read" title="Mark everything here as read (Ctrl+U)" aria-label="Mark everything here as read" onclick={() => mail.markViewRead()} class="icon-btn"><MailCheck size={17} /></button>
+        {/if}
         {#if mail.search === null}
           <button data-testid="header-search" title="Search (/)" aria-label="Search" onclick={focusSearch} class="icon-btn"><Search size={17} /></button>
         {/if}

@@ -139,6 +139,11 @@ async fn sync_all_accounts(app: &Core) -> Result<()> {
     };
     let _ = app.emit(EVENT_SYNC_STATUS, status);
     crate::notify::after_sync(app);
+    // New mail that was screened (screen.rs) is on its way to Junk or Done. A background run
+    // drains the outbox itself.
+    if !app.is_background() && state.db.with(|c| outbox::newly_screened(c)).unwrap_or(false) {
+        outbox::kick(app.clone());
+    }
     // A background job's run is short; bodies are fetched when PeetMail is open again.
     if !app.is_background() {
         tauri::async_runtime::spawn(prefetch_bodies(app.clone()));
@@ -583,7 +588,7 @@ fn store_page(state: &AppState, account_id: i64, folder_id: i64, items: &[Value]
             if cutoff.is_some_and(|cutoff| m.received_at.as_deref().is_some_and(|at| at < cutoff)) {
                 continue;
             }
-            db::upsert_message(&tx, account_id, folder_id, &m)?;
+            crate::screen::store(&tx, account_id, folder_id, &m)?;
         }
         tx.commit()?;
         Ok(outdated)

@@ -8,6 +8,7 @@ use crate::db::{self, MessageState, JUNK_ROLE};
 use crate::error::{AppError, Result};
 use crate::followups;
 use crate::outbox::{self, Op, GRACE};
+use crate::screen;
 
 /// What an action does to one message in SQLite.
 type LocalChange = Box<dyn Fn(&Connection, &MessageState) -> Result<()>>;
@@ -77,6 +78,8 @@ impl UndoEntry {
 pub struct UndoGroup {
     pub label: String,
     pub entries: Vec<UndoEntry>,
+    /// Senders blocked and conversations muted with it (screen.rs).
+    pub rules: Vec<screen::Change>,
 }
 
 /// Toast and undo label for an action on `n` conversations: "Archived", "Archived 3 conversations".
@@ -141,8 +144,11 @@ fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin:
         } else {
             None
         };
-        let remote = Op::Move { destination: target.1.into(), snoozed_until };
+        let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None };
         db::set_folder(tx, m.id, target.0)?;
+        if target.1 == "inbox" {
+            screen::let_back(tx, m.id)?;
+        }
         let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &remote, GRACE)?;
         ops.push((id, m.remote_id.clone(), Op::move_to(&origin[&m.folder_id])));
     }
@@ -390,6 +396,29 @@ pub fn apply_many(conn: &mut Connection, targets: &[(i64, String)], action: Acti
     Ok(out)
 }
 
+/// Marks these unread messages as read, in one transaction. Each conversation's are together;
+/// returns an entry for each conversation.
+pub fn mark_read(conn: &mut Connection, unread: Vec<(i64, String, MessageState)>) -> Result<Vec<UndoEntry>> {
+    let tx = conn.transaction()?;
+    let mut out: Vec<UndoEntry> = Vec::new();
+    let mut last: Option<(i64, String)> = None;
+    for (account_id, conversation_id, m) in unread {
+        db::set_read(&tx, m.id, true)?;
+        let id = outbox::enqueue(&tx, account_id, Some(&m.remote_id), &Op::SetRead { value: true }, GRACE)?;
+        let of = Some((account_id, conversation_id));
+        if of != last {
+            out.push(UndoEntry { label: Action::MarkRead.label().into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None });
+            last = of;
+        }
+        if let Some(entry) = out.last_mut() {
+            entry.ops.push((id, m.remote_id.clone(), Op::SetRead { value: false }));
+            entry.before.push(m);
+        }
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
 /// Takes a conversation's "no reply" reminder off if it has come up, or in any case (`all`),
 /// and gives what undoes it.
 fn settle(tx: &Connection, account_id: i64, conversation_id: &str, all: bool) -> Result<Option<followups::Change>> {
@@ -398,8 +427,23 @@ fn settle(tx: &Connection, account_id: i64, conversation_id: &str, all: bool) ->
     Ok(Some(followups::Change { conversation_id: conversation_id.into(), before: Some(f), after: None }))
 }
 
+/// Moves what `from` (an address, lowercase) sent in a conversation to Junk.
+pub fn junk_from(tx: &Connection, account_id: i64, conversation_id: &str, from: &str) -> Result<UndoEntry> {
+    let theirs: std::collections::HashSet<i64> = {
+        let mut stmt = tx.prepare("SELECT id FROM messages WHERE account_id = ?1 AND conversation_id = ?2 AND lower(from_address) = ?3")?;
+        let ids = stmt.query_map(params![account_id, conversation_id, from], |r| r.get(0))?;
+        ids.collect::<rusqlite::Result<_>>()?
+    };
+    let mut all = db::conversation_states(tx, account_id, conversation_id, None)?;
+    all.retain(|m| theirs.contains(&m.id));
+    let target = db::ensure_local_folder(tx, account_id, JUNK_ROLE, "Junk Email")?.id;
+    let mut origin = origins(tx, account_id, &["inbox", SNOOZED_ROLE, "archive"])?;
+    origin.extend(db::custom_folders(tx, account_id)?.into_iter().map(|f| (f.id, f.remote_id)));
+    move_messages(tx, account_id, &all, &origin, (target, JUNK_ROLE), "Blocked".into())
+}
+
 /// `apply` inside the caller's transaction.
-fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action: Action, view: Option<i64>) -> Result<UndoEntry> {
+pub fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action: Action, view: Option<i64>) -> Result<UndoEntry> {
     // In the Snoozed view only because it waits for a reply: that's all there is to end. Its
     // mail isn't what's listed there, and may well still be in the inbox.
     if action == Action::ArchiveSnoozed && !is_snoozed(tx, account_id, conversation_id)? {
@@ -501,6 +545,9 @@ pub fn undo_group(conn: &mut Connection, group: &UndoGroup) -> Result<()> {
     for entry in group.entries.iter().rev() {
         undo_in(&tx, entry)?;
     }
+    for change in &group.rules {
+        screen::undo(&tx, change)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -518,7 +565,7 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
     let mut ops = Vec::with_capacity(entry.ops.len());
     for (outbox_id, remote_id, inverse) in &entry.ops {
         let mut inverse = inverse.clone();
-        if let Op::Move { destination, snoozed_until } = &mut inverse
+        if let Op::Move { destination, snoozed_until, .. } = &mut inverse
             && destination != SNOOZE_DEST
             && leaving(remote_id)?
         {
@@ -585,6 +632,26 @@ mod tests {
         (db, ids.0, ids.1)
     }
 
+    #[test]
+    fn marking_a_view_read_leaves_the_rest_of_the_conversation_and_one_undo_takes_it_back() {
+        let (db, a, _) = seed();
+        db.with(|c| {
+            let junk = db::insert_folder(c, a, "JUNK", JUNK_ROLE, "Junk")?.id;
+            db::upsert_message(c, a, junk, &MessageUpsert { remote_id: "j".into(), conversation_id: Some("c1".into()), received_at: Some("2026-10-04T10:00:00Z".into()), is_read: Some(false), ..Default::default() })?;
+            let unread = |c: &Connection| -> Vec<String> {
+                let mut stmt = c.prepare("SELECT remote_id FROM messages WHERE is_read = 0 ORDER BY remote_id").unwrap();
+                stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+            };
+            let shown = db::unread_messages(c, db::Scope::Inbox, &crate::query::compile(""))?;
+            let entries = mark_read(c, shown)?;
+            assert_eq!((entries.len(), unread(c)), (1, vec!["j".to_string()]), "one conversation");
+            undo_group(c, &UndoGroup { label: String::new(), entries, rules: vec![] })?;
+            assert_eq!(unread(c), ["j", "m2", "m3"]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     fn queued(c: &Connection) -> Vec<(String, String)> {
         let mut s = c.prepare("SELECT remote_id, op FROM outbox ORDER BY id").unwrap();
         s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect()
@@ -645,7 +712,7 @@ mod tests {
             wake(c, None)?; // its time comes while the move waits
             let ops: Vec<(String, Op)> = queued(c).into_iter().map(|(id, op)| (id, serde_json::from_str(&op).unwrap())).collect();
             for (id, op) in &ops {
-                let Op::Move { destination, snoozed_until: Some(until) } = op else { panic!("{op:?}") };
+                let Op::Move { destination, snoozed_until: Some(until), .. } = op else { panic!("{op:?}") };
                 db::return_to_snoozed(c, a, id, destination, until)?;
             }
             assert_eq!(places(c), [snoozed]);
@@ -675,7 +742,7 @@ mod tests {
                 undo(c, &entry)?;
                 // The server doesn't have the folder: each move back fails.
                 for (id, op) in queued(c) {
-                    let Op::Move { destination, snoozed_until: Some(until) } = serde_json::from_str(&op)? else { panic!("{op}") };
+                    let Op::Move { destination, snoozed_until: Some(until), .. } = serde_json::from_str(&op)? else { panic!("{op}") };
                     db::return_to_snoozed(c, a, &id, &destination, &until)?;
                 }
                 assert_eq!(wake(c, None)?.len(), 1);
@@ -977,7 +1044,7 @@ mod tests {
             assert_eq!(inbox_count(c), 0);
             assert_eq!(queued(c).len(), 4);
 
-            let group = UndoGroup { label: batch_label("Archived", entries.len()), entries };
+            let group = UndoGroup { label: batch_label("Archived", entries.len()), entries, rules: vec![] };
             assert_eq!(group.label, "Archived 2 conversations");
             undo_group(c, &group)?;
             assert_eq!(inbox_count(c), 2);
@@ -996,7 +1063,7 @@ mod tests {
             let entries = snooze_many(c, &targets, chrono::Utc::now() + chrono::Duration::hours(3), None)?;
             assert_eq!(entries.len(), 2);
             assert_eq!(list_snoozed(c)?.len(), 2);
-            undo_group(c, &UndoGroup { label: "Snoozed 2 conversations".into(), entries })?;
+            undo_group(c, &UndoGroup { label: "Snoozed 2 conversations".into(), entries, rules: vec![] })?;
             assert!(list_snoozed(c)?.is_empty());
             assert_eq!(db::list_threads(c, db::Scope::Folder(inbox), &crate::query::compile(""), None, 10)?.len(), 2);
             Ok(())
@@ -1021,7 +1088,7 @@ mod tests {
             // ...then something else was queued (opening a conversation marks it read).
             let other = outbox::enqueue(c, a, Some("elsewhere"), &Op::SetRead { value: true }, GRACE)?;
 
-            undo_group(c, &UndoGroup { label: "Archived 2 conversations".into(), entries })?;
+            undo_group(c, &UndoGroup { label: "Archived 2 conversations".into(), entries, rules: vec![] })?;
             let q = queued(c);
             assert!(q.iter().any(|(id, _)| id == "elsewhere"), "an unrelated op must survive the undo");
             let back: Vec<&str> = q.iter().filter(|(_, op)| op.contains("inbox")).map(|(id, _)| id.as_str()).collect();

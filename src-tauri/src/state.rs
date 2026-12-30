@@ -47,6 +47,7 @@ pub const DEFAULT_LIST_WIDTH: i64 = 420;
 pub const KEY_RIGHT_PANE_TAB: &str = "right_pane_tab";
 pub const KEY_WEEK_STARTS_ON: &str = "week_starts_on";
 pub const KEY_UNDO_SEND_SECS: &str = "undo_send_secs";
+pub const KEY_AFTER_TRIAGE: &str = "after_triage";
 pub const KEY_NOTIFY: &str = "notify";
 pub const KEY_EVENT_REMINDERS: &str = "event_reminders";
 pub const KEY_NOTIFY_FOLDERS: &str = "notify_folders";
@@ -117,6 +118,9 @@ pub struct Preferences {
     pub week_starts_on: i64,
     /// How long a sent message waits, so it can be undone. 0 sends at once.
     pub undo_send_secs: i64,
+    /// What shows once the open conversation is archived, deleted or moved: "next" (default),
+    /// "previous" or "list".
+    pub after_triage: String,
     /// New-mail notifications: "off", "focused" (default; not Other) or "all".
     pub notify: String,
     /// New-mail notifications also for mail that arrives in a custom folder (default off).
@@ -265,6 +269,11 @@ impl AppState {
                     .and_then(|v| v.parse::<i64>().ok())
                     .map(|s| s.clamp(0, 60))
                     .unwrap_or(DEFAULT_UNDO_SEND_SECS),
+                after_triage: match db::get_setting(c, KEY_AFTER_TRIAGE)?.as_deref() {
+                    Some("previous") => "previous".into(),
+                    Some("list") => "list".into(),
+                    _ => "next".into(),
+                },
                 notify: match db::get_setting(c, KEY_NOTIFY)?.as_deref() {
                     Some("off") => "off".into(),
                     Some("all") => "all".into(),
@@ -294,6 +303,7 @@ impl AppState {
             db::set_setting(c, KEY_RIGHT_PANE_TAB, if p.right_pane_tab == "recent" { "recent" } else { "calendar" })?;
             db::set_setting(c, KEY_WEEK_STARTS_ON, &p.week_starts_on.rem_euclid(7).to_string())?;
             db::set_setting(c, KEY_UNDO_SEND_SECS, &p.undo_send_secs.clamp(0, 60).to_string())?;
+            db::set_setting(c, KEY_AFTER_TRIAGE, match p.after_triage.as_str() { "previous" => "previous", "list" => "list", _ => "next" })?;
             db::set_setting(c, KEY_NOTIFY, match p.notify.as_str() { "off" => "off", "all" => "all", _ => "focused" })?;
             db::set_setting(c, KEY_NOTIFY_FOLDERS, flag(p.notify_folders))?;
             db::set_setting(c, KEY_EVENT_REMINDERS, flag(p.event_reminders))?;

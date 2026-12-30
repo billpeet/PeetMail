@@ -1,9 +1,10 @@
-//! Sending from a Microsoft account when files are involved, or a "no reply" reminder (only a
-//! draft says which conversation it's in). A plain message is one Graph
-//! call (sendMail, reply, replyAll, forward; see `outbox::send_request`). With attachments
-//! it's a draft: create it (createReply etc. still thread and quote the original), take out
-//! any forwarded attachments the user removed, add each file (inline under 3 MB, an upload
-//! session above), then send the draft. A failure part-way deletes the draft again.
+//! Sending from a Microsoft account. Graph can send a message in one call (sendMail, reply,
+//! replyAll, forward), but if that call's answer is lost there's no telling whether it went,
+//! and asking again could send it twice. So every message is a draft first: create it
+//! (createReply etc. thread and quote the original as the one-call send does), take out any
+//! forwarded attachments the user removed, add each file (inline under 3 MB, an upload session
+//! above), then send the draft. A failure part-way deletes the draft again. The draft also says
+//! which conversation it's in, which a "no reply" reminder needs.
 //!
 //! The draft is noted on the outbox row (`Handoff`) before each step, so a retry, also after
 //! a restart, knows what's on the server: it finishes or removes that draft, and never makes

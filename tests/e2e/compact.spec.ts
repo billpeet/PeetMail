@@ -97,6 +97,29 @@ test("the reader's more menu holds the rest: flag, then reply all opens the repl
   await expect(page.getByTestId("reader").getByTestId("composer")).toHaveAttribute("data-inline", "true");
 });
 
+test("the more menu finds in the conversation, and mutes it", async ({ inbox: page }, testInfo) => {
+  await row(page, "conv-plain").click();
+  await page.getByTestId("reader-more").click();
+  await snap(page, testInfo, "phone-reader-menu");
+  await page.getByTestId("reader-find").click();
+  await page.getByTestId("find-input").fill("sunday");
+  await expect(page.getByTestId("find-count")).toHaveText(/^1 of \d+$/);
+  await snap(page, testInfo, "phone-find");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("find-bar")).toHaveCount(0);
+  await page.getByTestId("reader-more").click();
+  await page.getByTestId("reader-mute").click();
+  await expect(page.getByTestId("toast")).toContainText("Muted");
+  await expect.poll(() => folderConversations(page, "archive")).toContain("conv-plain");
+});
+
+test("one tap marks everything in the list as read", async ({ inbox: page }) => {
+  await expect(row(page, "conv-hostile")).toHaveAttribute("data-unread", "true");
+  await page.getByTestId("mark-view-read").click();
+  await expect(row(page, "conv-hostile")).toHaveAttribute("data-unread", "false");
+  await expect(page.getByTestId("mark-view-read")).toHaveCount(0);
+});
+
 test("the drawer goes to another mailbox; back from there returns to the inbox", async ({ inbox: page }) => {
   await page.getByTestId("drawer-open").click();
   await expect(page.getByTestId("drawer")).toBeVisible();

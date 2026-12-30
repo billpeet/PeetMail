@@ -17,7 +17,9 @@ export type Binding = {
 const SEQUENCE_TIMEOUT_MS = 1200;
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock"]);
 
-export function normalizeKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "metaKey" | "shiftKey">) {
+type Pressed = Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "metaKey" | "shiftKey"> & Partial<Pick<KeyboardEvent, "getModifierState">>;
+
+export function normalizeKey(e: Pressed) {
   if (MODIFIER_KEYS.has(e.key)) return null;
   let key = e.key === " " ? "Space" : e.key;
   const mods: string[] = [];
@@ -27,6 +29,8 @@ export function normalizeKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey"
   // Printable keys already encode shift ("J", "?", "#"); named keys and chords spell it out.
   if (e.shiftKey && (key.length > 1 || mods.length)) mods.push("shift");
   if (mods.length && key.length === 1) key = key.toLowerCase();
+  // Caps Lock is for typing: it doesn't turn m into M.
+  else if (key.length === 1 && e.getModifierState?.("CapsLock")) key = e.shiftKey ? key.toUpperCase() : key.toLowerCase();
   return [...mods, key].join("+");
 }
 

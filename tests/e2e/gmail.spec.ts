@@ -148,6 +148,44 @@ test("spam is Gmail's SPAM label: report, not spam, and undoing a delete from Ju
   expect(await labelsOf(gmail, "g-5")).not.toContain("INBOX");
 });
 
+test("a muted conversation's new Gmail reply is archived, and a blocked sender's mail is spam", async ({ inbox: page, gmail }) => {
+  await addGmail(page);
+  await selectWithKeys(page, "g-thread-trip");
+  await page.keyboard.press("Shift+M");
+  await expect(row(page, "g-thread-trip")).toHaveCount(0);
+  await gmail.control("deliver", { id: "g-reply", threadId: "g-thread-trip", subject: "Re: Trip" });
+  await gmail.control("deliver", { id: "g-pushy", threadId: "g-thread-pushy", from: "Pat <pat@pushy.example>", subject: "Fence" });
+  await syncGmail(page, gmail);
+  await expect(row(page, "g-thread-pushy")).toBeVisible();
+  await expect(row(page, "g-thread-trip")).toHaveCount(0);
+  await expect.poll(() => labelsOf(gmail, "g-reply"), { timeout: 10_000 }).not.toContain("INBOX");
+
+  await selectWithKeys(page, "g-thread-pushy");
+  await page.keyboard.press("Shift+B");
+  await expect(row(page, "g-thread-pushy")).toHaveCount(0);
+  await gmail.control("deliver", { id: "g-pushy-2", threadId: "g-thread-pushy-2", from: "Pat <pat@pushy.example>", subject: "Gutters" });
+  await syncGmail(page, gmail);
+  await expect.poll(() => labelsOf(gmail, "g-pushy-2"), { timeout: 10_000 }).toContain("SPAM");
+  expect(await labelsOf(gmail, "g-pushy-2")).not.toContain("INBOX");
+  await expect(row(page, "g-thread-pushy-2")).toHaveCount(0);
+});
+
+for (const when of ["busy", "between"] as const) {
+  test(`a muted conversation's reply you delete on your phone meanwhile stays in Trash (${when})`, async ({ inbox: page, gmail }) => {
+    await addGmail(page);
+    await selectWithKeys(page, "g-thread-trip");
+    await page.keyboard.press("Shift+M");
+    await expect(row(page, "g-thread-trip")).toHaveCount(0);
+    await gmail.control("config", { trashedMeanwhile: { id: "g-reply", when } });
+    await gmail.control("deliver", { id: "g-reply", threadId: "g-thread-trip", subject: "Re: Trip" });
+    await syncGmail(page, gmail);
+    await expect.poll(() => folderConversations(page, "deleteditems", GMAIL_ACCOUNT.email), { timeout: 20_000 }).toContain("g-thread-trip");
+    expect(gmail.state.config.trashedMeanwhile).toBeNull(); // it got as far as moving it
+    expect(await labelsOf(gmail, "g-reply")).toContain("TRASH");
+    expect(gmail.state.sent.filter((s) => s.id === "g-reply" && s.kind === "untrash")).toEqual([]);
+  });
+}
+
 test("Done and Trash are label changes too: back to the inbox, restore, and undoing a delete from Done", async ({ inbox: page, gmail }) => {
   await addGmail(page);
   // e in Done: back to the inbox.

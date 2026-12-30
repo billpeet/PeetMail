@@ -140,7 +140,7 @@ export type FakeConfig = {
   rejectMeetingSelect: boolean;
   /** Adding an attachment to a draft fails with this status; 0 = off. */
   failAttachments: number;
-  /** The next N draft sends go out, but their response is lost (the connection drops). */
+  /** The next N sends go out, but their response is lost (the connection drops). */
   dropSendResponse: number;
   /** The next draft send goes out, but answers 503; the N after it are turned down with 429. */
   busySend: number;
@@ -550,11 +550,20 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     // A sent draft keeps its immutable id: from then on it's an ordinary message.
     if (draftRoute && !state.messages.has(decodeURIComponent(draftRoute[1]))) return draftRequest(req, method, decodeURIComponent(draftRoute[1]), draftRoute[2] ?? "", reply);
 
+    /** A one-call send went out: says so, or loses the answer. */
+    const sentAtOnce = () => {
+      if (state.config.dropSendResponse > 0) {
+        state.config.dropSendResponse--;
+        req.socket.destroy();
+        return;
+      }
+      return reply(202, "");
+    };
     if (method === "POST" && p === "/me/sendMail") {
       const b = await readBody(req);
       const m = b.message ?? {};
       sendCopy({ kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [] });
-      return reply(202, "");
+      return sentAtOnce();
     }
 
     const action = p.match(/^\/me\/messages\/([^/]+)\/(reply|replyAll|forward|move|createReply|createReplyAll|createForward)$/);
@@ -598,7 +607,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return reply(201, { id, subject: fields.subject, conversationId: fields.conversationId, internetMessageId: `<${id}@fake>` });
       }
       sendCopy(fields);
-      return reply(202, "");
+      return sentAtOnce();
     }
 
     // The calendar's online meeting providers (the editor's Teams toggle).
@@ -782,6 +791,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return reply(204, "");
       }
       if (url.searchParams.get("$select")?.startsWith("isDraft")) return reply(200, { id: msg.id, isDraft: false, sentDateTime: msg.receivedDateTime });
+      if (url.searchParams.get("$select") === "parentFolderId") return reply(200, { id: msg.id, parentFolderId: msg.parentFolderId });
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
       const fields = (url.searchParams.get("$select") ?? "body").split(",");
       return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });

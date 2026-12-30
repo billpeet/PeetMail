@@ -1193,6 +1193,24 @@ pub fn count_threads(conn: &Connection, scope: Scope, filter: &crate::query::Fil
     Ok(conn.query_row(&sql, rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
+/// The unread messages in a scope matching a filter, with their account and conversation,
+/// each conversation's together. What `list_threads` counts as unread, and no more.
+pub fn unread_messages(conn: &Connection, scope: Scope, filter: &crate::query::Filter) -> Result<Vec<(i64, String, MessageState)>> {
+    let mut params = Vec::new();
+    let scope_sql = scope.sql(conn, &mut params)?;
+    params.extend(filter.params.iter().cloned());
+    let sql = format!(
+        "SELECT account_id, conversation_id, id, remote_id, folder_id, is_read, is_flagged FROM messages m
+         WHERE {scope_sql} AND ({}) AND is_read = 0 ORDER BY account_id, conversation_id, received_at",
+        filter.sql
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {
+        Ok((r.get(0)?, r.get(1)?, MessageState { id: r.get(2)?, remote_id: r.get(3)?, folder_id: r.get(4)?, is_read: r.get(5)?, is_flagged: r.get(6)? }))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every message of a conversation, oldest first. Includes Sent and Archive copies so the
 /// reader shows the whole exchange; Deleted Items and Junk only when opened from their own
 /// view (`from`: Trash, Junk).
@@ -2051,6 +2069,29 @@ mod tests {
             is_read: Some(read),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unread_messages_are_the_views_own() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let archive = insert_folder(c, a, "archive-remote", "archive", "Archive")?.id;
+            upsert_message(c, a, inbox, &msg("1", "c1", "2026-10-01T10:00:00Z", false))?;
+            upsert_message(c, a, inbox, &msg("2", "c1", "2026-10-01T11:00:00Z", false))?;
+            upsert_message(c, a, inbox, &msg("3", "c2", "2026-10-01T12:00:00Z", true))?;
+            upsert_message(c, a, inbox, &msg("4", "c3", "2026-10-01T13:00:00Z", false))?;
+            upsert_message(c, a, archive, &msg("5", "c4", "2026-10-01T14:00:00Z", false))?;
+            // The rest of a conversation, archived or deleted, isn't what the inbox shows.
+            upsert_message(c, a, archive, &msg("6", "c1", "2026-09-30T10:00:00Z", false))?;
+            let found = |c: &Connection, q: &str| -> Result<Vec<(i64, String, String)>> {
+                Ok(unread_messages(c, Scope::Inbox, &crate::query::compile(q))?.into_iter().map(|(a, conv, m)| (a, conv, m.remote_id)).collect())
+            };
+            let of = |conv: &str, id: &str| (a, conv.to_string(), id.to_string());
+            assert_eq!(found(c, "")?, [of("c1", "1"), of("c1", "2"), of("c3", "4")]);
+            assert_eq!(found(c, "subject:2")?, [of("c1", "2")]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

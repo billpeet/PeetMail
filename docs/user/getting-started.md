@@ -55,6 +55,10 @@ Everything has a keyboard shortcut. The ones to start with:
 | **H** | Remind me if nobody replies |
 | **l** | Move to a folder |
 | **U** | Unsubscribe from a mailing list |
+| **M** / **B** | Mute the conversation / block the sender |
+| **.** / **,** | Next / previous message in the conversation |
+| **Ctrl+F** | Find in the conversation |
+| **Ctrl+U** | Mark everything in the view as read |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
 | **3** | [Teams chat](chat.md), in its own window (early version) |
@@ -66,6 +70,10 @@ The mouse works too, everywhere.
 The icons down the left side are your mailboxes: Inbox, Done (what you've archived), Sent (which shows who you wrote to), Snoozed, Scheduled, All mail, Junk and Trash, each covering all your accounts. In Done, **e** puts a conversation back in the inbox; in Trash, **#** restores it. Snoozed lists conversations by when they come back (**h** changes the time, **u** brings one back now), along with the ones [waiting for a reply](#if-nobody-replies), and Scheduled lists messages waiting to send (**Enter** edits one, **#** cancels it). Mail is kept for your mail window (**Settings → Storage**), so older mail isn't in these lists.
 
 Folders you've made in Outlook are under **Folders** in the sidebar (**g l**): type part of a name and press **Enter** to open one. Each shows its mail from your mail window. **l** moves the conversation you're on to a folder, and can also put it back in the Inbox or in Done; messages you sent stay in Sent. While a folder is open, **e** archives what's in it and **h** snoozes it (it comes back to your inbox). Anywhere else, **e** leaves mail that's already in a folder where it is, but **#** deletes the whole conversation, filed messages included. Make, rename and delete folders in Outlook; PeetMail picks up the changes. Gmail labels don't show as folders yet.
+
+When you archive, delete, snooze or move the conversation you're reading, the next one opens. To go to the one before instead, or back to the list, change **After archiving or deleting** under **Settings → Mail**.
+
+**Ctrl+U**, or the button above the list, marks everything in the view as read, including what's further down: one tab of the inbox, a folder, or what a search found. **z** undoes it.
 
 **!** moves a conversation to Junk; in Gmail that's the same as Report spam. Check Junk (**g !**) now and then for real mail caught by mistake: **!** or **e** there marks it as not spam and moves it back to your inbox. Junk mail stays out of All mail and search.
 
@@ -99,7 +107,19 @@ Waiting for an answer? Press **Ctrl+Shift+H** while you write (or click the bell
 
 Reminders are kept on the PC you set them on, and come up while PeetMail is running there and can check for new mail.
 
+### Muting and blocking
+
+**M** (Shift+M) mutes a conversation, for one that goes on without you. It's archived, and new replies go straight to Done without a notification. It's marked with a crossed-out bell there and in search; **M** again unmutes it, and new replies come to your inbox.
+
+**B** (Shift+B) blocks the sender of the message you're on. Their messages in that conversation go to Junk, and so does what they send from then on; other people's stay. If you move one of their messages back to the inbox, it stays there. **B** on one of their messages in Junk unblocks them, and **Settings → Mail → Reading** lists everyone you've blocked. The mail that's in Junk by then stays there.
+
+**z** undoes either. PeetMail does this itself as new mail comes in, so it works while PeetMail is running, on any of your PCs if you use [settings sync](sync.md). With PeetMail closed everywhere, that mail waits in your inbox in Outlook or Gmail until you next open it. The people you block aren't told.
+
 ## Reading
+
+In a conversation with several messages, **.** goes to the next one and **,** to the one before, opening it. A frame shows which one you're on, and **r**, **a** and **f** answer that one; otherwise they answer the newest. Clicking an older message open does the same. **o** opens or folds the message you're on, and **O** (Shift+O) all of them.
+
+**Ctrl+F** finds text in the conversation you're reading, in every message of it. **Enter** goes to the next match, **Shift+Enter** to the one before, and **Esc** closes it. Capitals and accents don't matter. Quoted text that's folded away isn't looked in: press **q** first to include it.
 
 A reply usually repeats the messages before it. PeetMail folds those away, since they're already in the conversation above: press **q** to show them in every message, or click **•••** in one. Forwarded messages show in full, and so does the oldest message you have in a conversation, as what it repeats isn't on your PC.
 
@@ -115,7 +135,7 @@ Outlook or Gmail sends the replies, so they go out with your PC off, and what yo
 
 ## Your mail on this PC
 
-PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
+PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. For a sender you trust, choose **Always load from** above the message, or press **I** (Shift+I), and theirs load by themselves from then on, except in Junk and Trash. **Settings → Mail → Reading** lists them. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
 
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 

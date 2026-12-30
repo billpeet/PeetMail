@@ -26,7 +26,8 @@
   // Renders sanitized HTML in a sandboxed iframe: no scripts (sandbox), no remote
   // loads (CSP inherited by srcdoc), no IPC access. The parent still handles link
   // clicks and forwards keystrokes so shortcuts keep working after clicking into mail.
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { find } from "#lib/find.svelte.js";
   import { getBody, peekBody } from "#lib/bodies.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
@@ -36,9 +37,10 @@
   import { pageSwipe } from "#lib/gestures.js";
   import { foldQuote } from "#lib/quotes.js";
 
-  // `images`: fetch remote images through Rust and inline them (press i in the reader).
+  // `images`: fetch remote images through Rust and inline them (press i in the reader, or
+  // always, for senders you've said so about). `sender`: whose mail it is, to offer that for.
   // `foldable`: what it quotes is in the conversation too, so fold it; `quotes`: show it (q).
-  let { messageId, images = false, foldable = false, quotes = false }: { messageId: number; images?: boolean; foldable?: boolean; quotes?: boolean } = $props();
+  let { messageId, images = false, foldable = false, quotes = false, sender = null }: { messageId: number; images?: boolean; foldable?: boolean; quotes?: boolean; sender?: string | null } = $props();
 
   // The iframe stays invisible until its content has been measured, then appears at full
   // height in one step. Cached bodies are read synchronously, so they skip the placeholder.
@@ -65,20 +67,33 @@
     const withImages = images;
     error = null;
     if (shownFor !== id) {
-      // A different message: drop the old content. Toggling images on the same message keeps
-      // showing it until the version with images arrives, so nothing collapses.
-      html = withImages ? null : (peekBody(id) ?? null);
+      // A different message: drop the old content. The text shows without its images until the
+      // version with them arrives, so reading never waits for them and nothing collapses.
+      html = peekBody(id) ?? null;
       height = measured.get(id) ?? 0;
       ready = false;
     }
-    (withImages ? bodyWithImages(id) : getBody(id)).then(
-      (h) => {
-        if (id !== messageId || withImages !== images || h === html) return;
-        html = h;
-      },
-      (e) => id === messageId && (error = String(e)),
-    );
+    const current = () => id === messageId && withImages === images;
+    // The text is there: not getting its images is no reason to take it away.
+    const failed = (e: unknown) => {
+      if (!current() || html !== null) return;
+      error = String(e);
+      find.settle(id);
+    };
+    if (!withImages) {
+      getBody(id).then((h) => current() && (html = h), failed);
+      return;
+    }
+    let done = false;
+    getBody(id).then((h) => current() && !done && html === null && (html = h), () => {});
+    bodyWithImages(id).then((h) => {
+      done = true;
+      if (current()) html = h;
+    }, failed);
   });
+  // `frame` itself may be unbound by then.
+  let found: HTMLIFrameElement | undefined;
+  onDestroy(() => find.remove(messageId, found));
 
   const BASE_STYLE = `
     html { color-scheme: light; }
@@ -99,7 +114,7 @@
   const srcdoc = $derived(
     html === null
       ? ""
-      : `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_STYLE}${layout.compact ? COMPACT_STYLE : ""}</style></head><body>${images ? html : neutralize(html)}</body></html>`,
+      : `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_STYLE}${layout.compact ? COMPACT_STYLE : ""}</style></head><body>${neutralize(html)}</body></html>`,
   );
 
   function onload() {
@@ -141,6 +156,7 @@
         // The page is never shorter than its frame, so only the body says how much went.
         height = Math.ceil(doc.body.getBoundingClientRect().height);
         measured.set(id, height);
+        find.changed(); // only what shows is searched
       };
       show(quoteShown);
     }
@@ -158,6 +174,8 @@
     ready = true;
     shownFor = id;
     new ResizeObserver(fit).observe(doc.body);
+    found = frame!;
+    find.add(id, found, doc.body);
 
     doc.addEventListener("click", (e) => {
       const a = (e.target as Element | null)?.closest?.("a[href]");
@@ -193,8 +211,8 @@
   {#if !images && /src="https?:/i.test(html)}
     <p data-testid="images-blocked" class="mb-1 px-1 text-xs text-ink-500">
       Remote images hidden.
-      <button data-testid="load-images" onclick={() => (mail.imagesFor = mail.threadFor)} class="text-accent hover:underline">Load images</button>{#if !layout.compact}
-      or press <kbd>i</kbd>{/if}.
+      <button data-testid="load-images" onclick={() => (mail.imagesFor = mail.threadFor)} class="text-accent hover:underline">Load images</button>{#if !layout.compact}{" "}or press <kbd>i</kbd>{/if}.
+      {#if sender}<button data-testid="always-load-images" onclick={() => mail.toggleSenderImages(sender)} class="text-accent hover:underline">Always load from {sender.toLowerCase()}</button>{/if}
     </p>
   {/if}
   <iframe

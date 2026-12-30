@@ -72,7 +72,8 @@ pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode:
     let mut out = Vec::new();
     for row in rows {
         let (mail, inference) = row?;
-        if mode_allows(mode, inference.as_deref()) {
+        // A muted one is out of the inbox by now, but a rule may have filed it in a folder.
+        if mode_allows(mode, inference.as_deref()) && !crate::screen::is_muted(conn, my_address, &mail.conversation_id)? {
             out.push(mail);
         }
     }
@@ -357,6 +358,12 @@ mod tests {
             assert_eq!(take_new_mail(c, a, "boris@x.com", "focused", true, ANY)?.len(), 1);
             msg(c, a, folder, "quiet", "2026-10-02T13:00:00Z", "Priya", "focused", false);
             assert!(take_new_mail(c, a, "boris@x.com", "focused", false, ANY)?.is_empty(), "off by default");
+
+            // A rule filed a reply to a conversation you've muted.
+            msg(c, a, folder, "loud", "2026-10-02T14:00:00Z", "Priya", "focused", false);
+            let conversation: String = c.query_row("SELECT conversation_id FROM messages WHERE remote_id = 'loud'", [], |r| r.get(0))?;
+            crate::screen::mute(c, &[(a, conversation)], true, None)?;
+            assert!(take_new_mail(c, a, "boris@x.com", "focused", true, ANY)?.is_empty(), "muted");
             Ok(())
         })
         .unwrap();

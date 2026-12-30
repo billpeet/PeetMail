@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::context::Core;
 
 use crate::error::{AppError, Result};
-use crate::graph::{self, PREFER_IMMUTABLE};
+use crate::graph::{self, Again, PREFER_IMMUTABLE};
 use crate::state::AppState;
 use crate::draft_files::DraftFile;
 use crate::pictures;
@@ -38,6 +38,10 @@ pub enum Op {
         destination: String,
         #[serde(default, rename = "snoozedUntil", skip_serializing_if = "Option::is_none")]
         snoozed_until: Option<String>,
+        /// Only if it's still in this folder (its server id) by then: PeetMail's own move, of a
+        /// blocked sender's mail or a muted conversation's (screen.rs), never goes over yours.
+        #[serde(default, rename = "onlyFrom", skip_serializing_if = "Option::is_none")]
+        only_from: Option<String>,
     },
     Send(Draft),
     /// RSVP to a meeting; the outbox row's remote_id is the event's id.
@@ -199,12 +203,6 @@ impl Draft {
     pub fn own_html(&self) -> String {
         if self.html.trim().is_empty() { sanitize::compose_html(&self.body) } else { sanitize::compose_rich(&self.html) }
     }
-
-    /// Needs more than a single Graph call: files or pictures to add, or forwarded files to
-    /// take out.
-    pub fn has_file_changes(&self) -> bool {
-        !self.attachments.is_empty() || self.html.contains("<img") || (self.kind == DraftKind::Forward && !self.dropped_attachments.is_empty())
-    }
 }
 
 /// A send waiting in the outbox (undo window or scheduled).
@@ -263,7 +261,12 @@ const SERIES_OF_TARGET: &str =
 
 impl Op {
     pub fn move_to(destination: &str) -> Self {
-        Op::Move { destination: destination.into(), snoozed_until: None }
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: None }
+    }
+
+    /// A move that only happens if the message is still in `folder` (a server id).
+    pub fn move_from(folder: &str, destination: &str) -> Self {
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: Some(folder.into()) }
     }
 
     /// A move to a folder known by its id: one of the user's own, which can be deleted.
@@ -429,19 +432,43 @@ const NOT_HELD_BACK: &str = "(json_extract(o.op, '$.type') = 'send' OR NOT EXIST
     WHERE e.account_id = o.account_id AND (e.remote_id = o.remote_id OR e.series_id = o.series_id) AND e.id < o.id
       AND e.status IN ('pending', 'inflight') AND json_extract(e.op, '$.type') != 'send'))";
 
+/// A move screening queued (screen.rs) that hasn't been made yet.
+const SCREENED: &str = "status IN ('pending', 'inflight') AND json_extract(op, '$.onlyFrom') IS NOT NULL";
+
+pub fn screened(conn: &Connection, account_id: i64, remote_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND remote_id = ?2 AND {SCREENED})"),
+        params![account_id, remote_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Screening has just queued moves. Not ones that were tried: they wait for their next turn,
+/// as every try counts.
+pub fn newly_screened(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM outbox WHERE {SCREENED} AND attempts = 0)"), [], |r| r.get(0))?)
+}
+
+/// The next op to do: in the order they were made, but a message you've sent doesn't wait
+/// for a mailbox full of read marks and moves.
 fn take_due(conn: &Connection) -> Result<Option<Row>> {
-    let row = conn
-        .query_row(
+    let next = |only: &str| {
+        conn.query_row(
             &format!(
                 "SELECT id, account_id, remote_id, op, attempts, server_draft, created_at FROM outbox o
-                 WHERE status = 'pending' AND not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE status = 'pending' AND not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') {only}
                    AND {NOT_HELD_BACK}
                  ORDER BY id LIMIT 1"
             ),
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?, r.get(6)?)),
         )
-        .optional()?;
+        .optional()
+    };
+    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move')")? {
+        Some(row) => Some(row),
+        None => next("")?,
+    };
     let Some((id, account_id, remote_id, op, attempts, handoff, created_at)) = row else { return Ok(None) };
     conn.execute("UPDATE outbox SET status = 'inflight' WHERE id = ?1", [id])?;
     Ok(Some(Row { id, account_id, remote_id, op: serde_json::from_str(&op)?, attempts, created_at, handoff: handoff.map(|h| serde_json::from_str(&h)).transpose()? }))
@@ -548,9 +575,11 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
             // The folder it was moved to is gone (deleted elsewhere meanwhile), so on the server
             // the message is still where it was; only a fresh sync shows it there again.
-            lost_move = result.is_err() && finished && row.op.moves_to_custom_folder();
+            // Or it was moved elsewhere first, and only a fresh sync says where.
+            let overtaken = result.as_ref().is_ok_and(|r| r[OVERTAKEN] == true);
+            lost_move = overtaken || result.is_err() && finished && row.op.moves_to_custom_folder();
             if lost_move {
-                if let (Op::Move { destination, snoozed_until: Some(until) }, Some(id)) = (&row.op, row.remote_id.as_deref()) {
+                if let (Op::Move { destination, snoozed_until: Some(until), .. }, Some(id)) = (&row.op, row.remote_id.as_deref()) {
                     crate::db::return_to_snoozed(c, row.account_id, id, destination, until)?;
                 }
                 crate::db::resync_account(c, row.account_id)?;
@@ -722,7 +751,55 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
     Ok(sent)
 }
 
+/// In the answer to a move that wasn't made, as the message is somewhere else by now.
+pub const OVERTAKEN: &str = "peetmailOvertaken";
+
+/// Whether a move that's only for mail still in `from` should go ahead: `at` is the folder
+/// it's in now. If not, gives what to answer: there already, or overtaken.
+pub fn still_there(from: &str, at: &str, destination: Option<&str>) -> std::result::Result<(), Value> {
+    if at == from {
+        Ok(())
+    } else {
+        // Another of your PCs screens it too, so being there already is common.
+        Err(if destination == Some(at) { Value::Null } else { json!({ OVERTAKEN: true }) })
+    }
+}
+
+/// A move that's only for mail still in the folder it was in. It looks again before every try:
+/// while a busy server is waited out, you may delete or move the message yourself.
+async fn move_if_there(state: &AppState, row: &Row, from: &str, destination: &str) -> Result<Value> {
+    let id = row.remote_id.as_deref().ok_or_else(|| AppError::Other("op has no target message".into()))?;
+    let google = state.db.with(|c| crate::db::account_provider(c, row.account_id))? == "google";
+    let mut attempt = 0;
+    loop {
+        let again = Again::LookFirst(attempt);
+        let tried = if google {
+            crate::gmail::move_if_there(state, row.account_id, id, from, destination, again).await
+        } else {
+            try_move_if_there(state, row.account_id, id, from, destination, again).await
+        };
+        match tried {
+            Err(AppError::Graph { status: 429 | 503, .. }) if attempt < graph::MAX_RETRIES => attempt += 1,
+            other => return other,
+        }
+    }
+}
+
+async fn try_move_if_there(state: &AppState, account_id: i64, id: &str, from: &str, destination: &str, again: Again) -> Result<Value> {
+    let url = format!("{}/me/messages/{id}", graph::base());
+    let m = mail::graph_call_again(state, account_id, Method::GET, &format!("{url}?$select=parentFolderId"), None, &[PREFER_IMMUTABLE], again).await?;
+    let to = state.db.with(|c| crate::db::folder_by_role(c, account_id, destination))?.map(|f| f.remote_id);
+    if let Err(answer) = still_there(from, m["parentFolderId"].as_str().unwrap_or_default(), to.as_deref()) {
+        return Ok(answer);
+    }
+    let body = json!({ "destinationId": destination });
+    mail::graph_call_again(state, account_id, Method::POST, &format!("{url}/move"), Some(&body), &[PREFER_IMMUTABLE], again).await
+}
+
 async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
+    if let Op::Move { destination, only_from: Some(from), .. } = &row.op {
+        return move_if_there(state, row, from, destination).await;
+    }
     if state.db.with(|c| crate::db::account_provider(c, row.account_id))? == "google" {
         return crate::gmail::execute(state, row.account_id, row.remote_id.as_deref(), &row.op).await;
     }
@@ -744,11 +821,8 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             };
             (Method::POST, format!("{}/move", msg_url(rid()?)), json!({ "destinationId": destination }))
         }
-        // The one-call send doesn't say which conversation the message is in.
-        Op::Send(d) if d.has_file_changes() || d.remind_at.is_some() => {
-            return crate::graph_send::send(state, row.id, row.account_id, row.remote_id.as_deref(), d, row.handoff.clone()).await;
-        }
-        Op::Send(d) => send_request(base, row.remote_id.as_deref(), d)?,
+        // Never the one-call send: if its answer is lost there's no telling whether it went.
+        Op::Send(d) => return crate::graph_send::send(state, row.id, row.account_id, row.remote_id.as_deref(), d, row.handoff.clone()).await,
         Op::Respond { response } => (
             Method::POST,
             format!("{base}/me/events/{}/{}", rid()?, response.action()),
@@ -840,8 +914,9 @@ fn recipients(list: &[String]) -> Value {
     Value::Array(list.iter().map(|a| json!({ "emailAddress": { "address": a } })).collect())
 }
 
-/// Graph request for a draft. Replies and forwards use the dedicated actions so Graph
-/// threads them and quotes the original.
+/// What Graph's one-call send would be for a draft (`graph_send::draft_request` makes the same
+/// message as a draft). Replies and forwards use the dedicated actions so Graph threads them
+/// and quotes the original.
 pub fn send_request(base: &str, reply_to: Option<&str>, d: &Draft) -> Result<(Method, String, Value)> {
     let html = d.html_body();
     let target = || reply_to.ok_or_else(|| AppError::Other("reply has no original message".into()));
@@ -895,6 +970,11 @@ mod tests {
 
     #[test]
     fn only_moves_to_the_users_own_folders_can_lose_their_destination() {
+        assert_eq!(still_there("INBOX", "INBOX", Some("ARCHIVE")), Ok(()));
+        assert_eq!(still_there("INBOX", "ARCHIVE", Some("ARCHIVE")), Err(Value::Null), "another PC moved it there");
+        assert_eq!(still_there("INBOX", "TRASH", Some("ARCHIVE")), Err(json!({ OVERTAKEN: true })), "you deleted it meanwhile");
+        // Queued by a version before this one.
+        assert_eq!(serde_json::from_str::<Op>(r#"{"type":"move","destination":"inbox"}"#).unwrap(), Op::move_to("inbox"));
         let moves = |d: &str| Op::move_to(d).moves_to_custom_folder();
         for known in ["inbox", "archive", "deleteditems", "junkemail", crate::actions::SNOOZE_DEST] {
             assert!(!moves(known), "{known}");
@@ -978,6 +1058,19 @@ mod tests {
             enqueue_at(c, a, Some("m3"), &Op::Send(reply), chrono::Utc::now() + chrono::Duration::days(1))?;
             let archive = enqueue(c, a, Some("m3"), &Op::move_to("archive"), Duration::ZERO)?;
             assert_eq!(take_due(c)?.map(|r| r.id), Some(archive), "a reply scheduled for tomorrow doesn't hold up archiving its message");
+
+            // A mailbox full of read marks doesn't hold up a message.
+            let read = enqueue(c, a, Some("m4"), &Op::SetRead { value: true }, Duration::ZERO)?;
+            let send = Draft { kind: DraftKind::New, to: vec!["p@x.com".into()], cc: vec![], subject: "Hi".into(), body: "b".into(), send_at: None, reference_message_id: None, ..Default::default() };
+            let send = enqueue(c, a, None, &Op::Send(send), Duration::ZERO)?;
+            assert_eq!([take_due(c)?.map(|r| r.id), take_due(c)?.map(|r| r.id)], [Some(send), Some(read)]);
+
+            // Screening's moves start the outbox once, not after every sync while they fail.
+            assert!(!newly_screened(c)?);
+            let moved = enqueue(c, a, Some("m5"), &Op::move_from("INBOX", "archive"), Duration::ZERO)?;
+            assert!(newly_screened(c)? && screened(c, a, "m5")? && !screened(c, a, "m4")?);
+            c.execute("UPDATE outbox SET attempts = 1 WHERE id = ?1", [moved])?;
+            assert!(!newly_screened(c)? && screened(c, a, "m5")?);
             Ok(())
         })
         .unwrap();

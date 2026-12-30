@@ -25,13 +25,14 @@ const SYNCED: &[&str] = &[
     "hide_empty_splits",
     "week_starts_on",
     "undo_send_secs",
+    "after_triage",
     "notify",
     "notify_folders",
     "notify_chat",
 ];
 
 /// One setting per entry (see `items.rs`).
-const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:"];
+const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:", "blocked_sender:", "image_sender:", "muted:"];
 
 const LOCAL: &[&str] = &[
     "cache_days",

@@ -27,6 +27,7 @@ use crate::context::Core;
 
 use crate::db::{self, MessageUpsert};
 use crate::error::{AppError, Result};
+use crate::graph::Again;
 use crate::outbox::Op;
 use crate::state::AppState;
 use crate::{mail, outbox, sanitize};
@@ -116,6 +117,14 @@ pub(crate) async fn call(state: &AppState, account_id: i64, method: Method, url:
         spend(account_id, cost(&method, url)).await;
     }
     mail::graph_call(state, account_id, method, url, body, &[]).await
+}
+
+/// `call`, asking again only as `again` says.
+async fn call_again(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, again: Again) -> Result<Value> {
+    if in_background() {
+        spend(account_id, cost(&method, url)).await;
+    }
+    mail::graph_call_again(state, account_id, method, url, body, &[], again).await
 }
 
 async fn get(state: &AppState, account_id: i64, url: &str) -> Result<Value> {
@@ -217,41 +226,98 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
     }
 }
 
-/// "Name <a@b>", "a@b", "\"Last, First\" <a@b>" -> (name, address).
-fn parse_one_address(s: &str) -> Option<(Option<String>, String)> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let (Some(lt), Some(gt)) = (s.rfind('<'), s.rfind('>'))
-        && lt < gt {
-        let address = s[lt + 1..gt].trim().to_string();
-        let name = s[..lt].trim().trim_matches('"').trim().to_string();
-        return Some(((!name.is_empty()).then(|| decode_words(&name)), address));
-    }
-    Some((None, s.trim_matches('"').to_string()))
+/// A header's address list: "Name <a@b>", "a@b", "\"Last, First\" <a@b>" -> (name, address).
+pub fn parse_addresses(header: &str) -> Vec<(Option<String>, String)> {
+    read_addresses(header, true, true)
 }
 
-/// A header's address list, split on commas outside quotes and angle brackets.
-pub fn parse_addresses(header: &str) -> Vec<(Option<String>, String)> {
+/// `quotes`, `comments`: whether those mean anything. A name can have a stray one, as in
+/// "Jo :( <jo@x>"; then it's read again without.
+fn read_addresses(header: &str, quotes: bool, comments: bool) -> Vec<(Option<String>, String)> {
+    /// One address so far: its name, the same without comments, and what's between < and >.
+    #[derive(Default)]
+    struct Part {
+        name: String,
+        bare: String,
+        angle: Option<String>,
+    }
+    impl Part {
+        fn done(self, out: &mut Vec<(Option<String>, String)>) {
+            let (name, bare) = (self.name.trim(), self.bare.trim());
+            match self.angle {
+                Some(address) => out.push(((!name.is_empty()).then(|| decode_words(name)), address.trim().to_string())),
+                None if !bare.is_empty() => out.push((None, bare.to_string())),
+                None => {}
+            }
+        }
+    }
     let mut out = Vec::new();
-    let (mut depth_angle, mut quoted, mut cur) = (false, false, String::new());
-    for ch in header.chars() {
+    let mut part = Part::default();
+    let (mut quoted, mut comment, mut in_angle) = (false, 0, false);
+    let mut chars = header.chars();
+    while let Some(ch) = chars.next() {
+        // In quotes and comments a backslash makes the next character an ordinary one.
+        let escaped = if ch == '\\' && (quoted || comment > 0) { chars.next() } else { None };
+        if in_angle {
+            match ch {
+                '>' if !quoted => in_angle = false,
+                _ => {
+                    quoted ^= ch == '"' && quotes;
+                    part.angle.get_or_insert_default().extend([Some(ch), escaped].into_iter().flatten());
+                }
+            }
+            continue;
+        }
+        let text = escaped.unwrap_or(ch);
         match ch {
-            '"' => quoted = !quoted,
-            '<' if !quoted => depth_angle = true,
-            '>' if !quoted => depth_angle = false,
-            ',' if !quoted && !depth_angle => {
-                out.extend(parse_one_address(&cur));
-                cur.clear();
+            '"' if quotes && comment == 0 => {
+                quoted = !quoted;
+                continue;
+            }
+            '(' if comments && !quoted => comment += 1,
+            ')' if comment > 0 => {
+                comment -= 1;
+                part.name.push(ch);
+                continue;
+            }
+            '<' if !quoted && comment == 0 => {
+                // Two addresses with nothing between them.
+                if part.angle.is_some() {
+                    std::mem::take(&mut part).done(&mut out);
+                }
+                part.angle = Some(String::new());
+                in_angle = true;
+                continue;
+            }
+            ',' if !quoted && comment == 0 => {
+                std::mem::take(&mut part).done(&mut out);
                 continue;
             }
             _ => {}
         }
-        cur.push(ch);
+        part.name.push(text);
+        if comment == 0 {
+            part.bare.push(text);
+        }
     }
-    out.extend(parse_one_address(&cur));
+    if comment > 0 {
+        return read_addresses(header, quotes, false);
+    }
+    if quoted {
+        return read_addresses(header, false, comments);
+    }
+    part.done(&mut out);
     out
+}
+
+/// Who a message is from. If its header names several, all of them as one address: a reply
+/// goes to each, and it's nobody you've blocked or whose images always load.
+fn sender(header: &str) -> Option<(Option<String>, String)> {
+    let mut all = parse_addresses(header);
+    match all.len() {
+        0 | 1 => all.pop(),
+        _ => Some((None, all.into_iter().map(|(_, a)| a).collect::<Vec<_>>().join(", "))),
+    }
 }
 
 fn recipients_json(header: Option<&str>) -> Option<String> {
@@ -347,7 +413,7 @@ fn folder_name(role: &str) -> &'static str {
 pub fn parse_message(v: &Value, snooze_label: Option<&str>) -> (Option<&'static str>, MessageUpsert) {
     let labels: Vec<&str> = v["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let payload = &v["payload"];
-    let from = header(payload, "From").and_then(|f| parse_addresses(f).into_iter().next());
+    let from = header(payload, "From").and_then(sender);
     let received_at = v["internalDate"]
         .as_str()
         .and_then(|ms| ms.parse::<i64>().ok())
@@ -735,7 +801,7 @@ fn store(state: &AppState, account_id: i64, fetched: &[(String, Result<Value>)],
                         }
                         Some(role) => {
                             let folder = db::ensure_local_folder(&tx, account_id, role, folder_name(role))?;
-                            db::upsert_message(&tx, account_id, folder.id, &m)?;
+                            crate::screen::store(&tx, account_id, folder.id, &m)?;
                             changed = true;
                         }
                     }
@@ -998,6 +1064,32 @@ async fn out_of_trash(state: &AppState, account_id: i64, id: &str, add: &[&str],
     modify(state, account_id, id, add, remove).await
 }
 
+/// One try at archiving or reporting as spam a message that's still in `from`
+/// (`outbox::move_if_there`).
+pub async fn move_if_there(state: &AppState, account_id: i64, id: &str, from: &str, destination: &str, again: Again) -> Result<Value> {
+    let m = call_again(state, account_id, Method::GET, &format!("{}/messages/{id}?format=minimal", base()), None, again).await?;
+    let labels: Vec<&str> = m["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let (at, to, snoozed) = state.db.with(|c| {
+        let snoozed = db::get_setting(c, &snooze_label_key(account_id))?;
+        let id_of = |role: Option<&str>| -> Result<Option<String>> { Ok(role.map(|r| db::folder_by_role(c, account_id, r)).transpose()?.flatten().map(|f| f.remote_id)) };
+        Ok((id_of(role_for(&labels, snoozed.as_deref()))?, id_of(Some(destination))?, snoozed))
+    })?;
+    if let Err(answer) = crate::outbox::still_there(from, at.as_deref().unwrap_or_default(), to.as_deref()) {
+        return Ok(answer);
+    }
+    let (add, mut remove): (&[&str], Vec<&str>) = match destination {
+        "archive" => (&[], vec!["INBOX", "SPAM"]),
+        db::JUNK_ROLE => (&["SPAM"], vec!["INBOX"]),
+        other => return Err(AppError::Graph { status: 400, message: format!("can't screen Gmail mail to {other}") }),
+    };
+    remove.extend(snoozed.as_deref());
+    let body = json!({ "addLabelIds": add, "removeLabelIds": remove });
+    let m = call_again(state, account_id, Method::POST, &format!("{}/messages/{id}/modify", base()), Some(&body), again).await?;
+    // Deleted since the look: it stays in Trash.
+    let trashed = m["labelIds"].as_array().is_some_and(|l| l.iter().any(|l| l == "TRASH"));
+    Ok(if trashed { json!({ crate::outbox::OVERTAKEN: true }) } else { m })
+}
+
 /// One outbox op against Gmail.
 pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>, op: &Op) -> Result<Value> {
     let rid = || remote_id.ok_or_else(|| AppError::Other("op has no target message".into()));
@@ -1071,7 +1163,24 @@ mod tests {
             parse_addresses(r#""Nair, Priya" <priya@x.io>, sam@y.com, Jo Lee <jo@z.org>"#),
             vec![(Some("Nair, Priya".into()), "priya@x.io".into()), (None, "sam@y.com".into()), (Some("Jo Lee".into()), "jo@z.org".into())]
         );
+        let one = |h: &str| parse_addresses(h).into_iter().map(|(n, a)| (n.unwrap_or_default(), a)).collect::<Vec<_>>();
+        let is = |n: &str, a: &str| vec![(n.to_string(), a.to_string())];
+        assert_eq!(one("jo@x.com (Jo Lee)"), is("", "jo@x.com"));
+        assert_eq!(one("Jo (via Docs) <jo@x.com>"), is("Jo (via Docs)", "jo@x.com"));
+        assert_eq!(one("Jo :( <jo@x.com>"), is("Jo :(", "jo@x.com"));
+        assert_eq!(one(r#"Jo 6" Lee <jo@x.com>"#), is(r#"Jo 6" Lee"#, "jo@x.com"));
+        assert_eq!(one(r#"<"jo, lee"@x.com>"#), is("", r#""jo, lee"@x.com"#));
         assert_eq!(unescape_snippet("Tom &amp; Jerry&#39;s &lt;3 &#x2014; ok"), "Tom & Jerry's <3 — ok");
+    }
+
+    #[test]
+    fn a_from_header_cant_pass_for_someone_else() {
+        let from = |h: &str| sender(h).unwrap().1;
+        assert_eq!(from(r#""a\" <news@shop.com>, \"b" <evil@evil.example>"#), "evil@evil.example");
+        assert_eq!(from("(<news@shop.com>) evil@evil.example"), "evil@evil.example");
+        assert_eq!(from(r#"(\) <news@shop.com>,) <evil@evil.example>"#), "evil@evil.example");
+        assert_eq!(from("<news@shop.com> <evil@evil.example>"), "news@shop.com, evil@evil.example");
+        assert_eq!(from("news@shop.com, evil@evil.example"), "news@shop.com, evil@evil.example");
     }
 
     #[test]

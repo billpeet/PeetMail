@@ -1,4 +1,4 @@
-import { test, expect, row, selectedRow, selectWithKeys, snap, syncNow } from "./fixtures";
+import { test, expect, openSettings, row, selectedRow, selectWithKeys, snap, syncNow } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
@@ -78,6 +78,66 @@ test("archiving in the reader moves on to the next conversation", async ({ inbox
   await expect(selectedRow(page)).toHaveCount(0); // list isn't rendered in the reader
   await page.keyboard.press("Escape");
   await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", second!);
+});
+
+for (const [choice, what] of [["previous", "the one before"], ["list", "the list"]] as const) {
+  test(`after archiving you can go to ${what} instead`, async ({ inbox: page }) => {
+    await openSettings(page, "mail");
+    await page.getByTestId("after-triage-select").selectOption(choice);
+    await page.keyboard.press("Escape");
+    const ids = await page.getByTestId("thread-row").evaluateAll((rows) => rows.slice(0, 4).map((r) => r.getAttribute("data-conversation-id")!));
+    await row(page, ids[2]).click();
+    await expect(page.getByTestId("reader")).toBeVisible();
+    await page.keyboard.press("e");
+    if (choice === "previous") {
+      await expect(page.getByTestId("toast")).toContainText("Archived");
+      await expect(page.getByTestId("reader")).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", ids[1]);
+      // From the first there's nothing before it: back to the list.
+      await row(page, ids[0]).click();
+      await expect(page.getByTestId("reader")).toBeVisible();
+      await page.keyboard.press("e");
+    }
+    await expect(page.getByTestId("thread-list")).toBeVisible();
+    await expect(page.getByTestId("reader")).toHaveCount(0);
+    await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", choice === "previous" ? ids[1] : ids[3]);
+  });
+}
+
+test("Ctrl+U marks everything in the view as read, further down too, and one z undoes it", async ({ inbox: page, fake }, testInfo) => {
+  const unread = page.locator("[data-testid=thread-row][data-unread=true]");
+  await expect(unread.first()).toBeVisible();
+  // Another tab's mail is another view's.
+  const { ids: [other] } = await fake.control("deliver", { subject: "Sale", inference: "other" });
+  await syncNow(page, fake);
+  await snap(page, testInfo, "mark-view-read-button");
+  await page.keyboard.press("Control+u");
+  await expect(page.getByTestId("toast")).toContainText(/Marked \d+ conversations as read/);
+  await expect(unread).toHaveCount(0);
+  await page.keyboard.press("Shift+G");
+  await expect(unread).toHaveCount(0);
+  await expect(page.getByTestId("mark-view-read")).toHaveCount(0);
+  await expect.poll(async () => (await serverMessage(fake, "msg-invite")).isRead, { timeout: 15_000 }).toBe(true);
+  expect((await serverMessage(fake, other)).isRead).toBe(false);
+
+  await page.keyboard.press("z");
+  await page.keyboard.press("g");
+  await page.keyboard.press("g");
+  await expect(row(page, "conv-invite")).toHaveAttribute("data-unread", "true");
+  await expect.poll(async () => (await serverMessage(fake, "msg-invite")).isRead, { timeout: 15_000 }).toBe(false);
+
+  // A search is a view too, and the button does the same. Not before you've typed one.
+  await expect(page.getByTestId("mark-view-read")).toBeVisible();
+  await page.keyboard.press("/");
+  await expect(page.getByTestId("mark-view-read")).toHaveCount(0);
+  await page.keyboard.type("subject:design");
+  await expect(row(page, "conv-invite")).toHaveAttribute("data-unread", "true");
+  await page.getByTestId("mark-view-read").click();
+  await expect(row(page, "conv-invite")).toHaveAttribute("data-unread", "false");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await expect(row(page, "conv-hostile")).toHaveAttribute("data-unread", "true");
 });
 
 test("a stale delta can't undo a change that's still queued", async ({ inbox: page, fake }) => {

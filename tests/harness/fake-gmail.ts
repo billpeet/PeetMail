@@ -278,6 +278,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       failQuotaNext: 0,
       /** message id -> how many more GETs of it fail with 500. */
       failIds: {} as Record<string, number>,
+      /** Taking this message out of the inbox finds it just deleted on the phone: "busy" while it's turned down for quota, "between" just before it's done. */
+      trashedMeanwhile: null as { id: string; when: "busy" | "between" } | null,
       /** The primary calendar's conferenceProperties.allowedConferenceSolutionTypes. */
       conferenceTypes: ["hangoutsMeet"] as string[],
       /** The primary calendar's own reminders, on every events list. */
@@ -495,6 +497,12 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const msg = state.messages.get(m[1]);
       if (!msg) return reply(404, err(404, "Requested entity was not found."));
       const b = await readBody(req);
+      const trashed = state.config.trashedMeanwhile;
+      if (m[2] === "modify" && trashed?.id === msg.id && b.removeLabelIds?.includes("INBOX")) {
+        state.config.trashedMeanwhile = null;
+        changeLabels(msg, ["TRASH"], ["INBOX"]);
+        if (trashed.when === "busy") return reply(403, { error: { code: 403, message: "User Rate Limit Exceeded", errors: [{ reason: "userRateLimitExceeded" }] } }, { "Retry-After": "1" });
+      }
       if (m[2] === "modify") changeLabels(msg, b.addLabelIds ?? [], b.removeLabelIds ?? []);
       if (m[2] === "trash") changeLabels(msg, ["TRASH"], ["INBOX"]);
       if (m[2] === "untrash") changeLabels(msg, ["INBOX"], ["TRASH"]);
