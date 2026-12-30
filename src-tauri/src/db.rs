@@ -1982,6 +1982,102 @@ mod tests {
         assert_eq!(get_setting(&backup, "cache_days").unwrap().as_deref(), Some("before"));
     }
 
+    /// A mailbox as 0.2.0 left it (schema 13, the Stable release before 0.3.0), with every kind
+    /// of work it could have waiting, as that version wrote it.
+    fn stable_0_2_0(path: &Path, messages: i64) {
+        let mut c = Connection::open(path).unwrap();
+        migrate_to(&mut c, 13).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO accounts (id, provider, email, display_name, token_blob) VALUES (1, 'microsoft', 'a@work.example', 'Alex', x'01'), (2, 'google', 'b@gmail.example', NULL, x'02');
+               INSERT INTO settings (key, value) VALUES
+                 ('splits', '[{"name":"Team","query":"from:@work.example"}]'),
+                 ('snippets', '[{"name":"Thanks","body":"Thank you!"}]'),
+                 ('signatures', '[{"address":"a@work.example","html":"<p>Alex</p>","replies":true,"managed":false}]'),
+                 ('cache_days', '90');
+               INSERT INTO folders (id, account_id, remote_id, role, name, delta_link) VALUES
+                 (1, 1, 'INBOX', 'inbox', 'Inbox', 'link'), (2, 1, 'ARCH', 'archive', 'Archive', 'link'), (3, 2, 'gmail:inbox', 'inbox', 'Inbox', NULL);
+               INSERT INTO snoozes VALUES (1, 'c3', '2027-01-04T09:00:00.000Z');
+               INSERT INTO recent_opens VALUES (1, 'c1', '2026-12-01T00:00:00Z');
+               INSERT INTO events (id, account_id, remote_id, start_at, end_at, response, web_link) VALUES (1, 1, 'e1', '2027-01-04T09:00:00Z', '2027-01-04T10:00:00Z', 'accepted', 'https://x');
+               INSERT INTO calendar_sync VALUES (1, 'link', '2026-11-01', '2027-04-01');
+               INSERT INTO draft_files (id, name, mime, size, data) VALUES (7, 'plan.pdf', 'application/pdf', 3, x'010203');
+               INSERT INTO drafts (id, account_id, data, seq, remote_id, remote_version, dirty, hidden) VALUES
+                 (4, 1, '{"kind":"reply","referenceMessageId":2,"conversationId":"c2","to":"sam@x.example","cc":"","bcc":"","subject":"Re: Two","body":"Hi","html":"<p>Hi</p>","attachments":[{"id":7,"name":"plan.pdf","mime":"application/pdf","size":3}],"droppedAttachments":[],"imported":false}', 3, 'D4', 'v1', 0, 0),
+                 (5, 1, '{"kind":"new","subject":"Going"}', 1, NULL, NULL, 1, 1);"#,
+        )
+        .unwrap();
+        c.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO messages (id, account_id, folder_id, remote_id, conversation_id, subject, from_address, received_at, sort_at, preview)
+             SELECT i, 1 + (i % 10 = 0), CASE WHEN i % 10 = 0 THEN 3 ELSE 1 + i % 2 END, 'm' || i, 'c' || i, 'Subject ' || i, 'sam@x.example', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'A few words about ' || i FROM n",
+            [messages],
+        )
+        .unwrap();
+        c.execute("INSERT INTO message_bodies SELECT id, '<p>' || hex(zeroblob(1000)) || '</p>', 2007, '2026-12-01', '2026-12-01' FROM messages WHERE id % 3 = 0", []).unwrap();
+        c.execute("INSERT INTO message_invites (message_id, uid, method) VALUES (1, 'u', 'REQUEST')", []).unwrap();
+        for (remote, op, at) in [
+            (Some("m1"), r#"{"type":"setRead","value":true}"#, "2026-12-01"),
+            (Some("m1"), r#"{"type":"setFlag","value":true}"#, "2026-12-01"),
+            (Some("m3"), r#"{"type":"move","destination":"archive"}"#, "2026-12-01"),
+            (Some("m2"), r#"{"type":"send","kind":"reply","to":["sam@x.example"],"cc":[],"subject":"Re: Two","body":"Later","html":"<p>Later</p>","sendAt":"2099-01-01T09:00:00Z","referenceMessageId":2,"attachments":[{"id":7,"name":"plan.pdf","mime":"application/pdf","size":3}],"draftId":5}"#, "2099-01-01T09:00:00.000Z"),
+            (Some("e1"), r#"{"type":"respond","response":"accept"}"#, "2026-12-01"),
+            (Some("local:1"), r#"{"type":"createEvent","subject":"Lunch","start":"2027-01-04T01:00:00Z","end":"2027-01-04T02:00:00Z","allDay":false,"location":null,"timeZone":"UTC"}"#, "2026-12-01"),
+            (Some("e1"), r#"{"type":"updateEvent","changes":{"subject":"New","times":null,"location":null,"descriptionHtml":null,"attendees":null,"showAs":null,"reminder":{"minutes":15},"sensitivity":null}}"#, "2026-12-01"),
+            (Some("e1"), r#"{"type":"deleteEvent","cancel":true,"comment":"Sorry"}"#, "2026-12-01"),
+            (None, r#"{"type":"pushDraft","draft":4}"#, "2026-12-01"),
+            (Some("D9"), r#"{"type":"deleteDraft"}"#, "2026-12-01"),
+        ] {
+            c.execute("INSERT INTO outbox (account_id, remote_id, op, not_before) VALUES (1, ?1, ?2, ?3)", params![remote, op, at]).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_whole_mailbox_from_the_last_stable_release_upgrades_with_its_waiting_work() {
+        let tmp = TempDir::new("stable");
+        let path = tmp.0.join("peetmail.db");
+        stable_0_2_0(&path, 300);
+        let old = Connection::open(&path).unwrap();
+        let ops_of = |c: &Connection| -> Vec<(i64, Option<String>, String, String)> {
+            c.prepare("SELECT id, remote_id, op, not_before FROM outbox ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect()
+        };
+        let waiting = ops_of(&old);
+        drop(old);
+
+        let db = Db::open(&path).unwrap();
+        assert_eq!(backups(&tmp.0), ["peetmail.db.v13.bak"]);
+        db.with(|c| {
+            assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?, "ok");
+            assert!(!c.prepare("PRAGMA foreign_key_check")?.exists([])?, "a row whose owner is gone");
+            let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+            for (sql, n) in [
+                ("SELECT COUNT(*) FROM messages", 300),
+                ("SELECT COUNT(*) FROM message_bodies", 100),
+                ("SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'subject'", 300),
+                ("SELECT COUNT(*) FROM accounts WHERE token_blob IS NOT NULL", 2),
+                ("SELECT COUNT(*) FROM snoozes", 1),
+                ("SELECT COUNT(*) FROM recent_opens", 1),
+                ("SELECT COUNT(*) FROM event_view WHERE response = 'accepted'", 1),
+                ("SELECT COUNT(*) FROM draft_files WHERE data = x'010203'", 1),
+                ("SELECT COUNT(*) FROM settings WHERE key LIKE 'split:%' AND json_extract(value, '$.name') = 'Team'", 1),
+                ("SELECT COUNT(*) FROM settings WHERE key IN ('snippet:thanks', 'signature:a@work.example')", 2),
+            ] {
+                assert_eq!(count(sql)?, n, "{sql}");
+            }
+            assert_eq!(get_setting(c, "cache_days")?.as_deref(), Some("90"));
+
+            // Everything waiting is there, unchanged and in order, and this version can read it.
+            assert_eq!(ops_of(c), waiting);
+            let ops: Vec<crate::outbox::Op> = waiting.iter().map(|(_, _, op, _)| serde_json::from_str(op).unwrap_or_else(|e| panic!("{op}: {e}"))).collect();
+            assert_eq!(ops[2], crate::outbox::Op::move_to("archive"));
+            let crate::outbox::Op::Send(send) = &ops[3] else { panic!("{:?}", ops[3]) };
+            assert_eq!((send.send_at.as_deref(), send.attachments[0].id, send.draft_id), (Some("2099-01-01T09:00:00Z"), 7, Some(5)));
+            let draft = crate::drafts::get(c, 4)?.expect("the draft is still there");
+            assert_eq!((draft.doc.subject.as_str(), draft.doc.reference_message_id, draft.doc.attachments[0].id), ("Re: Two", Some(2), 7));
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn a_dev_copy_forgets_work_queued_for_the_server() {
         let db = Db::open_in_memory().unwrap();

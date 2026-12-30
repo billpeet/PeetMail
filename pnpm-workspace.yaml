@@ -9,3 +9,7 @@ allowBuilds:
   # esbuild (via drizzle-kit) only checks its binary in a postinstall script; the binary comes
   # from its platform package either way.
   esbuild: false
+
+overrides:
+  # drizzle-kit's loader pins a 0.18 with a dev server any website can read (GHSA-67mh-4wv8-2f99).
+  "@esbuild-kit/core-utils>esbuild": ^0.25.0
