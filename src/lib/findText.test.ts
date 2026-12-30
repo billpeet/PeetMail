@@ -15,6 +15,7 @@ describe("finding text in a message", () => {
   it("without case or accents, in order", () => {
     expect(find("<p>Budget and BUDGET</p><p>the budgets</p>", "budget")).toEqual(["Budget", "BUDGET", "budget"]);
     expect(find("<p>Café, cafe</p>", "CAFÉ")).toEqual(["Café", "cafe"]);
+    expect(find("<p>각 가 간</p>", "각")).toEqual(["각"]);
     expect(find("<p>Cafe\u0301 au lait</p>", "café au")).toEqual(["Cafe\u0301 au"]);
   });
 

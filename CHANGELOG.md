@@ -18,6 +18,8 @@ Unreleased into that version's section when cutting a stable release.
 - Block a sender with `B`: their mail goes to Junk. **Settings → Mail** lists who you've blocked. Muting and blocking work while PeetMail is running somewhere.
 - Images can always load from senders you trust: use the link above a message, or `I`. In Junk they still wait for you to ask.
 - Mark everything in a view as read with **Ctrl+U**, or the button above the list. `z` undoes it.
+- `z` takes back the last thing you did. Before, it took back a message you'd just sent, even if you had archived something since.
+- Replying from the list answers the newest message, also when it came after you last opened the conversation.
 - Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.
 - A message sent from an Outlook account goes out once, even if the connection drops just as it's sent. Before, one without attachments could go twice.
 - Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.

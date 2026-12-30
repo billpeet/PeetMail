@@ -38,6 +38,10 @@ pub enum Op {
         destination: String,
         #[serde(default, rename = "snoozedUntil", skip_serializing_if = "Option::is_none")]
         snoozed_until: Option<String>,
+        /// Only if it's still in this folder (its server id) by then: PeetMail's own move, of a
+        /// blocked sender's mail or a muted conversation's (screen.rs), never goes over yours.
+        #[serde(default, rename = "onlyFrom", skip_serializing_if = "Option::is_none")]
+        only_from: Option<String>,
     },
     Send(Draft),
     /// RSVP to a meeting; the outbox row's remote_id is the event's id.
@@ -257,7 +261,12 @@ const SERIES_OF_TARGET: &str =
 
 impl Op {
     pub fn move_to(destination: &str) -> Self {
-        Op::Move { destination: destination.into(), snoozed_until: None }
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: None }
+    }
+
+    /// A move that only happens if the message is still in `folder` (a server id).
+    pub fn move_from(folder: &str, destination: &str) -> Self {
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: Some(folder.into()) }
     }
 
     /// A move to a folder known by its id: one of the user's own, which can be deleted.
@@ -542,9 +551,11 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             }
             // The folder it was moved to is gone (deleted elsewhere meanwhile), so on the server
             // the message is still where it was; only a fresh sync shows it there again.
-            lost_move = result.is_err() && finished && row.op.moves_to_custom_folder();
+            // Or it was moved elsewhere first, and only a fresh sync says where.
+            let overtaken = result.as_ref().is_ok_and(|r| r[OVERTAKEN] == true);
+            lost_move = overtaken || result.is_err() && finished && row.op.moves_to_custom_folder();
             if lost_move {
-                if let (Op::Move { destination, snoozed_until: Some(until) }, Some(id)) = (&row.op, row.remote_id.as_deref()) {
+                if let (Op::Move { destination, snoozed_until: Some(until), .. }, Some(id)) = (&row.op, row.remote_id.as_deref()) {
                     crate::db::return_to_snoozed(c, row.account_id, id, destination, until)?;
                 }
                 crate::db::resync_account(c, row.account_id)?;
@@ -716,6 +727,20 @@ async fn execute_op(state: &AppState, row: &Row) -> Result<Value> {
     Ok(sent)
 }
 
+/// In the answer to a move that wasn't made, as the message is somewhere else by now.
+pub const OVERTAKEN: &str = "peetmailOvertaken";
+
+/// Whether a move that's only for mail still in `from` should go ahead: `at` is the folder
+/// it's in now. If not, gives what to answer: there already, or overtaken.
+pub fn still_there(from: &str, at: &str, destination: Option<&str>) -> std::result::Result<(), Value> {
+    if at == from {
+        Ok(())
+    } else {
+        // Another of your PCs screens it too, so being there already is common.
+        Err(if destination == Some(at) { Value::Null } else { json!({ OVERTAKEN: true }) })
+    }
+}
+
 async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
     if state.db.with(|c| crate::db::account_provider(c, row.account_id))? == "google" {
         return crate::gmail::execute(state, row.account_id, row.remote_id.as_deref(), &row.op).await;
@@ -730,7 +755,15 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             msg_url(rid()?),
             json!({ "flag": { "flagStatus": if *value { "flagged" } else { "notFlagged" } } }),
         ),
-        Op::Move { destination, .. } => {
+        Op::Move { destination, only_from, .. } => {
+            if let Some(from) = only_from {
+                let url = format!("{}?$select=parentFolderId", msg_url(rid()?));
+                let m = mail::graph_call(state, row.account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
+                let to = state.db.with(|c| crate::db::folder_by_role(c, row.account_id, destination))?.map(|f| f.remote_id);
+                if let Err(answer) = still_there(from, m["parentFolderId"].as_str().unwrap_or_default(), to.as_deref()) {
+                    return Ok(answer);
+                }
+            }
             let destination = if destination == crate::actions::SNOOZE_DEST {
                 snooze_folder(state, row.account_id).await?
             } else {
@@ -887,6 +920,11 @@ mod tests {
 
     #[test]
     fn only_moves_to_the_users_own_folders_can_lose_their_destination() {
+        assert_eq!(still_there("INBOX", "INBOX", Some("ARCHIVE")), Ok(()));
+        assert_eq!(still_there("INBOX", "ARCHIVE", Some("ARCHIVE")), Err(Value::Null), "another PC moved it there");
+        assert_eq!(still_there("INBOX", "TRASH", Some("ARCHIVE")), Err(json!({ OVERTAKEN: true })), "you deleted it meanwhile");
+        // Queued by a version before this one.
+        assert_eq!(serde_json::from_str::<Op>(r#"{"type":"move","destination":"inbox"}"#).unwrap(), Op::move_to("inbox"));
         let moves = |d: &str| Op::move_to(d).moves_to_custom_folder();
         for known in ["inbox", "archive", "deleteditems", "junkemail", crate::actions::SNOOZE_DEST] {
             assert!(!moves(known), "{known}");

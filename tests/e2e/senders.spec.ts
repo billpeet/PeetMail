@@ -106,6 +106,22 @@ test("blocking the only sender of an open conversation moves on, and z brings it
   await expect(row(page, "conv-gutters")).toBeVisible();
 });
 
+test("mail you deleted elsewhere before PeetMail could move it stays deleted", async ({ inbox: page, fake }) => {
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("Shift+M");
+  await inFolder(fake, "msg-plain", "archive");
+  // The server can't take changes when the reply comes in, and you delete it in Outlook.
+  await fake.control("config", { failWrites: 503 });
+  const { ids: [reply] } = await fake.control("deliver", { subject: "Re: Weekend plans", conversationId: "conv-plain" });
+  await syncNow(page, fake);
+  await expect.poll(() => folderConversations(page, "archive")).toContain("conv-plain");
+  await fake.control("move", { id: reply, folder: "deleteditems" });
+  await fake.control("config", { failWrites: 0 });
+  await syncNow(page, fake);
+  await expect.poll(() => folderConversations(page, "deleteditems"), { timeout: 20_000 }).toContain("conv-plain");
+  expect(await folderOf(fake, reply)).toBe("AAMkAGI2-deleted");
+});
+
 test("images from a sender you trust always load, but not in Junk, and I stops it", async ({ inbox: page, fake }, testInfo) => {
   const news = (subject: string, folder?: string) =>
     fake.control("deliver", { subject, conversationId: `conv-${subject}`, folder, from: ["The Weekly", "News@weekly.example"], body: `<p>Issue ${subject}</p><img src="${fake.origin}/img/${subject}.png" width="40" height="40">` });

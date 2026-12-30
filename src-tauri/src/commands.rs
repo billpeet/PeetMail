@@ -472,7 +472,8 @@ pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     Ok(ActionOutcome { label: Some(label), changed })
 }
 
-/// Marks every conversation in a view (see `list_threads`) as read, as one undo step.
+/// Marks everything in a view (see `list_threads`) as read, as one undo step. Only what the
+/// view shows: not the rest of a conversation, in another folder or tab.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn mark_view_read(
@@ -487,8 +488,8 @@ pub fn mark_view_read(
 ) -> Result<ActionOutcome> {
     let (scope, filter) = View { folder_id, mailbox, query, split, hidden, with_server }.resolve(&state)?;
     let entries = state.db.with(|c| {
-        let targets = db::unread_threads(c, scope, &filter)?;
-        actions::apply_many(c, &targets, Action::MarkRead, None)
+        let unread = db::unread_messages(c, scope, &filter)?;
+        actions::mark_read(c, unread)
     })?;
     let changed = entries.len();
     if changed == 0 {

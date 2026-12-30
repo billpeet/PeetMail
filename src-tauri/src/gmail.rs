@@ -1008,8 +1008,20 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         Op::SetFlag { value } => {
             if *value { modify(state, account_id, rid()?, &["STARRED"], &[]).await } else { modify(state, account_id, rid()?, &[], &["STARRED"]).await }
         }
-        Op::Move { destination, .. } => {
+        Op::Move { destination, only_from, .. } => {
             let id = rid()?;
+            if let Some(from) = only_from {
+                let m = call(state, account_id, Method::GET, &format!("{}/messages/{id}?format=minimal", base()), None).await?;
+                let labels: Vec<&str> = m["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let (at, to) = state.db.with(|c| {
+                    let snoozed = db::get_setting(c, &snooze_label_key(account_id))?;
+                    let id_of = |role: Option<&str>| -> Result<Option<String>> { Ok(role.map(|r| db::folder_by_role(c, account_id, r)).transpose()?.flatten().map(|f| f.remote_id)) };
+                    Ok((id_of(role_for(&labels, snoozed.as_deref()))?, id_of(Some(destination))?))
+                })?;
+                if let Err(answer) = crate::outbox::still_there(from, at.as_deref().unwrap_or_default(), to.as_deref()) {
+                    return Ok(answer);
+                }
+            }
             match destination.as_str() {
                 // SPAM comes off on the way to Archive (undoing "spam" on archived mail), and a
                 // snooze's label: with it, the next sync would put the message back in Snoozed.

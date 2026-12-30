@@ -23,8 +23,9 @@ const IMAGES: &str = "image_sender:";
 /// `muted:<your address>:<conversation id>` → `Since`. Account ids are each device's own.
 const MUTED: &str = "muted:";
 
-/// The newest mail there was when the rule was made. Only what came later is screened: what's
-/// older is where you left it, also when it's fetched afresh.
+/// The newest mail there was when the rule was made, from anyone: when that was, by the mail
+/// server's clock. Only what came later is screened: what's older is where you left it, also
+/// when it's fetched afresh, or comes with an account you add later.
 #[derive(Debug, Serialize, Deserialize)]
 struct Since {
     since: String,
@@ -101,10 +102,23 @@ fn email_of(conn: &Connection, account_id: i64) -> Result<String> {
     Ok(conn.query_row("SELECT email FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?)
 }
 
+fn time(at: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// A rule made now. Mail dated ahead can't put it in the future.
+fn from_now(conn: &Connection) -> Result<String> {
+    let now = chrono::Utc::now();
+    let newest: Option<String> = conn.query_row("SELECT MAX(received_at) FROM messages", [], |r| r.get(0))?;
+    let since = newest.as_deref().and_then(time).map_or(now, |t| t.min(now));
+    Ok(serde_json::to_string(&Since { since: since.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string() })?)
+}
+
 /// Whether mail received then came after the rule at `key` was made. False without one.
 fn applies(conn: &Connection, key: &str, received_at: &str) -> Result<bool> {
     let Some(rule) = db::get_setting(conn, key)? else { return Ok(false) };
-    Ok(serde_json::from_str::<Since>(&rule).is_ok_and(|s| received_at > s.since.as_str()))
+    let since = serde_json::from_str::<Since>(&rule).ok().and_then(|s| time(&s.since));
+    Ok(time(received_at).zip(since).is_some_and(|(at, since)| at > since))
 }
 
 pub fn is_muted(conn: &Connection, email: &str, conversation_id: &str) -> Result<bool> {
@@ -114,8 +128,13 @@ pub fn is_muted(conn: &Connection, email: &str, conversation_id: &str) -> Result
 /// Stores a message a sync brought in, and if it's new, takes it out of the inbox when its
 /// sender is blocked or its conversation muted.
 pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpsert) -> Result<()> {
+    // Here only for an open server search, it's new to sync all the same.
     let known = conn
-        .query_row("SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2", params![account_id, m.remote_id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM messages m WHERE account_id = ?1 AND remote_id = ?2 AND NOT EXISTS (SELECT 1 FROM search_cache s WHERE s.message_id = m.id AND s.added = 1)",
+            params![account_id, m.remote_id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some();
     db::upsert_message(conn, account_id, folder_id, m)?;
@@ -124,14 +143,14 @@ pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpse
     }
     let row = conn
         .query_row(
-            "SELECT m.id, m.conversation_id, COALESCE(m.from_address, ''), m.received_at, f.role, a.email
+            "SELECT m.id, m.conversation_id, COALESCE(m.from_address, ''), m.received_at, f.role, a.email, f.remote_id
              FROM messages m JOIN folders f ON f.id = m.folder_id JOIN accounts a ON a.id = m.account_id
              WHERE m.account_id = ?1 AND m.remote_id = ?2",
             params![account_id, m.remote_id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?)),
         )
         .optional()?;
-    let Some((id, conversation_id, from, received_at, role, email)) = row else { return Ok(()) };
+    let Some((id, conversation_id, from, received_at, role, email, folder)) = row else { return Ok(()) };
     let inbox = role.as_deref() == Some("inbox");
     // A custom folder (no role): one of your rules on the server filed it.
     let (to, name) = if (inbox || role.is_none()) && applies(conn, &format!("{BLOCKED}{}", clean(&from)), &received_at)? {
@@ -143,7 +162,7 @@ pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpse
     };
     let target = db::ensure_local_folder(conn, account_id, to, name)?.id;
     db::set_folder(conn, id, target)?;
-    outbox::enqueue(conn, account_id, Some(&m.remote_id), &Op::move_to(to), std::time::Duration::ZERO)?;
+    outbox::enqueue(conn, account_id, Some(&m.remote_id), &Op::move_from(&folder, to), std::time::Duration::ZERO)?;
     Ok(())
 }
 
@@ -158,9 +177,8 @@ pub fn mute(conn: &mut Connection, targets: &[(i64, String)], on: bool, view: Op
             changes.push(change(&tx, key, None)?);
             continue;
         }
-        let since: Option<String> =
-            tx.query_row("SELECT MAX(received_at) FROM messages WHERE account_id = ?1 AND conversation_id = ?2", params![account_id, conversation_id], |r| r.get(0))?;
-        changes.push(change(&tx, key, Some(serde_json::to_string(&Since { since: since.unwrap_or_default() })?))?);
+        let rule = from_now(&tx)?;
+        changes.push(change(&tx, key, Some(rule))?);
         let entry = actions::apply_in(&tx, *account_id, conversation_id, Action::Archive, view)?;
         if !entry.is_empty() {
             entries.push(entry);
@@ -187,8 +205,8 @@ pub fn block(conn: &mut Connection, account_id: i64, message_id: i64) -> Result<
     if db::list_accounts(&tx)?.iter().any(|a| clean(&a.email) == from) {
         return Err(AppError::Other("that's your own address".into()));
     }
-    let since: Option<String> = tx.query_row("SELECT MAX(received_at) FROM messages WHERE lower(from_address) = ?1", [&from], |r| r.get(0))?;
-    let rule = change(&tx, format!("{BLOCKED}{from}"), Some(serde_json::to_string(&Since { since: since.unwrap_or_default() })?))?;
+    let since = from_now(&tx)?;
+    let rule = change(&tx, format!("{BLOCKED}{from}"), Some(since))?;
     let entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
     tx.commit()?;
     Ok((from, entry, rule))
@@ -305,6 +323,46 @@ mod tests {
             // Undone after that, the rule stays off, and her message comes back.
             actions::undo_group(c, &UndoGroup { label: String::new(), entries: vec![entry], rules: vec![rule] })?;
             assert_eq!((place(c, "m2").as_deref(), rules(c)?.blocked.len()), (Some("inbox"), 0));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn only_mail_from_after_the_rule_is_screened() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox) = setup(c)?;
+            // The newest mail here says when it was made, though Sam last wrote long before.
+            store(c, a, inbox, &message("x", "c7", "jo@x.com", "2026-12-20T10:00:00Z"))?;
+            let m1: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'm1'", [], |r| r.get(0))?;
+            block(c, a, m1)?;
+            // An account added later brings old mail from him, and then new.
+            let b = db::upsert_account(c, "google", "b@y.com", None, b"t")?.id;
+            let theirs = db::insert_folder(c, b, "INBOX", "inbox", "Inbox")?.id;
+            store(c, b, theirs, &message("old", "c8", "sam@x.com", "2026-12-10T10:00:00Z"))?;
+            store(c, b, theirs, &message("new", "c9", "sam@x.com", "2026-12-20T10:00:00.500Z"))?;
+            assert_eq!((place(c, "old").as_deref(), place(c, "new").as_deref()), (Some("inbox"), Some(JUNK_ROLE)));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_a_server_search_found_first_is_screened_when_a_sync_brings_it() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox) = setup(c)?;
+            let m1: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'm1'", [], |r| r.get(0))?;
+            block(c, a, m1)?;
+            let new = message("found", "c7", "sam@x.com", "2026-11-05T10:00:00Z");
+            db::keep_search_result(c, a, inbox, &new, true)?;
+            assert_eq!(place(c, "found").as_deref(), Some("inbox"));
+            store(c, a, inbox, &new)?;
+            assert_eq!(place(c, "found").as_deref(), Some(JUNK_ROLE));
+            // Only if it's still in the inbox by then.
+            let op: String = c.query_row("SELECT op FROM outbox WHERE remote_id = 'found'", [], |r| r.get(0))?;
+            assert_eq!(serde_json::from_str::<Op>(&op)?, Op::move_from("INBOX", JUNK_ROLE));
             Ok(())
         })
         .unwrap();

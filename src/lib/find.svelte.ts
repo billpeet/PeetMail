@@ -25,6 +25,9 @@ class Find {
   #matches: Match[] = [];
   /** What was open before every message was. */
   #before = new Set<number>();
+  /** Every message it has opened, once each: one you fold stays folded. */
+  #seen = new Set<number>();
+  #conversation: string | null = null;
   #queued = false;
   /** The conversation's scroll box. */
   scroller: HTMLElement | null = null;
@@ -40,8 +43,19 @@ class Find {
     this.open = true;
     this.#stepped = false;
     this.#before = new Set(mail.expanded);
-    mail.expanded = new Set(mail.thread.map((m) => m.id));
+    this.#seen = new Set();
+    this.#conversation = mail.threadFor;
+    this.openNew();
     this.#search();
+  }
+
+  /** Opens the messages that weren't there yet: all of them at first, then any that come in. */
+  openNew() {
+    if (!this.open || mail.threadFor !== this.#conversation) return;
+    const fresh = mail.thread.map((m) => m.id).filter((id) => !this.#seen.has(id));
+    if (!fresh.length) return;
+    for (const id of fresh) this.#seen.add(id);
+    mail.expanded = new Set([...mail.expanded, ...fresh]);
   }
 
   /** Closes it. The messages it opened fold again, except the one with the match you're at. */
@@ -53,7 +67,7 @@ class Find {
     this.#matches = [];
     this.count = 0;
     this.at = -1;
-    if (mail.thread.some((m) => this.#before.has(m.id))) {
+    if (mail.threadFor === this.#conversation) {
       mail.expanded = new Set(mail.thread.map((m) => m.id).filter((id) => this.#before.has(id) || id === here));
     }
   }

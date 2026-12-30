@@ -791,6 +791,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         return reply(204, "");
       }
       if (url.searchParams.get("$select")?.startsWith("isDraft")) return reply(200, { id: msg.id, isDraft: false, sentDateTime: msg.receivedDateTime });
+      if (url.searchParams.get("$select") === "parentFolderId") return reply(200, { id: msg.id, parentFolderId: msg.parentFolderId });
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
       const fields = (url.searchParams.get("$select") ?? "body").split(",");
       return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });

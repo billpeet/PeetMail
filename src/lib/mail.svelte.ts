@@ -182,6 +182,15 @@ export type MailingList = { messageId: number; accountId: number; name: string; 
 
 export type Toast = { text: string; undo?: boolean; error?: boolean };
 
+/** Where you were before an action, by conversation key (MailStore.#place). */
+interface Place {
+  movedOn: number;
+  pinned: ThreadRow | RecentOpen | null;
+  current: string | null;
+  /** The conversations above the current one, nearest first. */
+  above: string[];
+}
+
 class MailStore {
   boot = $state<Bootstrap | null>(null);
   /** Signed-in accounts; their inboxes make up the unified inbox. */
@@ -356,6 +365,8 @@ class MailStore {
   scheduled = $state.raw<QueuedSend[]>([]);
   /** The send that `z` takes back while its toast is up. */
   #lastSend: { id: number; until: number } | null = null;
+  /** Things done since then that undo takes back first. */
+  #sinceSend = 0;
   toast = $state<Toast | null>(null);
   outbox = $state<OutboxStatus>({ pending: 0, failed: 0, lastError: null });
   /** True once changes have been waiting a while (slow or offline); routine 2s sends stay quiet. */
@@ -706,6 +717,7 @@ class MailStore {
     const seq = ++this.#listSeq;
     const folderForSplits = null; // split tabs count the unified inbox
     const count = Math.max(PAGE, this.threads.length);
+    const view = this.#viewKey;
     let [splits, rows, recent] = await Promise.all([
       api.listSplits(folderForSplits, this.hiddenIds),
       this.#rows(count),
@@ -715,6 +727,7 @@ class MailStore {
     // The selection as it is now, not when the refresh started: j/k pressed while it was in
     // flight (a sync landing mid-navigation) must not be undone.
     const keep = this.current;
+    this.#listed = view;
     this.recent = recent;
     this.splits = splits;
     if (this.splitIndex >= splits.length) this.splitIndex = 0;
@@ -815,6 +828,10 @@ class MailStore {
     this.checked = selection.all(this.threads);
   }
 
+  /** The view (`#viewKey`) the rows in the list came from: it lags while another loads, or
+   * while you type a search. */
+  #listed = $state<string | null>(null);
+
   /** What the list shows; a change means another view. */
   get #viewKey(): string {
     return JSON.stringify([this.mailbox, this.folderId, this.splitIndex, this.search, this.hiddenIds]);
@@ -822,6 +839,7 @@ class MailStore {
 
   /** Acts on every selected conversation as one undo step. */
   async #actOnBatch(rows: ThreadRow[], action: Action) {
+    const place = this.#place();
     try {
       const out = await api.threadsAction(rows.map(ref), action, this.#viewedFolder);
       const removal = REMOVALS.includes(action);
@@ -829,7 +847,7 @@ class MailStore {
       if (removal) this.checked = new Set();
       this.showToast(out.label ? { text: out.label, undo: true } : { text: "Nothing to change" });
       await this.refresh();
-      if (removal) await this.#afterRemoval();
+      if (removal) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -843,6 +861,7 @@ class MailStore {
   }
 
   select(index: number) {
+    this.#movedOn++;
     this.pinned = null;
     if (!this.threads.length) return;
     this.selected = Math.max(0, Math.min(index, this.threads.length - 1));
@@ -880,6 +899,7 @@ class MailStore {
 
   /** Mouse: click a row to open it (in the preview layout, to preview it). */
   async openAt(index: number) {
+    this.#movedOn++;
     this.pinned = null;
     this.clearChecked(); // a plain click shows that one conversation
     this.selected = Math.max(0, Math.min(index, this.threads.length - 1));
@@ -929,6 +949,7 @@ class MailStore {
     await this.endSearch(); // its results aren't the mailbox's list
     const index = this.threads.findIndex((t) => t.conversationId === r.conversationId && t.accountId === r.accountId);
     if (index >= 0) return this.openAt(index);
+    this.#movedOn++;
     this.pinned = r;
     await this.open();
   }
@@ -954,6 +975,7 @@ class MailStore {
 
   back() {
     this.#navSeq++;
+    this.#movedOn++;
     this.view = "list";
     this.focusedId = null;
     this.#unpin();
@@ -970,6 +992,7 @@ class MailStore {
 
   /** Shows a mailbox (Inbox opens on the tab you were on), or the custom folder `folderId`. */
   async goTo(mailbox: MailView, folderId = mailbox === "folder" ? this.folderId : null) {
+    this.#leaveView();
     this.clearChecked();
     this.search = null;
     this.#closeServerSearch();
@@ -989,6 +1012,7 @@ class MailStore {
 
   async switchSplit(index: number) {
     if (!this.splits.length) return;
+    this.#leaveView();
     this.search = null;
     this.clearChecked();
     this.#closeServerSearch();
@@ -1010,7 +1034,16 @@ class MailStore {
   }
 
 
+  /** To another list: what you did in the conversation on screen stays behind. */
+  #leaveView() {
+    this.#movedOn++;
+    this.focusedId = null;
+    // Images were loaded for what was on screen; in Junk the conversation can hold others.
+    this.imagesFor = null;
+  }
+
   startSearch() {
+    this.#leaveView();
     this.search = this.search ?? "";
     this.view = "list";
   }
@@ -1095,40 +1128,55 @@ class MailStore {
       else this.showToast({ text: "That's a draft: Enter opens it, # discards it" });
       return;
     }
-    const above = this.#above;
+    const place = this.#place();
     try {
       const out = await api.threadAction(t.accountId, t.conversationId, action, undoable, this.#viewedFolder);
       if (out.label && !quiet) this.showToast({ text: out.label, undo: undoable });
       // mail-changed triggers the refresh; do it now too so the list never lags a keypress.
       await this.refresh();
-      if (REMOVALS.includes(action)) await this.#afterRemoval(above);
+      if (REMOVALS.includes(action)) await this.#afterRemoval(place, out.changed > 0);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
   }
 
-  /** The conversation above the current one, before an action takes that out of the list:
-   * where to go next, if you've chosen to go to the previous one. */
-  get #above(): ThreadRow | null {
-    if (this.pinned) return null;
-    return this.threads.slice(0, this.selected).findLast((t) => t.draftId === undefined) ?? null;
+  /** Counts the times you've gone somewhere: an action still under way then leaves you there. */
+  #movedOn = 0;
+
+  /** Where you are, before an action that may take conversations out of the list. */
+  #place(): Place {
+    const { current, pinned } = this;
+    return {
+      movedOn: this.#movedOn,
+      pinned,
+      current: current && selection.keyOf(current),
+      above: pinned ? [] : this.threads.slice(0, this.selected).filter((t) => t.draftId === undefined).map(selection.keyOf).reverse(),
+    };
+  }
+
+  #indexOf(key: string | null | undefined): number {
+    return key ? this.threads.findIndex((t) => selection.keyOf(t) === key) : -1;
   }
 
   /**
-   * The current conversation just left the list (archived, deleted, snoozed). In the reader,
-   * go where Settings → Mail says: the next one, the previous one (`above`), or the list. A
-   * pinned conversation (opened from Recent Opens or Snoozed) always returns to the list.
+   * An action that takes conversations out of the list (archived, deleted, snoozed) is done.
+   * If the current one went, go where Settings → Mail says: the next one, the one before
+   * (`place`, from before), or, in the reader, the list. If it's still listed (All mail, a
+   * search), only "the list" goes anywhere. A pinned conversation (opened from Recent Opens
+   * or Snoozed) always returns to the list. `changed`: the action did something.
    */
-  async #afterRemoval(above: ThreadRow | null = null) {
+  async #afterRemoval(place: Place, changed = true) {
+    if (place.movedOn !== this.#movedOn) return; // you've gone somewhere yourself meanwhile
     const then = this.boot?.preferences.afterTriage ?? "next";
     const reading = this.view === "reader";
     if (reading && this.pinned) return this.back();
-    if (then === "previous" && !this.pinned) {
-      const at = above ? this.threads.findIndex((t) => selection.keyOf(t) === selection.keyOf(above)) : -1;
-      if (at >= 0) this.selected = at;
+    const gone = this.#indexOf(place.current) < 0;
+    if (then === "previous" && gone && !this.pinned) {
+      const at = place.above.map((key) => this.#indexOf(key)).find((i) => i >= 0);
+      if (at !== undefined) this.selected = at;
       else if (reading) this.back(); // it was the first: there's nothing before it
     }
-    if (reading && then === "list") this.back();
+    if (reading && then === "list" && (gone || changed)) this.back();
     if (this.view === "reader") {
       if (this.current) await this.open();
     } else if (this.previewing) {
@@ -1139,17 +1187,15 @@ class MailStore {
   /** Runs what may take the current conversation out of the list, and moves on if it did. A
    * pinned one isn't in the list: it's left if `archives`, or if nothing of it is left to show. */
   async #movingOn(archives: boolean, run: () => Promise<void>) {
-    const { current, pinned } = this;
-    const above = this.#above;
-    const listed = () => !!current && this.threads.some((t) => selection.keyOf(t) === selection.keyOf(current));
-    const was = listed();
+    const place = this.#place();
+    const was = this.#indexOf(place.current) >= 0;
     await run();
-    if (pinned && pinned !== this.pinned) return; // you've moved on yourself
-    if (pinned ? archives || !this.thread.length : was && !listed()) await this.#afterRemoval(above);
+    if (place.pinned ? archives || !this.thread.length : was && this.#indexOf(place.current) < 0) await this.#afterRemoval(place);
   }
 
   /** ctrl+u: marks everything in the view as read, however much of it is loaded. */
   async markViewRead() {
+    if (!this.#viewShown) return; // it would be about mail that isn't on screen
     const { mailbox, query, split, folderId } = this.listQuery;
     try {
       const out = await api.markViewRead(mailbox, query, split, this.hiddenIds, this.#withServer, folderId ?? null);
@@ -1160,9 +1206,14 @@ class MailStore {
     }
   }
 
+  /** The list shows the view that's chosen. Not while it loads, nor with a search box still empty. */
+  get #viewShown(): boolean {
+    return this.#listed === this.#viewKey && this.search?.trim() !== "";
+  }
+
   /** The view has unread mail to mark as read (as far as it's loaded, outside the inbox). */
   get hasUnread(): boolean {
-    if (this.#special) return false;
+    if (this.#special || !this.#viewShown) return false;
     if (this.search === null && this.mailbox === "inbox") return (this.splits[this.splitIndex]?.unread ?? 0) > 0;
     return this.threads.some((t) => t.unreadCount > 0);
   }
@@ -1194,10 +1245,16 @@ class MailStore {
     return !!address && this.#images.has(address.toLowerCase());
   }
 
-  /** The message whose sender B and I are about: the one you're on, else the newest received. */
+  /** The message whose sender B and I are about: the one you're on, else the newest received.
+   * None if you're on one of your own: it would be somebody you're not looking at. */
   get senderMessage(): MessageRow | undefined {
     const focused = this.focusedMessage;
-    return focused && this.#received(focused) ? focused : this.thread.findLast(this.#received);
+    return focused ? (this.#received(focused) ? focused : undefined) : this.thread.findLast(this.#received);
+  }
+
+  /** A conversation is on screen, with its messages: in the reader, or beside the list. */
+  get #onScreen(): boolean {
+    return this.view === "reader" || (this.view === "list" && this.previewing);
   }
 
   /** M: mutes the selection or the current conversation, or unmutes it if it's all muted. */
@@ -1221,18 +1278,19 @@ class MailStore {
   async toggleBlock() {
     const t = this.current;
     if (!t || t.draftId !== undefined) return;
-    // From the list alone the conversation isn't loaded.
-    if (this.threadFor !== t.conversationId) {
+    // From the list alone the conversation isn't loaded, or was before its newest reply came.
+    // The one the row shows is meant.
+    if (!this.#onScreen || this.threadFor !== t.conversationId) {
       const thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
       if (this.current?.conversationId !== t.conversationId) return;
-      const m = thread.findLast(this.#received);
-      return this.#block(t, m);
+      const shown = thread.find((m) => m.id === t.messageId);
+      return this.#block(t, shown && this.#received(shown) ? shown : thread.findLast(this.#received));
     }
     return this.#block(t, this.senderMessage);
   }
 
   async #block(t: ThreadRow, m: MessageRow | undefined) {
-    if (!m?.fromAddress) return this.showToast({ text: "Nobody else has written in this conversation" });
+    if (!m?.fromAddress) return this.showToast({ text: this.#noSender });
     if (this.isBlocked(m.fromAddress)) return this.unblock(m.fromAddress);
     await this.#movingOn(false, async () => {
       try {
@@ -1243,6 +1301,10 @@ class MailStore {
         this.showToast({ text: String(e), error: true });
       }
     });
+  }
+
+  get #noSender(): string {
+    return this.focusedMessage ? "That message is from you" : "Nobody else has written in this conversation";
   }
 
   async unblock(address: string) {
@@ -1257,7 +1319,7 @@ class MailStore {
 
   /** I: pictures from the sender of the message you're on always load from now on, or don't. */
   async toggleSenderImages(address = this.senderMessage?.fromAddress) {
-    if (!address) return;
+    if (!address) return this.showToast({ text: this.#noSender });
     const on = !this.alwaysLoadsImages(address);
     try {
       await api.alwaysLoadImages(address, on);
@@ -1273,7 +1335,7 @@ class MailStore {
   // ---------- moving through the messages of a conversation ----------
 
   get focusedMessage(): MessageRow | undefined {
-    return this.focusedId === null ? undefined : this.thread.find((m) => m.id === this.focusedId);
+    return this.focusedId === null || !this.#onScreen ? undefined : this.thread.find((m) => m.id === this.focusedId);
   }
 
   /** Where you are in the conversation: the message you're on, else the first one open. */
@@ -1392,14 +1454,14 @@ class MailStore {
     if (!targets.length) return;
     const cur = this.current;
     const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
-    const above = this.#above;
+    const place = this.#place();
     try {
       const out = await api.moveThreads(targets.map(ref), f.id, this.#openedFrom);
       this.clearChecked();
       this.showToast(out.label ? { text: out.label, undo: true } : { text: `Nothing to move to ${folderLabel(f)}. Mail you sent stays in Sent.` });
       if (!out.changed) return;
       await this.refresh();
-      if (wasCurrent) await this.#afterRemoval(above);
+      if (wasCurrent) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1490,7 +1552,7 @@ class MailStore {
     if (!targets.length) return;
     const cur = this.current;
     const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
-    const above = this.#above;
+    const place = this.#place();
     // Close at once, so keys typed straight after (g h, j) aren't swallowed by the dialog.
     if (this.overlay === "snooze") this.overlay = null;
     this.snoozeTargets = [];
@@ -1505,7 +1567,7 @@ class MailStore {
       if (out.label) this.showToast({ text: `Snoozed${what} until ${formatSendAt(until.toISOString())}`, undo: true });
       await this.refresh();
       this.refreshSnoozed();
-      if (wasCurrent) await this.#afterRemoval(above);
+      if (wasCurrent) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1541,14 +1603,14 @@ class MailStore {
     const cur = this.current;
     const listed = () => !!cur && this.threads.some((t) => t.accountId === cur.accountId && t.conversationId === cur.conversationId);
     const was = listed();
-    const above = this.#above;
+    const place = this.#place();
     try {
       const out = await api.remindThreads(targets.map(ref), until?.toISOString() ?? null);
       this.clearChecked();
       if (out.label) this.showToast({ text: until ? `You'll be reminded ${formatSendAt(until.toISOString())} if nobody replies` : out.label, undo: true });
       await Promise.all([this.refresh(), this.refreshSnoozed()]);
       // One that was here because nobody replied has gone again.
-      if (was && !listed()) await this.#afterRemoval(above);
+      if (was && !listed()) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1558,14 +1620,14 @@ class MailStore {
   async unsnooze(t: ThreadRow | null = null) {
     const targets = t ? [t] : this.batching ? this.batch : this.current ? [this.current] : [];
     if (!targets.length) return;
-    const above = this.#above;
+    const place = this.#place();
     try {
       for (const x of targets) await api.unsnoozeThread(x.accountId, x.conversationId);
       this.clearChecked();
       this.showToast({ text: targets.length > 1 ? `${targets.length} conversations back in your inbox` : "Back in your inbox" });
       await this.refresh();
       this.refreshSnoozed();
-      await this.#afterRemoval(above);
+      await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1653,7 +1715,8 @@ class MailStore {
 
   async undo() {
     const s = this.#lastSend;
-    if (s && Date.now() < s.until) {
+    // Newest first: what you've done since the send comes back before it does.
+    if (s && Date.now() < s.until && !this.#sinceSend) {
       this.#lastSend = null;
       const ok = await this.unsend(s.id).catch(() => false);
       this.showToast(ok ? { text: "Send undone" } : { text: "Too late: it's already been sent", error: true });
@@ -1661,6 +1724,7 @@ class MailStore {
     }
     try {
       const label = await api.undo();
+      if (this.#sinceSend) this.#sinceSend--;
       this.showToast({ text: label ? `Undid: ${label[0].toLowerCase()}${label.slice(1)}` : "Nothing to undo" });
       await Promise.all([this.refresh(), this.refreshRules()]);
       this.refreshSnoozed();
@@ -1670,6 +1734,7 @@ class MailStore {
   }
 
   showToast(t: Toast) {
+    if (t.undo) this.#sinceSend++;
     // A routine toast ("Created") mustn't wipe an error that has only just appeared.
     if (!t.error && this.toast?.error && Date.now() - this.#toastAt < 2000) return;
     this.toast = t;
@@ -1859,15 +1924,17 @@ class MailStore {
     // it, like Superhuman. Something else starts anew, keeping that one as a draft.
     const family = (k: DraftKind) => (k === "forward" ? "forward" : "reply");
     const focused = this.threadFor === t.conversationId ? this.focusedMessage : undefined;
-    // Nor is one to another message than the one you've gone to. (Outlook and Gmail don't
-    // always say which a draft answers.)
-    const carriesOn = (d: { kind: DraftKind; referenceMessageId: number | null }) =>
-      family(d.kind) === family(kind) && (!focused || d.referenceMessageId === null || d.referenceMessageId === focused.id);
+    // Nor is one to another message than the one you've gone to. One started in Outlook or
+    // Gmail doesn't always say which it answers: then who it's to has to fit.
+    const answers = (d: { to: string; referenceMessageId: number | null }, m: MessageRow) =>
+      d.referenceMessageId === null ? !!m.fromAddress && d.to.toLowerCase().includes(m.fromAddress.toLowerCase()) : d.referenceMessageId === m.id;
+    const carriesOn = (d: { kind: DraftKind; to: string; referenceMessageId: number | null }) => family(d.kind) === family(kind) && (!focused || answers(d, focused));
     const open = this.#composer;
     if (open && this.composerInline && carriesOn(open)) return this.focusComposer();
     const existing = this.draftFor(t.accountId, t.conversationId);
     if (existing && carriesOn(existing.draft)) return this.openDraft(existing);
-    const msgs = this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+    // In the list alone, what's loaded can be from before its newest reply came.
+    const msgs = this.#onScreen && this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     // Reply to the newest message someone else sent, if there is one.
     const me = account.email.toLowerCase();
     const ref = focused ?? [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
@@ -1953,6 +2020,7 @@ class MailStore {
     // Undo works while the toast is up, and never after the message has gone.
     this.#lastSend = { id: out.id, until: Date.now() + (out.scheduled ? TOAST_MS : Math.max(0, delayMs)) };
     this.showToast({ text, undo: out.scheduled || delayMs > 0 });
+    this.#sinceSend = 0;
     this.refreshScheduled();
   }
 

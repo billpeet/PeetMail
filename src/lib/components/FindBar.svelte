@@ -20,6 +20,11 @@
   $effect(() => {
     if (mail.threadFor !== opened) untrack(() => find.close());
   });
+  // A reply that comes in meanwhile is looked in too.
+  $effect(() => {
+    void mail.thread;
+    untrack(() => find.openNew());
+  });
   onDestroy(() => find.close());
 
   const status = $derived(

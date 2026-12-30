@@ -21,7 +21,8 @@ const CURRENT = "all:unset;background:#ff9632;color:#1a1a1f;border-radius:2px";
 /** One character as it's compared: without case or accents, any space as a space. */
 function fold(c: string): string {
   if (/\s/.test(c)) return " ";
-  const plain = c.normalize("NFD")[0];
+  // Only accents go: a Korean syllable is several letters, which all count.
+  const plain = c.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFC") || c;
   const lower = plain.toLowerCase();
   return lower.length === 1 ? lower : plain;
 }
