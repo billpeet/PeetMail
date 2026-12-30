@@ -32,7 +32,7 @@ Playwright ──CDP──▶ WebView2 in peetmail.exe (debug build, headless)
 - **Fake updates.** `fake-update.ts` serves update manifests per channel (`/stable/latest.json`, `/canary/latest.json`) built by `scripts/update-manifest.ts`, plus a payload signed with the test key in `tests/harness/updater/` (signed for version `9.9.0`). The harness build trusts that key and allows plain http through `src-tauri/tauri.harness.conf.json`, so the real download-and-verify code runs. Installing writes `{version, bytes}` to a file instead of running an installer (`PEETMAIL_FAKE_UPDATE_INSTALL`).
 - **Fake Sentry.** `fake-sentry.ts` accepts crash-report envelopes (`PEETMAIL_SENTRY_DSN`) and keeps them raw and parsed, including binary attachments such as minidumps. `test.use({ withSentry: true })` gives `sentry`: `sentry.events()`, `sentry.attachments()`, and `sentry.allText()` for "this must not appear anywhere" checks. Without it the app has no DSN and sends nothing.
 - **Fake OTLP collector.** `fake-otlp.ts` accepts usage telemetry (OTLP/HTTP JSON, `PEETMAIL_OTLP_ENDPOINT`) and flattens it: `telemetry.spans()` (with parent ids and attributes), `telemetry.metrics()`, `telemetry.logs()`, `telemetry.allText()` for leak checks, and `telemetry.requests` (with headers). `test.use({ withTelemetry: true })` gives `telemetry`, with exports every 200 ms; invoke `debug_flush_telemetry` to export immediately.
-- **Builds.** `global-setup.ts` rebuilds the debug exe (with `--config src-tauri/tauri.harness.conf.json`) when sources are newer than the last harness build. `PEETMAIL_SKIP_BUILD=1` skips that check.
+- **Builds.** `global-setup.ts` rebuilds the debug exe (with `--config src-tauri/tauri.harness.conf.json`) when sources are newer than the last harness build. `PEETMAIL_SKIP_BUILD=1` skips that check. `pnpm test:e2e:build` only builds; CI does that once, then splits the suite over several runners (`--shard`).
 
 ## Writing an E2E test
 
@@ -66,7 +66,7 @@ Three waits that are easy to miss, and only fail now and then:
 
 The launcher waits until WebView2 actually delivers keyboard input before handing the page over: on the first launches of a freshly built exe it silently drops keys sent over DevTools for a few hundred milliseconds.
 
-Every test attaches `final-screen.png`, `app.log` and `console.log` to the report. On failure, read `test-results/e2e/<test>/error-context.md` for the error and an accessibility snapshot, or open `test-results/e2e-report/index.html`.
+A failing test attaches `final-screen.png`, `app.log` and `console.log` to the report. Read `test-results/e2e/<test>/error-context.md` for the error and an accessibility snapshot, or open `test-results/e2e-report/index.html`.
 
 ## Benchmarks
 

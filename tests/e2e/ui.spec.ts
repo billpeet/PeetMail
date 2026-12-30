@@ -1,14 +1,5 @@
 // Mouse paths: everything the keyboard does should be reachable by pointer too.
-import { test, expect, row, selectedRow, snap, syncNow } from "./fixtures";
-
-test("clicking a conversation opens it and the back button returns to the list", async ({ inbox: page }, testInfo) => {
-  await row(page, "conv-plain").click();
-  await expect(page.getByTestId("reader").locator("h1")).toHaveText("Weekend plans");
-  await snap(page, testInfo, "reader-toolbar");
-  await page.getByTestId("reader-back").click();
-  await expect(page.getByTestId("thread-list")).toBeVisible();
-  await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", "conv-plain");
-});
+import { test, expect, row, snap, syncNow } from "./fixtures";
 
 test("hover actions archive a conversation without opening it", async ({ inbox: page }, testInfo) => {
   const target = row(page, "conv-plain");

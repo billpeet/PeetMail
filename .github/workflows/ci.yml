@@ -15,19 +15,93 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
-    name: Verify (types, unit, Rust, E2E)
-    runs-on: windows-latest
-    timeout-minutes: 90
+  # The Windows app is built once (windows-app); the E2E shards and the installer test use
+  # that build. Everything else runs beside it, so a run takes about as long as the build
+  # and one shard.
+  web:
+    name: Web (types, unit tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
-      # One target dir for clippy, cargo test and the E2E harness's debug build (which
-      # forces this same dir), so the cache holds one set of compiled dependencies.
+      # The region and time zone the tests are written for (see the e2e job).
+      LC_ALL: en_AU.UTF-8
+      TZ: Australia/Sydney
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Version is consistent
+        run: pnpm version:check
+
+      - name: Types (svelte-check)
+        run: pnpm check
+
+      - name: Unit tests (Vitest)
+        run: pnpm test:unit
+
+  verify:
+    name: Windows (clippy, Rust tests)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target-harness
       CARGO_TERM_COLOR: always
       # Line numbers only, not full debug info: compiling and linking are quicker and the
       # cache is smaller (faster to restore and save). Panic backtraces keep file:line.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target-harness
+          # Only master writes the cache; PRs restore it.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      # Tests format dates with the default locale (which follows the Windows region
+      # format) and were written on an en-AU, Sydney machine. Runners are
+      # en-US and UTC. Each later step is a new process, so it picks these up.
+      - name: Use the en-AU region and Sydney time zone
+        shell: pwsh
+        run: |
+          Set-Culture en-AU
+          Set-TimeZone -Id 'AUS Eastern Standard Time'
+          node -e "const o = Intl.DateTimeFormat().resolvedOptions(); console.log(o.locale, o.timeZone)"
+
+      - name: Clippy
+        run: node --run lint:rust # no pnpm or node_modules needed here
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+  windows-app:
+    name: Windows app (debug build for E2E)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # The harness's own target dir (tests/harness/app.ts).
+      CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target-harness
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -41,13 +115,54 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target-harness
           # Only master writes the cache; PRs restore it.
           save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the app and the sync server
+        run: pnpm test:e2e:build
+
+      # Paths in the artifact are relative to the checkout, so it unpacks into place.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-app
+          path: |
+            src-tauri/target-harness/debug/peetmail.exe
+            src-tauri/target-harness/debug/peetmail.pdb
+            src-tauri/target-harness/debug/.harness-build-stamp
+            server/build/
+          include-hidden-files: true
+          compression-level: 1
+          retention-days: 7
+          if-no-files-found: error
+
+  e2e:
+    name: E2E (${{ matrix.shard }})
+    needs: windows-app
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      # One shard's failure doesn't hide another's; "Re-run failed jobs" repeats only the
+      # failed shard, on the same build.
+      fail-fast: false
+      matrix:
+        # The number of shards is the length of this list.
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -62,32 +177,57 @@ jobs:
           Set-TimeZone -Id 'AUS Eastern Standard Time'
           node -e "const o = Intl.DateTimeFormat().resolvedOptions(); console.log(o.locale, o.timeZone)"
 
-      - name: Version is consistent
-        run: pnpm version:check
-
-      - name: Types (svelte-check)
-        run: pnpm check
-
-      - name: Unit tests (Vitest)
-        run: pnpm test:unit
-
-      - name: Clippy
-        run: pnpm lint:rust
-
-      - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+      - name: Get the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-app
 
       # Each test's data dir and browser profile go in TEMP, normally on C:. About ten minutes
       # after a runner starts, Windows Update and the storage service (StorSvc) keep C: busy
       # for a minute or more, and every test froze for 20 to 45 s. D: stays quick.
       - name: E2E (Playwright against the fake servers)
+        env:
+          PEETMAIL_SKIP_BUILD: '1'
         shell: pwsh
         run: |
           $env:TEMP = $env:TMP = Join-Path $env:RUNNER_TEMP 'e2e'
           New-Item -ItemType Directory -Force $env:TEMP | Out-Null
-          pnpm test:e2e
+          pnpm test:e2e --shard=${{ matrix.shard }}/${{ strategy.job-total }}
 
-      # Bundle the test-only executable after WebView2 has finished with it.
+      - name: Upload E2E results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-results-${{ matrix.shard }}
+          path: test-results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  installer:
+    name: Windows installer (smoke test)
+    needs: windows-app
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target-harness
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Get the app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-app
+
       # The hosted runner is disposable. Never install over an existing copy.
       - name: Smoke-test the Windows installer
         timeout-minutes: 8
@@ -119,15 +259,6 @@ jobs:
           }
           if (!$app) { throw "Installed app did not launch" }
           Stop-Process -InputObject $app
-
-      - name: Upload E2E results
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-results
-          path: test-results/
-          retention-days: 14
-          if-no-files-found: ignore
 
   linux:
     name: Linux (clippy, Rust tests, AppImage smoke test)

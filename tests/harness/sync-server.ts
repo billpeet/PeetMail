@@ -24,6 +24,7 @@ function newestMtime(path: string): number {
 
 /** Builds the server (pnpm --filter peetmail-sync build) if its sources changed since. */
 export function ensureSyncServerBuilt({ log = console.log }: { log?: (msg: string) => void } = {}) {
+  if (process.env.PEETMAIL_SKIP_BUILD === "1" && existsSync(STAMP)) return;
   const sources = ["src", "drizzle", "package.json", "vite.config.js"].map((p) => newestMtime(join(SERVER, p)));
   if (existsSync(STAMP) && statSync(STAMP).mtimeMs >= Math.max(...sources)) return;
   log("building the sync server (pnpm --filter peetmail-sync build)…");

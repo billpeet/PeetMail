@@ -43,12 +43,6 @@ async function flushed(page: Page, telemetry: FakeOtlp, pred: () => boolean) {
     .toBe(true);
 }
 
-test("without an endpoint, usage data is off and says so", async ({ inbox: page }) => {
-  await openSettings(page, "privacy");
-  await expect(page.getByTestId("usage-data")).toBeDisabled();
-  await expect(page.getByTestId("usage-data-off")).toBeVisible();
-});
-
 test.describe("with a telemetry collector", () => {
   test.use({ withTelemetry: true, undoSendSecs: 0 });
 

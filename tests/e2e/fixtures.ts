@@ -6,7 +6,7 @@
 //   page   the app's WebView2 page (overrides Playwright's built-in browser page)
 //   inbox  the page after signing in and finishing the first sync
 //
-// After each test a final screenshot and the app log are attached to the report.
+// When a test fails, a final screenshot and the app log are attached to the report.
 
 import { test as base, expect, type Page, type TestInfo } from "@playwright/test";
 import { readFile } from "node:fs/promises";
@@ -20,7 +20,7 @@ import { startFakeOtlp, type FakeOtlp } from "../harness/fake-otlp.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
-import { launchApp, PHONE_VIEWPORT, signIn } from "../harness/app.ts";
+import { launchApp, PHONE_VIEWPORT, removalsDone, signIn } from "../harness/app.ts";
 import { defaultMailbox, FOLDER_IDS } from "../harness/fixtures.ts";
 
 type Fake = Awaited<ReturnType<typeof startFakeGraph>>;
@@ -30,7 +30,13 @@ type App = Awaited<ReturnType<typeof launchApp>>;
 /** The fake update server, plus the file the app writes instead of running an installer. */
 type Updates = FakeUpdates & { installedPath: string };
 
-export const test = base.extend<{ fake: Fake; app: App; page: Page; inbox: Page; undoSendSecs: number; secondAccount: boolean; pair: Pair; withGmail: boolean; gmailExtra: number; gmail: Gmail; withUpdates: boolean; updateFeed: { stable?: Release; canary?: Release }; updateFirstCheckSecs: number; updates: Updates; withSentry: boolean; sentry: FakeSentry; withTelemetry: boolean; telemetry: FakeOtlp; builtinApps: boolean; feedbackEmail: string | null; appEnv: Record<string, string>; appArgs: string[]; phone: boolean }>({
+export const test = base.extend<{ fake: Fake; app: App; page: Page; inbox: Page; undoSendSecs: number; secondAccount: boolean; pair: Pair; withGmail: boolean; gmailExtra: number; gmail: Gmail; withUpdates: boolean; updateFeed: { stable?: Release; canary?: Release }; updateFirstCheckSecs: number; updates: Updates; withSentry: boolean; sentry: FakeSentry; withTelemetry: boolean; telemetry: FakeOtlp; builtinApps: boolean; feedbackEmail: string | null; appEnv: Record<string, string>; appArgs: string[]; phone: boolean }, { cleanUp: void }>({
+  /** Each worker finishes deleting its tests' data dirs before it exits. */
+  // eslint-disable-next-line no-empty-pattern
+  cleanUp: [async ({}, use) => {
+    await use();
+    await removalsDone();
+  }, { scope: "worker", auto: true, timeout: 30_000 }],
   /** A phone-sized window (`test.use({ phone: true })`): the compact layout (docs/ANDROID.md). */
   phone: [false, { option: true }],
   /** Act as a release build with PeetMail's own apps built in (the fakes' client IDs). */
@@ -136,11 +142,13 @@ export const test = base.extend<{ fake: Fake; app: App; page: Page; inbox: Page;
     app.page.on("console", (m) => consoleLines.push(`[${m.type()}] ${m.text()}`));
     app.page.on("pageerror", (e) => consoleLines.push(`[pageerror] ${e.stack ?? e.message}`));
     await use(app);
-    if (consoleLines.length) await testInfo.attach("console.log", { body: consoleLines.join("\n"), contentType: "text/plain" });
-    const shot = await app.page.screenshot().catch(() => null);
-    if (shot) await testInfo.attach("final-screen.png", { body: shot, contentType: "image/png" });
-    const log = await readFile(app.logPath, "utf8").catch(() => "");
-    if (log) await testInfo.attach("app.log", { body: log, contentType: "text/plain" });
+    if (testInfo.status !== testInfo.expectedStatus) {
+      if (consoleLines.length) await testInfo.attach("console.log", { body: consoleLines.join("\n"), contentType: "text/plain" });
+      const shot = await app.page.screenshot().catch(() => null);
+      if (shot) await testInfo.attach("final-screen.png", { body: shot, contentType: "image/png" });
+      const log = await readFile(app.logPath, "utf8").catch(() => "");
+      if (log) await testInfo.attach("app.log", { body: log, contentType: "text/plain" });
+    }
     await app.close();
   },
 
@@ -295,7 +303,8 @@ export function messageBody(page: Page, nth = 0) {
   return page.frameLocator("[data-testid=message-body]").nth(nth);
 }
 
-/** Attaches a named screenshot to the report mid-test. */
+/** Attaches a named screenshot to the report mid-test. Not on CI, where nobody looks at a passing test's. */
 export async function snap(page: Page, testInfo: TestInfo, name: string) {
+  if (process.env.CI) return;
   await testInfo.attach(`${name}.png`, { body: await page.screenshot(), contentType: "image/png" });
 }

@@ -1,4 +1,4 @@
-import { test, expect, openSettings } from "./fixtures";
+import { test, expect, openSettings, showSettingsPage } from "./fixtures";
 
 const PAGES = ["accounts", "mail", "calendar", "appearance", "notifications", "storage", "updates", "privacy", "apps"];
 
@@ -37,6 +37,21 @@ test("saving the offline cache stays on the page and says so", async ({ inbox: p
   await page.getByTestId("cache-save").click();
   await expect(page.getByTestId("cache-saved")).toBeVisible();
   await expect(page.getByTestId("settings")).toHaveAttribute("data-page", "storage");
+});
+
+test("a build with no update feed, crash reports or telemetry has them off and says so", async ({ inbox: page }) => {
+  await expect(page.getByTestId("privacy-notice")).toHaveCount(0);
+  await openSettings(page, "privacy");
+  await expect(page.getByTestId("crash-reports")).toBeDisabled();
+  await expect(page.getByTestId("crash-reports-off")).toBeVisible();
+  await expect(page.getByTestId("usage-data")).toBeDisabled();
+  await expect(page.getByTestId("usage-data-off")).toBeVisible();
+
+  await showSettingsPage(page, "updates");
+  await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "disabled");
+  await expect(page.getByTestId("update-status")).toHaveText("Updates aren't available in this build.");
+  await expect(page.getByTestId("update-check")).toBeDisabled();
+  await expect(page.getByTestId("app-version")).toHaveText(/^\d+\.\d+\.\d+/);
 });
 
 test.describe("with crash reports configured", () => {

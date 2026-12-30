@@ -184,7 +184,7 @@ export async function waitForCdp(
       if (targets.some((t) => t.type === "page" && /tauri\.localhost|localhost:1420/.test(t.url))) return;
       seen = `targets: ${JSON.stringify(targets.map((t) => `${t.type} ${t.url}`))}`;
     } catch {}
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error(`WebView2 DevTools endpoint on port ${port} did not come up within ${timeoutMs}ms (${seen})`);
 }
@@ -269,7 +269,7 @@ export async function connect(cdpPort: number): Promise<{ browser: Browser; page
       if (took > 5_000) console.warn(`[harness] the app page took ${(took / 1000).toFixed(1)}s to load`);
       return { browser, page };
     }
-    await new Promise((r) => setTimeout(r, 100));
+    await new Promise((r) => setTimeout(r, 50));
   }
   const seen = browser.contexts().flatMap((c) => c.pages()).map((p) => p.url());
   await browser.close().catch(() => {});
@@ -307,6 +307,22 @@ export async function removeDataDir(dir: string, timeoutMs = 10_000) {
       await new Promise((r) => setTimeout(r, 250));
     }
   }
+}
+
+const removals = new Set<Promise<void>>();
+
+/**
+ * Deletes a closed app's data dir without holding up the next test: WebView2 keeps files in
+ * it open for a moment, so the first try nearly always fails.
+ */
+function removeInBackground(dir: string) {
+  const removal = removeDataDir(dir).finally(() => removals.delete(removal));
+  removals.add(removal);
+}
+
+/** Waits for the data dirs still being deleted (a Playwright worker does before it exits). */
+export async function removalsDone() {
+  await Promise.all(removals);
 }
 
 /**
@@ -401,7 +417,7 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
     async close() {
       await browser.close().catch(() => {});
       killTree(proc.pid);
-      if (ownsDataDir) await removeDataDir(dataDir!);
+      if (ownsDataDir) removeInBackground(dataDir!);
     },
   };
 }

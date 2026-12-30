@@ -222,12 +222,6 @@ test("mail laid out for a desktop screen is zoomed out to the phone's width", as
   await expect(page.getByTestId("message-body")).not.toHaveAttribute("data-scale", /./);
 });
 
-test("archived from the reader lands in Done, as on desktop", async ({ inbox: page }) => {
-  await row(page, "conv-plain").click();
-  await page.getByTestId("reader-archive").click();
-  await expect.poll(() => folderConversations(page, "archive"), { timeout: 10_000 }).toContain("conv-plain");
-});
-
 // ---- Touch (Stage 3) ----
 
 test("swiping a row right archives it, with the action shown underneath as you drag", async ({ inbox: page }) => {

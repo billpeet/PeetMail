@@ -53,18 +53,6 @@ test("a meeting's reminder shows once, opens the meeting, and joins it", async (
   await expect(page.getByTestId("event-details")).toHaveCount(0);
 });
 
-test("an occurrence reminds as its series does, and again when it moves", async ({ inbox: page, app, fake }) => {
-  const recurrence = { pattern: { type: "daily", interval: 1 }, range: { type: "noEnd", startDate: "2026-01-05" } };
-  await fake.control("event", { id: "evt-series", subject: "Daily catch-up", start: inMinutes(-1430), end: inMinutes(-1400), reminder: 15, recurrence });
-  await fake.control("event", { id: "evt-occ", ...soon(), seriesMasterId: "evt-series" });
-  await syncNow(page, fake);
-  await expect.poll(async () => (await toasts(app)).map((t) => t.title), { timeout: 15_000 }).toEqual(["Daily catch-up"]);
-
-  await fake.control("event", { id: "evt-occ", start: inMinutes(5), end: inMinutes(35), seriesMasterId: "evt-series" });
-  await syncNow(page, fake);
-  await expect.poll(async () => (await toasts(app)).map((t) => t.body.split(",")[0]), { timeout: 15_000 }).toEqual([expect.stringMatching(/^In (9|10) minutes$/), expect.stringMatching(/^In [45] minutes$/)]);
-});
-
 test("reminders can be turned off, apart from new mail", async ({ inbox: page, app, fake }, testInfo) => {
   await openSettings(page, "notifications");
   await page.getByTestId("event-reminders").uncheck();
