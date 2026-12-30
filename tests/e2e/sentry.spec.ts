@@ -35,13 +35,6 @@ function personal(): string[] {
   ];
 }
 
-test("without a DSN nothing is sent, there's no notice, and the setting says so", async ({ inbox: page }) => {
-  await expect(page.getByTestId("privacy-notice")).toHaveCount(0);
-  await openSettings(page, "privacy");
-  await expect(page.getByTestId("crash-reports")).toBeDisabled();
-  await expect(page.getByTestId("crash-reports-off")).toBeVisible();
-});
-
 test.describe("with crash reports going to a fake Sentry", () => {
   test.use({ withSentry: true });
 

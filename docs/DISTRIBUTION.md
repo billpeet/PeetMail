@@ -61,7 +61,12 @@ Tests: Rust unit tests for backup, pruning, refusal and legacy-data adoption; Vi
 ## Stage 1: CI and GitHub Releases (done)
 
 **`ci.yml`** runs on pushes to `master`, PRs, and as the first job of a release.
-- `verify` (windows-latest): version check, `svelte-check`, Vitest, clippy `-D warnings`, `cargo test`, Playwright E2E headless against the fakes. One cargo target dir (`target-harness`) is shared by clippy, tests and the harness build so the Rust cache holds one set of dependencies; only `master` writes the cache. Test results are uploaded on failure.
+- `web` (ubuntu): version check, `svelte-check`, Vitest, in the en-AU locale and Sydney time zone the tests are written for.
+- `verify` (windows-latest): clippy `-D warnings` and `cargo test`.
+- `windows-app` (windows-latest): builds the harness's debug app and the sync server once (`pnpm test:e2e:build`) and shares them as the `e2e-app` artifact with the next two. This build and one shard are the longest path through CI, so keep other work out of it.
+- `e2e` (windows-latest, 5 shards): Playwright headless against the fakes. To change the number of shards, change the `shard` list. A failed shard uploads its results, and "Re-run failed jobs" repeats only that shard, on the same build.
+- `installer` (windows-latest): packages that build and installs it on the clean runner.
+- The Rust jobs each keep a cache of compiled dependencies; only `master` writes them.
 - `audit` (ubuntu): `cargo deny` for licences, bans and sources (blocking; policy in `src-tauri/deny.toml`), advisories (reported on branches, blocking on release tags), and `pnpm audit --prod`.
 
 **`release.yml`** runs on `v*` tags: calls CI, checks the tag against the version, builds with `pnpm tauri build` (built-in OAuth client IDs from secrets), then creates or refreshes a draft release with the installer, the symbols zip and `SHA256SUMS.txt`, and checks every asset arrived. Pre-release tags (`-beta.N`) become pre-releases. Publishing stays manual. Runbook: `docs/RELEASING.md`.

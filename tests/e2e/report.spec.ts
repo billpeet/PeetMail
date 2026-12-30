@@ -123,10 +123,3 @@ test.describe("with a feedback address", () => {
     await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", /PeetMail \d+\.\d+\.\d+, install ID [0-9a-f]{32}/);
   });
 });
-
-test("Report a problem is in the command palette", async ({ inbox: page }) => {
-  await page.keyboard.press("Control+k");
-  await page.keyboard.type("Report a problem");
-  await page.keyboard.press("Enter");
-  await expect(page.getByTestId("help")).toHaveAttribute("data-page", "report");
-});

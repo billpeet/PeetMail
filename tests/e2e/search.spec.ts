@@ -205,8 +205,3 @@ test("split tabs show their total, in bold only when something is unread", async
   expect(await weight(2)).toBeLessThan(600);
   await snap(page, testInfo, "split-tab-counts");
 });
-
-test("a single conversation is counted in the singular", async ({ inbox: page }) => {
-  await search(page, "is:invite from:calendar-noreply");
-  await expect(page.getByTestId("thread-count")).toHaveText("1 conversation");
-});

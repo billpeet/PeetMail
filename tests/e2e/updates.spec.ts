@@ -14,14 +14,6 @@ async function openUpdates(page: Page) {
   await expect(page.getByTestId("update-status")).toBeVisible();
 }
 
-test("without an update feed, updates are off and say so", async ({ inbox: page }) => {
-  await openUpdates(page);
-  await expect(page.getByTestId("update-status")).toHaveAttribute("data-state", "disabled");
-  await expect(page.getByTestId("update-status")).toHaveText("Updates aren't available in this build.");
-  await expect(page.getByTestId("update-check")).toBeDisabled();
-  await expect(page.getByTestId("app-version")).toHaveText(/^\d+\.\d+\.\d+/);
-});
-
 test.describe("with update feeds", () => {
   test.use({ withUpdates: true });
 

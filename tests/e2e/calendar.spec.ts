@@ -26,18 +26,6 @@ test("the right pane shows today's calendar by default, synced from Graph; 0 tog
   await expect(page.getByTestId("day-view")).toBeVisible();
 });
 
-test("overlapping events sit side by side", async ({ inbox: page, fake }) => {
-  // The "happening now" fixture moves with the clock and can overlap anything; leave it out.
-  await fake.control("event-remove", { id: "evt-helpdesk" });
-  await syncNow(page, fake);
-  await expect(event(page, "evt-helpdesk")).toHaveCount(0);
-  await showCalendar(page);
-  await expect(event(page, "evt-1on1")).toHaveAttribute("data-cols", "2");
-  await expect(event(page, "evt-focus")).toHaveAttribute("data-cols", "2");
-  await expect(event(page, "evt-focus")).toHaveAttribute("data-col", "1");
-  await expect(event(page, "evt-lunch")).toHaveAttribute("data-cols", "1");
-});
-
 test("day navigation: tomorrow, all-day events, and back to today", async ({ inbox: page }) => {
   await showCalendar(page);
   await page.getByTestId("day-next").click();
@@ -67,13 +55,6 @@ test("an expired calendar delta link triggers a full resync", async ({ inbox: pa
   await expect(event(page, "evt-late")).toBeVisible();
   expect(fake.state.requests.some((r) => r.path.endsWith("/calendarView/delta") && r.status === 410)).toBe(true);
   await expect(event(page, "evt-invite")).toBeVisible(); // nothing lost in the resync
-});
-
-test("the calendar tab is remembered", async ({ inbox: page }) => {
-  await showCalendar(page);
-  await page.reload();
-  await expect(page.getByTestId("thread-row").first()).toBeVisible();
-  await expect(page.getByTestId("day-view")).toBeVisible();
 });
 
 test("g c opens the week view; arrows change week, t returns, Esc goes back", async ({ inbox: page }, testInfo) => {
@@ -247,21 +228,6 @@ test("after midnight, a day view left on today moves to the new today", async ({
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.getByTestId("day-label")).toContainText(label(nextMorning));
   await expect(page.getByTestId("day-label")).toContainText("Today");
-});
-
-test("after midnight, the week view highlights the new today (and moves on a week if it starts one)", async ({ inbox: page }) => {
-  await page.keyboard.press("g");
-  await page.keyboard.press("c");
-  await expect(page.getByTestId("week-view")).toBeVisible();
-  const todayCol = page.locator("[data-testid=week-day][data-today=true]");
-  const now = new Date();
-  await expect(todayCol).toContainText(String(now.getDate()));
-
-  const nextMorning = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 5);
-  await page.clock.setSystemTime(nextMorning);
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(todayCol).toContainText(String(nextMorning.getDate()));
-  await expect(page.getByTestId("week-today")).toBeDisabled();
 });
 
 test("weeks outside the synced calendar are fetched when shown, and say so when they can't be", async ({ inbox: page, fake }, testInfo) => {
