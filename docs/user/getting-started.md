@@ -111,7 +111,7 @@ Reminders are kept on the PC you set them on, and come up while PeetMail is runn
 
 **M** (Shift+M) mutes a conversation, for one that goes on without you. It's archived, and new replies go straight to Done without a notification. It's marked with a crossed-out bell there and in search; **M** again unmutes it, and new replies come to your inbox.
 
-**B** (Shift+B) blocks the sender of the message you're on. Their messages in that conversation go to Junk, and so does what they send from then on; other people's stay. **B** on one of their messages in Junk unblocks them, and **Settings → Mail → Reading** lists everyone you've blocked. The mail that's in Junk by then stays there.
+**B** (Shift+B) blocks the sender of the message you're on. Their messages in that conversation go to Junk, and so does what they send from then on; other people's stay. If you move one of their messages back to the inbox, it stays there. **B** on one of their messages in Junk unblocks them, and **Settings → Mail → Reading** lists everyone you've blocked. The mail that's in Junk by then stays there.
 
 **z** undoes either. PeetMail does this itself as new mail comes in, so it works while PeetMail is running, on any of your PCs if you use [settings sync](sync.md). With PeetMail closed everywhere, that mail waits in your inbox in Outlook or Gmail until you next open it. The people you block aren't told.
 
@@ -135,7 +135,7 @@ Outlook or Gmail sends the replies, so they go out with your PC off, and what yo
 
 ## Your mail on this PC
 
-PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. For a sender you trust, choose **Always load from** above the message, or press **I** (Shift+I), and theirs load by themselves from then on, except in Junk. **Settings → Mail → Reading** lists them. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
+PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. For a sender you trust, choose **Always load from** above the message, or press **I** (Shift+I), and theirs load by themselves from then on, except in Junk and Trash. **Settings → Mail → Reading** lists them. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
 
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 

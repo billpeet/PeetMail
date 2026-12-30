@@ -141,7 +141,7 @@ async fn sync_all_accounts(app: &Core) -> Result<()> {
     crate::notify::after_sync(app);
     // New mail that was screened (screen.rs) is on its way to Junk or Done. A background run
     // drains the outbox itself.
-    if !app.is_background() && state.db.with(|c| outbox::status(c)).is_ok_and(|s| s.pending > 0) {
+    if !app.is_background() && state.db.with(|c| outbox::newly_screened(c)).unwrap_or(false) {
         outbox::kick(app.clone());
     }
     // A background job's run is short; bodies are fetched when PeetMail is open again.

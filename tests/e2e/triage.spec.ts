@@ -127,8 +127,10 @@ test("Ctrl+U marks everything in the view as read, further down too, and one z u
   await expect(row(page, "conv-invite")).toHaveAttribute("data-unread", "true");
   await expect.poll(async () => (await serverMessage(fake, "msg-invite")).isRead, { timeout: 15_000 }).toBe(false);
 
-  // A search is a view too, and the button does the same.
+  // A search is a view too, and the button does the same. Not before you've typed one.
+  await expect(page.getByTestId("mark-view-read")).toBeVisible();
   await page.keyboard.press("/");
+  await expect(page.getByTestId("mark-view-read")).toHaveCount(0);
   await page.keyboard.type("subject:design");
   await expect(row(page, "conv-invite")).toHaveAttribute("data-unread", "true");
   await page.getByTestId("mark-view-read").click();

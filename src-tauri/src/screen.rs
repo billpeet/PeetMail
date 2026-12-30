@@ -125,22 +125,47 @@ pub fn is_muted(conn: &Connection, email: &str, conversation_id: &str) -> Result
     Ok(db::get_setting(conn, &muted_key(email, conversation_id))?.is_some())
 }
 
+/// You've moved a message back to the inbox: rules start after it from now on. They sync, so
+/// your other devices, which may not have seen it yet, leave it there too.
+pub fn let_back(conn: &Connection, message_id: i64) -> Result<()> {
+    let (from, conversation_id, received_at, email): (Option<String>, String, String, String) = conn.query_row(
+        "SELECT m.from_address, m.conversation_id, m.received_at, a.email FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
+        [message_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    for key in [format!("{BLOCKED}{}", clean(from.as_deref().unwrap_or_default())), muted_key(&email, &conversation_id)] {
+        if applies(conn, &key, &received_at)? {
+            db::set_setting(conn, &key, &serde_json::to_string(&Since { since: received_at.clone() })?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Stores a message a sync brought in, and if it's new, takes it out of the inbox when its
 /// sender is blocked or its conversation muted.
 pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpsert) -> Result<()> {
     // Here only for an open server search, it's new to sync all the same.
-    let known = conn
+    let known: Option<(i64, Option<String>)> = conn
         .query_row(
-            "SELECT 1 FROM messages m WHERE account_id = ?1 AND remote_id = ?2 AND NOT EXISTS (SELECT 1 FROM search_cache s WHERE s.message_id = m.id AND s.added = 1)",
+            "SELECT m.id, f.role FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.account_id = ?1 AND m.remote_id = ?2 AND NOT EXISTS (SELECT 1 FROM search_cache s WHERE s.message_id = m.id AND s.added = 1)",
             params![account_id, m.remote_id],
-            |_| Ok(()),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .is_some();
-    db::upsert_message(conn, account_id, folder_id, m)?;
-    if known {
+        .optional()?;
+    if let Some((id, was)) = known {
+        // The server can list a message twice in one answer: it's still on its way out.
+        if outbox::screened(conn, account_id, &m.remote_id)? {
+            return Ok(());
+        }
+        db::upsert_message(conn, account_id, folder_id, m)?;
+        // Moved back in Outlook or Gmail.
+        if matches!(was.as_deref(), Some(JUNK_ROLE | "archive")) && db::folder_by_role(conn, account_id, "inbox")?.is_some_and(|f| f.id == folder_id) {
+            let_back(conn, id)?;
+        }
         return Ok(());
     }
+    db::upsert_message(conn, account_id, folder_id, m)?;
     let row = conn
         .query_row(
             "SELECT m.id, m.conversation_id, COALESCE(m.from_address, ''), m.received_at, f.role, a.email, f.remote_id
@@ -152,8 +177,9 @@ pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpse
         .optional()?;
     let Some((id, conversation_id, from, received_at, role, email, folder)) = row else { return Ok(()) };
     let inbox = role.as_deref() == Some("inbox");
-    // A custom folder (no role): one of your rules on the server filed it.
-    let (to, name) = if (inbox || role.is_none()) && applies(conn, &format!("{BLOCKED}{}", clean(&from)), &received_at)? {
+    // A custom folder (no role): one of your rules on the server filed it. In the archive, a
+    // Gmail filter kept it out of the inbox.
+    let (to, name) = if (inbox || matches!(role.as_deref(), None | Some("archive"))) && applies(conn, &format!("{BLOCKED}{}", clean(&from)), &received_at)? {
         (JUNK_ROLE, "Junk Email")
     } else if inbox && applies(conn, &muted_key(&email, &conversation_id), &received_at)? {
         ("archive", "Archive")
@@ -269,7 +295,11 @@ mod tests {
             store(c, a, inbox, &message("n1", "c2", "sam@x.com", "2026-11-02T10:00:00Z"))?;
             assert_eq!(place(c, "n1").as_deref(), Some("inbox"), "another conversation with the same person");
 
-            // Taken back to the inbox, it stays there: only new mail is screened.
+            // The same answer lists it again: it's still on its way out.
+            store(c, a, inbox, &message("m3", "c1", "sam@x.com", "2026-11-02T10:00:00Z"))?;
+            assert_eq!(place(c, "m3").as_deref(), Some("archive"));
+            // Taken back to the inbox elsewhere, once it had gone, it stays there.
+            c.execute("DELETE FROM outbox", [])?;
             store(c, a, inbox, &message("m3", "c1", "sam@x.com", "2026-11-02T10:00:00Z"))?;
             assert_eq!(place(c, "m3").as_deref(), Some("inbox"));
             // So does mail from before it was muted, fetched afresh.
@@ -314,6 +344,9 @@ mod tests {
 
             store(c, a, inbox, &message("p1", "c3", "PRIYA@x.com", "2026-11-02T10:00:00Z"))?;
             store(c, a, filed, &message("p2", "c4", "priya@x.com", "2026-11-02T10:00:00Z"))?;
+            let archive = db::insert_folder(c, a, "ARCHIVE", "archive", "Archive")?.id;
+            store(c, a, archive, &message("p4", "c7", "priya@x.com", "2026-11-02T10:00:00Z"))?;
+            assert_eq!(place(c, "p4").as_deref(), Some("junkemail"), "a Gmail filter skipped the inbox");
             store(c, a, inbox, &message("s1", "c5", "sam@x.com", "2026-11-02T10:00:00Z"))?;
             assert_eq!(["p1", "p2", "s1"].map(|id| place(c, id)), [Some("junkemail".into()), Some("junkemail".into()), Some("inbox".into())]);
 
@@ -323,6 +356,30 @@ mod tests {
             // Undone after that, the rule stays off, and her message comes back.
             actions::undo_group(c, &UndoGroup { label: String::new(), entries: vec![entry], rules: vec![rule] })?;
             assert_eq!((place(c, "m2").as_deref(), rules(c)?.blocked.len()), (Some("inbox"), 0));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn mail_you_move_back_stays_on_a_device_that_hasnt_seen_it_yet() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox) = setup(c)?;
+            let m1: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'm1'", [], |r| r.get(0))?;
+            block(c, a, m1)?;
+            let new = message("s1", "c5", "sam@x.com", "2026-11-05T10:00:00Z");
+            store(c, a, inbox, &new)?;
+            assert_eq!(place(c, "s1").as_deref(), Some(JUNK_ROLE));
+            actions::apply(c, a, "c5", Action::NotSpam)?;
+            assert_eq!(rules(c)?.blocked, ["sam@x.com"], "still blocked");
+            // Another device, with the rule as it has synced: the message is new there.
+            c.execute("DELETE FROM outbox", [])?;
+            c.execute("DELETE FROM messages WHERE remote_id = 's1'", [])?;
+            store(c, a, inbox, &new)?;
+            assert_eq!(place(c, "s1").as_deref(), Some("inbox"));
+            store(c, a, inbox, &message("s2", "c6", "sam@x.com", "2026-11-06T10:00:00Z"))?;
+            assert_eq!(place(c, "s2").as_deref(), Some(JUNK_ROLE));
             Ok(())
         })
         .unwrap();

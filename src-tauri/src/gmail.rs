@@ -217,41 +217,98 @@ pub fn decode_charset(bytes: &[u8], charset: &str) -> String {
     }
 }
 
-/// "Name <a@b>", "a@b", "\"Last, First\" <a@b>" -> (name, address).
-fn parse_one_address(s: &str) -> Option<(Option<String>, String)> {
-    let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let (Some(lt), Some(gt)) = (s.rfind('<'), s.rfind('>'))
-        && lt < gt {
-        let address = s[lt + 1..gt].trim().to_string();
-        let name = s[..lt].trim().trim_matches('"').trim().to_string();
-        return Some(((!name.is_empty()).then(|| decode_words(&name)), address));
-    }
-    Some((None, s.trim_matches('"').to_string()))
+/// A header's address list: "Name <a@b>", "a@b", "\"Last, First\" <a@b>" -> (name, address).
+pub fn parse_addresses(header: &str) -> Vec<(Option<String>, String)> {
+    read_addresses(header, true, true)
 }
 
-/// A header's address list, split on commas outside quotes and angle brackets.
-pub fn parse_addresses(header: &str) -> Vec<(Option<String>, String)> {
+/// `quotes`, `comments`: whether those mean anything. A name can have a stray one, as in
+/// "Jo :( <jo@x>"; then it's read again without.
+fn read_addresses(header: &str, quotes: bool, comments: bool) -> Vec<(Option<String>, String)> {
+    /// One address so far: its name, the same without comments, and what's between < and >.
+    #[derive(Default)]
+    struct Part {
+        name: String,
+        bare: String,
+        angle: Option<String>,
+    }
+    impl Part {
+        fn done(self, out: &mut Vec<(Option<String>, String)>) {
+            let (name, bare) = (self.name.trim(), self.bare.trim());
+            match self.angle {
+                Some(address) => out.push(((!name.is_empty()).then(|| decode_words(name)), address.trim().to_string())),
+                None if !bare.is_empty() => out.push((None, bare.to_string())),
+                None => {}
+            }
+        }
+    }
     let mut out = Vec::new();
-    let (mut depth_angle, mut quoted, mut cur) = (false, false, String::new());
-    for ch in header.chars() {
+    let mut part = Part::default();
+    let (mut quoted, mut comment, mut in_angle) = (false, 0, false);
+    let mut chars = header.chars();
+    while let Some(ch) = chars.next() {
+        // In quotes and comments a backslash makes the next character an ordinary one.
+        let escaped = if ch == '\\' && (quoted || comment > 0) { chars.next() } else { None };
+        if in_angle {
+            match ch {
+                '>' if !quoted => in_angle = false,
+                _ => {
+                    quoted ^= ch == '"' && quotes;
+                    part.angle.get_or_insert_default().extend([Some(ch), escaped].into_iter().flatten());
+                }
+            }
+            continue;
+        }
+        let text = escaped.unwrap_or(ch);
         match ch {
-            '"' => quoted = !quoted,
-            '<' if !quoted => depth_angle = true,
-            '>' if !quoted => depth_angle = false,
-            ',' if !quoted && !depth_angle => {
-                out.extend(parse_one_address(&cur));
-                cur.clear();
+            '"' if quotes && comment == 0 => {
+                quoted = !quoted;
+                continue;
+            }
+            '(' if comments && !quoted => comment += 1,
+            ')' if comment > 0 => {
+                comment -= 1;
+                part.name.push(ch);
+                continue;
+            }
+            '<' if !quoted && comment == 0 => {
+                // Two addresses with nothing between them.
+                if part.angle.is_some() {
+                    std::mem::take(&mut part).done(&mut out);
+                }
+                part.angle = Some(String::new());
+                in_angle = true;
+                continue;
+            }
+            ',' if !quoted && comment == 0 => {
+                std::mem::take(&mut part).done(&mut out);
                 continue;
             }
             _ => {}
         }
-        cur.push(ch);
+        part.name.push(text);
+        if comment == 0 {
+            part.bare.push(text);
+        }
     }
-    out.extend(parse_one_address(&cur));
+    if comment > 0 {
+        return read_addresses(header, quotes, false);
+    }
+    if quoted {
+        return read_addresses(header, false, comments);
+    }
+    part.done(&mut out);
     out
+}
+
+/// Who a message is from. If its header names several, all of them as one address: a reply
+/// goes to each, and it's nobody you've blocked or whose images always load.
+fn sender(header: &str) -> Option<(Option<String>, String)> {
+    let mut all = parse_addresses(header);
+    match all.len() {
+        0 | 1 => all.pop(),
+        _ => Some((None, all.into_iter().map(|(_, a)| a).collect::<Vec<_>>().join(", "))),
+    }
 }
 
 fn recipients_json(header: Option<&str>) -> Option<String> {
@@ -347,7 +404,7 @@ fn folder_name(role: &str) -> &'static str {
 pub fn parse_message(v: &Value, snooze_label: Option<&str>) -> (Option<&'static str>, MessageUpsert) {
     let labels: Vec<&str> = v["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let payload = &v["payload"];
-    let from = header(payload, "From").and_then(|f| parse_addresses(f).into_iter().next());
+    let from = header(payload, "From").and_then(sender);
     let received_at = v["internalDate"]
         .as_str()
         .and_then(|ms| ms.parse::<i64>().ok())
@@ -1083,7 +1140,24 @@ mod tests {
             parse_addresses(r#""Nair, Priya" <priya@x.io>, sam@y.com, Jo Lee <jo@z.org>"#),
             vec![(Some("Nair, Priya".into()), "priya@x.io".into()), (None, "sam@y.com".into()), (Some("Jo Lee".into()), "jo@z.org".into())]
         );
+        let one = |h: &str| parse_addresses(h).into_iter().map(|(n, a)| (n.unwrap_or_default(), a)).collect::<Vec<_>>();
+        let is = |n: &str, a: &str| vec![(n.to_string(), a.to_string())];
+        assert_eq!(one("jo@x.com (Jo Lee)"), is("", "jo@x.com"));
+        assert_eq!(one("Jo (via Docs) <jo@x.com>"), is("Jo (via Docs)", "jo@x.com"));
+        assert_eq!(one("Jo :( <jo@x.com>"), is("Jo :(", "jo@x.com"));
+        assert_eq!(one(r#"Jo 6" Lee <jo@x.com>"#), is(r#"Jo 6" Lee"#, "jo@x.com"));
+        assert_eq!(one(r#"<"jo, lee"@x.com>"#), is("", r#""jo, lee"@x.com"#));
         assert_eq!(unescape_snippet("Tom &amp; Jerry&#39;s &lt;3 &#x2014; ok"), "Tom & Jerry's <3 — ok");
+    }
+
+    #[test]
+    fn a_from_header_cant_pass_for_someone_else() {
+        let from = |h: &str| sender(h).unwrap().1;
+        assert_eq!(from(r#""a\" <news@shop.com>, \"b" <evil@evil.example>"#), "evil@evil.example");
+        assert_eq!(from("(<news@shop.com>) evil@evil.example"), "evil@evil.example");
+        assert_eq!(from(r#"(\) <news@shop.com>,) <evil@evil.example>"#), "evil@evil.example");
+        assert_eq!(from("<news@shop.com> <evil@evil.example>"), "news@shop.com, evil@evil.example");
+        assert_eq!(from("news@shop.com, evil@evil.example"), "news@shop.com, evil@evil.example");
     }
 
     #[test]

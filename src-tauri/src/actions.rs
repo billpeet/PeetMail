@@ -146,6 +146,9 @@ fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin:
         };
         let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None };
         db::set_folder(tx, m.id, target.0)?;
+        if target.1 == "inbox" {
+            screen::let_back(tx, m.id)?;
+        }
         let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &remote, GRACE)?;
         ops.push((id, m.remote_id.clone(), Op::move_to(&origin[&m.folder_id])));
     }

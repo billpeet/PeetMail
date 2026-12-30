@@ -91,7 +91,9 @@ pub async fn run_once(core: &Core) -> Vec<notify::Toast> {
         log::error!("background sync: {e}");
     }
     // What the sync screened (screen.rs) goes to Junk or Done on the server too.
-    outbox::drain_now(core).await;
+    if core.state().db.with(|c| outbox::newly_screened(c)).unwrap_or(false) {
+        outbox::drain_now(core).await;
+    }
     check_followups(core);
     // Last: this marks them as shown, but they only show once this returns. If Android ends the
     // job in between, they're lost, so nothing slow comes after.

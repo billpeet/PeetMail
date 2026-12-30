@@ -346,7 +346,16 @@ class MailStore {
   /** Files the composer is still handing to Rust: sending waits for them. */
   pendingFiles = $state(0);
   /** Focus is inside the composer (set by the composer). */
-  composerFocused = $state(false);
+  #composerFocused = $state(false);
+  get composerFocused(): boolean {
+    return this.#composerFocused;
+  }
+  set composerFocused(on: boolean) {
+    this.#composerFocused = on;
+    if (on && this.#composer) this.#written.add(this.#composer);
+  }
+  /** Composers the cursor has been in: not a draft that's only showing. */
+  #written = new WeakSet<ComposerState>();
   /** Bumped to put the cursor in the open composer (r on a conversation whose draft is showing). */
   composerFocusTick = $state(0);
   /** Composers that have sat under their conversation: leaving it puts them away. */
@@ -1234,11 +1243,16 @@ class MailStore {
     return this.#muted.has(selection.keyOf(t));
   }
 
-  /** Whether a message's remote pictures load. Never by themselves in Junk: anyone can put a
-   * sender you trust in From, and loading them says the message was read. */
+  /** Pictures never load by themselves in Junk, nor in Trash, where junk ends up: anyone can
+   * put a sender you trust in From, and loading them says the message was read. */
+  canTrustImages(m: MessageRow): boolean {
+    return !["junkemail", "deleteditems", "sentitems"].includes(m.folderRole);
+  }
+
+  /** Whether a message's remote pictures load. */
   loadsImages(m: MessageRow): boolean {
     if (this.imagesFor !== null && this.imagesFor === this.threadFor) return true;
-    return m.folderRole !== "junkemail" && this.alwaysLoadsImages(m.fromAddress);
+    return this.canTrustImages(m) && this.alwaysLoadsImages(m.fromAddress);
   }
 
   alwaysLoadsImages(address: string | null | undefined): boolean {
@@ -1380,10 +1394,12 @@ class MailStore {
   }
 
   /** A click on a message's header. Opening one is going to it, unless you're writing: then
-   * you're looking something up, and r still means the reply you've started. */
+   * you're looking something up, and r still means the reply you've started. (A draft that's
+   * only showing under the conversation isn't being written.) */
   clickMessage(id: number) {
     const open = this.#toggleMessage(id);
-    if (open && this.thread.length > 1 && !this.composerInline) this.focusedId = id;
+    const writing = this.composerInline && !!this.#composer && this.#written.has(this.#composer);
+    if (open && this.thread.length > 1 && !writing) this.focusedId = id;
     else if (!open && this.focusedId === id) this.focusedId = null;
   }
 
@@ -1931,8 +1947,8 @@ class MailStore {
     const carriesOn = (d: { kind: DraftKind; to: string; referenceMessageId: number | null }) => family(d.kind) === family(kind) && (!focused || answers(d, focused));
     const open = this.#composer;
     if (open && this.composerInline && carriesOn(open)) return this.focusComposer();
-    const existing = this.draftFor(t.accountId, t.conversationId);
-    if (existing && carriesOn(existing.draft)) return this.openDraft(existing);
+    const existing = this.drafts.find((d) => d.accountId === t.accountId && d.draft.conversationId === t.conversationId && carriesOn(d.draft));
+    if (existing) return this.openDraft(existing);
     // In the list alone, what's loaded can be from before its newest reply came.
     const msgs = this.#onScreen && this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     // Reply to the newest message someone else sent, if there is one.

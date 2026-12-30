@@ -17,6 +17,12 @@ describe("normalizeKey", () => {
     expect(normalizeKey(ev(",", { ctrlKey: true }))).toBe("ctrl+,");
     expect(normalizeKey(ev("Tab", { shiftKey: true }))).toBe("shift+Tab");
   });
+  it("doesn't take Caps Lock for Shift", () => {
+    const caps = (key: string, shiftKey = false) => normalizeKey({ ...ev(key, { shiftKey }), getModifierState: (k: string) => k === "CapsLock" } as unknown as KeyboardEvent);
+    expect(caps("M")).toBe("m");
+    expect(caps("m", true)).toBe("M");
+    expect(caps("#", true)).toBe("#");
+  });
   it("ignores bare modifier presses", () => {
     expect(normalizeKey(ev("Shift", { shiftKey: true }))).toBeNull();
     expect(normalizeKey(ev("Control", { ctrlKey: true }))).toBeNull();

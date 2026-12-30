@@ -16,8 +16,11 @@ Unreleased into that version's section when cutting a stable release.
 - Step through the messages of a conversation with `.` and `,`. `r`, `a` and `f` then answer the message you're on, and so they do after you click an older one open. `o` opens or folds a message, `O` all of them.
 - Mute a conversation with `M`: it's archived, and new replies skip your inbox without a notification. Do it again to unmute.
 - Block a sender with `B`: their mail goes to Junk. **Settings → Mail** lists who you've blocked. Muting and blocking work while PeetMail is running somewhere.
-- Images can always load from senders you trust: use the link above a message, or `I`. In Junk they still wait for you to ask.
+- Images can always load from senders you trust: use the link above a message, or `I`. In Junk and Trash they still wait for you to ask.
 - Mark everything in a view as read with **Ctrl+U**, or the button above the list. `z` undoes it.
+- Caps Lock no longer changes what the shortcut keys do.
+- A message you send no longer waits behind a long list of other changes, such as marking a full mailbox as read.
+- A Gmail message can't use a trick in its sender's name to look like it's from another address.
 - `z` takes back the last thing you did. Before, it took back a message you'd just sent, even if you had archived something since.
 - Replying from the list answers the newest message, also when it came after you last opened the conversation.
 - Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.

@@ -124,13 +124,41 @@ describe("which message is meant", () => {
     expect(mail.composer).toMatchObject({ draftId: 5 });
   });
 
+  it("with a draft only showing under it, a message you click is the one r answers", async () => {
+    const draft = (id: number, ref: number) => ({ id, accountId: 1, draft: { kind: "reply", referenceMessageId: ref, conversationId: "a", to: "someone@x.com", cc: "", bcc: "", subject: "Re: Hi", body: "x", html: null, attachments: [], droppedAttachments: [] } }) as unknown as SavedDraft;
+    drafts = [draft(5, 2)];
+    await start();
+    mail.followScreen(); // the list is on screen, as it would be
+    await mail.refreshDrafts();
+    await mail.open();
+    mail.followScreen(); // the draft shows, without the cursor
+    expect(mail.composer?.draftId).toBe(5);
+    mail.clickMessage(1);
+    await mail.respond("reply");
+    expect(mail.composer).toMatchObject({ referenceMessageId: 1, to: "alice@x.com" });
+
+    // Of several drafts, the one that answers it.
+    mail.composer = null;
+    drafts = [draft(5, 2), draft(6, 1)];
+    await mail.refreshDrafts();
+    await mail.respond("reply");
+    expect(mail.composer).toMatchObject({ draftId: 6 });
+    // Writing it, a message you open is only looked at.
+    mail.composerFocused = true;
+    mail.clickMessage(2);
+    expect(mail.focusedMessage?.id).toBe(1);
+  });
+
   it("images let through in a conversation aren't let through for what of it is in Junk", async () => {
     await start();
     await mail.open();
     mail.imagesFor = mail.threadFor;
     await mail.goTo("junk");
     await mail.open();
+    await mail.refreshRules();
     expect(mail.loadsImages(message(3, "news@x.com", "junkemail"))).toBe(false);
+    expect(mail.loadsImages(message(3, "news@x.com", "deleteditems")), "junk that was deleted").toBe(false);
+    expect(mail.loadsImages(message(3, "news@x.com"))).toBe(true);
   });
 });
 

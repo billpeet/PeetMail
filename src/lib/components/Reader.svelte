@@ -285,7 +285,7 @@
                 <button data-testid="message-unblock" onclick={() => mail.unblock(m.fromAddress!)} class="text-accent hover:underline">Unblock</button>
               </p>
             {/if}
-            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} images={mail.loadsImages(m)} sender={m.folderRole === "junkemail" || m.folderRole === "sentitems" ? null : m.fromAddress} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
+            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} images={mail.loadsImages(m)} sender={mail.canTrustImages(m) ? m.fromAddress : null} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
             {#if m.hasAttachments}<Attachments messageId={m.id} />{/if}
           {/if}
         </article>

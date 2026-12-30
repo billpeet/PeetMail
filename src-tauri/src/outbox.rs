@@ -432,19 +432,43 @@ const NOT_HELD_BACK: &str = "(json_extract(o.op, '$.type') = 'send' OR NOT EXIST
     WHERE e.account_id = o.account_id AND (e.remote_id = o.remote_id OR e.series_id = o.series_id) AND e.id < o.id
       AND e.status IN ('pending', 'inflight') AND json_extract(e.op, '$.type') != 'send'))";
 
+/// A move screening queued (screen.rs) that hasn't been made yet.
+const SCREENED: &str = "status IN ('pending', 'inflight') AND json_extract(op, '$.onlyFrom') IS NOT NULL";
+
+pub fn screened(conn: &Connection, account_id: i64, remote_id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND remote_id = ?2 AND {SCREENED})"),
+        params![account_id, remote_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Screening has just queued moves. Not ones that were tried: they wait for their next turn,
+/// as every try counts.
+pub fn newly_screened(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM outbox WHERE {SCREENED} AND attempts = 0)"), [], |r| r.get(0))?)
+}
+
+/// The next op to do: in the order they were made, but a message you've sent doesn't wait
+/// for a mailbox full of read marks and moves.
 fn take_due(conn: &Connection) -> Result<Option<Row>> {
-    let row = conn
-        .query_row(
+    let next = |only: &str| {
+        conn.query_row(
             &format!(
                 "SELECT id, account_id, remote_id, op, attempts, server_draft, created_at FROM outbox o
-                 WHERE status = 'pending' AND not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE status = 'pending' AND not_before <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') {only}
                    AND {NOT_HELD_BACK}
                  ORDER BY id LIMIT 1"
             ),
             [],
             |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?, r.get(4)?, r.get::<_, Option<String>>(5)?, r.get(6)?)),
         )
-        .optional()?;
+        .optional()
+    };
+    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move')")? {
+        Some(row) => Some(row),
+        None => next("")?,
+    };
     let Some((id, account_id, remote_id, op, attempts, handoff, created_at)) = row else { return Ok(None) };
     conn.execute("UPDATE outbox SET status = 'inflight' WHERE id = ?1", [id])?;
     Ok(Some(Row { id, account_id, remote_id, op: serde_json::from_str(&op)?, attempts, created_at, handoff: handoff.map(|h| serde_json::from_str(&h)).transpose()? }))
@@ -1008,6 +1032,19 @@ mod tests {
             enqueue_at(c, a, Some("m3"), &Op::Send(reply), chrono::Utc::now() + chrono::Duration::days(1))?;
             let archive = enqueue(c, a, Some("m3"), &Op::move_to("archive"), Duration::ZERO)?;
             assert_eq!(take_due(c)?.map(|r| r.id), Some(archive), "a reply scheduled for tomorrow doesn't hold up archiving its message");
+
+            // A mailbox full of read marks doesn't hold up a message.
+            let read = enqueue(c, a, Some("m4"), &Op::SetRead { value: true }, Duration::ZERO)?;
+            let send = Draft { kind: DraftKind::New, to: vec!["p@x.com".into()], cc: vec![], subject: "Hi".into(), body: "b".into(), send_at: None, reference_message_id: None, ..Default::default() };
+            let send = enqueue(c, a, None, &Op::Send(send), Duration::ZERO)?;
+            assert_eq!([take_due(c)?.map(|r| r.id), take_due(c)?.map(|r| r.id)], [Some(send), Some(read)]);
+
+            // Screening's moves start the outbox once, not after every sync while they fail.
+            assert!(!newly_screened(c)?);
+            let moved = enqueue(c, a, Some("m5"), &Op::move_from("INBOX", "archive"), Duration::ZERO)?;
+            assert!(newly_screened(c)? && screened(c, a, "m5")? && !screened(c, a, "m4")?);
+            c.execute("UPDATE outbox SET attempts = 1 WHERE id = ?1", [moved])?;
+            assert!(!newly_screened(c)? && screened(c, a, "m5")?);
             Ok(())
         })
         .unwrap();
