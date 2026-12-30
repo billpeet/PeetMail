@@ -1,6 +1,6 @@
 # PeetMail
 
-Fast, minimal, keyboard-first mail and calendar for Windows and Linux. Microsoft 365, Outlook.com and Gmail.
+Fast, minimal, keyboard-first mail and calendar for Windows and Linux, with an Android app. Microsoft 365, Outlook.com and Gmail.
 
 Plan, architecture and roadmap are in [docs/PLAN.md](docs/PLAN.md).
 

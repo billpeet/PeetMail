@@ -12,80 +12,60 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
-- Find in a conversation with **Ctrl+F**: it looks in every message, **Enter** goes to the next match and **Shift+Enter** to the one before. In the list, **Ctrl+F** searches your mail.
-- Step through the messages of a conversation with `.` and `,`. `r`, `a` and `f` then answer the message you're on, and so they do after you click an older one open. `o` opens or folds a message, `O` all of them.
-- Mute a conversation with `M`: it's archived, and new replies skip your inbox without a notification. Do it again to unmute.
-- Block a sender with `B`: their mail goes to Junk. **Settings → Mail** lists who you've blocked. Muting and blocking work while PeetMail is running somewhere.
-- Images can always load from senders you trust: use the link above a message, or `I`. In Junk and Trash they still wait for you to ask.
-- Mark everything in a view as read with **Ctrl+U**, or the button above the list. `z` undoes it.
-- Caps Lock no longer changes what the shortcut keys do.
-- A message you send no longer waits behind a long list of other changes, such as marking a full mailbox as read.
-- A Gmail message can't use a trick in its sender's name to look like it's from another address.
-- `z` takes back the last thing you did. Before, it took back a message you'd just sent, even if you had archived something since.
-- Replying from the list answers the newest message, also when it came after you last opened the conversation.
-- Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.
-- A message sent from an Outlook account goes out once, even if the connection drops just as it's sent. Before, one without attachments could go twice.
-- Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
-- In a draft started in Outlook, a file you swap for another of the same name is the one that's sent. Before, the old one went.
-- Editing or sending a draft started in Outlook no longer drops what PeetMail can't show, such as an attached email.
-- If a file is attached in Outlook to a draft that's waiting to be sent from PeetMail, it isn't sent unseen: the draft is back in Drafts with the file, to look at and send again.
-- A file attached in Outlook or Gmail to a draft you have open in PeetMail shows up in it.
-- A file replaced in Gmail by another of the same name comes in with its draft. Before, PeetMail could keep the old one.
-- A draft started in Outlook or Gmail stays in its conversation when you take back its send and send it again.
-- Setting a link in a signature no longer saves the signature before you're done.
-- Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.
-- Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.
-- Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
-- The calendar shows your events on any date. Before, weeks more than about four months ahead (or a month back) looked empty even when they weren't. If they can't be loaded, it says so.
-- Sent shows who each message went to instead of your own name.
 - Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
 - Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
-- New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.
-- PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
-- Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
-- Clicking a new-mail notification or a reminder opens its conversation, and clicking a Teams chat one opens the chat window. (On Windows that works while the notification is on screen, not later from the notification centre.)
-- PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
-- Email links inside messages and events start a message in PeetMail instead of opening another mail app.
-- A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
-- Scheduling a reply no longer stops PeetMail noticing when you move or delete the original in Outlook or Gmail.
-- Declining one meeting of a recurring series shows as declined straight away.
-- A message the mail server refuses shows up in Drafts straight away, even with Drafts already open.
-- A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
-- Be reminded when nobody replies: press **Ctrl+Shift+H** while writing a message, or `H` on a conversation, and pick a time. If no reply has come by then, it's back at the top of your inbox. Snoozed (`g` then `h`) lists what you're waiting for.
+- Act on several conversations at once: **x** selects one, **Shift+J** / **Shift+K** select as you move, and **Ctrl+A** selects everything in the view. **e**, **#**, **u**, **s** and **h** then archive, delete, mark read, flag or snooze them all, and one **z** undoes the lot. **Esc** clears the selection. With the mouse, Ctrl+click and Shift+click.
+- Find in a conversation with **Ctrl+F**: it looks in every message, **Enter** goes to the next match and **Shift+Enter** to the one before. In the list, **Ctrl+F** searches your mail.
+- Step through the messages of a conversation with `.` and `,`. `r`, `a` and `f` then answer the message you're on, and so they do after you click an older one open. `o` opens or folds a message, `O` all of them.
 - The earlier messages a reply repeats are folded away, so a long conversation is only what each person wrote. Press `q`, or click **•••** in a message, to show them.
+- Be reminded when nobody replies: press **Ctrl+Shift+H** while writing a message, or `H` on a conversation, and pick a time. If no reply has come by then, it's back at the top of your inbox. Snoozed (`g` then `h`) lists what you're waiting for.
+- Mute a conversation with `M`: it's archived, and new replies skip your inbox without a notification. Do it again to unmute.
+- Block a sender with `B`: their mail goes to Junk. **Settings → Mail** lists who you've blocked. Muting and blocking work while PeetMail is running somewhere.
 - Leave a mailing list with `U` (or **Unsubscribe** at the top of its messages). PeetMail says how it will do it, then sends the request, writes the email or opens the list's page for you.
+- **Junk**: a new mailbox (**g !**) with the mail your provider caught as spam, including Gmail's Spam, so a real message caught by mistake isn't lost. **!** marks a conversation as spam; in Junk, **!** or **e** moves it back to your inbox. **z** undoes either.
+- Mark everything in a view as read with **Ctrl+U**, or the button above the list. `z` undoes it.
+- Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.
+- Search older mail: in a search, **Ctrl+Enter** (or **Search the server for older mail** under the results) asks Microsoft or Gmail for matches from before your mail window. They show among the other results and open, reply and file like any mail, without filling up your PC.
+- Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
+- Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.
+- Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
+- Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.
 - If a message you're sending mentions an attachment and has none, PeetMail asks before it goes. Press **Ctrl+Enter** again to send it anyway.
-- Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
-- If the connection drops while an Outlook message with files is being sent, it no longer goes out twice, counts as sent when it wasn't, or leaves a copy in Drafts. When PeetMail can't find out whether it went, it says so and puts the message back in Drafts.
-- A message you take back, or that the mail server refuses, is back in Drafts exactly as you sent it. The last words typed before sending could be missing.
-- Linux window controls now match the desktop, with Breeze-style minimise, maximise and restore buttons on KDE Plasma.
-
-- On Linux, installed PeetMail windows now use the same icon as the applications menu and stay grouped with the pinned launcher.
-
-- On Windows, opening the installer for the first time now installs PeetMail for your account and starts it automatically.
-- On Linux, add PeetMail to your applications menu or keep using the portable AppImage. Manage the installation under Settings → Updates.
-
-- Switch between Stable and Canary in Settings → Updates. You can return to an older Stable release when it supports your mailbox data, or wait for the next compatible release.
-- Desktop updates show download progress, survive a restart and let you choose whether to download automatically or on metered connections.
-- Updates install quietly on Windows. After restarting, PeetMail returns to the mailbox and conversation you were reading and tells you if the installation failed.
-
-- PeetMail runs on Android phones (Android 17 and newer): download `PeetMail_<version>_arm64.apk` from the releases page. It checks for mail and sends what's waiting with the app closed. See Help (**F1**) → PeetMail on Android.
-- On Android, PeetMail no longer closes itself a few times before opening when it had just checked for mail in the background.
-- Invitations to recurring meetings now show the RSVP card, with the next meeting and how the series repeats. Answering covers the whole series, and **Show in calendar** opens the series, so deleting or editing it there says it means every meeting.
-- If an invitation's meeting details can't be loaded, PeetMail now tells you instead of leaving the RSVP card out without a word.
+- PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
 - New and existing events can get a Teams meeting (Google Meet on Google calendars): tick **Teams meeting** in the event editor or press **Ctrl+M**, and the join link is added when you save.
-- The calendar follows the date: a day or week view left on today moves to the new day after midnight, or when you come back to your PC on a later day.
+- Invitations to recurring meetings now show the RSVP card, with the next meeting and how the series repeats. Answering covers the whole series, and **Show in calendar** opens the series, so deleting or editing it there says it means every meeting.
+- The calendar shows your events on any date. Before, weeks more than about four months ahead (or a month back) looked empty even when they weren't. If they can't be loaded, it says so.
+- PeetMail can be your default mail app: turn it on under **Settings → Notifications & startup**, and email links on web pages start a message in PeetMail. On Linux, install PeetMail first (**Settings → Updates**).
+- Clicking a new-mail notification or a reminder opens its conversation, and clicking a Teams chat one opens the chat window. (On Windows that works while the notification is on screen, not later from the notification centre.)
+- New mail that a rule files straight into a folder can be announced too: turn on **Settings → Notifications & startup → Include mail filed in folders**.
+- Images can always load from senders you trust: use the link above a message, or `I`. In Junk and Trash they still wait for you to ask.
+- Open messages show the sender's email address next to their name, so a message that only pretends to be from someone you know is easier to spot. Point at the recipients to see their addresses.
+- PeetMail runs on Linux: download the AppImage from the releases page, and it works on Ubuntu, Debian, Fedora, Arch and other mainstream distributions, and updates itself like the Windows version. Saved sign-ins are kept encrypted with your desktop's keyring. See Help → Getting started.
+- PeetMail runs on Android phones (Android 17 and newer): download `PeetMail_<version>_arm64.apk` from the releases page. It checks for mail and sends what's waiting with the app closed. See Help (**F1**) → PeetMail on Android.
+- Early version: read and answer your Microsoft Teams chats in a window of its own. Press **3** and connect a work or school account. Chats open straight from your PC and work like your mail: **e** moves one to Done until somebody writes in it again, **h** snoozes it, and **/** finds chats, people and messages. With settings sync on, new messages show as they arrive and PeetMail notifies you, even with the window closed (**m** mutes a chat). Whoever runs your sync server needs to update it first. Without it, they show when you open the window, come back to it or press **Ctrl+R**. See Help (**F1**) → Teams chat.
 - Your settings can follow you between PCs: splits, snippets, signatures and preferences sync through a server you or your organisation runs, encrypted on your PC first so the server can't read them. Turn it on under **Settings → Sync**; see Help (**F1**) → Syncing settings.
 - With settings sync on, an account you add on one PC is offered on your others (**Settings → Accounts → On your other PCs**), and signing an account out asks whether it's for this PC only or everywhere.
-- Early version: read and answer your Microsoft Teams chats in a window of its own. Press **3** and connect a work or school account. Chats open straight from your PC and work like your mail: **e** moves one to Done until somebody writes in it again, **h** snoozes it, and **/** finds chats, people and messages. With settings sync on, new messages show as they arrive and PeetMail notifies you, even with the window closed (**m** mutes a chat). Whoever runs your sync server needs to update it first. Without it, they show when you open the window, come back to it or press **Ctrl+R**. See Help (**F1**) → Teams chat.
-
-## 0.2.1 — 2026-11-05
-
-- Act on several conversations at once: **x** selects one, **Shift+J** / **Shift+K** select as you move, and **Ctrl+A** selects everything in the view. **e**, **#**, **u**, **s** and **h** then archive, delete, mark read, flag or snooze them all, and one **z** undoes the lot. **Esc** clears the selection. With the mouse, Ctrl+click and Shift+click.
+- Updates show their progress, survive a restart and install quietly. PeetMail then returns to the conversation you were reading, and tells you if an update failed. Choose under **Settings → Updates** whether they download by themselves, also on metered connections.
+- Switch between Stable and Canary in Settings → Updates. You can return to an older Stable release when it supports your mailbox data, or wait for the next compatible release.
+- A message from an Outlook account goes out once, even if the connection drops just as it's sent. Before, it could go twice or stay in Drafts as well. When PeetMail can't find out whether it went, it says so and puts the message back in Drafts.
+- A message you take back, or that the mail server refuses, is back in Drafts straight away, exactly as you sent it. The last words typed before sending could be missing.
+- Drafts you start in Outlook or Gmail keep everything when you finish them in PeetMail: their pictures, attached emails, files you add or swap in either app, and their place in the conversation. If a file is added in Outlook to a draft that's waiting to be sent, the draft comes back to Drafts for you to check.
+- A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
+- Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
 - Undo now always reverses an action on the server too. Before, pressing **z** soon after another change could leave the undone action in place in Outlook or Gmail and drop that other change.
-- Search older mail: in a search, **Ctrl+Enter** (or **Search the server for older mail** under the results) asks Microsoft or Gmail for matches from before your mail window. They show among the other results and open, reply and file like any mail, without filling up your PC.
-- **Junk**: a new mailbox (**g !**) with the mail your provider caught as spam, including Gmail's Spam, so a real message caught by mistake isn't lost. **!** marks a conversation as spam; in Junk, **!** or **e** moves it back to your inbox. **z** undoes either.
-- PeetMail runs on Linux: download the AppImage from the releases page, and it works on Ubuntu, Debian, Fedora, Arch and other mainstream distributions, and updates itself like the Windows version. Saved sign-ins are kept encrypted with your desktop's keyring. See Help → Getting started.
+- `z` takes back the last thing you did. Before, it took back a message you'd just sent, even if you had archived something since.
+- Replying from the list answers the newest message, also when it came after you last opened the conversation.
+- A message you send no longer waits behind a long list of other changes, such as marking a full mailbox as read.
+- A Gmail message can't use a trick in its sender's name to look like it's from another address.
+- Email links inside messages and events start a message in PeetMail instead of opening another mail app.
+- Sent shows who each message went to instead of your own name.
+- Scheduling a reply no longer stops PeetMail noticing when you move or delete the original in Outlook or Gmail.
+- Declining one meeting of a recurring series shows as declined straight away.
+- A snoozed conversation coming back no longer sometimes also shows up as new mail, or drops down the list, when a sync was running at that moment.
+- The calendar follows the date: a day or week view left on today moves to the new day after midnight, or when you come back to your PC on a later day.
+- If an invitation's meeting details can't be loaded, PeetMail now tells you instead of leaving the RSVP card out without a word.
+- Caps Lock no longer changes what the shortcut keys do.
+- Setting a link in a signature no longer saves the signature before you're done.
 
 ## 0.2.0 — 2026-10-30
 
