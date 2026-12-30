@@ -27,6 +27,7 @@ use crate::context::Core;
 
 use crate::db::{self, MessageUpsert};
 use crate::error::{AppError, Result};
+use crate::graph::Again;
 use crate::outbox::Op;
 use crate::state::AppState;
 use crate::{mail, outbox, sanitize};
@@ -116,6 +117,14 @@ pub(crate) async fn call(state: &AppState, account_id: i64, method: Method, url:
         spend(account_id, cost(&method, url)).await;
     }
     mail::graph_call(state, account_id, method, url, body, &[]).await
+}
+
+/// `call`, asking again only as `again` says.
+async fn call_again(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, again: Again) -> Result<Value> {
+    if in_background() {
+        spend(account_id, cost(&method, url)).await;
+    }
+    mail::graph_call_again(state, account_id, method, url, body, &[], again).await
 }
 
 async fn get(state: &AppState, account_id: i64, url: &str) -> Result<Value> {
@@ -1055,6 +1064,32 @@ async fn out_of_trash(state: &AppState, account_id: i64, id: &str, add: &[&str],
     modify(state, account_id, id, add, remove).await
 }
 
+/// One try at archiving or reporting as spam a message that's still in `from`
+/// (`outbox::move_if_there`).
+pub async fn move_if_there(state: &AppState, account_id: i64, id: &str, from: &str, destination: &str, again: Again) -> Result<Value> {
+    let m = call_again(state, account_id, Method::GET, &format!("{}/messages/{id}?format=minimal", base()), None, again).await?;
+    let labels: Vec<&str> = m["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let (at, to, snoozed) = state.db.with(|c| {
+        let snoozed = db::get_setting(c, &snooze_label_key(account_id))?;
+        let id_of = |role: Option<&str>| -> Result<Option<String>> { Ok(role.map(|r| db::folder_by_role(c, account_id, r)).transpose()?.flatten().map(|f| f.remote_id)) };
+        Ok((id_of(role_for(&labels, snoozed.as_deref()))?, id_of(Some(destination))?, snoozed))
+    })?;
+    if let Err(answer) = crate::outbox::still_there(from, at.as_deref().unwrap_or_default(), to.as_deref()) {
+        return Ok(answer);
+    }
+    let (add, mut remove): (&[&str], Vec<&str>) = match destination {
+        "archive" => (&[], vec!["INBOX", "SPAM"]),
+        db::JUNK_ROLE => (&["SPAM"], vec!["INBOX"]),
+        other => return Err(AppError::Graph { status: 400, message: format!("can't screen Gmail mail to {other}") }),
+    };
+    remove.extend(snoozed.as_deref());
+    let body = json!({ "addLabelIds": add, "removeLabelIds": remove });
+    let m = call_again(state, account_id, Method::POST, &format!("{}/messages/{id}/modify", base()), Some(&body), again).await?;
+    // Deleted since the look: it stays in Trash.
+    let trashed = m["labelIds"].as_array().is_some_and(|l| l.iter().any(|l| l == "TRASH"));
+    Ok(if trashed { json!({ crate::outbox::OVERTAKEN: true }) } else { m })
+}
+
 /// One outbox op against Gmail.
 pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>, op: &Op) -> Result<Value> {
     let rid = || remote_id.ok_or_else(|| AppError::Other("op has no target message".into()));
@@ -1065,20 +1100,8 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         Op::SetFlag { value } => {
             if *value { modify(state, account_id, rid()?, &["STARRED"], &[]).await } else { modify(state, account_id, rid()?, &[], &["STARRED"]).await }
         }
-        Op::Move { destination, only_from, .. } => {
+        Op::Move { destination, .. } => {
             let id = rid()?;
-            if let Some(from) = only_from {
-                let m = call(state, account_id, Method::GET, &format!("{}/messages/{id}?format=minimal", base()), None).await?;
-                let labels: Vec<&str> = m["labelIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                let (at, to) = state.db.with(|c| {
-                    let snoozed = db::get_setting(c, &snooze_label_key(account_id))?;
-                    let id_of = |role: Option<&str>| -> Result<Option<String>> { Ok(role.map(|r| db::folder_by_role(c, account_id, r)).transpose()?.flatten().map(|f| f.remote_id)) };
-                    Ok((id_of(role_for(&labels, snoozed.as_deref()))?, id_of(Some(destination))?))
-                })?;
-                if let Err(answer) = crate::outbox::still_there(from, at.as_deref().unwrap_or_default(), to.as_deref()) {
-                    return Ok(answer);
-                }
-            }
             match destination.as_str() {
                 // SPAM comes off on the way to Archive (undoing "spam" on archived mail), and a
                 // snooze's label: with it, the next sync would put the message back in Snoozed.

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::context::Core;
 
 use crate::error::{AppError, Result};
-use crate::graph::{self, PREFER_IMMUTABLE};
+use crate::graph::{self, Again, PREFER_IMMUTABLE};
 use crate::state::AppState;
 use crate::draft_files::DraftFile;
 use crate::pictures;
@@ -765,7 +765,41 @@ pub fn still_there(from: &str, at: &str, destination: Option<&str>) -> std::resu
     }
 }
 
+/// A move that's only for mail still in the folder it was in. It looks again before every try:
+/// while a busy server is waited out, you may delete or move the message yourself.
+async fn move_if_there(state: &AppState, row: &Row, from: &str, destination: &str) -> Result<Value> {
+    let id = row.remote_id.as_deref().ok_or_else(|| AppError::Other("op has no target message".into()))?;
+    let google = state.db.with(|c| crate::db::account_provider(c, row.account_id))? == "google";
+    let mut attempt = 0;
+    loop {
+        let again = Again::LookFirst(attempt);
+        let tried = if google {
+            crate::gmail::move_if_there(state, row.account_id, id, from, destination, again).await
+        } else {
+            try_move_if_there(state, row.account_id, id, from, destination, again).await
+        };
+        match tried {
+            Err(AppError::Graph { status: 429 | 503, .. }) if attempt < graph::MAX_RETRIES => attempt += 1,
+            other => return other,
+        }
+    }
+}
+
+async fn try_move_if_there(state: &AppState, account_id: i64, id: &str, from: &str, destination: &str, again: Again) -> Result<Value> {
+    let url = format!("{}/me/messages/{id}", graph::base());
+    let m = mail::graph_call_again(state, account_id, Method::GET, &format!("{url}?$select=parentFolderId"), None, &[PREFER_IMMUTABLE], again).await?;
+    let to = state.db.with(|c| crate::db::folder_by_role(c, account_id, destination))?.map(|f| f.remote_id);
+    if let Err(answer) = still_there(from, m["parentFolderId"].as_str().unwrap_or_default(), to.as_deref()) {
+        return Ok(answer);
+    }
+    let body = json!({ "destinationId": destination });
+    mail::graph_call_again(state, account_id, Method::POST, &format!("{url}/move"), Some(&body), &[PREFER_IMMUTABLE], again).await
+}
+
 async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
+    if let Op::Move { destination, only_from: Some(from), .. } = &row.op {
+        return move_if_there(state, row, from, destination).await;
+    }
     if state.db.with(|c| crate::db::account_provider(c, row.account_id))? == "google" {
         return crate::gmail::execute(state, row.account_id, row.remote_id.as_deref(), &row.op).await;
     }
@@ -779,15 +813,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             msg_url(rid()?),
             json!({ "flag": { "flagStatus": if *value { "flagged" } else { "notFlagged" } } }),
         ),
-        Op::Move { destination, only_from, .. } => {
-            if let Some(from) = only_from {
-                let url = format!("{}?$select=parentFolderId", msg_url(rid()?));
-                let m = mail::graph_call(state, row.account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await?;
-                let to = state.db.with(|c| crate::db::folder_by_role(c, row.account_id, destination))?.map(|f| f.remote_id);
-                if let Err(answer) = still_there(from, m["parentFolderId"].as_str().unwrap_or_default(), to.as_deref()) {
-                    return Ok(answer);
-                }
-            }
+        Op::Move { destination, .. } => {
             let destination = if destination == crate::actions::SNOOZE_DEST {
                 snooze_folder(state, row.account_id).await?
             } else {
