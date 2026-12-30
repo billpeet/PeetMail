@@ -735,7 +735,7 @@ fn store(state: &AppState, account_id: i64, fetched: &[(String, Result<Value>)],
                         }
                         Some(role) => {
                             let folder = db::ensure_local_folder(&tx, account_id, role, folder_name(role))?;
-                            db::upsert_message(&tx, account_id, folder.id, &m)?;
+                            crate::screen::store(&tx, account_id, folder.id, &m)?;
                             changed = true;
                         }
                     }

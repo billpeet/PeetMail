@@ -112,6 +112,13 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | In quick add: next / previous calendar | ✓ |
 | `g s` | Scheduled, a list view (`Enter` edit, `#` cancel) | ✓ |
 | `i` | Load remote images in the open conversation | ✓ |
+| `I` | Always load images from this sender, or stop | ✓ |
+| `Ctrl+F` | Find in the conversation on screen (`Enter`/`F3` next, `Shift+Enter`/`Shift+F3` previous); in the list, search | ✓ |
+| `.` / `,` | Next / previous message in the conversation; `r`/`a`/`f` answer the one you're on | ✓ |
+| `o` / `O` | Open or fold the message / every message | ✓ |
+| `M` | Mute or unmute the conversation | ✓ |
+| `B` | Block or unblock the sender | ✓ |
+| `Ctrl+U` | Mark everything in the view as read | ✓ |
 | `q` | Show / hide quoted text in the open conversation | ✓ |
 | `U` | Unsubscribe from the mailing list the conversation is from | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
@@ -261,14 +268,16 @@ Without these, people go back to Outlook or Gmail for routine tasks.
   - Gmail labels: list a label's mail, and add or remove labels with `l` (a message can carry several, so it's not a move).
   - Making a folder from the picker, and `folder:` in search and splits.
 - [x] **Unsubscribe** with one key (`U`, `triage.unsubscribe`), from the `List-Unsubscribe` header, which comes with the body (`$select=body,internetMessageHeaders`; Gmail's `format=full` has it) and is kept in `mailing_lists` (migration 0024); bodies cached before that are asked for theirs once. A dialog says what will happen. Best first (`unsubscribe.rs`): the one-click POST (RFC 8058; public https hosts only, connected to at addresses checked to be public, no redirects, no cookies), an email to the `mailto:` address through the outbox (so it can be undone; one recipient, and the dialog shows its text, which the sender wrote), or the list's page in the browser, which is also where a refused POST ends. Not done: checking that a DKIM signature covers the header, as RFC 8058 asks.
-- **Mute a conversation** (new replies skip the inbox) and **block a sender**. `m` is free in mail views (it's Maybe only in invites).
+- [x] **Mute a conversation** (`M`: archived, and new replies skip the inbox) and **block a sender** (`B`: their mail goes to Junk). `screen.rs`: each is a setting of its own (`muted:<account>:<conversation>`, `blocked_sender:<address>`), so they sync, holding the time of the newest mail when it was made. Graph's inbox rules (`MailboxSettings.ReadWrite`) and Gmail's filters (`gmail.settings.basic`) would do it on the server, but need more permission, so new mail is screened as a sync stores it, in the same transaction, and the move is queued: it never shows in the inbox here and isn't announced, but it waits in the server's inbox while PeetMail is closed everywhere. Only mail new to this device and newer than the rule is screened, so moving something back sticks. Mail a server rule filed in a folder is screened for blocked senders, not for muted conversations. Capitals, because `m` is Maybe in an invitation. Not done: blocking a whole domain, and rules on the server.
 - [x] **Hide quoted text.** `quotes.ts` finds the earlier messages a reply repeats, in the reader's frame, and folds them behind a "•••" button; `q` shows them in the whole conversation (`reader.quotes`). It knows Gmail's, Apple Mail's, Thunderbird's and our own quote elements, Outlook's header block (by id, which `sanitize.rs` keeps, or by its line's style, for bodies cached before and for desktop Outlook), and plain-text `>` lines. When unsure it folds nothing. A quote needs its "On … wrote:" or header block. Shown in full: answers between or after quoted parts, a message that speaks of answers inside ("below", "in red"; Outlook doesn't mark those), a message with nothing of its own, forwards, and the oldest message here (what it repeats isn't in the conversation). The body in the cache is unchanged, so search still finds the text.
-- **Moving through messages inside a conversation.** Step between messages (`n`/`p`), expand/collapse one or all (`o`/`Shift+O`), and reply to the focused message rather than the latest. Quote the selected text in a reply.
+- [x] **Moving through messages inside a conversation.** `.` and `,` step between messages (not `n`/`p`: with an invitation on screen `n` declines it), `o`/`O` open or fold one or all, and `r`/`a`/`f` answer the message you're on (`mail.focusedId`), which a click on a folded one also picks. Once it's answered, they're about the newest again.
+- **Quote the selected text in a reply.**
 - **Opening links from the keyboard.** A hint mode that labels the links in the open message, or a palette list of them.
-- **Where to go after archiving:** next, previous, or back to the list (Settings > Mail). Today it always moves to the next conversation.
+- [x] **Where to go after archiving:** next, previous, or back to the list (Settings → Mail → Reading, `after_triage`, synced). It also decides which row is selected after archiving from the list with "previous".
 - **Sender details in the right pane.** (An open message shows the sender's address since the default mail app work.) The sender's name, address and your recent conversations with them, beside or instead of Recent Opens. Later, a contacts list.
 - **Finding people you haven't written to.** Suggestions come only from cached mail. Add the organisation's directory and saved contacts (Graph `/me/people` and `/users`, which needs `User.ReadBasic.All`; Google's People API), after the local matches so typing never waits.
-- **Mark everything read** in a view or split, and "archive everything older than…".
+- [x] **Mark everything read** in a view, split, folder or search (`Ctrl+U`, `mark_view_read`), however much of it is loaded, as one undo step.
+- **"Archive everything older than…"** in a view.
 - **Copy a link / open in Outlook or Gmail**, to hand off to the web client for anything PeetMail doesn't do.
 - [x] **Clicking a notification opens the conversation.** The notification plugin (2.8) reports clicks to `on_action`; `handoff.rs` keeps the conversation from the toast's `extra` until the page asks (`take_pending`), as Android's plugin does. A summary of several messages just brings the window back. Not done: on Windows a toast that has moved to the notification centre reports nothing; that needs toast activation (a COM activator, or a `peetmail://` URL scheme as the toast's launch action).
 - [x] **Default mail app.** Email links (`mailto:`) from other apps, and in messages and events, start a message (`mailto.ts`; attachments and other headers in a link are ignored, Bcc always shows). Windows: `installer/hooks.nsh` registers PeetMail under HKCU, Settings opens Windows' own page (only the user may choose) and `AssocQueryStringW` says whether it's the default. Linux: the installed launcher has `MimeType=x-scheme-handler/mailto` and `%u`, and GIO sets the default (`mimeapps.list`). A link waits for the first sign-in, and for an event being edited. Not done: Android (an intent filter and a case in `PeetPlugin.kt`).
@@ -287,9 +296,10 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Read receipts**: ask for one when sending, and answer or ignore requests.
 - [x] **"You forgot the attachment"**: sending a message that mentions one and has none asks first, in the composer (`forgotten.ts`; English; the signature, quotes and "your attachment" don't count). `ctrl+Enter` again sends it anyway, Esc goes back to writing. Scheduling asks too.
 - **Attachments**: a preview without opening another app, and "save all".
-- **Always load images from this sender**, so newsletters you trust don't need `i` each time.
+- [x] **Always load images from this sender** (`I`, or the link above a message; `image_sender:<address>`, synced). They still go through Rust and are inlined, so the page itself never reaches the network. Not in Junk, where the address in From is most likely made up.
 - **Print / save as PDF** for a conversation.
-- **Find in message** (`ctrl+f`) and zoom for message bodies.
+- [x] **Find in a conversation** (`Ctrl+F`, `find.svelte.ts`, `findText.ts`): opens every message and marks matches in their pages with elements, as older WebKitGTK lacks the CSS highlight API. Without case or accents, across formatting but not across lines; what's hidden (folded quotes) is left out.
+- **Zoom** for message bodies.
 - **Composer in its own window**, to write while reading other mail.
 
 ### Calendar

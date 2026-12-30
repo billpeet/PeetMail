@@ -39,6 +39,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "close_to_tray",
     "check_mail",
     "undo_send_secs",
+    "after_triage",
     "week_starts_on",
     "show_right_pane",
     "right_pane_width",

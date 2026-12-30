@@ -11,6 +11,7 @@ import {
   type SavedDraft,
   type Folder,
   type MailFolder,
+  type MailRules,
   type Mailbox,
   type MessageRow,
   type OutboxStatus,
@@ -298,6 +299,17 @@ class MailStore {
   #inviteSeq = 0;
   /** Invite messages whose lookup failed: list refreshes and reopening retry them without toasting again. */
   #inviteFailed = new Set<number>();
+  /** Messages of the open conversation shown in full; the rest are one line each. */
+  expanded = $state.raw<Set<number>>(new Set());
+  /** The message you've stepped to (. and ,) or opened: the one r, a and f answer. */
+  focusedId = $state<number | null>(null);
+  /** Bumped to bring that message into view. */
+  focusTick = $state(0);
+  /** Blocked senders, muted conversations, and senders whose pictures always load. */
+  rules = $state.raw<MailRules>({ blocked: [], images: [], muted: [] });
+  #blocked = $derived(new Set(this.rules.blocked));
+  #images = $derived(new Set(this.rules.images));
+  #muted = $derived(new Set(this.rules.muted.map(selection.keyOf)));
   /** Remote images allowed for the open conversation. */
   imagesFor = $state<string | null>(null);
   /** The open conversation's quoted text shows (q), rather than being folded away. */
@@ -586,6 +598,7 @@ class MailStore {
       this.boot = await api.bootstrap();
       this.refreshElsewhere();
       this.refreshFolders();
+      this.refreshRules();
       api.listSnippets().then((s) => (this.snippets = s)).catch(() => {});
       api.listSignatures().then((s) => (this.signatures = s)).catch(() => {});
       calendar.setWeekStartsOn(this.boot.preferences.weekStartsOn);
@@ -635,6 +648,7 @@ class MailStore {
     calendar.setWeekStartsOn(preferences.weekStartsOn);
     if (keys.some((k) => k.startsWith("snippet:"))) this.snippets = await api.listSnippets();
     if (keys.some((k) => k.startsWith("signature:"))) this.signatures = await api.listSignatures();
+    if (keys.some((k) => /^(blocked_sender|image_sender|muted):/.test(k))) this.refreshRules();
     if (keys.some((k) => k.startsWith("split:"))) await this.refresh();
   }
 
@@ -941,6 +955,7 @@ class MailStore {
   back() {
     this.#navSeq++;
     this.view = "list";
+    this.focusedId = null;
     this.#unpin();
     // In the list layout the invite is no longer on screen. An invite lookup still in
     // flight (e.g. from the refresh after an RSVP) mustn't bring it back afterwards.
@@ -1080,29 +1095,234 @@ class MailStore {
       else this.showToast({ text: "That's a draft: Enter opens it, # discards it" });
       return;
     }
+    const above = this.#above;
     try {
       const out = await api.threadAction(t.accountId, t.conversationId, action, undoable, this.#viewedFolder);
       if (out.label && !quiet) this.showToast({ text: out.label, undo: undoable });
       // mail-changed triggers the refresh; do it now too so the list never lags a keypress.
       await this.refresh();
-      if (REMOVALS.includes(action)) await this.#afterRemoval();
+      if (REMOVALS.includes(action)) await this.#afterRemoval(above);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
   }
 
+  /** The conversation above the current one, before an action takes that out of the list:
+   * where to go next, if you've chosen to go to the previous one. */
+  get #above(): ThreadRow | null {
+    if (this.pinned) return null;
+    return this.threads.slice(0, this.selected).findLast((t) => t.draftId === undefined) ?? null;
+  }
+
   /**
-   * The current conversation just left the list (archived, deleted, snoozed). In the
-   * reader, move straight on to the next one; a pinned conversation (opened from Recent
-   * Opens or Snoozed) returns to the list instead.
+   * The current conversation just left the list (archived, deleted, snoozed). In the reader,
+   * go where Settings → Mail says: the next one, the previous one (`above`), or the list. A
+   * pinned conversation (opened from Recent Opens or Snoozed) always returns to the list.
    */
-  async #afterRemoval() {
-    if (this.view === "reader") {
-      if (this.pinned) this.back();
-      else if (this.current) await this.open();
-    } else if (this.previewing) {
-      await this.preview(); // the next conversation slid into place; restart its dwell timer
+  async #afterRemoval(above: ThreadRow | null = null) {
+    const then = this.boot?.preferences.afterTriage ?? "next";
+    const reading = this.view === "reader";
+    if (reading && this.pinned) return this.back();
+    if (then === "previous" && !this.pinned) {
+      const at = above ? this.threads.findIndex((t) => selection.keyOf(t) === selection.keyOf(above)) : -1;
+      if (at >= 0) this.selected = at;
+      else if (reading) this.back(); // it was the first: there's nothing before it
     }
+    if (reading && then === "list") this.back();
+    if (this.view === "reader") {
+      if (this.current) await this.open();
+    } else if (this.previewing) {
+      await this.preview(); // another conversation is beside the list now; restart its dwell timer
+    }
+  }
+
+  /** Runs what may take the current conversation out of the list, and moves on if it did. A
+   * pinned one isn't in the list: it's left if `archives`, or if nothing of it is left to show. */
+  async #movingOn(archives: boolean, run: () => Promise<void>) {
+    const { current, pinned } = this;
+    const above = this.#above;
+    const listed = () => !!current && this.threads.some((t) => selection.keyOf(t) === selection.keyOf(current));
+    const was = listed();
+    await run();
+    if (pinned && pinned !== this.pinned) return; // you've moved on yourself
+    if (pinned ? archives || !this.thread.length : was && !listed()) await this.#afterRemoval(above);
+  }
+
+  /** ctrl+u: marks everything in the view as read, however much of it is loaded. */
+  async markViewRead() {
+    const { mailbox, query, split, folderId } = this.listQuery;
+    try {
+      const out = await api.markViewRead(mailbox, query, split, this.hiddenIds, this.#withServer, folderId ?? null);
+      this.showToast(out.label ? { text: out.label, undo: true } : { text: "Everything here is read" });
+      if (out.changed) await this.refresh();
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** The view has unread mail to mark as read (as far as it's loaded, outside the inbox). */
+  get hasUnread(): boolean {
+    if (this.#special) return false;
+    if (this.search === null && this.mailbox === "inbox") return (this.splits[this.splitIndex]?.unread ?? 0) > 0;
+    return this.threads.some((t) => t.unreadCount > 0);
+  }
+
+  // ---------- senders and conversations with a rule of their own ----------
+
+  async refreshRules() {
+    try {
+      this.rules = await api.mailRules();
+    } catch {}
+  }
+
+  isBlocked(address: string | null | undefined): boolean {
+    return !!address && this.#blocked.has(address.toLowerCase());
+  }
+
+  isMuted(t: { accountId: number; conversationId: string }): boolean {
+    return this.#muted.has(selection.keyOf(t));
+  }
+
+  /** Whether a message's remote pictures load. Never by themselves in Junk: anyone can put a
+   * sender you trust in From, and loading them says the message was read. */
+  loadsImages(m: MessageRow): boolean {
+    if (this.imagesFor !== null && this.imagesFor === this.threadFor) return true;
+    return m.folderRole !== "junkemail" && this.alwaysLoadsImages(m.fromAddress);
+  }
+
+  alwaysLoadsImages(address: string | null | undefined): boolean {
+    return !!address && this.#images.has(address.toLowerCase());
+  }
+
+  /** The message whose sender B and I are about: the one you're on, else the newest received. */
+  get senderMessage(): MessageRow | undefined {
+    const focused = this.focusedMessage;
+    return focused && this.#received(focused) ? focused : this.thread.findLast(this.#received);
+  }
+
+  /** M: mutes the selection or the current conversation, or unmutes it if it's all muted. */
+  async toggleMute() {
+    const targets = (this.batching ? this.batch : this.current ? [this.current] : []).filter((t) => t.draftId === undefined);
+    if (!targets.length) return;
+    const on = !targets.every((t) => this.isMuted(t));
+    await this.#movingOn(on, async () => {
+      try {
+        const out = await api.muteThreads(targets.map(ref), on, this.#viewedFolder);
+        this.clearChecked();
+        if (out.label) this.showToast({ text: on ? `${out.label}. New replies skip your inbox.` : `${out.label}. New replies come to your inbox.`, undo: true });
+        await Promise.all([this.refreshRules(), this.refresh()]);
+      } catch (e) {
+        this.showToast({ text: String(e), error: true });
+      }
+    });
+  }
+
+  /** B: blocks the sender of the message you're on, or unblocks them. */
+  async toggleBlock() {
+    const t = this.current;
+    if (!t || t.draftId !== undefined) return;
+    // From the list alone the conversation isn't loaded.
+    if (this.threadFor !== t.conversationId) {
+      const thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+      if (this.current?.conversationId !== t.conversationId) return;
+      const m = thread.findLast(this.#received);
+      return this.#block(t, m);
+    }
+    return this.#block(t, this.senderMessage);
+  }
+
+  async #block(t: ThreadRow, m: MessageRow | undefined) {
+    if (!m?.fromAddress) return this.showToast({ text: "Nobody else has written in this conversation" });
+    if (this.isBlocked(m.fromAddress)) return this.unblock(m.fromAddress);
+    await this.#movingOn(false, async () => {
+      try {
+        const address = await api.blockSender(t.accountId, m.id);
+        this.showToast({ text: `Blocked ${address}. Their mail goes to Junk.`, undo: true });
+        await Promise.all([this.refreshRules(), this.refresh()]);
+      } catch (e) {
+        this.showToast({ text: String(e), error: true });
+      }
+    });
+  }
+
+  async unblock(address: string) {
+    try {
+      await api.unblockSender(address);
+      await this.refreshRules();
+      this.showToast({ text: `Unblocked ${address.toLowerCase()}. New mail from them comes to your inbox.` });
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** I: pictures from the sender of the message you're on always load from now on, or don't. */
+  async toggleSenderImages(address = this.senderMessage?.fromAddress) {
+    if (!address) return;
+    const on = !this.alwaysLoadsImages(address);
+    try {
+      await api.alwaysLoadImages(address, on);
+      await this.refreshRules();
+      // Turned off, they go from what's on screen too.
+      if (!on) this.imagesFor = null;
+      this.showToast({ text: on ? `Images from ${address.toLowerCase()} always load` : `Images from ${address.toLowerCase()} no longer load by themselves` });
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  // ---------- moving through the messages of a conversation ----------
+
+  get focusedMessage(): MessageRow | undefined {
+    return this.focusedId === null ? undefined : this.thread.find((m) => m.id === this.focusedId);
+  }
+
+  /** Where you are in the conversation: the message you're on, else the first one open. */
+  get #messageIndex(): number {
+    const at = this.thread.findIndex((m) => m.id === this.focusedId);
+    if (at >= 0) return at;
+    const open = this.thread.findIndex((m) => this.expanded.has(m.id));
+    return open >= 0 ? open : this.thread.length - 1;
+  }
+
+  /** . and ,: to the next or previous message of the conversation, opening it. */
+  stepMessage(delta: 1 | -1) {
+    const m = this.thread[Math.max(0, Math.min(this.#messageIndex + delta, this.thread.length - 1))];
+    if (!m) return;
+    if (!this.expanded.has(m.id)) this.expanded = new Set([...this.expanded, m.id]);
+    this.focusedId = m.id;
+    this.focusTick++;
+  }
+
+  /** o: opens the message you're on, or folds it to one line. */
+  toggleFocused() {
+    const m = this.thread[this.#messageIndex];
+    if (!m) return;
+    this.focusedId = m.id;
+    this.#toggleMessage(m.id);
+    this.focusTick++;
+  }
+
+  /** O: opens every message, or folds all but the newest and the one you're on. */
+  toggleAllMessages() {
+    const all = this.thread.map((m) => m.id);
+    const keep = all.filter((id, i) => i === all.length - 1 || id === this.focusedId);
+    this.expanded = new Set(all.every((id) => this.expanded.has(id)) ? keep : all);
+  }
+
+  #toggleMessage(id: number): boolean {
+    const next = new Set(this.expanded);
+    const open = !next.delete(id);
+    if (open) next.add(id);
+    this.expanded = next;
+    return open;
+  }
+
+  /** A click on a message's header. Opening one is going to it, unless you're writing: then
+   * you're looking something up, and r still means the reply you've started. */
+  clickMessage(id: number) {
+    const open = this.#toggleMessage(id);
+    if (open && this.thread.length > 1 && !this.composerInline) this.focusedId = id;
+    else if (!open && this.focusedId === id) this.focusedId = null;
   }
 
   // ---------- folders ----------
@@ -1172,13 +1392,14 @@ class MailStore {
     if (!targets.length) return;
     const cur = this.current;
     const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
+    const above = this.#above;
     try {
       const out = await api.moveThreads(targets.map(ref), f.id, this.#openedFrom);
       this.clearChecked();
       this.showToast(out.label ? { text: out.label, undo: true } : { text: `Nothing to move to ${folderLabel(f)}. Mail you sent stays in Sent.` });
       if (!out.changed) return;
       await this.refresh();
-      if (wasCurrent) await this.#afterRemoval();
+      if (wasCurrent) await this.#afterRemoval(above);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1269,6 +1490,7 @@ class MailStore {
     if (!targets.length) return;
     const cur = this.current;
     const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
+    const above = this.#above;
     // Close at once, so keys typed straight after (g h, j) aren't swallowed by the dialog.
     if (this.overlay === "snooze") this.overlay = null;
     this.snoozeTargets = [];
@@ -1283,7 +1505,7 @@ class MailStore {
       if (out.label) this.showToast({ text: `Snoozed${what} until ${formatSendAt(until.toISOString())}`, undo: true });
       await this.refresh();
       this.refreshSnoozed();
-      if (wasCurrent) await this.#afterRemoval();
+      if (wasCurrent) await this.#afterRemoval(above);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1319,13 +1541,14 @@ class MailStore {
     const cur = this.current;
     const listed = () => !!cur && this.threads.some((t) => t.accountId === cur.accountId && t.conversationId === cur.conversationId);
     const was = listed();
+    const above = this.#above;
     try {
       const out = await api.remindThreads(targets.map(ref), until?.toISOString() ?? null);
       this.clearChecked();
       if (out.label) this.showToast({ text: until ? `You'll be reminded ${formatSendAt(until.toISOString())} if nobody replies` : out.label, undo: true });
       await Promise.all([this.refresh(), this.refreshSnoozed()]);
       // One that was here because nobody replied has gone again.
-      if (was && !listed()) await this.#afterRemoval();
+      if (was && !listed()) await this.#afterRemoval(above);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1335,13 +1558,14 @@ class MailStore {
   async unsnooze(t: ThreadRow | null = null) {
     const targets = t ? [t] : this.batching ? this.batch : this.current ? [this.current] : [];
     if (!targets.length) return;
+    const above = this.#above;
     try {
       for (const x of targets) await api.unsnoozeThread(x.accountId, x.conversationId);
       this.clearChecked();
       this.showToast({ text: targets.length > 1 ? `${targets.length} conversations back in your inbox` : "Back in your inbox" });
       await this.refresh();
       this.refreshSnoozed();
-      await this.#afterRemoval();
+      await this.#afterRemoval(above);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1438,7 +1662,7 @@ class MailStore {
     try {
       const label = await api.undo();
       this.showToast({ text: label ? `Undid: ${label[0].toLowerCase()}${label.slice(1)}` : "Nothing to undo" });
-      await this.refresh();
+      await Promise.all([this.refresh(), this.refreshRules()]);
       this.refreshSnoozed();
     } catch (e) {
       this.showToast({ text: String(e), error: true });
@@ -1623,7 +1847,7 @@ class MailStore {
     this.compose(parseMailto(url));
   }
 
-  /** Reply, reply all or forward the newest message of the current conversation. */
+  /** Reply, reply all or forward: the message you're on, else the conversation's newest. */
   async respond(kind: Exclude<DraftKind, "new">) {
     const t = this.current;
     // Reply from the account the conversation belongs to.
@@ -1634,14 +1858,19 @@ class MailStore {
     // Already writing one of these here (r and a share a reply; f a forward): carry on with
     // it, like Superhuman. Something else starts anew, keeping that one as a draft.
     const family = (k: DraftKind) => (k === "forward" ? "forward" : "reply");
+    const focused = this.threadFor === t.conversationId ? this.focusedMessage : undefined;
+    // Nor is one to another message than the one you've gone to. (Outlook and Gmail don't
+    // always say which a draft answers.)
+    const carriesOn = (d: { kind: DraftKind; referenceMessageId: number | null }) =>
+      family(d.kind) === family(kind) && (!focused || d.referenceMessageId === null || d.referenceMessageId === focused.id);
     const open = this.#composer;
-    if (open && this.composerInline && family(open.kind) === family(kind)) return this.focusComposer();
+    if (open && this.composerInline && carriesOn(open)) return this.focusComposer();
     const existing = this.draftFor(t.accountId, t.conversationId);
-    if (existing && family(existing.draft.kind) === family(kind)) return this.openDraft(existing);
+    if (existing && carriesOn(existing.draft)) return this.openDraft(existing);
     const msgs = this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     // Reply to the newest message someone else sent, if there is one.
     const me = account.email.toLowerCase();
-    const ref = [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
+    const ref = focused ?? [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
     if (!ref) return;
     const notMe = (a: string | null | undefined): a is string => !!a && a.toLowerCase() !== me;
     const fromIsMe = !notMe(ref.fromAddress);
@@ -1706,6 +1935,8 @@ class MailStore {
       // only this one: another composer may have opened while the send was on its way.
       this.#forgetDraft(c.draftId);
       if (this.#composer === c) this.#composer = null;
+      // Answered: the next r is about the newest again.
+      if (c.referenceMessageId === this.focusedId) this.focusedId = null;
       this.refreshDrafts();
       this.#sendQueued(out, out.scheduled ? `Scheduled for ${formatSendAt(out.sendAt)}` : "Sending…");
     } catch (e) {

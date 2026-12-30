@@ -8,6 +8,7 @@ If you use PeetMail on more than one PC, settings sync keeps your settings the s
 - Snippets
 - Signatures, including "My organisation adds my signature"
 - Hide empty splits, the first day of the week, the undo-send delay and notifications
+- Blocked senders, muted conversations, senders whose images always load, and where you go after archiving
 - Which accounts you use: a PC that doesn't have one yet offers to sign in to it
 
 Some settings stay on each PC, because they depend on that PC: the layout and pane widths, close to tray, starting with Windows, how much mail is kept offline, the update channel, and crash report and usage data choices. Your own sign-in app (Settings → Advanced) doesn't sync yet either.

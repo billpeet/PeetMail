@@ -8,6 +8,7 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { autostartLabel, isDesktop, platform } from "#lib/platform.js";
   import { mail, type SettingsPage } from "#lib/mail.svelte.js";
+  import { layout } from "#lib/layout.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { installation } from "#lib/installation.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
@@ -150,6 +151,19 @@
   </header>
 {/snippet}
 
+{#snippet addresses(testid: string, list: string[], action: string, remove: (address: string) => void)}
+  {#if list.length}
+    <ul class="max-h-48 space-y-1 overflow-y-auto">
+      {#each list as a (a)}
+        <li data-testid={testid} class="flex items-center justify-between gap-3 text-sm text-ink-300">
+          <span class="min-w-0 truncate select-text">{a}</span>
+          <button data-testid="{testid}-remove" aria-label={`${action} ${a}`} onclick={() => remove(a)} class="shrink-0 text-xs text-ink-500 hover:text-ink-100">{action}</button>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+{/snippet}
+
 <SidebarDialog testid="settings" title="Settings" {pages} bind:current={page}>
   <div class="space-y-7">
     {#if page === "accounts"}
@@ -160,7 +174,7 @@
         </SettingRow>
       </SettingsCard>
     {:else if page === "mail"}
-      {@render heading("Mail", "How your inbox is split, text you reuse, your signature, and sending.")}
+      {@render heading("Mail", "How your inbox is split, text you reuse, your signature, reading and sending.")}
       <SettingsCard title="Split inboxes" description="Tabs across the top of the inbox, each one a search.">
         <SettingRow>
           {#snippet block()}<SplitEditor />{/snippet}
@@ -174,6 +188,21 @@
       <SettingsCard title="Signatures" description="Added under the messages you write. You can change it in the composer for one message.">
         <SettingRow>
           {#snippet block()}<SignatureEditor />{/snippet}
+        </SettingRow>
+      </SettingsCard>
+      <SettingsCard title="Reading">
+        <SettingRow label="After archiving or deleting" hint="Where you go when the conversation you're on is archived, deleted, snoozed or moved.">
+          <select data-testid="after-triage-select" aria-label="After archiving or deleting" value={mail.boot?.preferences.afterTriage ?? "next"} onchange={(e) => mail.setPreference("afterTriage", e.currentTarget.value as "next" | "previous" | "list")} class={select}>
+            <option value="next">Next conversation</option>
+            <option value="previous">Previous conversation</option>
+            <option value="list">Back to the list</option>
+          </select>
+        </SettingRow>
+        <SettingRow label="Images always load from" hint={mail.rules.images.length ? undefined : layout.compact ? "Nobody yet. Use the link above a message to add its sender." : "Nobody yet. Press Shift+I in a message, or use the link above it, to add its sender."}>
+          {#snippet block()}{@render addresses("image-sender", mail.rules.images, "Remove", (a) => mail.toggleSenderImages(a))}{/snippet}
+        </SettingRow>
+        <SettingRow label="Blocked senders" hint={mail.rules.blocked.length ? "New mail from them goes to Junk whenever PeetMail is running." : layout.compact ? "Nobody yet. Block a sender from a message's menu: their mail goes to Junk." : "Nobody yet. Press Shift+B in a message to block its sender: their mail goes to Junk."}>
+          {#snippet block()}{@render addresses("blocked-sender", mail.rules.blocked, "Unblock", (a) => mail.unblock(a))}{/snippet}
         </SettingRow>
       </SettingsCard>
       <SettingsCard title="Sending">

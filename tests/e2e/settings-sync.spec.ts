@@ -89,6 +89,14 @@ it("settings made on one PC appear on another, the later edit wins, and the serv
     await syncSettings(a);
     await expect(a.getByTestId("split-tab").filter({ hasText: "Mole-canary" })).toBeVisible({ timeout: 10_000 });
 
+    // A sender trusted on B is trusted on A, which shows it straight away.
+    await invoke(b.page, "always_load_images", { address: "Toucan-canary@contoso.com", on: true });
+    await syncSettings(b.page);
+    await syncSettings(a);
+    await openSettings(a, "mail");
+    await expect(a.getByTestId("image-sender")).toHaveText(/toucan-canary@contoso\.com/);
+    await a.keyboard.press("Escape");
+
     // Both edit the same snippet: A first, B later. Whichever syncs first, B's edit wins on both.
     await invoke(a, "set_snippets", { snippets: [{ name: "thanks", body: "From A" }] });
     await new Promise((r) => setTimeout(r, 20));
@@ -110,7 +118,7 @@ it("settings made on one PC appear on another, the later edit wins, and the serv
 
   // The canary: none of what was synced is readable on the server.
   const stored = server.databaseBytes().toString("latin1") + server.log();
-  for (const secret of ["Zanzibar-canary", "Quokka-canary", "Mole-canary", "boss@contoso.com", "snippet:", "signature:", "split:"]) {
+  for (const secret of ["Zanzibar-canary", "Quokka-canary", "Mole-canary", "boss@contoso.com", "toucan-canary", "image_sender:", "snippet:", "signature:", "split:"]) {
     expect(stored, `${secret} reached the server in the clear`).not.toContain(secret);
   }
 });

@@ -269,6 +269,38 @@ pub fn list_folders(state: State<'_, AppState>, account_id: i64) -> Result<Vec<F
     state.db.with(|c| db::list_folders(c, account_id))
 }
 
+/// What a list shows: see `list_threads`, which takes the same.
+struct View {
+    folder_id: Option<i64>,
+    mailbox: Option<db::Mailbox>,
+    query: Option<String>,
+    split: Option<usize>,
+    hidden: Option<Vec<i64>>,
+    with_server: Option<bool>,
+}
+
+impl View {
+    fn resolve(self, state: &AppState) -> Result<(Scope, query::Filter)> {
+        let query = self.query.as_deref().unwrap_or("");
+        let filter = match self.split {
+            Some(tab) => query::split_filter(&split_queries(state)?, tab),
+            None => query::compile(query),
+        };
+        // A search with server results: those join the local matches.
+        let searching = self.split.is_none() && !query.trim().is_empty();
+        let filter = if searching && self.with_server == Some(true) { query::with_server_hits(filter, query) } else { filter };
+        // Accounts toggled off in the footer.
+        let filter = query::exclude_accounts(filter, self.hidden.as_deref().unwrap_or_default());
+        let scope = match (self.folder_id, self.split, self.mailbox) {
+            (Some(f), _, _) => Scope::Folder(f),
+            (None, Some(_), _) => Mailbox::Inbox.scope(),
+            (None, None, Some(m)) => m.scope(),
+            (None, None, None) => Scope::AllMail,
+        };
+        Ok((scope, filter))
+    }
+}
+
 /// Threads in one folder, a mailbox (Done, Sent... across accounts) or, with neither, all
 /// mail (search). `split` selects a tab of the split inbox (0 = Inbox, see `list_splits`)
 /// and takes precedence over `mailbox` and `query`, which uses the query language in query.rs.
@@ -289,23 +321,8 @@ pub fn list_threads(
     let started = std::time::Instant::now();
     let searching = split.is_none() && query.as_deref().is_some_and(|q| !q.trim().is_empty());
     let shape = query.as_deref().map(query::shape).unwrap_or_default();
-    let filter = match split {
-        Some(tab) => query::split_filter(&split_queries(&state)?, tab),
-        None => query::compile(query.as_deref().unwrap_or("")),
-    };
-    // A search with server results: those join the local matches.
-    let filter = match (searching, with_server) {
-        (true, Some(true)) => query::with_server_hits(filter, query.as_deref().unwrap_or("")),
-        _ => filter,
-    };
-    // Accounts toggled off in the footer.
-    let filter = query::exclude_accounts(filter, hidden.as_deref().unwrap_or_default());
-    let scope = match (folder_id, split, mailbox) {
-        (Some(f), _, _) => Scope::Folder(f),
-        (None, Some(_), _) => Mailbox::Inbox.scope(),
-        (None, None, Some(m)) => m.scope(),
-        (None, None, None) => Scope::AllMail,
-    };
+    let view = View { folder_id, mailbox, query, split, hidden, with_server };
+    let (scope, filter) = view.resolve(&state)?;
     let rows = state.db.with(|c| db::list_threads(c, scope, &filter, cursor.as_ref(), limit))?;
     // Searches only (not every list load), and only their shape: never the words.
     if searching && cursor.is_none() {
@@ -431,7 +448,7 @@ pub fn thread_action(
     let changed = entry.before.len() + entry.followup.is_some() as usize;
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
-        push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry] });
+        push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry], rules: vec![] });
     }
     if changed > 0 {
         after_triage(&app, &state, [account_id]);
@@ -450,9 +467,80 @@ pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     let Some(first) = entries.iter().find(|e| !e.before.is_empty()).or(entries.first()) else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = actions::batch_label(&first.label, changed);
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     after_triage(&app, &state, accounts);
     Ok(ActionOutcome { label: Some(label), changed })
+}
+
+/// Marks every conversation in a view (see `list_threads`) as read, as one undo step.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn mark_view_read(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder_id: Option<i64>,
+    mailbox: Option<db::Mailbox>,
+    query: Option<String>,
+    split: Option<usize>,
+    hidden: Option<Vec<i64>>,
+    with_server: Option<bool>,
+) -> Result<ActionOutcome> {
+    let (scope, filter) = View { folder_id, mailbox, query, split, hidden, with_server }.resolve(&state)?;
+    let entries = state.db.with(|c| {
+        let targets = db::unread_threads(c, scope, &filter)?;
+        actions::apply_many(c, &targets, Action::MarkRead, None)
+    })?;
+    let changed = entries.len();
+    if changed == 0 {
+        return Ok(ActionOutcome { label: None, changed });
+    }
+    let label = if changed == 1 { "Marked as read".to_string() } else { format!("Marked {changed} conversations as read") };
+    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
+    after_triage(&app, &state, accounts);
+    Ok(ActionOutcome { label: Some(label), changed })
+}
+
+// ---------- blocked senders, muted conversations, senders whose pictures load ----------
+
+#[tauri::command]
+pub fn mail_rules(state: State<'_, AppState>) -> Result<crate::screen::Rules> {
+    state.db.with(|c| crate::screen::rules(c))
+}
+
+/// Mutes conversations (and archives them) or unmutes them, as one undo step.
+#[tauri::command]
+pub fn mute_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, on: bool, folder_id: Option<i64>) -> Result<ActionOutcome> {
+    let targets = thread_refs(targets);
+    let (entries, rules) = state.db.with(|c| crate::screen::mute(c, &targets, on, folder_id))?;
+    let changed = rules.len();
+    if changed == 0 && entries.is_empty() {
+        return Ok(ActionOutcome { label: None, changed });
+    }
+    let label = actions::batch_label(if on { "Muted" } else { "Unmuted" }, changed);
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules });
+    after_triage(&app, &state, targets.iter().map(|t| t.0));
+    Ok(ActionOutcome { label: Some(label), changed })
+}
+
+/// Blocks a message's sender. Returns their address. Undoable.
+#[tauri::command]
+pub fn block_sender(app: AppHandle, state: State<'_, AppState>, account_id: i64, message_id: i64) -> Result<String> {
+    let (address, entry, rule) = state.db.with(|c| crate::screen::block(c, account_id, message_id))?;
+    let entries = if entry.is_empty() { vec![] } else { vec![entry] };
+    push_undo(&state, actions::UndoGroup { label: format!("Blocked {address}"), entries, rules: vec![rule] });
+    after_triage(&app, &state, [account_id]);
+    Ok(address)
+}
+
+#[tauri::command]
+pub fn unblock_sender(state: State<'_, AppState>, address: String) -> Result<()> {
+    state.db.with(|c| crate::screen::unblock(c, &address))
+}
+
+#[tauri::command]
+pub fn always_load_images(state: State<'_, AppState>, address: String, on: bool) -> Result<()> {
+    state.db.with(|c| crate::screen::always_load_images(c, &address, on))
 }
 
 /// Folders mail can be moved to or opened, of every signed-in account.
@@ -471,7 +559,7 @@ pub fn move_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<Thr
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = if changed == 1 { first.label.clone() } else { format!("Moved {changed} conversations to {name}") };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     after_triage(&app, &state, accounts);
     Ok(ActionOutcome { label: Some(label), changed })
 }
@@ -510,7 +598,7 @@ pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     let changed = entries.len();
     let label = (changed > 0).then(|| actions::batch_label("Snoozed", changed));
     if let Some(label) = &label {
-        push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+        push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     }
     after_triage(&app, &state, targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label, changed })
@@ -526,7 +614,7 @@ pub fn remind_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<T
     let changed = entries.len();
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = first.label.clone();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries });
+    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     after_triage(&app, &state, targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label: Some(label), changed })
 }

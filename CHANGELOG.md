@@ -12,6 +12,13 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Find in a conversation with **Ctrl+F**: it looks in every message, **Enter** goes to the next match and **Shift+Enter** to the one before. In the list, **Ctrl+F** searches your mail.
+- Step through the messages of a conversation with `.` and `,`. `r`, `a` and `f` then answer the message you're on, and so they do after you click an older one open. `o` opens or folds a message, `O` all of them.
+- Mute a conversation with `M`: it's archived, and new replies skip your inbox without a notification. Do it again to unmute.
+- Block a sender with `B`: their mail goes to Junk. **Settings → Mail** lists who you've blocked. Muting and blocking work while PeetMail is running somewhere.
+- Images can always load from senders you trust: use the link above a message, or `I`. In Junk they still wait for you to ask.
+- Mark everything in a view as read with **Ctrl+U**, or the button above the list. `z` undoes it.
+- Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.
 - A message sent from an Outlook account goes out once, even if the connection drops just as it's sent. Before, one without attachments could go twice.
 - Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
 - In a draft started in Outlook, a file you swap for another of the same name is the one that's sent. Before, the old one went.

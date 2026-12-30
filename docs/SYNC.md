@@ -29,7 +29,7 @@ Settings, signatures, snippets, splits, the list of accounts and (later) shared 
 
 | Syncs | Stays on the device |
 |---|---|
-| Splits, hide empty splits, signatures, snippets, undo-send delay, week start, notifications | Pane and list widths, layout (depends on the screen), close to tray |
+| Splits, hide empty splits, signatures, snippets, undo-send delay, week start, notifications, where to go after archiving, blocked senders, muted conversations, senders whose images always load | Pane and list widths, layout (depends on the screen), close to tray |
 | The list of accounts: provider, address, which OAuth app, display name (stage 4) | Tokens, cache window, body cache size |
 | | Update channel, install ID, changelog seen, privacy notice seen, restart-to-update |
 | Later: shared mailboxes and send-as per account, "my organisation adds my signature", editable shortcuts | Crash reports and usage data consent (a new machine asks for itself) |
@@ -48,6 +48,7 @@ Today `splits`, `snippets` and `signatures` are each one JSON value. With last-w
 - `signature:<lowercase address>` → `{html, replies, managed}`
 - `snippet:<name, ASCII-lowercased>` → `{name, body, order}`. Names are already unique ignoring case, so the same snippet made on two devices lands on one key, and no ids are needed.
 - `split:<random id>` → `{name, query, order}`. The id travels to the UI and back (`Split.id`), so renames keep it. A new install's default Other tab has the fixed id `split:other`, so devices that sync later share one instead of each adding theirs.
+- `blocked_sender:<lowercase address>` → `{since}`, `image_sender:<lowercase address>` → `1`, and `muted:<lowercase address of the account>:<conversation id>` → `{since}` (`screen.rs`). The account's address, since account ids are each device's own. `since` is the newest mail there was when the rule was made: only later mail is moved.
 - Scalars stay as they are (`undo_send_secs`, `week_starts_on`, …).
 
 `order` is a number between the neighbours' (`items::assign_orders`): a save keeps the order of the longest run of entries still in sequence and renumbers only the ones that moved, falling back to 1, 2, 3… when floating-point gaps run out. Saving writes only entries whose value changed and deletes removed ones (`items::replace`), so a later sync pushes only real edits.

@@ -42,6 +42,7 @@ mod recurrence;
 mod reminders;
 mod rooms;
 mod sanitize;
+mod screen;
 mod scrub;
 mod secure;
 mod server_search;
@@ -649,6 +650,12 @@ pub fn run() {
             commands::scheduled_sends,
             commands::thread_action,
             commands::threads_action,
+            commands::mark_view_read,
+            commands::mail_rules,
+            commands::mute_threads,
+            commands::block_sender,
+            commands::unblock_sender,
+            commands::always_load_images,
             commands::undo,
             commands::outbox_status,
             commands::send_message,

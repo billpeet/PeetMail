@@ -356,7 +356,7 @@ mod tests {
     }
 
     fn undo(c: &mut Connection, entries: Vec<UndoEntry>) {
-        actions::undo_group(c, &UndoGroup { label: String::new(), entries }).unwrap();
+        actions::undo_group(c, &UndoGroup { label: String::new(), entries, rules: vec![] }).unwrap();
     }
 
     #[test]

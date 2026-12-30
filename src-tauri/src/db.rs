@@ -1193,6 +1193,17 @@ pub fn count_threads(conn: &Connection, scope: Scope, filter: &crate::query::Fil
     Ok(conn.query_row(&sql, rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
+/// Conversations with unread mail in a scope matching a filter, as (account, conversation) pairs.
+pub fn unread_threads(conn: &Connection, scope: Scope, filter: &crate::query::Filter) -> Result<Vec<(i64, String)>> {
+    let mut params = Vec::new();
+    let scope_sql = scope.sql(conn, &mut params)?;
+    params.extend(filter.params.iter().cloned());
+    let sql = format!("SELECT DISTINCT account_id, conversation_id FROM messages m WHERE {scope_sql} AND ({}) AND is_read = 0", filter.sql);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Every message of a conversation, oldest first. Includes Sent and Archive copies so the
 /// reader shows the whole exchange; Deleted Items and Junk only when opened from their own
 /// view (`from`: Trash, Junk).
@@ -2051,6 +2062,25 @@ mod tests {
             is_read: Some(read),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unread_threads_are_the_views_own() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let archive = insert_folder(c, a, "archive-remote", "archive", "Archive")?.id;
+            upsert_message(c, a, inbox, &msg("1", "c1", "2026-10-01T10:00:00Z", false))?;
+            upsert_message(c, a, inbox, &msg("2", "c1", "2026-10-01T11:00:00Z", false))?;
+            upsert_message(c, a, inbox, &msg("3", "c2", "2026-10-01T12:00:00Z", true))?;
+            upsert_message(c, a, inbox, &msg("4", "c3", "2026-10-01T13:00:00Z", false))?;
+            upsert_message(c, a, archive, &msg("5", "c4", "2026-10-01T14:00:00Z", false))?;
+            let mut all = unread_threads(c, Scope::Inbox, &crate::query::compile(""))?;
+            all.sort();
+            assert_eq!(all, [(a, "c1".to_string()), (a, "c3".to_string())], "once each, and not what's read or elsewhere");
+            assert_eq!(unread_threads(c, Scope::Inbox, &crate::query::compile("subject:4"))?, [(a, "c3".to_string())]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -6,7 +6,10 @@
   import Attachments from "./Attachments.svelte";
   import InviteCard from "./InviteCard.svelte";
   import Composer from "./Composer.svelte";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, Inbox, Mail, Maximize2, Reply, ReplyAll, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
+  import FindBar from "./FindBar.svelte";
+  import { untrack } from "svelte";
+  import { find } from "#lib/find.svelte.js";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, ImageOff, Inbox, Mail, Maximize2, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
   import { isForward } from "#lib/quotes.js";
@@ -52,7 +55,6 @@
   // Newest and unread messages start expanded; the rest collapse to one line.
   // Initialise once per conversation, after its messages have loaded, so background
   // refreshes don't undo what the user expanded.
-  let expanded = $state(new Set<number>());
   let initializedFor: string | null = null;
 
   $effect(() => {
@@ -63,15 +65,29 @@
     const open = new Set(msgs.filter((m) => !m.isRead).map((m) => m.id));
     const last = msgs.at(-1);
     if (last) open.add(last.id);
-    expanded = open;
+    mail.expanded = open;
+    mail.focusedId = null;
   });
 
-  function toggle(id: number) {
-    const next = new Set(expanded);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    expanded = next;
-  }
+  // Stepping to a message (. and ,) brings its top into view.
+  let stepped = mail.focusTick;
+  $effect(() => {
+    if (mail.focusTick === stepped) return;
+    stepped = mail.focusTick;
+    const box = readerEl;
+    const el = untrack(() => box?.querySelector<HTMLElement>(`[data-message-id="${mail.focusedId}"]`));
+    if (!box || !el) return;
+    const top = el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    if (top < 0 || top + Math.min(el.offsetHeight, box.clientHeight * 0.6) > box.clientHeight) box.scrollTop += top - 12;
+  });
+  $effect(() => {
+    find.scroller = readerEl ?? null;
+  });
+
+  const muted = $derived(!!mail.current && mail.isMuted(mail.current));
+  const sender = $derived(mail.senderMessage?.fromAddress ?? null);
+  const blocked = $derived(mail.isBlocked(sender));
+  const senderImages = $derived(mail.alwaysLoadsImages(sender));
 
   /** Everyone's address, for the tooltip: a name can say anything. */
   const inFull = (m: MessageRow) => [...m.to, ...m.cc].map((r) => (r.name && r.name !== r.address ? `${r.name} <${r.address}>` : r.address)).join("\n");
@@ -103,7 +119,7 @@
     return () => el.removeEventListener("pm-swipe", onSwipe);
   });
 
-  // Phone: the actions that don't fit the bottom bar.
+  // The actions that don't fit the toolbar (on a phone, the bottom bar).
   let more = $state(false);
   function fromMenu(run: () => void) {
     more = false;
@@ -126,10 +142,20 @@
   </button>
 {/snippet}
 
-{#snippet menuItem(testid: string, label: string, run: () => void, Icon: typeof Archive, extra = "")}
-  <button data-testid={testid} onclick={() => fromMenu(run)} class="flex min-h-12 w-full items-center gap-3 px-4 text-left text-[15px] text-ink-100 {extra}">
-    <Icon size={19} class="text-ink-500" />{label}
+{#snippet menuItem(testid: string, label: string, run: () => void, Icon: typeof Archive, extra = "", keys = "")}
+  <button data-testid={testid} role="menuitem" onclick={() => fromMenu(run)} class={["flex w-full items-center gap-3 px-4 text-left text-ink-100", layout.compact ? "min-h-12 text-[15px]" : "min-h-9 text-sm hover:bg-ink-800", extra]}>
+    <Icon size={layout.compact ? 19 : 16} class="shrink-0 text-ink-500" /><span class="min-w-0 flex-1 truncate">{label}</span>
+    {#if keys && !layout.compact}<span class="shrink-0 text-xs text-ink-500">{#each keys.split(" ") as k (k)}<kbd>{k}</kbd>{" "}{/each}</span>{/if}
   </button>
+{/snippet}
+
+<!-- What applies to the conversation's future mail, and its sender's. -->
+{#snippet senderItems()}
+  {@render menuItem("reader-mute", muted ? "Unmute conversation" : "Mute conversation", () => mail.toggleMute(), BellOff, "", "M")}
+  {#if sender}
+    {@render menuItem("reader-block", blocked ? `Unblock ${sender}` : `Block ${sender}`, () => mail.toggleBlock(), Ban, "", "B")}
+    {@render menuItem("reader-sender-images", senderImages ? `Don't always load images from ${sender}` : `Always load images from ${sender}`, () => mail.toggleSenderImages(), senderImages ? ImageOff : Image, "", "I")}
+  {/if}
 {/snippet}
 
 <div class="flex h-full flex-col">
@@ -171,12 +197,23 @@
     {@render action("reader-reply", "Reply (R)", () => mail.respond("reply"), Reply)}
     {@render action("reader-reply-all", "Reply all (A)", () => mail.respond("replyAll"), ReplyAll)}
     {@render action("reader-forward", "Forward (F)", () => mail.respond("forward"), Forward)}
+    <span class="relative inline-flex">
+      {@render action("reader-more", "More actions", () => (more = !more), Ellipsis, more ? "text-ink-100" : "")}
+      {#if more}
+        <div role="presentation" onclick={() => (more = false)} class="fixed inset-0 z-10"></div>
+        <div data-testid="reader-menu" role="menu" class="absolute top-full left-0 z-20 mt-1 w-80 overflow-hidden rounded-lg border border-ink-700 bg-ink-900 py-1 shadow-2xl">
+          {@render menuItem("reader-find", "Find in this conversation", () => find.start(), Search, "", "Ctrl F")}
+          {@render senderItems()}
+        </div>
+      {/if}
+    </span>
     <span class="ml-auto text-xs text-ink-500 tabular-nums">{mail.pinned ? "From Recent Opens" : `${mail.selected + 1} of ${mail.threads.length}`}</span>
     {@render action("reader-prev", "Previous conversation (K)", () => mail.move(-1), ChevronUp)}
     {@render action("reader-next", "Next conversation (J)", () => mail.move(1), ChevronDown)}
   </div>
   {/if}
 
+{#if find.open}<FindBar />{/if}
 <div bind:this={readerEl} data-testid="reader" data-conversation-id={mail.threadFor} ontouchstart={touchStart} ontouchend={touchEnd} role="document" class="min-h-0 flex-1 overflow-y-auto">
   <div class={["mx-auto max-w-4xl", layout.compact ? "px-2 py-4" : "px-8 py-6"]}>
     <h1 class={["font-semibold text-ink-100 select-text", layout.compact ? "mb-4 px-2 text-lg leading-snug" : "mb-5 text-xl"]}>{mail.current?.subject || "(no subject)"}</h1>
@@ -191,13 +228,21 @@
         {/if}
       </p>
     {/if}
+    {#if muted}
+      <p data-testid="reader-muted" class={["-mt-3 mb-4 flex flex-wrap items-center gap-x-1.5 text-xs text-ink-500", layout.compact && "px-2"]}>
+        <BellOff size={13} />
+        <span>Muted. New replies skip your inbox.</span>
+        <button data-testid="reader-unmute" onclick={() => mail.toggleMute()} class="text-accent hover:underline">Unmute</button>
+      </p>
+    {/if}
     {#if mail.invite}<InviteCard invite={mail.invite} />{/if}
 
     <div class="space-y-2">
       {#each mail.thread as m, i (m.id)}
-        {@const open = expanded.has(m.id)}
-        <article data-testid="message" data-message-id={m.id} data-expanded={open} class="overflow-hidden rounded-lg border border-ink-700 bg-ink-900">
-          <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => toggle(m.id)}>
+        {@const open = mail.expanded.has(m.id)}
+        {@const focused = m.id === mail.focusedId}
+        <article data-testid="message" data-message-id={m.id} data-expanded={open} data-focused={focused} class={["overflow-hidden rounded-lg border bg-ink-900", focused ? "border-accent ring-1 ring-accent" : "border-ink-700"]}>
+          <button data-testid="message-header" class="flex w-full items-baseline gap-3 px-4 py-2.5 text-left text-sm" onclick={() => mail.clickMessage(m.id)}>
             {#snippet sender()}
               <!-- With no name, this is the address. -->
               <span data-testid="message-from" class={["font-medium text-ink-100", !open ? "shrink-0" : m.fromName?.trim() && m.fromName.trim().toLowerCase() !== m.fromAddress?.toLowerCase() ? "max-w-full truncate" : "min-w-0 break-all"]}>{senderName(m.fromName, m.fromAddress)}</span>
@@ -234,7 +279,13 @@
                 <button data-testid="mailing-list-unsubscribe" onclick={() => mail.startUnsubscribe()} class="text-accent hover:underline">Unsubscribe</button>{#if !layout.compact}{" "}or press <kbd>U</kbd>{/if}.
               </p>
             {/if}
-            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} {images} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
+            {#if mail.isBlocked(m.fromAddress)}
+              <p data-testid="message-blocked" class="px-4 pb-1.5 text-xs text-ink-500">
+                You've blocked {m.fromAddress}: their mail goes to Junk.
+                <button data-testid="message-unblock" onclick={() => mail.unblock(m.fromAddress!)} class="text-accent hover:underline">Unblock</button>
+              </p>
+            {/if}
+            <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} images={mail.loadsImages(m)} sender={m.folderRole === "junkemail" || m.folderRole === "sentitems" ? null : m.fromAddress} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>
             {#if m.hasAttachments}<Attachments messageId={m.id} />{/if}
           {/if}
         </article>
@@ -275,7 +326,7 @@
       {@render action("reader-more", "More actions", () => (more = !more), Ellipsis, more ? "text-ink-100" : "")}
       {#if more}
         <div role="presentation" onclick={() => (more = false)} class="fixed inset-0 z-10"></div>
-        <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 w-60 overflow-hidden rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
+        <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 max-h-[70vh] w-72 overflow-y-auto rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-reply-all", "Reply all", () => mail.respond("replyAll"), ReplyAll)}
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
           {@render menuItem("reader-remind", "Remind me if no reply", () => mail.startRemind(), BellRing)}
@@ -289,6 +340,8 @@
           {/if}
           {@render menuItem("reader-quotes", quotes ? "Hide quoted text" : "Show quoted text", () => mail.toggleQuotes(), TextQuote)}
           {#if !images}{@render menuItem("reader-images", "Load images", () => (mail.imagesFor = mail.threadFor), Image)}{/if}
+          {@render menuItem("reader-find", "Find in this conversation", () => find.start(), Search)}
+          {@render senderItems()}
         </div>
       {/if}
     </div>

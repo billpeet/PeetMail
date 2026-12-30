@@ -8,7 +8,7 @@
 
   /** In Snoozed, rows show when they come back instead of when they arrived. */
   const until = (t: ThreadRow): string | null => ("until" in t && typeof t.until === "string" ? t.until : null);
-  import { AlarmClock, Archive, Check, Cloud, Flag, LoaderCircle, Mail, MailOpen, Paperclip, RefreshCw, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, BellOff, Check, Cloud, Flag, LoaderCircle, Mail, MailOpen, Paperclip, RefreshCw, Trash2 } from "@lucide/svelte";
   import { dragAxis, LONG_PRESS_MS, pullDistance, PULL_TRIGGER_PX, rowSwipe, rowThreshold } from "#lib/gestures.js";
   import { count } from "#lib/format.js";
   import { layout } from "#lib/layout.svelte.js";
@@ -147,6 +147,7 @@
 
 <!-- Why it's here again, or what it's waiting for. -->
 {#snippet why(t: ThreadRow)}
+  {#if mail.isMuted(t)}<span data-testid="thread-muted" class="shrink-0 self-center text-ink-500" title="Muted: new replies skip your inbox"><BellOff size={13} /></span>{/if}
   {#if t.noReply}<span data-testid="thread-no-reply" class="shrink-0 text-xs text-accent" title="Nobody has replied by the time you set">No reply</span>
   {:else if "ifNoReply" in t && t.ifNoReply}<span data-testid="thread-if-no-reply" class="shrink-0 text-xs text-ink-500" title="Comes back to the inbox then, unless someone replies">If no reply</span>
   {:else if t.reminder}<span data-testid="thread-reminder" class="shrink-0 text-xs text-accent" title="Back from a snooze">Reminder</span>{/if}
