@@ -48,7 +48,7 @@
     <button data-testid="google-client-save" class="rounded-md border border-ink-700 px-2.5 py-1 text-xs text-ink-300 hover:text-ink-100">Save</button>
   </div>
   {#if saved}<p class="text-xs text-ink-500">Saved.</p>{/if}
-  {#if error}<p data-testid="google-client-error" class="text-xs text-red-300">{error}</p>{/if}
+  {#if error}<p data-testid="google-client-error" class="text-xs text-danger">{error}</p>{/if}
   <p class="text-xs text-ink-500">
     From a <b>Desktop app</b> OAuth client in Google Cloud with the Gmail API enabled. Google says a desktop client's secret isn't
     confidential; it's stored on this PC only. <button type="button" data-testid="google-client-help" onclick={() => mail.openHelp("your-own-app")} class="text-accent hover:underline">How to set one up</button>.

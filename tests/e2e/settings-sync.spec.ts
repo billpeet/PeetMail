@@ -97,6 +97,14 @@ it("settings made on one PC appear on another, the later edit wins, and the serv
     await expect(a.getByTestId("image-sender")).toHaveText(/toucan-canary@contoso\.com/);
     await a.keyboard.press("Escape");
 
+    // A theme made on B, and the choice of it, reach A.
+    const look = { canvas: "#101820", accent: "#f2aa4c" };
+    const theme = await invoke<string>(b.page, "save_theme", { theme: { id: "", name: "Quokka", dark: look, light: { canvas: "#ffffff", accent: "#a05000" } } });
+    await invoke(b.page, "set_theme", { theme });
+    await syncSettings(b.page);
+    await syncSettings(a);
+    await expect.poll(() => a.evaluate(() => document.documentElement.style.getPropertyValue("--color-ink-950"))).toBe(look.canvas);
+
     // Both edit the same snippet: A first, B later. Whichever syncs first, B's edit wins on both.
     await invoke(a, "set_snippets", { snippets: [{ name: "thanks", body: "From A" }] });
     await new Promise((r) => setTimeout(r, 20));

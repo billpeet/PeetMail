@@ -29,10 +29,12 @@ const SYNCED: &[&str] = &[
     "notify",
     "notify_folders",
     "notify_chat",
+    "theme",
+    "appearance",
 ];
 
 /// One setting per entry (see `items.rs`).
-const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:", "blocked_sender:", "image_sender:", "muted:"];
+const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:", "blocked_sender:", "image_sender:", "muted:", "theme:"];
 
 const LOCAL: &[&str] = &[
     "cache_days",
@@ -60,6 +62,8 @@ const LOCAL: &[&str] = &[
     "restarted_to_update",
     "fake_autostart",
     "fake_default_mail",
+    // What the window was last painted with: a copy, for the next start (themes.rs).
+    "window_background",
     // Row ids are this database's own (migration 0022).
     "message_id_floor",
     "folder_id_floor",
@@ -74,12 +78,19 @@ const LOCAL: &[&str] = &[
     "settings_sync_node",
     "settings_sync_server",
     "settings_sync_cursor",
+    "settings_sync_caught_up",
     "settings_sync_secret",
 ];
 
 /// Per-account bookkeeping. Account ids are this device's own, so these could never sync.
 /// `db::delete_account` drops an account's.
 pub const LOCAL_PREFIXES: &[&str] = &["gmail_history:", "gmail_snooze_label:", "gmail_all_folders:", "gmail_spam:", "notified_through_id:", "snooze_folder:", "settings_sync_link:", "account_dismissed:"];
+
+/// Which settings this version syncs. A version that syncs more has to look again at what the
+/// server sent before (store::cursor).
+pub fn synced_kinds() -> String {
+    [SYNCED, SYNCED_PREFIXES].concat().join(",")
+}
 
 pub fn scope(key: &str) -> Option<Scope> {
     if SYNCED.contains(&key) || SYNCED_PREFIXES.iter().any(|p| key.starts_with(p)) {

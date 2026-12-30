@@ -195,7 +195,7 @@
       </div>
 
       {#if problem}
-        <p data-testid="repeat-problem" class="text-xs text-red-300">{problem}</p>
+        <p data-testid="repeat-problem" class="text-xs text-danger">{problem}</p>
       {:else}
         <p data-testid="repeat-summary" class="text-xs text-ink-300">{describeRecurrence(value)}</p>
       {/if}

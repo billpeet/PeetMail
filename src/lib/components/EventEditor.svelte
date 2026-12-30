@@ -514,8 +514,8 @@
       </div>
       {#if inSeries}
         <!-- Never ambiguous: one meeting, or all of them. -->
-        <div data-testid="editor-scope" data-series={seriesScope} class={["flex items-start gap-2 rounded-md border px-3 py-2 text-sm", seriesScope ? "border-amber-400/50 bg-amber-400/10" : "border-accent/40 bg-accent/10"]}>
-          <Repeat size={15} class={["mt-0.5 shrink-0", seriesScope ? "text-amber-300" : "text-accent"]} />
+        <div data-testid="editor-scope" data-series={seriesScope} class={["flex items-start gap-2 rounded-md border px-3 py-2 text-sm", seriesScope ? "border-warning/50 bg-warning/10" : "border-accent/40 bg-accent/10"]}>
+          <Repeat size={15} class={["mt-0.5 shrink-0", seriesScope ? "text-warning" : "text-accent"]} />
           <div>
             <p class="font-medium text-ink-100">{seriesScope ? "Editing the whole series" : "Editing this occurrence only"}</p>
             <p class="text-ink-300">{seriesScope ? (recurrence ? describeRecurrence(recurrence) : "Every occurrence changes") : "The rest of the series stays as it is"}</p>
@@ -542,7 +542,7 @@
       {#if loading}
         <div data-testid="editor-loading" class="h-40 animate-pulse rounded bg-ink-800"></div>
       {:else if loadError}
-        <p data-testid="editor-error" class="text-sm text-red-300">Couldn't load the event: {loadError}</p>
+        <p data-testid="editor-error" class="text-sm text-danger">Couldn't load the event: {loadError}</p>
       {:else}
         <div class="grid grid-cols-[7rem_1fr] items-center gap-x-3 gap-y-3 text-sm text-ink-300">
           {#if creating && mail.accounts.length > 1}
@@ -580,7 +580,7 @@
             <div>
               <RepeatEditor bind:value={recurrence} start={startDate} />
               {#if seriesScope && original?.recurrence && !recurrence}
-                <p data-testid="repeat-stop-warning" class="mt-1 text-xs text-amber-300">Saving keeps only the first meeting; the other occurrences are removed{attendees.length ? " and guests are told" : ""}.</p>
+                <p data-testid="repeat-stop-warning" class="mt-1 text-xs text-warning">Saving keeps only the first meeting; the other occurrences are removed{attendees.length ? " and guests are told" : ""}.</p>
               {:else if seriesScope && original?.recurrence && recurrence && !sameRecurrence(recurrence, original.recurrence)}
                 <p data-testid="repeat-change-note" class="mt-1 text-xs text-ink-500">Changing the pattern resets occurrences you changed one at a time.</p>
               {/if}
@@ -616,7 +616,7 @@
                 <span data-testid="editor-location-room" data-address={locationEmail} class="flex shrink-0 items-center gap-1 text-xs text-ink-500" title="Booked: {locationEmail}">
                   <DoorOpen size={13} /> Room booked
                   {#if locationRoom && !guestMode}
-                    <button type="button" tabindex="-1" data-testid="editor-location-room-remove" title="Don't book this room" aria-label="Don't book this room" onclick={() => locationRoom && removeAttendee(locationRoom)} class="text-ink-500 hover:text-red-300">×</button>
+                    <button type="button" tabindex="-1" data-testid="editor-location-room-remove" title="Don't book this room" aria-label="Don't book this room" onclick={() => locationRoom && removeAttendee(locationRoom)} class="text-ink-500 hover:text-danger">×</button>
                   {/if}
                 </span>
               {/if}
@@ -626,7 +626,7 @@
               <div data-testid="editor-rooms-permission" role="presentation" onmousedown={(e) => e.preventDefault()} class="absolute top-full left-0 z-20 mt-1 w-[26rem] space-y-2 rounded-md border border-ink-700 bg-ink-900 p-3 text-sm shadow-xl">
                 <p class="flex items-center gap-2 text-ink-100"><DoorOpen size={14} class="shrink-0 text-ink-500" /> Room suggestions</p>
                 {#if grantError}
-                  <p data-testid="editor-rooms-error" class="text-xs text-red-300">{grantError}</p>
+                  <p data-testid="editor-rooms-error" class="text-xs text-danger">{grantError}</p>
                 {:else if roomsNeed.admin}
                   <p class="text-xs text-ink-300">Your organisation only shares its room list with apps an admin has approved. You can ask for approval from the sign-in page.</p>
                 {:else}
@@ -637,7 +637,7 @@
                     <span data-testid="editor-rooms-granting" class="text-xs text-ink-300">Finish in your browser…</span>
                     <button type="button" onclick={() => api.cancelSignIn()} class="text-xs text-ink-500 hover:text-ink-100">Cancel</button>
                   {:else}
-                    <button type="button" data-testid="editor-rooms-grant" onclick={grantRooms} class="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-white hover:brightness-110">
+                    <button type="button" data-testid="editor-rooms-grant" onclick={grantRooms} class="rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-chrome hover:brightness-110">
                       {roomsNeed.admin ? "Request admin approval" : "Allow room suggestions"}
                     </button>
                     <button type="button" data-testid="editor-rooms-not-now" onclick={roomsNotNow} class="text-xs text-ink-500 hover:text-ink-100">Not now</button>
@@ -695,7 +695,7 @@
                     {#if !a.resource}
                       <button type="button" tabindex="-1" data-testid="editor-attendee-optional" title="Required or optional" onclick={() => (attendees = attendees.map((x) => (x === a ? { ...a, optional: !a.optional } : x)))} class="text-ink-500 hover:text-ink-100">{a.optional ? "optional" : "required"}</button>
                     {/if}
-                    <button type="button" tabindex="-1" data-testid="editor-attendee-remove" title="Remove" aria-label="Remove {a.address}" onclick={() => removeAttendee(a)} class="text-ink-500 hover:text-red-300">×</button>
+                    <button type="button" tabindex="-1" data-testid="editor-attendee-remove" title="Remove" aria-label="Remove {a.address}" onclick={() => removeAttendee(a)} class="text-ink-500 hover:text-danger">×</button>
                   {:else if a.optional}<span class="text-ink-500">optional</span>{/if}
                 </span>
               {/each}
@@ -762,9 +762,9 @@
 
     <div class="flex shrink-0 items-center gap-3 border-t border-ink-800 px-5 py-3">
       {#if error}
-        <p data-testid="editor-error" class="text-sm text-red-300">{error}</p>
+        <p data-testid="editor-error" class="text-sm text-danger">{error}</p>
       {:else if armedDiscard}
-        <p data-testid="editor-discard" class="text-sm text-amber-300">Unsaved changes. Press Esc again to discard.</p>
+        <p data-testid="editor-discard" class="text-sm text-warning">Unsaved changes. Press Esc again to discard.</p>
       {:else if isOrganizer && attendees.length && !creating}
         <p class="text-xs text-ink-500">Guests will get an update when you save.</p>
       {:else if creating && attendees.length}

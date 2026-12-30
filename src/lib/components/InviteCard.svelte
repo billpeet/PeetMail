@@ -78,7 +78,7 @@
     <CalendarClock size={20} class="mt-0.5 shrink-0 text-accent" />
     <div class="min-w-0 flex-1">
       <p class={["font-semibold text-ink-100", cancelled && "line-through"]}>
-        {#if isUpdate && !cancelled}<span class="mr-1 rounded bg-amber-400/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-300">Updated</span>{/if}
+        {#if isUpdate && !cancelled}<span class="mr-1 rounded bg-warning-surface px-1.5 py-0.5 text-[11px] font-medium text-warning">Updated</span>{/if}
         {e.subject || "(no title)"}
       </p>
       <p class="mt-0.5 text-sm text-ink-300">{invite.recurrence ? `${invite.next ? "Next" : "First"}: ${when}` : when}</p>
@@ -88,13 +88,13 @@
       {#if e.location}<p class="mt-0.5 flex items-center gap-1 text-sm text-ink-500"><MapPin size={13} />{e.location}</p>{/if}
       {#if timeChanged}
         <p data-testid="invite-changed" class="mt-1.5 text-sm">
-          <span class="font-medium text-amber-300">Time changed</span>
+          <span class="font-medium text-warning">Time changed</span>
           <span class="ml-1 text-ink-500 line-through">{fmtRange(invite.previousStart!, invite.previousEnd)}</span>
         </p>
       {/if}
       {#if locationChanged}
         <p data-testid="invite-location-changed" class="mt-0.5 text-sm">
-          <span class="font-medium text-amber-300">Location changed</span>
+          <span class="font-medium text-warning">Location changed</span>
           <span class="ml-1 text-ink-500 line-through">{invite.previousLocation}</span>
         </p>
       {/if}

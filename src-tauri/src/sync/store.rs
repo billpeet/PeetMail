@@ -14,6 +14,8 @@ use crate::error::Result;
 pub const KEY_NODE: &str = "settings_sync_node";
 pub const KEY_SERVER: &str = "settings_sync_server";
 pub const KEY_CURSOR: &str = "settings_sync_cursor";
+/// The cursor, and the kinds of setting this version synced when it got there.
+pub const KEY_CAUGHT_UP: &str = "settings_sync_caught_up";
 pub const KEY_SECRET: &str = "settings_sync_secret";
 /// `settings_sync_link:<account id>`: whether an account is linked to the sync account.
 pub const LINK_PREFIX: &str = "settings_sync_link:";
@@ -44,6 +46,24 @@ fn node(c: &Connection) -> Result<String> {
 
 fn latest(c: &Connection) -> Result<Option<String>> {
     Ok(c.query_row("SELECT MAX(hlc) FROM sync_items", [], |r| r.get(0))?)
+}
+
+fn caught_up(cursor: i64) -> String {
+    format!("{cursor} {}", super::synced_kinds())
+}
+
+/// How far this device has read the server's changes. A version that didn't know a kind of
+/// setting (themes, before they existed) skipped those items and moved on, so unless this
+/// version, or one syncing the same kinds, got us here, it all has to be read again. That's
+/// harmless: what this device already has is merged as in step.
+pub fn cursor(c: &Connection) -> Result<i64> {
+    let at = db::get_setting(c, KEY_CURSOR)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+    Ok(if db::get_setting(c, KEY_CAUGHT_UP)?.as_deref() == Some(caught_up(at).as_str()) { at } else { 0 })
+}
+
+pub fn set_cursor(c: &Connection, at: i64) -> Result<()> {
+    db::set_setting(c, KEY_CURSOR, &at.to_string())?;
+    db::set_setting(c, KEY_CAUGHT_UP, &caught_up(at))
 }
 
 /// Records a local change to a synced setting (`deleted`: it was removed).
@@ -147,7 +167,7 @@ pub fn prepare_first_sync(c: &Connection) -> Result<()> {
 /// After turning sync off: nothing is in step with any server any more.
 pub fn forget_server(c: &Connection) -> Result<()> {
     c.execute("UPDATE sync_items SET dirty = 0, server_seq = NULL", [])?;
-    for k in [KEY_SERVER, KEY_CURSOR, KEY_SECRET] {
+    for k in [KEY_SERVER, KEY_CURSOR, KEY_CAUGHT_UP, KEY_SECRET] {
         db::delete_setting(c, k)?;
     }
     c.execute("DELETE FROM settings WHERE substr(key, 1, ?2) = ?1", params![LINK_PREFIX, LINK_PREFIX.len() as i64])?;
@@ -160,6 +180,24 @@ mod tests {
 
     fn db() -> db::Db {
         db::Db::open_in_memory().unwrap()
+    }
+
+    #[test]
+    fn a_version_that_syncs_more_reads_everything_again_once() {
+        let db = db();
+        db.with(|c| {
+            assert_eq!(cursor(c)?, 0);
+            // An older version got to 40, skipping kinds it didn't know.
+            db::set_setting(c, KEY_CURSOR, "40")?;
+            assert_eq!(cursor(c)?, 0);
+            set_cursor(c, 41)?;
+            assert_eq!(cursor(c)?, 41);
+            // Back on the older version for a while (Canary to Stable): it moved on again.
+            db::set_setting(c, KEY_CURSOR, "45")?;
+            assert_eq!(cursor(c)?, 0);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

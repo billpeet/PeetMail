@@ -20,6 +20,7 @@ Done means `pnpm verify` is green and every new behaviour has a test that would 
 - Tests and the drive CLI run in their own data dir and WebView2 profile. The user's real data lives in `%APPDATA%\com.peetsoftware.peetmail`; leave it alone.
 - `pnpm tauri dev` (any build that loads the Vite server, `tauri::is_dev()`) keeps its data in `.peetmail-dev/` (gitignored) in its own checkout, so each worktree has its own. Its first run copies the installed app's database there (minus queued outbox work) and migrates the copy, so the installed version keeps opening its own. Delete `.peetmail-dev/` to take a fresh copy.
 - UI elements that tests or agents target get a `data-testid`. Add one with every new interactive element.
+- Colours in components come from the theme (`src/app.css` tokens: `ink-*`, `accent`, `danger`, `warning`, `success`…), never Tailwind's own (`text-red-300`) or a hex: users can switch to a light theme or make their own. `src/lib/themes.ts` works palettes out; `theme.test.ts` checks contrast and rejects fixed colours.
 - Every action is a binding in the keymap registry (`src/lib/keys.svelte.ts`) so it shows in the `?` overlay and the future command palette.
 - Clippy runs with `-D warnings` (`pnpm lint:rust`, part of `pnpm verify` and CI). The Rust code isn't rustfmt-formatted; don't reformat files wholesale.
 - The version lives in `package.json`; `pnpm version:set <x.y.z>` copies it to `Cargo.toml` and `Cargo.lock`. Releasing: `docs/RELEASING.md`.

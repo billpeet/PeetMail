@@ -128,7 +128,7 @@
       autocomplete="off"
       class="w-full border-b border-ink-800 bg-transparent px-4 py-3 text-sm text-ink-100 outline-none select-text"
     />
-    {#if error}<p data-testid="chat-jump-error" class="border-b border-ink-800 px-4 py-2 text-sm text-red-300 select-text">{error}</p>{/if}
+    {#if error}<p data-testid="chat-jump-error" class="border-b border-ink-800 px-4 py-2 text-sm text-danger select-text">{error}</p>{/if}
     <ul bind:this={list} class="max-h-[50vh] overflow-y-auto py-1">
       {#each items as item, i (item.key)}
         <li>

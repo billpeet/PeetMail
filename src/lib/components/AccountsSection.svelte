@@ -92,7 +92,7 @@
           {a.email}
           {#if a.oauthApp === "custom" && mail.boot?.builtin[a.provider as "microsoft" | "google"]}<span data-testid="account-own-app" class="text-ink-500"> · your app</span>{/if}
           {#if a.displayName}<span class="text-ink-500"> · {a.displayName}</span>{/if}
-          {#if !a.signedIn}<span class="text-amber-300"> · signed out</span>{/if}
+          {#if !a.signedIn}<span class="text-warning"> · signed out</span>{/if}
         </span>
         {#if reconnecting === a.id}
           <span data-testid="account-reconnecting" class="text-xs text-ink-300">Finish in your browser…</span>
@@ -103,22 +103,22 @@
             onclick={() => reconnect(a.id)}
             disabled={reconnecting !== null || busy}
             title="Sign in to this account again, keeping its mail"
-            class={["text-xs disabled:opacity-40", a.signedIn ? "text-ink-500 hover:text-ink-100" : "text-amber-300 hover:text-amber-200"]}
+            class={["text-xs disabled:opacity-40", a.signedIn ? "text-ink-500 hover:text-ink-100" : "text-warning hover:text-ink-100"]}
           >
             {a.signedIn ? "Reconnect" : "Sign in again"}
           </button>
           {#if choosing === a.id}
             <span data-testid="account-signout-choice" class="flex items-center gap-2 text-xs">
               <span class="text-ink-500">Sign out on:</span>
-              <button data-testid="account-signout-here" onclick={() => signOut(a.id)} class="text-ink-300 hover:text-red-300">This PC only</button>
-              <button data-testid="account-signout-everywhere" onclick={() => signOut(a.id, true)} class="text-ink-300 hover:text-red-300">Everywhere</button>
+              <button data-testid="account-signout-here" onclick={() => signOut(a.id)} class="text-ink-300 hover:text-danger">This PC only</button>
+              <button data-testid="account-signout-everywhere" onclick={() => signOut(a.id, true)} class="text-ink-300 hover:text-danger">Everywhere</button>
               <button onclick={() => (choosing = null)} class="text-ink-500 hover:text-ink-100">Cancel</button>
             </span>
           {:else if a.signedIn}
             <button
               data-testid="account-signout"
               onclick={() => (settingsSync.on ? (choosing = a.id) : signOut(a.id))}
-              class="text-xs text-ink-500 hover:text-red-300">Sign out</button
+              class="text-xs text-ink-500 hover:text-danger">Sign out</button
             >
           {/if}
         {/if}
@@ -151,7 +151,7 @@
       </ul>
     </div>
   {/if}
-  {#if error}<p data-testid="account-error" class="text-xs text-red-300">{error}</p>{/if}
+  {#if error}<p data-testid="account-error" class="text-xs text-danger">{error}</p>{/if}
   <div class="flex items-center gap-3">
     {#if busy}
       <span data-testid="account-adding" class="text-xs text-ink-300">Finish signing in in your browser…</span>

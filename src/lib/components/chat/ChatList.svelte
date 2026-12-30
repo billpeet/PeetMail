@@ -24,7 +24,7 @@
   const unread = $derived(chat.inbox.filter((c) => c.unread).length);
   /** What's waiting in a chat from this side: something unsent, or unfinished. */
   function mine(c: Chat): { text: string; color: string } | null {
-    if (chat.outbox.some((p) => p.chatId === c.id && p.state === "failed")) return { text: "Not sent", color: "text-red-300" };
+    if (chat.outbox.some((p) => p.chatId === c.id && p.state === "failed")) return { text: "Not sent", color: "text-danger" };
     const d = chat.drafts[c.id];
     return d && !isEmptyDraft(d) && c.id !== chat.openId ? { text: "Draft", color: "text-tone-3" } : null;
   }

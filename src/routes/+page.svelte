@@ -5,6 +5,7 @@
   import { calendar } from "#lib/calendar.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
+  import { themes } from "#lib/themes.svelte.js";
   import { updates, updateText } from "#lib/updates.svelte.js";
   import { whatsNew } from "#lib/whatsnew.svelte.js";
   import { health } from "#lib/health.svelte.js";
@@ -306,6 +307,7 @@
       { id: "app.sync", keys: "ctrl+r", label: "Sync now", group: "App", when: base, run: () => mail.syncNow() },
       { id: "app.settings", keys: "ctrl+,", label: "Settings", group: "App", when: base, run: () => mail.openSettings() },
       { id: "app.outOfOffice", keys: "", label: "Out of office replies", group: "App", when: base, run: () => mail.openSettings("away") },
+      { id: "app.appearance", keys: "", label: "Themes", group: "App", when: base, run: () => mail.openSettings("appearance") },
       { id: "app.settingsSync", keys: "", label: "Settings sync", group: "App", when: base, run: () => mail.openSettings("sync") },
       { id: "app.settingsSync.now", keys: "", label: "Sync settings now", group: "App", when: () => base() && settingsSync.on, run: () => settingsSync.syncNow().catch((e) => mail.showToast({ text: String(e), error: true })) },
       { id: "app.help", keys: "?", label: "Keyboard shortcuts", group: "App", when: () => !!mail.account && !mail.composerActive, run: () => (mail.overlay = mail.overlay === "help" ? null : "help") },
@@ -323,6 +325,26 @@
       stopAndroid();
       stopHandoff();
     };
+  });
+
+  // Each theme is a command (Ctrl+K, "harbour"), the user's own included. Untracked: registering
+  // changes the list it reads.
+  $effect(() => {
+    const failed = (e: unknown) => mail.showToast({ text: String(e), error: true });
+    const commands = [
+      ...(["system", "light", "dark"] as const).map((a) => ({
+        id: `appearance.${a}`, keys: "", label: a === "system" ? "Appearance: match the system" : a === "light" ? "Light appearance" : "Dark appearance", group: "Theme",
+        when: base, run: () => void themes.setAppearance(a).catch(failed),
+      })),
+      ...themes.all.map((t) => ({
+        id: `theme.${t.id}`, keys: "", label: `Theme: ${t.name}`, group: themes.custom.includes(t) ? "Your themes" : "Themes",
+        when: base, run: () => void themes.pick(t.id).catch(failed),
+      })),
+    ];
+    return untrack(() => {
+      const off = keymap.register(commands);
+      return () => untrack(off);
+    });
   });
 
   const showPane = $derived(mail.boot?.preferences.showRightPane ?? true);
@@ -483,9 +505,9 @@
     </div>
 
     <footer class="flex h-8 shrink-0 items-center gap-4 border-t border-ink-800 bg-chrome px-4 text-xs text-ink-500">
-      <span data-testid="sync-status" data-state={mail.sync.state} class={mail.sync.state === "error" ? "text-red-300" : ""} title={mail.sync.message ?? ""}>{syncLabel}</span>
+      <span data-testid="sync-status" data-state={mail.sync.state} class={mail.sync.state === "error" ? "text-danger" : ""} title={mail.sync.message ?? ""}>{syncLabel}</span>
       {#if mail.outbox.pending && mail.outboxSlow}<span data-testid="outbox-pending">Sending {count(mail.outbox.pending, "change")}…</span>{/if}
-      {#if mail.outbox.failed}<span data-testid="outbox-failed" class="text-red-300" title={mail.outbox.lastError ?? ""}>{mail.outbox.failed} failed</span>{/if}
+      {#if mail.outbox.failed}<span data-testid="outbox-failed" class="text-danger" title={mail.outbox.lastError ?? ""}>{mail.outbox.failed} failed</span>{/if}
       {#if mail.scheduled.length}
         <button data-testid="footer-scheduled" onclick={() => mail.goTo("scheduled")} class="hover:text-ink-100" title="Scheduled messages (g s)">
           {count(mail.scheduled.length, "scheduled message")}
@@ -521,7 +543,7 @@
                 aria-pressed={!hidden}
                 onclick={() => mail.toggleAccount(a.id)}
                 title="{a.provider === 'google' ? 'Gmail' : 'Microsoft'} · click to {hidden ? 'show' : 'hide'} this account's mail and events"
-                class={["flex max-w-56 items-center gap-1.5 hover:text-ink-100", hidden && "opacity-50"]}
+                class={["flex max-w-56 items-center gap-1.5 hover:text-ink-100"]}
               >
                 <span class={["size-2 shrink-0 rounded-full", hidden ? "border border-ink-500 bg-transparent" : mail.accountColor(a.id)]}></span>
                 <span class={["truncate", hidden && "line-through"]}>{a.email}</span>
@@ -532,7 +554,7 @@
           {/if}
         </span>
         {#if mail.accounts.some((a) => outOfOffice.isActive(a.id))}
-          <button data-testid="footer-out-of-office" title="Out-of-office replies are on. Click to change them." onclick={() => mail.openSettings("away")} class="flex items-center gap-1.5 text-amber-300 hover:text-amber-200"><Plane size={13} /> Out of office</button>
+          <button data-testid="footer-out-of-office" title="Out-of-office replies are on. Click to change them." onclick={() => mail.openSettings("away")} class="flex items-center gap-1.5 text-warning hover:text-ink-100"><Plane size={13} /> Out of office</button>
         {/if}
         <button data-testid="footer-settings" title="Settings (Ctrl+,)" aria-label="Settings" onclick={() => mail.openSettings()} class="icon-btn size-6"><SettingsIcon size={14} /></button>
       </span>
@@ -545,7 +567,7 @@
       class={[
         "fixed left-1/2 z-40 -translate-x-1/2 rounded-md border px-4 py-2 text-sm shadow-xl select-text",
         layout.compact ? "bottom-[calc(5rem+var(--safe-bottom))] w-max max-w-[calc(100vw-2rem)]" : "bottom-10",
-        mail.toast.error ? "border-red-900/60 bg-red-950/90 text-red-200" : "border-ink-700 bg-ink-800 text-ink-100",
+        mail.toast.error ? "border-danger/40 bg-danger-surface text-danger" : "border-ink-700 bg-ink-800 text-ink-100",
       ]}
     >
       {mail.toast.text}
@@ -572,7 +594,7 @@
   {#if mail.overlay === null && !mail.composerActive}<HealthBanner />{/if}
 
   {#if mail.error}
-    <div data-testid="app-error" class="fixed right-4 {layout.compact ? 'left-4 bottom-[calc(5rem+var(--safe-bottom))]' : 'bottom-10'} max-w-md rounded-md border border-red-900/60 bg-red-950/80 px-3 py-2 text-sm text-red-200 select-text">
+    <div data-testid="app-error" class="fixed right-4 {layout.compact ? 'left-4 bottom-[calc(5rem+var(--safe-bottom))]' : 'bottom-10'} max-w-md rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">
       {mail.error}
     </div>
   {/if}

@@ -65,7 +65,7 @@ export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
 
 /** The pages of Settings, in sidebar order. */
-export type SettingsPage = "accounts" | "mail" | "away" | "calendar" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
+export type SettingsPage = "accounts" | "mail" | "away" | "calendar" | "appearance" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
 
 export type ComposerState = {
   /** The account it's sent from. */
@@ -238,7 +238,7 @@ class MailStore {
   /** Dot colour that tells accounts apart (by sign-in order). */
   accountColor(id: number): string {
     const i = Math.max(0, this.boot?.accounts.findIndex((a) => a.id === id) ?? 0);
-    return ["bg-sky-400", "bg-amber-400", "bg-emerald-400", "bg-rose-400", "bg-violet-400"][i % 5];
+    return ["bg-tone-7", "bg-tone-3", "bg-tone-5", "bg-tone-1", "bg-tone-8"][i % 5];
   }
   folder = $state<Folder | null>(null);
 

@@ -36,7 +36,7 @@
       Add PeetMail to your applications menu and reopen it from your home folder. You can delete the downloaded AppImage afterwards or keep using it as a portable app.
     {/if}
   </p>
-  {#if installation.error}<p role="alert" class="mt-3 text-sm text-red-300">{installation.error}</p>{/if}
+  {#if installation.error}<p role="alert" class="mt-3 text-sm text-danger">{installation.error}</p>{/if}
   <div class="mt-6 flex justify-end gap-3 text-sm">
     <button data-testid="installation-dismiss" disabled={installation.busy} onclick={() => installation.dismiss()} class="rounded-md border border-ink-700 px-3 py-2 hover:bg-ink-800">
       {remove ? "Cancel" : "Keep portable"}

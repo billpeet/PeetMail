@@ -317,6 +317,5 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 
 - **Teams chat** (experimental, in its own window). Live messages need a webhook relay, probably the sync server. `docs/CHAT.md`.
 - **Cloud sync** of settings, signatures, snippets, splits and the account list between devices, end-to-end encrypted through a self-hosted server. Planned in `docs/SYNC.md`.
-- A light theme that follows Windows' setting. `theme.test.ts` contrast checks would need a light palette too.
 - Density options (compact rows).
 - An unread-only toggle per view (today only `is:unread` in search or a split).

@@ -96,7 +96,7 @@
                 {sending ? "Sending…" : "Send"} <kbd class="ml-1 opacity-70">Ctrl+Enter</kbd>
               </button>
               {#if status}
-                <span data-testid="feedback-status" data-kind={status.kind} class={["text-sm", status.kind === "sent" ? "text-emerald-400" : "text-red-400"]}>{status.text}</span>
+                <span data-testid="feedback-status" data-kind={status.kind} class={["text-sm", status.kind === "sent" ? "text-success" : "text-danger"]}>{status.text}</span>
               {/if}
             </div>
           </form>
@@ -114,7 +114,7 @@
   {/if}
 
   {#if options && !options.sentry && !options.email}
-    <p data-testid="report-fallback" class="text-sm text-ink-400">This copy of PeetMail can't send feedback itself. Export the diagnostics below and send them, with what happened, to whoever gave you PeetMail.</p>
+    <p data-testid="report-fallback" class="text-sm text-ink-500">This copy of PeetMail can't send feedback itself. Export the diagnostics below and send them, with what happened, to whoever gave you PeetMail.</p>
   {/if}
 
   <SettingsCard title="Diagnostics" description="A zip of versions, settings, the database's health and recent logs, with addresses, names and tokens removed. No mail, subjects or contacts.">
@@ -122,7 +122,7 @@
       <button data-testid="diagnostics-export" class={button} disabled={exporting} onclick={exportDiagnostics}>{exporting ? "Exporting…" : "Export"}</button>
     </SettingRow>
     {#if exported}
-      <div data-testid="diagnostics-status" data-kind={exported.kind} class={["pb-3 text-xs break-all", exported.kind === "saved" ? "text-ink-400" : "text-red-400"]}>{exported.text}</div>
+      <div data-testid="diagnostics-status" data-kind={exported.kind} class={["pb-3 text-xs break-all", exported.kind === "saved" ? "text-ink-500" : "text-danger"]}>{exported.text}</div>
     {/if}
     <SettingRow label="Install ID" hint="Identifies this install's reports without saying who you are.">
       <span data-testid="report-install-id" class="font-mono text-xs text-ink-300 select-text">{installId}</span>

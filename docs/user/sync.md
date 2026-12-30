@@ -7,6 +7,7 @@ If you use PeetMail on more than one PC, settings sync keeps your settings the s
 - Split inboxes
 - Snippets
 - Signatures, including "My organisation adds my signature"
+- Your theme, light or dark, and the themes you made
 - Hide empty splits, the first day of the week, the undo-send delay and notifications
 - Blocked senders, muted conversations, senders whose images always load, and where you go after archiving
 - Which accounts you use: a PC that doesn't have one yet offers to sign in to it

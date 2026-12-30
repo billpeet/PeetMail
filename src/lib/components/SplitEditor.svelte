@@ -33,7 +33,7 @@
         spellcheck="false"
         class="min-w-0 flex-1 rounded-md border border-ink-700 bg-ink-950 px-2 py-1 font-mono text-xs text-ink-100 outline-none select-text focus:border-accent"
       />
-      <button type="button" onclick={() => rows.splice(i, 1)} title="Remove" class="px-1 text-ink-500 hover:text-red-300">×</button>
+      <button type="button" onclick={() => rows.splice(i, 1)} title="Remove" class="px-1 text-ink-500 hover:text-danger">×</button>
     </div>
   {/each}
   <div class="flex items-center justify-between">

@@ -58,7 +58,7 @@
           >
             {#if mail.accounts.length > 1}<span class={["size-2 shrink-0 rounded-full", mail.accountColor(d.accountId)]}></span>{/if}
             <span class="w-56 shrink-0 truncate text-ink-300">
-              {#if KIND[d.draft.kind]}<span class="mr-1.5 text-amber-300">{KIND[d.draft.kind]}</span>{/if}{who(d)}
+              {#if KIND[d.draft.kind]}<span class="mr-1.5 text-warning">{KIND[d.draft.kind]}</span>{/if}{who(d)}
             </span>
             <span class="min-w-0 flex-1 truncate">
               <span class="text-ink-100">{d.draft.subject || "(no subject)"}</span>

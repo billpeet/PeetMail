@@ -186,7 +186,7 @@
         input.value = "";
       }}
     />
-    {#if pictureError}<p data-testid="rich-picture-error" role="alert" class="px-3 pb-2 text-xs text-red-300">{pictureError}</p>{/if}
+    {#if pictureError}<p data-testid="rich-picture-error" role="alert" class="px-3 pb-2 text-xs text-danger">{pictureError}</p>{/if}
   {/if}
 </div>
 

@@ -40,7 +40,7 @@
         </select>
       {/if}
       {#if error}
-        <p data-testid="chat-connect-error" class="text-red-300 select-text">{error}</p>
+        <p data-testid="chat-connect-error" class="text-danger select-text">{error}</p>
         {#if needsAdmin}<p>Your organisation may need an administrator to approve this for you.</p>{/if}
       {/if}
       {#if busy}

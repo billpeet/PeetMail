@@ -142,7 +142,7 @@
 </script>
 
 {#snippet who(t: ThreadRow)}
-  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-red-400">Draft</span> {t.draftTo || "(no recipients)"}{:else if t.sentTo}<span class="text-ink-500">To</span> {t.sentTo}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
+  {#if t.draftId !== undefined}<span data-testid="draft-label" class="text-danger">Draft</span> {t.draftTo || "(no recipients)"}{:else if t.sentTo}<span class="text-ink-500">To</span> {t.sentTo}{:else}{senderName(t.fromName, t.fromAddress)}{/if}
 {/snippet}
 
 <!-- Why it's here again, or what it's waiting for. -->
@@ -193,7 +193,7 @@
           data-ready={past}
           style:top="{drag.index * ROW}px"
           style:height="{ROW}px"
-          class={["absolute inset-x-0 flex items-center px-6 text-white transition-colors", drag.dx > 0 ? "justify-start" : "justify-end", past ? (drag.dx > 0 ? "bg-emerald-600" : "bg-amber-600") : "bg-ink-800"]}
+          class={["absolute inset-x-0 flex items-center px-6 transition-colors", drag.dx > 0 ? "justify-start" : "justify-end", past ? ["text-white", drag.dx > 0 ? "bg-emerald-600" : "bg-amber-600"] : "bg-ink-800 text-ink-300"]}
         >
           {#if drag.dx > 0}<Archive size={22} />{:else}<AlarmClock size={22} />{/if}
         </div>
@@ -242,14 +242,14 @@
                 </span>
                 {@render why(t)}
                 {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={13} /></span>{/if}
-                {#if t.isFlagged}<span class="text-amber-400" title="Flagged"><Flag size={13} fill="currentColor" /></span>{/if}
+                {#if t.isFlagged}<span class="text-warning" title="Flagged"><Flag size={13} fill="currentColor" /></span>{/if}
                 {#if until(t)}
                   <span data-testid="snoozed-until" class={["shrink-0 text-xs text-accent", !layout.compact && "group-hover:hidden"]}>{formatSendAt(until(t)!)}</span>
                 {:else}
                   <span class={["shrink-0 text-xs tabular-nums", !layout.compact && "group-hover:hidden", unread ? "text-ink-100" : "text-ink-500"]}>{listDate(t.receivedAt)}</span>
                 {/if}
               </span>
-              <span class={["truncate", unread ? "font-semibold text-ink-100" : "text-ink-300"]}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-red-400">Draft</span>{/if}{t.subject || "(no subject)"}</span>
+              <span class={["truncate", unread ? "font-semibold text-ink-100" : "text-ink-300"]}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-danger">Draft</span>{/if}{t.subject || "(no subject)"}</span>
               <span class={["truncate text-ink-500", layout.compact ? "text-[13px]" : "text-xs"]}>{t.preview}</span>
             </span>
           {:else}
@@ -258,12 +258,12 @@
               {#if t.messageCount > 1}<span class="ml-1 text-xs font-normal text-ink-500">{t.messageCount}</span>{/if}
             </span>
             <span class="min-w-0 flex-1 truncate">
-              <span class={unread ? "font-semibold text-ink-100" : "text-ink-300"}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-red-400">Draft</span>{/if}{t.subject || "(no subject)"}</span>
+              <span class={unread ? "font-semibold text-ink-100" : "text-ink-300"}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-danger">Draft</span>{/if}{t.subject || "(no subject)"}</span>
               <span class="ml-2 text-ink-500">{t.preview}</span>
             </span>
             {@render why(t)}
             {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={14} /></span>{/if}
-            {#if t.isFlagged}<span class="text-amber-400" title="Flagged"><Flag size={14} fill="currentColor" /></span>{/if}
+            {#if t.isFlagged}<span class="text-warning" title="Flagged"><Flag size={14} fill="currentColor" /></span>{/if}
             {#if until(t)}
               <span data-testid="snoozed-until" class="w-40 shrink-0 text-right text-xs text-accent group-hover:hidden">{formatSendAt(until(t)!)}</span>
             {:else}

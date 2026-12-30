@@ -33,17 +33,17 @@
     switch (m.meetingMessageType) {
       case "meetingRequest": {
         const earlier = mail.thread.some((o) => o.meetingMessageType === "meetingRequest" && o.receivedAt < m.receivedAt);
-        return { text: earlier ? "Updated invitation" : "Invitation", tone: "bg-accent/15 text-accent" };
+        return { text: earlier ? "Updated invitation" : "Invitation", tone: "bg-mine text-accent" };
       }
       case "meetingAccepted":
-        return { text: mine ? "You accepted" : "Accepted", tone: "bg-emerald-400/15 text-emerald-300" };
+        return { text: mine ? "You accepted" : "Accepted", tone: "bg-success-surface text-success" };
       case "meetingTenativelyAccepted":
       case "meetingTentativelyAccepted":
-        return { text: mine ? "You said maybe" : "Tentative", tone: "bg-amber-400/15 text-amber-300" };
+        return { text: mine ? "You said maybe" : "Tentative", tone: "bg-warning-surface text-warning" };
       case "meetingDeclined":
-        return { text: mine ? "You declined" : "Declined", tone: "bg-red-400/15 text-red-300" };
+        return { text: mine ? "You declined" : "Declined", tone: "bg-danger-surface text-danger" };
       case "meetingCancelled":
-        return { text: "Cancelled", tone: "bg-red-400/15 text-red-300" };
+        return { text: "Cancelled", tone: "bg-danger-surface text-danger" };
       default:
         return null;
     }
@@ -192,7 +192,7 @@
     {/if}
     {@render action("reader-move", "Move to folder (L)", () => mail.startMove(), FolderInput)}
     {@render action("reader-unread", "Mark as unread (U)", () => mail.act("markUnread"), Mail)}
-    {@render action("reader-flag", flagged ? "Unflag (S)" : "Flag (S)", () => mail.toggleFlag(), Flag, flagged ? "text-amber-400" : "")}
+    {@render action("reader-flag", flagged ? "Unflag (S)" : "Flag (S)", () => mail.toggleFlag(), Flag, flagged ? "text-warning" : "")}
     <span class="mx-1 h-5 w-px bg-ink-700"></span>
     {@render action("reader-reply", "Reply (R)", () => mail.respond("reply"), Reply)}
     {@render action("reader-reply-all", "Reply all (A)", () => mail.respond("replyAll"), ReplyAll)}
@@ -257,7 +257,7 @@
               {:else if m.folderRole === "sentitems"}
                 <span class="shrink-0 rounded bg-ink-800 px-1.5 text-[11px] text-ink-500">Sent</span>
               {/if}
-              {#if m.isFlagged}<span class="shrink-0 text-xs text-amber-400" title="Flagged">●</span>{/if}
+              {#if m.isFlagged}<span class="shrink-0 text-xs text-warning" title="Flagged">●</span>{/if}
             {/snippet}
             {#if open}
               <span class="min-w-0 flex-1">
@@ -297,9 +297,9 @@
       <button
         data-testid="thread-draft"
         onclick={() => mail.openDraft(threadDraft)}
-        class="mt-2 flex w-full items-baseline gap-3 rounded-lg border border-dashed border-red-400/50 bg-ink-900 px-4 py-2.5 text-left text-sm hover:border-red-400"
+        class="mt-2 flex w-full items-baseline gap-3 rounded-lg border border-dashed border-danger/50 bg-ink-900 px-4 py-2.5 text-left text-sm hover:border-danger"
       >
-        <span class="shrink-0 font-medium text-red-400">Draft</span>
+        <span class="shrink-0 font-medium text-danger">Draft</span>
         <span class="min-w-0 flex-1 truncate text-ink-300">{threadDraft.draft.body.split("\n").find((l) => l.trim()) || "(nothing written yet)"}</span>
         <span class="shrink-0 text-xs text-ink-500"><kbd>R</kbd> to carry on</span>
       </button>
@@ -331,7 +331,7 @@
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
           {@render menuItem("reader-remind", "Remind me if no reply", () => mail.startRemind(), BellRing)}
           {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
-          {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-amber-400" : "")}
+          {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-warning" : "")}
           {@render menuItem("reader-unread", "Mark as unread", () => mail.act("markUnread"), Mail)}
           {#if notSpam}
             {@render menuItem("reader-spam", "Not spam", () => mail.act("notSpam"), ShieldCheck)}

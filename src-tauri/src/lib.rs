@@ -51,6 +51,7 @@ mod support;
 mod sync;
 mod telemetry;
 mod testenv;
+mod themes;
 mod unsubscribe;
 mod update;
 
@@ -171,7 +172,7 @@ fn window_builder<'a, M: Manager<tauri::Wry>>(app: &'a M, label: &str, url: taur
         // The title bar is drawn by the app (TitleBar.svelte); keep the native shadow.
         .decorations(false)
         .shadow(true)
-        .background_color(tauri::window::Color(38, 38, 42, 255))
+        .background_color(themes::window_background(&app.state::<state::AppState>()))
         // Files dropped on the window reach the page as HTML drag and drop (the composer).
         .disable_drag_drop_handler();
     // WebKit can mask the platform in its user agent. Send only the control style.
@@ -591,6 +592,11 @@ pub fn run() {
             sync::commands::settings_sync_disable,
             sync::commands::settings_sync_delete_account,
             commands::set_cache_limits,
+            themes::get_themes,
+            themes::set_theme,
+            themes::save_theme,
+            themes::delete_theme,
+            themes::paint_window,
             commands::set_preferences,
             commands::record_open,
             commands::recent_opens,

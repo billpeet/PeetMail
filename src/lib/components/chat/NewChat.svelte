@@ -121,7 +121,7 @@
         </li>
       {/each}
     </ul>
-    {#if error}<p data-testid="chat-new-error" class="px-4 py-2 text-sm text-red-300 select-text">{error}</p>
+    {#if error}<p data-testid="chat-new-error" class="px-4 py-2 text-sm text-danger select-text">{error}</p>
     {:else if looking}<p class="px-4 py-2 text-sm text-ink-500">Looking…</p>
     {:else if query.trim() && !found.length}<p class="px-4 py-2 text-sm text-ink-500">Nobody found.</p>{/if}
     <div class="flex items-center justify-between border-t border-ink-800 px-4 py-2 text-xs text-ink-500">

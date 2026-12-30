@@ -158,7 +158,7 @@
     {/if}
 
     {#if error}
-      <p data-testid="setup-error" class="rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-300 select-text">{error}</p>
+      <p data-testid="setup-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{error}</p>
     {/if}
   </div>
 </div>

@@ -57,7 +57,7 @@
     autocomplete="off"
     class={["min-w-0 flex-1 bg-transparent px-1 text-ink-100 outline-none select-text", layout.compact ? "py-2 text-base" : "text-sm"]}
   />
-  <span data-testid="find-count" role="status" class={["shrink-0 px-1 text-xs tabular-nums", status === "No matches" ? "text-red-300" : "text-ink-500"]}>{status}</span>
+  <span data-testid="find-count" role="status" class={["shrink-0 px-1 text-xs tabular-nums", status === "No matches" ? "text-danger" : "text-ink-500"]}>{status}</span>
   <button data-testid="find-prev" title="Previous match (Shift+Enter)" aria-label="Previous match" disabled={!find.count} onclick={() => find.step(-1)} class="icon-btn {layout.compact ? 'size-11' : ''} disabled:opacity-40"><ChevronUp size={17} /></button>
   <button data-testid="find-next" title="Next match (Enter)" aria-label="Next match" disabled={!find.count} onclick={() => find.step(1)} class="icon-btn {layout.compact ? 'size-11' : ''} disabled:opacity-40"><ChevronDown size={17} /></button>
   <button data-testid="find-close" title="Close (Esc)" aria-label="Close" onclick={() => find.close()} class="icon-btn {layout.compact ? 'size-11' : ''}"><X size={16} /></button>

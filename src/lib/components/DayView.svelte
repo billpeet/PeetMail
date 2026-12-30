@@ -124,7 +124,7 @@
               px < 22 ? "flex items-center text-[10px]" : "py-1 text-xs",
               tone(e),
               // The invite you're reading, in context with the rest of the day.
-              focused(e) && "z-20 ring-2 ring-amber-300 shadow-lg",
+              focused(e) && "z-20 ring-2 ring-warning shadow-lg",
             ]}
             style:top="{(p.top / 60) * HOUR + 1}px"
             style:height="{px}px"
@@ -137,13 +137,13 @@
             {#if px >= 36}
               <span class="block truncate text-ink-300">{time(p.item.start)} – {time(p.item.end)}</span>
             {/if}
-            {#if px >= 54 && e.location}<span class="block truncate text-ink-500">{e.location}</span>{/if}
+            {#if px >= 54 && e.location}<span class="block truncate text-ink-300">{e.location}</span>{/if}
           </button>
         {/each}
 
         {#if calendar.isToday}
-          <div data-testid="now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-red-400" style:top="{nowTop}px">
-            <span class="absolute -top-[5px] -left-1 size-2 rounded-full bg-red-400"></span>
+          <div data-testid="now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-danger" style:top="{nowTop}px">
+            <span class="absolute -top-[5px] -left-1 size-2 rounded-full bg-danger"></span>
           </div>
         {/if}
       </div>

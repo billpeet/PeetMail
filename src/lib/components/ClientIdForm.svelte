@@ -64,7 +64,7 @@
     <button class="shrink-0 rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950">Save</button>
   </div>
   {#if signsOut}
-    <p class="text-xs text-amber-300">Changing the client ID signs you out. Cached mail is kept and comes back when you sign in again.</p>
+    <p class="text-xs text-warning">Changing the client ID signs you out. Cached mail is kept and comes back when you sign in again.</p>
   {:else}
     <p class="text-xs text-ink-500">
       Overview page of the app in Entra.
@@ -72,5 +72,5 @@
       {#if oncancel}<kbd>Esc</kbd> to cancel.{/if}
     </p>
   {/if}
-  {#if error}<p data-testid="client-id-error" class="text-sm text-red-300 select-text">{error}</p>{/if}
+  {#if error}<p data-testid="client-id-error" class="text-sm text-danger select-text">{error}</p>{/if}
 </form>
