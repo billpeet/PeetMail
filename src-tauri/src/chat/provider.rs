@@ -1,7 +1,8 @@
 //! What a chat service does for PeetMail. The commands (mod.rs) and the store know nothing
 //! of any one of them; each is a module of its own (teams/) that's reached from here.
 //!
-//! To add one: a variant here, and the compiler points at everything it has to answer. Its
+//! To add one: a variant here, and the compiler points at everything it has to answer, but
+//! for two: `accounts` and `AccountId::from_str` have to be told about it by hand. Its
 //! messages go into the store like any other's, whether PeetMail fetches them (Teams) or the
 //! service hands them over as they arrive.
 

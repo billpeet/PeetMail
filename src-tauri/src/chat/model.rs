@@ -58,7 +58,7 @@ pub struct Message {
     pub created_at: String,
     pub edited: bool,
     pub deleted: bool,
-    /// Sanitized (html.rs).
+    /// Sanitized (teams/html.rs).
     pub html: String,
     /// What the edit box starts with; None when editing here would lose something.
     pub edit_text: Option<String>,

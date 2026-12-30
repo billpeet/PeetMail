@@ -14,14 +14,19 @@ Permissions are asked for when the user connects, through the same incremental c
 
 ### Adding a service
 
-Teams is the only one so far. Another is a variant of `Provider` in `provider.rs` and a module beside `teams/`; the compiler then lists everything it has to answer. In the window it needs a name in `SERVICE` (`src/lib/chat.ts`).
+Teams is the only one so far. Another is a variant of `Provider` in `provider.rs` and a module beside `teams/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs a name in `SERVICE` (`src/lib/chat.ts`).
 
 - The window knows an account as `teams:3`: the service, and a number that's the service's own business (for Teams, the mail account's).
 - The store knows it by a key that survives signing out and in again. Teams' is the bare email address. Any other service's starts with its name and a colon, as in `whatsapp:…`.
-- That colon matters. Teams' messages on disk are copies, dropped when they're old and fetched again when `PARSER` goes up. A service that hands a message over once has no second copy, so messages under a key with a colon are never dropped for either reason (`COPIES` in `store.rs`). A change to how those are stored has to be a migration.
-- A service that delivers messages itself saves them to the store, then calls `live::tell_window` and `live::announce`, as `teams/live.rs` does.
+- That colon matters. Teams' messages on disk are copies, dropped when they're old and fetched again when `PARSER` goes up. A service that hands a message over once has no second copy, so messages and pictures under a key with a colon are never dropped to make room or to be fetched again (`COPIES` in `store.rs`). A change to how those are stored has to be a migration.
+- A service that delivers messages itself saves them to the store, then calls `live::tell_window` and `live::announce`, as `teams/live.rs` does. The chat has to be listed first (`save_list`), and the messages go in with `save_older`: `save_changes` leaves out any older than what's there.
 
-Connecting (`ConnectChat.svelte`), the window's title and the "Teams chat" labels in the main window are still written for Teams alone.
+Before the first service that hands messages over once:
+
+- Raise the schema version, so older builds, which don't know about `COPIES`, leave `chat.db` alone.
+- When `chat.db` can't be opened, chat runs in memory. Such a service mustn't accept messages then, and the store has no way yet to say so.
+
+Connecting (`ConnectChat.svelte`), the window's title and the "Teams chat" labels in the main window are still written for Teams alone. So are the composer's limits on pictures and the error for a message PeetMail closed on (`store.rs`).
 
 ## What's on disk
 

@@ -108,7 +108,8 @@ class ChatStore {
       return;
     }
     if (!this.account) {
-      const saved = read(ACCOUNT_KEY);
+      // Early versions saved the number alone, and had only Teams.
+      const saved = read(ACCOUNT_KEY)?.replace(/^\d+$/, "teams:$&");
       const pick = this.accounts.find((a) => a.id === saved) ?? this.accounts.find((a) => a.connected) ?? this.accounts[0];
       this.accountId = pick?.id ?? null;
     }

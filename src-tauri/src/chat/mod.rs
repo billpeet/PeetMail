@@ -70,10 +70,13 @@ pub struct ChatList {
 /// their being opened.
 #[tauri::command]
 pub async fn chat_refresh(app: AppHandle, state: State<'_, AppState>, account_id: AccountId) -> Result<ChatList> {
+    // Looked up before the network, here and below: the account can be signed out meanwhile,
+    // and its number go to another.
+    let acct = account_id.key(&state)?;
     let next = account_id.refresh(&state).await?;
     let cutoff = now() - state.cache_limits()?.cache_days * 86_400_000;
     state.chats.prune(cutoff)?;
-    let chats = state.chats.chats(&account_id.key(&state)?)?;
+    let chats = state.chats.chats(&acct)?;
     tauri::async_runtime::spawn(fetch_ahead(app, account_id));
     Ok(ChatList { chats, next })
 }
@@ -81,8 +84,9 @@ pub async fn chat_refresh(app: AppHandle, state: State<'_, AppState>, account_id
 /// Chats further back.
 #[tauri::command]
 pub async fn chat_list_more(state: State<'_, AppState>, account_id: AccountId, next: String) -> Result<ChatList> {
+    let acct = account_id.key(&state)?;
     let next = account_id.more_chats(&state, &next).await?;
-    Ok(ChatList { chats: state.chats.chats(&account_id.key(&state)?)?, next })
+    Ok(ChatList { chats: state.chats.chats(&acct)?, next })
 }
 
 async fn fetch_ahead(app: AppHandle, account_id: AccountId) {
@@ -133,8 +137,9 @@ pub async fn chat_search(state: State<'_, AppState>, account_id: AccountId, quer
 /// A chat brought up to date, from the oldest message on screen (`from`) on.
 #[tauri::command]
 pub async fn chat_sync(state: State<'_, AppState>, account_id: AccountId, chat_id: String, from: Option<String>) -> Result<Window> {
+    let acct = account_id.key(&state)?;
     account_id.fetch(&state, &chat_id).await?;
-    on_screen(&state, &account_id.key(&state)?, &chat_id, from)
+    on_screen(&state, &acct, &chat_id, from)
 }
 
 /// The page before a message: from the store, else from the service.
@@ -206,8 +211,9 @@ async fn drain(app: AppHandle, account_id: AccountId) {
 
 #[tauri::command]
 pub async fn chat_edit(state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String, text: String) -> Result<Edited> {
+    let acct = account_id.key(&state)?;
     let now = account_id.edit(&state, &chat_id, &message_id, &text).await?;
-    state.chats.edit_message(&account_id.key(&state)?, &chat_id, &message_id, |m| {
+    state.chats.edit_message(&acct, &chat_id, &message_id, |m| {
         m.html = now.html.clone();
         m.edit_text = now.edit_text.clone();
         m.edited = true;
@@ -218,15 +224,17 @@ pub async fn chat_edit(state: State<'_, AppState>, account_id: AccountId, chat_i
 /// Deletes one of my messages for everyone, or brings it back.
 #[tauri::command]
 pub async fn chat_delete(state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String, undo: bool) -> Result<()> {
+    let acct = account_id.key(&state)?;
     account_id.delete(&state, &chat_id, &message_id, undo).await?;
     // Its content stays until the service's own copy of the deleted message replaces it, for undo.
-    state.chats.edit_message(&account_id.key(&state)?, &chat_id, &message_id, |m| m.deleted = !undo)
+    state.chats.edit_message(&acct, &chat_id, &message_id, |m| m.deleted = !undo)
 }
 
 #[tauri::command]
 pub async fn chat_react(state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String, emoji: String, on: bool) -> Result<()> {
+    let acct = account_id.key(&state)?;
     account_id.react(&state, &chat_id, &message_id, &emoji, on).await?;
-    state.chats.edit_message(&account_id.key(&state)?, &chat_id, &message_id, |m| model::react(&mut m.reactions, &emoji, on))
+    state.chats.edit_message(&acct, &chat_id, &message_id, |m| model::react(&mut m.reactions, &emoji, on))
 }
 
 /// Marks a chat read or unread, here and at the service.

@@ -23,7 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0003_live.sql"),
 ];
 
-/// The accounts (SQL on `acct`) whose messages here are copies the service can be asked for
+/// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
 /// again: Teams', known by a bare address. A service that hands a message over once and keeps
 /// none has accounts called `service:…`, and what's stored for them is all there is: it's
 /// never dropped to save space or to be fetched anew.
@@ -664,9 +664,10 @@ impl Store {
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-            // Alone it would pass for the whole chat; with nothing cached the next look fetches it.
-            let cached: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, chat_id], |r| r.get(0))?;
-            if cached {
+            // Alone a copy would pass for the whole chat; with nothing cached the next look
+            // fetches it. One there's no other copy of has to be kept now.
+            let keep: bool = tx.query_row(&format!("SELECT NOT ({COPIES}) OR EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2) FROM (SELECT ?1 AS acct)"), [acct, chat_id], |r| r.get(0))?;
+            if keep {
                 save_messages(&tx, acct, chat_id, std::slice::from_ref(m))?;
             }
             tx.commit()?;
@@ -696,7 +697,7 @@ impl Store {
         self.with(|c| {
             c.execute("INSERT OR REPLACE INTO pictures (acct, url, kind, data, used) VALUES (?1, ?2, ?3, ?4, ?5)", params![acct, url, kind, data, now])?;
             c.execute(
-                "DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(LENGTH(data)) OVER (ORDER BY used DESC, rowid DESC) AS total FROM pictures) WHERE total > ?1)",
+                &format!("DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(LENGTH(data)) OVER (ORDER BY used DESC, rowid DESC) AS total FROM pictures WHERE {COPIES}) WHERE total > ?1)"),
                 [limit],
             )?;
             Ok(())
@@ -1052,6 +1053,15 @@ mod tests {
         let kept = |acct| s.window(acct, "a", None).map(|w| (w.messages.len(), w.more)).unwrap();
         assert_eq!(s.prune(NOW + 6).unwrap(), 5);
         assert_eq!((kept(ME), kept(ONLY)), ((5, true), (10, false)));
+        // Nor is the first one sent in a chat, or a picture Teams' have crowded out.
+        s.save_list(ONLY, &[chat("new", NOW, false, false)], &[], NOW).unwrap();
+        s.sent(ONLY, "new", "local", &msgs(1..2)[0], "hi").unwrap();
+        assert_eq!(s.window(ONLY, "new", None).unwrap().messages.len(), 1);
+        for (acct, used) in [(ONLY, 1), (ME, 2), (ME, 3)] {
+            s.save_picture_within(acct, &used.to_string(), "image/png", &[0; 10], used, 15).unwrap();
+        }
+        let has = |acct, url| s.picture(acct, url, NOW).unwrap().is_some();
+        assert_eq!((has(ONLY, "1"), has(ME, "2"), has(ME, "3")), (true, false, true));
         // The next start finds messages an older version understood differently.
         s.with(|c| {
             c.pragma_update(None, "application_id", PARSER - 1)?;
