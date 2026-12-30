@@ -14,8 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::parse::{millis, search_text, Chat, Message};
-use super::Outgoing;
+use super::model::{millis, search_text, Chat, Message, Outgoing};
 use crate::error::Result;
 
 const MIGRATIONS: &[&str] = &[
@@ -24,8 +23,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0003_live.sql"),
 ];
 
-/// Bump when parse.rs or html.rs change what they make of a message: cached ones are
-/// fetched again rather than shown as an older version understood (or sanitized) them.
+/// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
+/// again: Teams', known by a bare address. A service that hands a message over once and keeps
+/// none has accounts called `service:…`, and what's stored for them is all there is: it's
+/// never dropped to save space or to be fetched anew.
+const COPIES: &str = "acct NOT LIKE '%:%'";
+
+/// Bump when teams/parse.rs or teams/html.rs change what they make of a message: cached ones
+/// are fetched again rather than shown as an older version understood (or sanitized) them.
 const PARSER: i64 = 3;
 
 /// How many messages a chat opens with, and loads at a time further back.
@@ -125,7 +130,7 @@ fn prepare(c: &mut Connection) -> Result<()> {
     let parser: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     if parser != PARSER {
         let tx = c.transaction()?;
-        tx.execute_batch("DELETE FROM messages; UPDATE chats SET watermark = NULL, checked_at = NULL, complete = 0;")?;
+        tx.execute_batch(&format!("DELETE FROM messages WHERE {COPIES}; UPDATE chats SET watermark = NULL, checked_at = NULL, complete = 0 WHERE {COPIES};"))?;
         tx.pragma_update(None, "application_id", PARSER)?;
         tx.commit()?;
     }
@@ -582,12 +587,13 @@ impl Store {
         })
     }
 
-    /// Drops messages from before `cutoff`. The chats stay, and load them again when asked.
+    /// Drops copies of messages from before `cutoff`. The chats stay, and load them again when
+    /// asked.
     pub fn prune(&self, cutoff: i64) -> Result<usize> {
         self.with(|c| {
             let tx = c.transaction()?;
-            tx.execute("UPDATE chats SET complete = 0 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.acct = chats.acct AND m.chat_id = chats.id AND m.at < ?1)", [cutoff])?;
-            let n = tx.execute("DELETE FROM messages WHERE at < ?1", [cutoff])?;
+            tx.execute(&format!("UPDATE chats SET complete = 0 WHERE {COPIES} AND EXISTS (SELECT 1 FROM messages m WHERE m.acct = chats.acct AND m.chat_id = chats.id AND m.at < ?1)"), [cutoff])?;
+            let n = tx.execute(&format!("DELETE FROM messages WHERE at < ?1 AND {COPIES}"), [cutoff])?;
             tx.commit()?;
             Ok(n)
         })
@@ -658,9 +664,10 @@ impl Store {
         self.with(|c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
-            // Alone it would pass for the whole chat; with nothing cached the next look fetches it.
-            let cached: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, chat_id], |r| r.get(0))?;
-            if cached {
+            // Alone a copy would pass for the whole chat; with nothing cached the next look
+            // fetches it. One there's no other copy of has to be kept now.
+            let keep: bool = tx.query_row(&format!("SELECT NOT ({COPIES}) OR EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2) FROM (SELECT ?1 AS acct)"), [acct, chat_id], |r| r.get(0))?;
+            if keep {
                 save_messages(&tx, acct, chat_id, std::slice::from_ref(m))?;
             }
             tx.commit()?;
@@ -690,7 +697,7 @@ impl Store {
         self.with(|c| {
             c.execute("INSERT OR REPLACE INTO pictures (acct, url, kind, data, used) VALUES (?1, ?2, ?3, ?4, ?5)", params![acct, url, kind, data, now])?;
             c.execute(
-                "DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(LENGTH(data)) OVER (ORDER BY used DESC, rowid DESC) AS total FROM pictures) WHERE total > ?1)",
+                &format!("DELETE FROM pictures WHERE rowid IN (SELECT rowid FROM (SELECT rowid, SUM(LENGTH(data)) OVER (ORDER BY used DESC, rowid DESC) AS total FROM pictures WHERE {COPIES}) WHERE total > ?1)"),
                 [limit],
             )?;
             Ok(())
@@ -920,7 +927,7 @@ mod tests {
         for acct in [ME, "other@contoso.com"] {
             s.save_list(acct, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
         }
-        let file = Message { attachments: vec![super::super::parse::Attachment { name: "Floor plan.pdf".into(), url: None }], ..says(3, "") };
+        let file = Message { attachments: vec![super::super::model::Attachment { name: "Floor plan.pdf".into(), url: None }], ..says(3, "") };
         s.replace(ME, "a", &[says(1, "<p>The <b>café</b> quote &amp; plan</p>"), says(2, "<p>Quoted again</p>"), file], Some("w"), true).unwrap();
         let find = |q: &str| s.search(ME, q, 10).unwrap().iter().map(|h| h.id.clone()).collect::<Vec<_>>();
         assert_eq!(find("quot"), ["2", "1"]);
@@ -1033,6 +1040,35 @@ mod tests {
         let w = s.window(ME, "a", None).unwrap();
         assert_eq!((ids(&w)[0], w.more), (6, true));
         assert_eq!(s.prune(NOW + 6).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_message_there_is_no_other_copy_of_is_never_dropped() {
+        let s = store();
+        const ONLY: &str = "whatsapp:61400000000";
+        for acct in [ME, ONLY] {
+            s.save_list(acct, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
+            s.replace(acct, "a", &msgs(1..11), None, true).unwrap();
+        }
+        let kept = |acct| s.window(acct, "a", None).map(|w| (w.messages.len(), w.more)).unwrap();
+        assert_eq!(s.prune(NOW + 6).unwrap(), 5);
+        assert_eq!((kept(ME), kept(ONLY)), ((5, true), (10, false)));
+        // Nor is the first one sent in a chat, or a picture Teams' have crowded out.
+        s.save_list(ONLY, &[chat("new", NOW, false, false)], &[], NOW).unwrap();
+        s.sent(ONLY, "new", "local", &msgs(1..2)[0], "hi").unwrap();
+        assert_eq!(s.window(ONLY, "new", None).unwrap().messages.len(), 1);
+        for (acct, used) in [(ONLY, 1), (ME, 2), (ME, 3)] {
+            s.save_picture_within(acct, &used.to_string(), "image/png", &[0; 10], used, 15).unwrap();
+        }
+        let has = |acct, url| s.picture(acct, url, NOW).unwrap().is_some();
+        assert_eq!((has(ONLY, "1"), has(ME, "2"), has(ME, "3")), (true, false, true));
+        // The next start finds messages an older version understood differently.
+        s.with(|c| {
+            c.pragma_update(None, "application_id", PARSER - 1)?;
+            prepare(c)
+        })
+        .unwrap();
+        assert_eq!((kept(ME), kept(ONLY)), ((0, true), (10, false)));
     }
 
     #[test]

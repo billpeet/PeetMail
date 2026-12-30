@@ -1,7 +1,7 @@
 <script lang="ts">
   import { AlarmClock, BellOff, CheckCheck, MessageSquarePlus, RefreshCw, Search } from "@lucide/svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { isEmptyDraft, type Chat, type View } from "#lib/chat.js";
+  import { isEmptyDraft, type AccountId, type Chat, type View } from "#lib/chat.js";
   import { formatSendAt, listDate } from "#lib/format.js";
   import Avatar from "./Avatar.svelte";
 
@@ -131,10 +131,10 @@
       data-testid="chat-account"
       aria-label="Account"
       value={chat.accountId}
-      onchange={(e) => chat.switchAccount(Number(e.currentTarget.value))}
+      onchange={(e) => chat.switchAccount(e.currentTarget.value as AccountId)}
       class="m-2 rounded-md border border-ink-700 bg-ink-900 px-2 py-1.5 text-xs text-ink-300"
     >
-      {#each chat.accounts ?? [] as a (a.id)}<option value={a.id}>{a.email}</option>{/each}
+      {#each chat.accounts ?? [] as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
     </select>
   {/if}
 </aside>

@@ -4,11 +4,29 @@ An experiment: a Teams chat client over Microsoft Graph, in its own window (`/ch
 
 ## Shape
 
-- `src-tauri/src/chat/`: Graph calls and commands (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), what's kept on disk (`store.rs`), messages as they arrive (`live.rs`).
+- `src-tauri/src/chat/` is the same for every service: the commands (`mod.rs`), our types (`model.rs`), what's kept on disk (`store.rs`), and telling the window and the user what arrived (`live.rs`).
+- `src-tauri/src/chat/teams/` is what's particular to Teams: Graph calls (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), listening for new messages (`live.rs`).
+- `provider.rs` is where the two meet (below).
 - `src/lib/chat.ts` (types, commands, pure list logic), `src/lib/chat.svelte.ts` (the window's state), `src/lib/components/chat/`, `src/routes/chat/`.
 - It shares accounts and tokens with mail and nothing else. Moving it into the main window means mounting the same components; splitting it out means taking `auth` along.
 
 Permissions are asked for when the user connects, through the same incremental consent as room suggestions: `Chat.ReadWrite` and `User.ReadBasic.All`. Neither needs an administrator by default, but many tenants turn user consent off. Personal Microsoft accounts have no chat API.
+
+### Adding a service
+
+Teams is the only one so far. Another is a variant of `Provider` in `provider.rs` and a module beside `teams/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs a name in `SERVICE` (`src/lib/chat.ts`).
+
+- The window knows an account as `teams:3`: the service, and a number that's the service's own business (for Teams, the mail account's).
+- The store knows it by a key that survives signing out and in again. Teams' is the bare email address. Any other service's starts with its name and a colon, as in `whatsapp:…`.
+- That colon matters. Teams' messages on disk are copies, dropped when they're old and fetched again when `PARSER` goes up. A service that hands a message over once has no second copy, so messages and pictures under a key with a colon are never dropped to make room or to be fetched again (`COPIES` in `store.rs`). A change to how those are stored has to be a migration.
+- A service that delivers messages itself saves them to the store, then calls `live::tell_window` and `live::announce`, as `teams/live.rs` does. The chat has to be listed first (`save_list`), and the messages go in with `save_older`: `save_changes` leaves out any older than what's there.
+
+Before the first service that hands messages over once:
+
+- Raise the schema version, so older builds, which don't know about `COPIES`, leave `chat.db` alone.
+- When `chat.db` can't be opened, chat runs in memory. Such a service mustn't accept messages then, and the store has no way yet to say so.
+
+Connecting (`ConnectChat.svelte`), the window's title and the "Teams chat" labels in the main window are still written for Teams alone. So are the composer's limits on pictures and the error for a message PeetMail closed on (`store.rs`).
 
 ## What's on disk
 
@@ -20,7 +38,7 @@ The window shows `chat.db`, and Teams only brings that up to date. It's a file o
 - **Search.** Messages are indexed by their words and file names (FTS5) as they're cached, so searching covers what's on this PC and not all of Teams. The index holds no copy of the text, and words of deleted messages are wiped from it.
 - **Drafts and unsent messages.** A message goes to the outbox table first and is sent from there in order, with or without the window. One that was on its way when PeetMail closed comes back as failed: whether Teams has it isn't known, and sending it twice is worse.
 
-Raise `PARSER` in `store.rs` when `parse.rs` or `html.rs` start producing something different, so cached messages are fetched again.
+Raise `PARSER` in `store.rs` when `teams/parse.rs` or `teams/html.rs` start producing something different, so cached messages are fetched again.
 
 ## Inbox and Done
 
@@ -40,7 +58,7 @@ Delta queries don't get around this: Graph has none for chats with delegated per
 
 ## Live messages
 
-Graph announces changes through a subscription, by calling a public HTTPS address. A desktop app can't have one, but the self-hosted sync server (`docs/SYNC.md`) does. So with settings sync on, messages arrive by themselves (`src-tauri/src/chat/live.rs`); without it nothing changes.
+Graph announces changes through a subscription, by calling a public HTTPS address. A desktop app can't have one, but the self-hosted sync server (`docs/SYNC.md`) does. So with settings sync on, messages arrive by themselves (`src-tauri/src/chat/teams/live.rs`); without it nothing changes.
 
 1. PeetMail asks the server for a **hook**: a random address and a secret. It has one per mail account, and all my devices get the same one, because Graph refuses a second subscription to the same thing. The server knows the hook by an HMAC, not by the account.
 2. PeetMail subscribes `/users/{id}/chats/getAllMessages` to it (`Chat.ReadWrite`, which it has already).

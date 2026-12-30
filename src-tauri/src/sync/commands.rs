@@ -196,7 +196,7 @@ fn begin(app: &AppHandle, state: &AppState, j: &Joined, account_id: i64) -> Resu
         m.pending = None;
         m.last_error = None;
     }
-    crate::chat::live::wake();
+    crate::chat::teams::live::wake();
     let app = app.clone();
     tauri::async_runtime::spawn(async move { engine::run(&app).await });
     Ok(())
@@ -346,7 +346,7 @@ pub fn settings_sync_recovery_key(state: State<'_, AppState>) -> Result<String> 
 #[tauri::command]
 pub async fn settings_sync_disable(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
     let _guard = state.settings_sync_lock.lock().await;
-    crate::chat::live::leave_all(&state).await;
+    crate::chat::teams::live::leave_all(&state).await;
     if let Ok(j) = joined(&state)
         && let Err(e) = j.client(&state.http).revoke(j.device_id).await
     {
@@ -364,7 +364,7 @@ pub async fn settings_sync_disable(app: AppHandle, state: State<'_, AppState>) -
 pub async fn settings_sync_delete_account(app: AppHandle, state: State<'_, AppState>) -> Result<()> {
     let _guard = state.settings_sync_lock.lock().await;
     let j = joined(&state)?;
-    crate::chat::live::leave_all(&state).await;
+    crate::chat::teams::live::leave_all(&state).await;
     j.client(&state.http).delete_user().await?;
     engine::forget(&state)?;
     state.settings_sync.lock().unwrap_or_else(|p| p.into_inner()).last_error = None;

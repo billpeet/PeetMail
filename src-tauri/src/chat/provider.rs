@@ -1,0 +1,218 @@
+//! What a chat service does for PeetMail. The commands (mod.rs) and the store know nothing
+//! of any one of them; each is a module of its own (teams/) that's reached from here.
+//!
+//! To add one: a variant here, and the compiler points at everything it has to answer, but
+//! for two: `accounts` and `AccountId::from_str` have to be told about it by hand. Its
+//! messages go into the store like any other's, whether PeetMail fetches them (Teams) or the
+//! service hands them over as they arrive.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, State};
+
+use super::model::{Chat, Edited, Message, Outgoing, Person};
+use super::store::Before;
+use super::teams;
+use crate::error::{AppError, Result};
+use crate::state::AppState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Provider {
+    Teams,
+}
+
+/// An account at a service, as the window names it: "teams:3". The number is the service's
+/// own business; for Teams it's the mail account's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct AccountId {
+    pub provider: Provider,
+    pub id: i64,
+}
+
+impl fmt::Display for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let provider = match self.provider {
+            Provider::Teams => "teams",
+        };
+        write!(f, "{provider}:{}", self.id)
+    }
+}
+
+impl FromStr for AccountId {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.split_once(':').map(|(provider, id)| (provider, id.parse())) {
+            Some(("teams", Ok(id))) => Ok(Self::teams(id)),
+            _ => Err(AppError::Other("no such chat account".into())),
+        }
+    }
+}
+
+impl From<AccountId> for String {
+    fn from(id: AccountId) -> Self {
+        id.to_string()
+    }
+}
+
+impl TryFrom<String> for AccountId {
+    type Error = AppError;
+
+    fn try_from(s: String) -> Result<Self> {
+        s.parse()
+    }
+}
+
+/// An account the window can show.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAccount {
+    pub id: AccountId,
+    pub provider: Provider,
+    /// What the user knows it by: an address, say.
+    pub name: String,
+    /// PeetMail may read and send its chats.
+    pub connected: bool,
+}
+
+/// Every account there is, connected or not. Local: no network.
+pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
+    teams::accounts(state).await
+}
+
+impl AccountId {
+    pub const fn teams(id: i64) -> Self {
+        Self { provider: Provider::Teams, id }
+    }
+
+    /// How the store knows it. Ids can be reused after a sign-out, so it isn't by those. A key
+    /// says whether what's stored is a copy or all there is: see `store::COPIES`.
+    pub fn key(self, state: &AppState) -> Result<String> {
+        match self.provider {
+            Provider::Teams => teams::key_of(state, self.id),
+        }
+    }
+
+    /// Asks the user for access.
+    pub async fn connect(self, app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::connect(app, state, self.id).await,
+        }
+    }
+
+    /// Brings the list of chats in the store up to date. Returns where older ones are.
+    pub async fn refresh(self, state: &AppState) -> Result<Option<String>> {
+        match self.provider {
+            Provider::Teams => teams::refresh(state, self.id).await,
+        }
+    }
+
+    /// Puts chats further back in the store, from where `refresh` said they are. Returns
+    /// where those before them are.
+    pub async fn more_chats(self, state: &AppState, next: &str) -> Result<Option<String>> {
+        match self.provider {
+            Provider::Teams => teams::more_chats(state, self.id, next).await,
+        }
+    }
+
+    /// Brings a chat's messages in the store up to date.
+    pub async fn fetch(self, state: &AppState, chat_id: &str) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::fetch(state, self.id, chat_id).await,
+        }
+    }
+
+    /// Puts the page before a message in the store.
+    pub async fn fetch_older(self, state: &AppState, chat_id: &str, before: &Before) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::fetch_older(state, self.id, chat_id, before).await,
+        }
+    }
+
+    /// Whether the service would take a message. Asked before it's queued.
+    pub fn check(self, message: &Outgoing) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::check(message),
+        }
+    }
+
+    /// Sends a message, and returns it as the service has it.
+    pub async fn post(self, state: &AppState, chat_id: &str, message: &Outgoing) -> Result<Message> {
+        match self.provider {
+            Provider::Teams => teams::post(state, self.id, chat_id, message).await,
+        }
+    }
+
+    pub async fn edit(self, state: &AppState, chat_id: &str, message_id: &str, text: &str) -> Result<Edited> {
+        match self.provider {
+            Provider::Teams => teams::edit(state, self.id, chat_id, message_id, text).await,
+        }
+    }
+
+    /// Deletes one of my messages for everyone, or brings it back.
+    pub async fn delete(self, state: &AppState, chat_id: &str, message_id: &str, undo: bool) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::delete(state, self.id, chat_id, message_id, undo).await,
+        }
+    }
+
+    pub async fn react(self, state: &AppState, chat_id: &str, message_id: &str, emoji: &str, on: bool) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::react(state, self.id, chat_id, message_id, emoji, on).await,
+        }
+    }
+
+    /// Tells the service a chat is read or unread.
+    pub async fn mark(self, state: &AppState, chat_id: &str, unread: bool) -> Result<()> {
+        match self.provider {
+            Provider::Teams => teams::mark(state, self.id, chat_id, unread).await,
+        }
+    }
+
+    /// People to start a chat with.
+    pub async fn people(self, state: &AppState, query: &str) -> Result<Vec<Person>> {
+        match self.provider {
+            Provider::Teams => teams::people(state, self.id, query).await,
+        }
+    }
+
+    /// Starts a chat, or finds the one there already is with one person.
+    pub async fn create(self, state: &AppState, people: Vec<Person>, topic: Option<&str>) -> Result<Chat> {
+        match self.provider {
+            Provider::Teams => teams::create(state, self.id, people, topic).await,
+        }
+    }
+
+    /// Whether a picture in a message is kept by the service. Others are somewhere on the web.
+    pub fn keeps_picture(self, url: &str) -> bool {
+        match self.provider {
+            Provider::Teams => teams::keeps_picture(url),
+        }
+    }
+
+    /// The bytes of a picture the service keeps.
+    pub async fn picture(self, state: &AppState, url: &str) -> Result<Vec<u8>> {
+        match self.provider {
+            Provider::Teams => teams::picture(state, self.id, url).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_goes_to_the_window_and_back_by_its_name() {
+        let id = AccountId::teams(3);
+        assert_eq!(serde_json::to_value(id).unwrap(), "teams:3");
+        assert_eq!(serde_json::from_value::<AccountId>("teams:3".into()).unwrap(), id);
+        for bad in ["3", "teams:", "teams:x", "carrier-pigeon:3", ""] {
+            assert!(serde_json::from_value::<AccountId>(bad.into()).is_err(), "{bad}");
+        }
+    }
+}

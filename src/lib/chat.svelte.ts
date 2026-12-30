@@ -1,7 +1,7 @@
 // The chat window's state. What it shows comes from chat.db through Rust (local queries), so
 // nothing waits on the network; Teams brings that up to date behind it.
 //
-// Never reload on a timer (src-tauri/src/chat/mod.rs says why). `refresh` runs because the
+// Never reload on a timer (src-tauri/src/chat/teams/mod.rs says why). `refresh` runs because the
 // user did something: opened the window, came back to it, opened a chat, pressed Ctrl+R. With a
 // sync server, Rust also says when something has arrived (`arrived`).
 import {
@@ -11,6 +11,8 @@ import {
   latestFirst,
   pendingBubble,
   toggleReaction,
+  SERVICE,
+  type AccountId,
   type Chat,
   type ChatAccount,
   type ChatListing,
@@ -40,7 +42,7 @@ const WAKE_CHECK_MS = 60_000;
 
 class ChatStore {
   accounts = $state<ChatAccount[] | null>(null);
-  accountId = $state<number | null>(null);
+  accountId = $state<AccountId | null>(null);
   chats = $state.raw<Chat[]>([]);
   /** There's something to show: chats from disk, or the first answer from Teams. */
   listed = $state(false);
@@ -80,6 +82,8 @@ class ChatStore {
   #arriving: Promise<void> = Promise.resolve();
 
   readonly account = $derived(this.accounts?.find((a) => a.id === this.accountId) ?? null);
+  /** What to call where these chats live. */
+  readonly service = $derived(SERVICE[this.account?.provider ?? "teams"]);
   readonly inbox = $derived(this.chats.filter((c) => !c.done));
   /** Snoozed ones first, soonest back on top. */
   readonly done = $derived.by(() => {
@@ -104,7 +108,8 @@ class ChatStore {
       return;
     }
     if (!this.account) {
-      const saved = Number(read(ACCOUNT_KEY));
+      // Early versions saved the number alone, and had only Teams.
+      const saved = read(ACCOUNT_KEY)?.replace(/^\d+$/, "teams:$&");
       const pick = this.accounts.find((a) => a.id === saved) ?? this.accounts.find((a) => a.connected) ?? this.accounts[0];
       this.accountId = pick?.id ?? null;
     }
@@ -139,12 +144,12 @@ class ChatStore {
     await this.init();
   }
 
-  switchAccount(id: number) {
+  switchAccount(id: AccountId) {
     if (id === this.accountId) return;
     this.flushDrafts();
     clearTimeout(this.#dwellTimer);
     this.accountId = id;
-    write(ACCOUNT_KEY, String(id));
+    write(ACCOUNT_KEY, id);
     this.chats = [];
     this.listed = false;
     this.moreChats = null;
@@ -233,7 +238,7 @@ class ChatStore {
     }
   }
 
-  liveStatus({ accountId, state, detail }: LiveStatus & { accountId: number }) {
+  liveStatus({ accountId, state, detail }: LiveStatus & { accountId: AccountId }) {
     if (accountId !== this.accountId) return;
     this.#liveHeard++;
     this.live = { state, detail };
@@ -261,7 +266,7 @@ class ChatStore {
     this.loaded = { ...this.loaded, [chatId]: l };
   }
 
-  async #sync(accountId: number, chatId: string) {
+  async #sync(accountId: AccountId, chatId: string) {
     const fresh = await chatApi.sync(accountId, chatId, this.loaded[chatId]?.messages[0]?.createdAt ?? null);
     if (accountId === this.accountId) this.#setLoaded(chatId, fresh);
   }
@@ -300,7 +305,7 @@ class ChatStore {
     else await this.#arrive(id, chatId);
   }
 
-  async #arrive(id: number, chatId: string) {
+  async #arrive(id: AccountId, chatId: string) {
     this.#readOpen();
     try {
       await this.#sync(id, chatId);
@@ -586,7 +591,7 @@ class ChatStore {
 
   startEdit(m: ChatMessage) {
     if (!m.mine) return;
-    if (m.editText === null) this.#fail("This message has formatting or pictures PeetMail can't edit. Edit it in Teams.");
+    if (m.editText === null) this.#fail(`This message has formatting or pictures PeetMail can't edit. Edit it in ${this.service}.`);
     else this.editing = m;
   }
 

@@ -84,7 +84,7 @@
       {#if c.done}<Undo2 size={16} />{:else}<Check size={17} />{/if}
     </button>
     {#if c.webUrl}
-      <button data-testid="chat-open-teams" title="Open in Teams" aria-label="Open in Teams" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn"><ExternalLink size={15} /></button>
+      <button data-testid="chat-open-teams" title="Open in {chat.service}" aria-label="Open in {chat.service}" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn"><ExternalLink size={15} /></button>
     {/if}
   </header>
 

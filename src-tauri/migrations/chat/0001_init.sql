@@ -10,7 +10,7 @@ CREATE TABLE me (
 CREATE TABLE chats (
   acct       TEXT NOT NULL,
   id         TEXT NOT NULL,
-  json       TEXT NOT NULL,     -- parse::Chat
+  json       TEXT NOT NULL,     -- model::Chat
   last_at    INTEGER NOT NULL,  -- its last message
   theirs_at  INTEGER,           -- the last message somebody else wrote, as far as the list has shown
   done_at    INTEGER,           -- marked done through this message; NULL = in the inbox
@@ -27,7 +27,7 @@ CREATE TABLE messages (
   chat_id TEXT NOT NULL,
   id      TEXT NOT NULL,
   at      INTEGER NOT NULL,
-  json    TEXT NOT NULL,        -- parse::Message
+  json    TEXT NOT NULL,        -- model::Message
   PRIMARY KEY (acct, chat_id, id)
 );
 CREATE INDEX messages_at ON messages (acct, chat_id, at, id);

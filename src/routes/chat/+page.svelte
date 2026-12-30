@@ -1,10 +1,10 @@
 <script lang="ts">
-  // The Teams chat window (opened by `open_chat`, src-tauri/src/chat). Experimental.
+  // The chat window (opened by `open_chat`, src-tauri/src/chat). Experimental.
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { REACTIONS, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
+  import { REACTIONS, type AccountId, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -42,7 +42,7 @@
     const listening = Promise.all([
       listen<Sent>("chat-sent", (e) => chat.sent(e.payload)),
       listen<LiveChange>("chat-live", (e) => chat.arrived(e.payload)),
-      listen<LiveStatus & { accountId: number }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
+      listen<LiveStatus & { accountId: AccountId }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
     ]);
     listening.finally(() => chat.init());
     const unregister = keymap.register([
