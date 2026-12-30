@@ -171,7 +171,7 @@
 
 <div class="space-y-7" data-testid="sync-section" data-state={status?.state ?? "loading"}>
   {#if error}
-    <p data-testid="sync-error" class="rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-200">{error}</p>
+    <p data-testid="sync-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger">{error}</p>
   {/if}
   {#if notice}
     <p data-testid="sync-notice" class="rounded-md border border-ink-700 px-3 py-2 text-sm text-ink-300">{notice}</p>
@@ -247,7 +247,7 @@
     </SettingsCard>
   {:else if status.state === "off"}
     {#if status.error}
-      <p data-testid="sync-off-reason" class="rounded-md border border-amber-900/60 bg-amber-950/30 px-3 py-2 text-sm text-amber-200">{status.error}</p>
+      <p data-testid="sync-off-reason" class="rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-sm text-warning">{status.error}</p>
     {/if}
     <SettingsCard title="Sync settings between your devices">
       <SettingRow>
@@ -283,7 +283,7 @@
               <li data-testid="sync-identity" class="flex items-center justify-between gap-3 py-2">
                 <span class="min-w-0 truncate text-ink-100">{i.email ?? (i.provider === "google" ? "A Google account" : "A Microsoft account")}</span>
                 {#if identities.length > 1}
-                  <button data-testid="sync-unlink" class="text-xs text-ink-500 hover:text-red-300 disabled:opacity-50" disabled={busy} onclick={() => unlink(i)}>Unlink</button>
+                  <button data-testid="sync-unlink" class="text-xs text-ink-500 hover:text-danger disabled:opacity-50" disabled={busy} onclick={() => unlink(i)}>Unlink</button>
                 {/if}
               </li>
             {/each}
@@ -305,7 +305,7 @@
                   <span class="text-ink-100">{d.name}</span>{#if d.current}<span class="ml-2 text-xs text-ink-500">This PC</span>{/if}
                   <span class="block text-xs text-ink-500">Last seen {when(d.lastSeenAt)}</span>
                 </span>
-                <button data-testid="sync-device-revoke" class="text-xs text-ink-500 hover:text-red-300 disabled:opacity-50" disabled={busy} onclick={() => revoke(d)}>Sign out</button>
+                <button data-testid="sync-device-revoke" class="text-xs text-ink-500 hover:text-danger disabled:opacity-50" disabled={busy} onclick={() => revoke(d)}>Sign out</button>
               </li>
             {/each}
           </ul>
@@ -339,7 +339,7 @@
         {#if confirmDelete}
           <span class="flex gap-2">
             <button class={button} onclick={() => (confirmDelete = false)}>Keep it</button>
-            <button data-testid="sync-delete-confirm" class="rounded-md border border-red-800 px-3 py-1.5 text-sm text-red-200 hover:bg-red-950/50" disabled={busy} onclick={deleteAccount}>Delete</button>
+            <button data-testid="sync-delete-confirm" class="rounded-md border border-danger/60 px-3 py-1.5 text-sm text-danger hover:bg-danger-surface" disabled={busy} onclick={deleteAccount}>Delete</button>
           </span>
         {:else}
           <button data-testid="sync-delete" class={button} disabled={busy} onclick={() => (confirmDelete = true)}>Delete…</button>

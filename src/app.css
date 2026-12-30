@@ -1,9 +1,10 @@
 @import "tailwindcss";
 
 /*
- * Charcoal palette, tuned against Superhuman's dark theme. Text tokens are checked
- * against every surface they sit on by src/lib/theme.test.ts (WCAG AA or better), so
- * run `pnpm test:unit` after changing a value.
+ * The default theme (Charcoal, dark), tuned against Superhuman's. Other themes replace
+ * these values at run time (src/lib/themes.ts works them out, themes.svelte.ts sets them),
+ * so use only these colours in components: a fixed one is unreadable in some theme.
+ * src/lib/theme.test.ts checks this block matches themes.ts, and every theme's contrast.
  */
 @theme {
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
@@ -19,9 +20,16 @@
   --color-ink-100: #f5f5f7; /* primary: unread, headings */
   --color-accent: #9ca3ff;
   --color-mine: #3b3a6b; /* my own chat bubbles */
+  /* status: text and icons, and the background of a message box */
+  --color-danger: #ffa2a2;
+  --color-danger-surface: #482121;
+  --color-warning: #ffd230;
+  --color-warning-surface: #392d02;
+  --color-success: #5ee9b5;
+  --color-success-surface: #013524;
 }
 
-/* People in chat: avatars with dark initials, names on bubbles. Picked by number at run time
+/* People in chat (avatars, names on bubbles) and the dots that tell accounts apart. Picked by number at run time
    (`tone`, chat.ts), so Tailwind has to keep the ones no class names. */
 @theme static {
   --color-tone-1: #f49fb6; /* rose */
@@ -35,7 +43,8 @@
 }
 
 html {
-  /* Native scrollbars and form controls follow the dark theme (email bodies set their own). */
+  /* Native scrollbars and form controls follow the theme (themes.svelte.ts sets it; email
+     bodies set their own). */
   color-scheme: dark;
   /* Where dialogs start: under the title bar. A phone has none, but its status bar and
      gesture bar overlap the page (edge to edge), so it pads by the safe areas instead. */
@@ -98,7 +107,13 @@ kbd {
 
 /* Icon buttons in toolbars and hover actions. */
 .icon-btn {
-  @apply inline-flex size-8 items-center justify-center rounded-md text-ink-500 transition-colors hover:bg-ink-800 hover:text-ink-100;
+  @apply inline-flex size-8 items-center justify-center rounded-md transition-colors;
+}
+/* In a layer, so a button's own colours (text-warning, bg-accent text-chrome) win. */
+@layer components {
+  .icon-btn {
+    @apply text-ink-500 hover:bg-ink-800 hover:text-ink-100;
+  }
 }
 
 /* Rendered Markdown in Help (docs/user, the changelog). */

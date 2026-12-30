@@ -2,7 +2,7 @@
   // Settings: one page per area, chosen in the sidebar. Most settings apply as soon as
   // they change; the offline cache has a Save button, because widening it resyncs.
   import { onMount } from "svelte";
-  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
+  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Palette, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
@@ -14,6 +14,7 @@
   import { updates, updateText } from "#lib/updates.svelte.js";
   import { android, checkNotifications, reminderHint } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
+  import AppearanceSection from "./AppearanceSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
   import OutOfOffice from "./OutOfOffice.svelte";
@@ -33,6 +34,7 @@
     { id: "mail", label: "Mail", icon: Mail },
     { id: "away", label: "Out of office", icon: Plane },
     { id: "calendar", label: "Calendar", icon: CalendarDays },
+    { id: "appearance", label: "Appearance", icon: Palette },
     { id: "notifications", label: "Notifications & startup", icon: Bell },
     { id: "storage", label: "Storage", icon: HardDrive },
     { id: "updates", label: "Updates", icon: RefreshCw },
@@ -236,6 +238,9 @@
           </select>
         </SettingRow>
       </SettingsCard>
+    {:else if page === "appearance"}
+      {@render heading("Appearance", "Light or dark, and the colours of the app. Emails keep their own colours.")}
+      <AppearanceSection />
     {:else if page === "notifications"}
       {@render heading("Notifications & startup", "What PeetMail tells you about, and whether it keeps running in the background.")}
       <SettingsCard>
@@ -445,6 +450,6 @@
       </div>
     {/if}
 
-    {#if error}<p data-testid="settings-error" class="rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm text-red-300 select-text">{error}</p>{/if}
+    {#if error}<p data-testid="settings-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{error}</p>{/if}
   </div>
 </SidebarDialog>

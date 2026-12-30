@@ -7,6 +7,8 @@
   import { installErrorReporting } from "#lib/errors.js";
   import { observePage, UiTimings } from "#lib/perf.js";
   import { layout } from "#lib/layout.svelte.js";
+  import { themes } from "#lib/themes.svelte.js";
+  import { onMount } from "svelte";
 
   // As early as possible, so errors while the app starts are reported too.
   installErrorReporting((r) => api.reportError(r.name, r.message, r.stack, r.mechanism));
@@ -22,6 +24,9 @@
   $effect(() => {
     document.documentElement.toggleAttribute("data-compact", layout.compact);
   });
+
+  onMount(() => themes.init());
+  $effect(() => themes.apply());
 </script>
 
 <svelte:window onkeydown={keymap.handle} />

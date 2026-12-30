@@ -907,8 +907,8 @@
     {/if}
 
     {#if forgot}
-      <div data-testid="compose-forgot" role="alert" class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-amber-400/40 bg-amber-400/10 px-4 py-2.5 text-sm text-ink-100">
-        <Paperclip size={15} class="shrink-0 text-amber-400" />
+      <div data-testid="compose-forgot" role="alert" class="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-warning/40 bg-warning-surface px-4 py-2.5 text-sm text-ink-100">
+        <Paperclip size={15} class="shrink-0 text-warning" />
         <span class="min-w-0 flex-1">You mention an attachment, but nothing is attached.</span>
         <button data-testid="compose-forgot-attach" onclick={pickFiles} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">Attach files</button>
         <button data-testid="compose-forgot-send" onclick={() => send()} class="rounded-md border border-ink-700 px-2 py-1 text-xs text-ink-300 hover:text-ink-100">

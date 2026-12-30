@@ -145,7 +145,7 @@
       <button data-testid="ooo-retry" type="button" onclick={() => outOfOffice.check([account.id])} class={button}>Try again</button>
     {/if}
   </div>
-  {#if !form && (error ?? known?.error)}<p data-testid="ooo-error" class="text-xs text-red-300">{error ?? known?.error}</p>{/if}
+  {#if !form && (error ?? known?.error)}<p data-testid="ooo-error" class="text-xs text-danger">{error ?? known?.error}</p>{/if}
 
   {#if form && known?.settings}
     <form data-testid="ooo-form" onsubmit={save} oninput={() => (error = null)} class="space-y-3">
@@ -182,7 +182,7 @@
         {/if}
       {/if}
       <div class="flex items-center justify-end gap-3">
-        {#if error}<p data-testid="ooo-error" role="alert" class="mr-auto min-w-0 text-xs text-red-300">{error}</p>{/if}
+        {#if error}<p data-testid="ooo-error" role="alert" class="mr-auto min-w-0 text-xs text-danger">{error}</p>{/if}
         <button type="button" onclick={() => ((form = null), (error = null))} class="text-xs text-ink-500 hover:text-ink-100">Cancel</button>
         <button data-testid="ooo-save" disabled={busy !== null} class={button}>{busy === "saving" ? "Saving…" : "Save"}</button>
       </div>

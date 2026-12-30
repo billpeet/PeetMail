@@ -231,7 +231,7 @@
             <Repeat size={15} class="mt-0.5 shrink-0 text-accent" />
             <div class="min-w-0">
               <p class="font-medium text-ink-100">
-                {isMaster ? "Every meeting in a recurring series" : "One occurrence of a recurring series"}{#if detail?.isException}<span data-testid="event-exception" class="font-normal text-amber-300"> · changed from the series</span>{/if}
+                {isMaster ? "Every meeting in a recurring series" : "One occurrence of a recurring series"}{#if detail?.isException}<span data-testid="event-exception" class="font-normal text-warning"> · changed from the series</span>{/if}
               </p>
               <p data-testid="event-recurrence" class="text-ink-300">
                 {#if detail?.recurrence}{describeRecurrence(detail.recurrence)}{:else if detail}Repeats{:else}…{/if}
@@ -358,7 +358,7 @@
         </div>
       {/if}
       {#if deleting}
-        <div data-testid="event-delete-confirm" class="mx-5 mb-3 space-y-2 rounded-md border border-red-900/60 bg-red-950/40 px-3 py-2 text-sm">
+        <div data-testid="event-delete-confirm" class="mx-5 mb-3 space-y-2 rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm">
           <p class="text-ink-100">
             {#if cancelsMeeting}
               Cancel {deleting.series ? "every meeting in this series" : inSeries ? "this occurrence of the meeting" : "this meeting"}? Guests get a cancellation.
@@ -395,7 +395,7 @@
             <ExternalLink size={15} /> {account?.provider === "google" ? "Open in Google Calendar" : "Open in Outlook"}
           </button>
         {/if}
-        <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-red-900 hover:text-red-300">
+        <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-danger/60 hover:text-danger">
           <Trash2 size={15} /> {cancelsMeeting ? "Cancel meeting" : !e.isOrganizer && guests.length ? "Remove" : "Delete"}
         </button>
       </div>

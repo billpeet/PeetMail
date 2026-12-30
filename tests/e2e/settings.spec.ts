@@ -1,6 +1,6 @@
 import { test, expect, openSettings } from "./fixtures";
 
-const PAGES = ["accounts", "mail", "calendar", "notifications", "storage", "updates", "privacy", "apps"];
+const PAGES = ["accounts", "mail", "calendar", "appearance", "notifications", "storage", "updates", "privacy", "apps"];
 
 test("every settings page is a click away, and each says what it's for", async ({ inbox: page }) => {
   await page.keyboard.press("Control+,");
@@ -24,12 +24,12 @@ test("the keyboard moves between pages, and Ctrl+, comes back to the last one", 
   // Arrow keys move through the sidebar when it has focus (it does when Settings opens).
   await page.getByTestId("settings-nav-calendar").click();
   await page.keyboard.press("ArrowDown");
-  await expect(settings).toHaveAttribute("data-page", "notifications");
+  await expect(settings).toHaveAttribute("data-page", "appearance");
 
   await page.keyboard.press("Escape");
   await expect(settings).toHaveCount(0);
   await page.keyboard.press("Control+,");
-  await expect(settings).toHaveAttribute("data-page", "notifications");
+  await expect(settings).toHaveAttribute("data-page", "appearance");
 });
 
 test("saving the offline cache stays on the page and says so", async ({ inbox: page }) => {

@@ -34,7 +34,7 @@
           spellcheck="false"
           class="w-40 rounded-md border border-ink-700 bg-ink-950 px-2 py-1 font-mono text-xs text-ink-100 outline-none select-text focus:border-accent"
         />
-        <button type="button" onclick={() => rows.splice(i, 1)} title="Remove" class="ml-auto px-1 text-ink-500 hover:text-red-300">×</button>
+        <button type="button" onclick={() => rows.splice(i, 1)} title="Remove" class="ml-auto px-1 text-ink-500 hover:text-danger">×</button>
       </div>
       <textarea
         data-testid="snippet-body"
@@ -46,7 +46,7 @@
       ></textarea>
     </div>
   {/each}
-  {#if error}<p data-testid="snippet-error" class="text-xs text-red-300">{error}</p>{/if}
+  {#if error}<p data-testid="snippet-error" class="text-xs text-danger">{error}</p>{/if}
   <div class="flex items-center justify-between">
     <button type="button" data-testid="snippet-add" onclick={() => rows.push({ name: "", body: "" })} class="text-xs text-ink-500 hover:text-ink-100">
       + Add snippet

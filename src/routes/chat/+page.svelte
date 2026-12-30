@@ -113,7 +113,7 @@
     <ChatList onsearch={jump} />
     <main class="flex min-w-0 flex-1 flex-col">
       {#if chat.error}
-        <div data-testid="chat-error" class="flex items-center gap-3 border-b border-red-900/60 bg-red-950/80 px-4 py-2 text-sm text-red-200">
+        <div data-testid="chat-error" class="flex items-center gap-3 border-b border-danger/40 bg-danger-surface px-4 py-2 text-sm text-danger">
           <span class="min-w-0 flex-1 select-text">{chat.error}</span>
           <button data-testid="chat-error-retry" onclick={() => chat.refresh()} class="shrink-0 underline">Try again</button>
         </div>
@@ -142,7 +142,7 @@
   <div
     data-testid="chat-toast"
     role="status"
-    class={["fixed bottom-24 left-1/2 z-40 -translate-x-1/2 rounded-md border px-4 py-2 text-sm shadow-xl select-text", chat.toast.error ? "border-red-900/60 bg-red-950/90 text-red-200" : "border-ink-700 bg-ink-800 text-ink-100"]}
+    class={["fixed bottom-24 left-1/2 z-40 -translate-x-1/2 rounded-md border px-4 py-2 text-sm shadow-xl select-text", chat.toast.error ? "border-danger/40 bg-danger-surface text-danger" : "border-ink-700 bg-ink-800 text-ink-100"]}
   >
     {chat.toast.text}
     {#if chat.toast.undo}<button data-testid="chat-undo" onclick={() => chat.undo()} class="ml-3 text-ink-500 hover:text-ink-100"><kbd>z</kbd> undo</button>{/if}

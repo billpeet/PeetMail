@@ -15,8 +15,9 @@
     mail.overlay = null;
     const list = keymap.active().filter((b) => !b.id.startsWith("palette.") && b.id !== "app.close");
     mail.overlay = was;
-    // One entry per action (arrow-key aliases share labels).
-    return list.filter((b, i) => list.findIndex((o) => o.label === b.label) === i);
+    // One entry per action (arrow-key aliases share labels). Commands without keys have no
+    // aliases, but two themes can share a name.
+    return list.filter((b, i) => !b.keys || list.findIndex((o) => o.keys && o.label === b.label) === i);
   })();
 
   const results = $derived(

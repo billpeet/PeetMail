@@ -116,7 +116,7 @@
         <button data-testid="drawer-open" aria-label="Mailboxes" onclick={() => (drawer = true)} class="icon-btn size-11"><Menu size={20} /></button>
         <h2 data-testid="mailbox-title" data-mailbox={inCalendar ? "calendar" : mail.mailbox} class="min-w-0 flex-1 truncate px-1 text-lg font-semibold text-ink-100">{title}</h2>
         {#if mail.sync.state !== "idle"}
-          <span data-testid="compact-sync" data-state={mail.sync.state} title={syncTitle} class={["grid size-11 place-items-center", mail.sync.state === "error" ? "text-red-300" : "text-ink-500"]}>
+          <span data-testid="compact-sync" data-state={mail.sync.state} title={syncTitle} class={["grid size-11 place-items-center", mail.sync.state === "error" ? "text-danger" : "text-ink-500"]}>
             {#if mail.sync.state === "syncing"}<LoaderCircle size={18} class="animate-spin" />{:else}<AlertCircle size={18} />{/if}
           </span>
         {/if}
@@ -216,8 +216,8 @@
         </button>
       </div>
       <div class="space-y-1 border-t border-ink-800 px-5 py-3 text-xs text-ink-500">
-        <p data-testid="drawer-sync" data-state={mail.sync.state} class={mail.sync.state === "error" ? "text-red-300" : ""}>{syncTitle}</p>
-        {#if mail.outbox.failed}<p class="text-red-300">{count(mail.outbox.failed, "change")} failed</p>{/if}
+        <p data-testid="drawer-sync" data-state={mail.sync.state} class={mail.sync.state === "error" ? "text-danger" : ""}>{syncTitle}</p>
+        {#if mail.outbox.failed}<p class="text-danger">{count(mail.outbox.failed, "change")} failed</p>{/if}
         {#each mail.accounts as a (a.id)}<p class="truncate">{a.email}</p>{/each}
       </div>
     </nav>

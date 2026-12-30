@@ -1,12 +1,23 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>PeetMail</title>
+    <script>
+      // The theme as last painted (src/lib/themes.svelte.ts), before anything shows.
+      try {
+        const t = JSON.parse(localStorage.getItem("peetmail-theme"));
+        const dark = t.appearance === "system" ? matchMedia("(prefers-color-scheme: dark)").matches : t.appearance === "dark";
+        const { scheme, colors } = dark ? t.dark : t.light;
+        const root = document.documentElement.style;
+        for (const [token, hex] of Object.entries(colors)) if (/^#[0-9a-f]{6}$/.test(hex)) root.setProperty("--color-" + token, hex);
+        root.colorScheme = scheme;
+      } catch {}
+    </script>
     %sveltekit.head%
   </head>
-  <body style="background: #26262a">
+  <body style="background: var(--color-ink-950, #26262a)">
     <div style="display: contents">%sveltekit.body%</div>
   </body>
 </html>

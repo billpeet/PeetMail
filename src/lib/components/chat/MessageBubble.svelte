@@ -158,7 +158,7 @@
     {#if m.pending?.state === "sending"}
       <span class="mt-0.5 text-xs text-ink-500">Sending…</span>
     {:else if m.pending}
-      <span class="mt-0.5 flex max-w-[75%] flex-wrap justify-end gap-x-3 text-xs text-red-300">
+      <span class="mt-0.5 flex max-w-[75%] flex-wrap justify-end gap-x-3 text-xs text-danger">
         <span data-testid="chat-send-error">Not sent. {m.pending.error ?? ""}</span>
         <button data-testid="chat-retry" onclick={() => chat.retry(m.id)} class="text-ink-300 hover:text-ink-100">Try again</button>
         <button data-testid="chat-discard" onclick={() => chat.discard(m.id)} class="text-ink-300 hover:text-ink-100">Discard</button>

@@ -3,7 +3,7 @@
   // offline), the keyboard shortcuts (from the keymap), the changelog, and a way to report
   // a problem.
   import { onMount } from "svelte";
-  import { BookOpen, Cloud, Smartphone, Keyboard, KeyRound, LifeBuoy, MessageSquareWarning, MessagesSquare, PenLine, RefreshCw, ShieldCheck, Sparkles } from "@lucide/svelte";
+  import { BookOpen, Cloud, Smartphone, Keyboard, KeyRound, LifeBuoy, MessageSquareWarning, MessagesSquare, Palette, PenLine, RefreshCw, ShieldCheck, Sparkles } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import { DOC_SLUGS, parseDoc, resolveLink, type Doc, type HelpPage } from "#lib/docs.js";
   import { keymap } from "#lib/keys.svelte.js";
@@ -25,6 +25,7 @@
     // Only on a phone until the Android app is released (docs/ANDROID.md).
     ...(isDesktop() ? [] : [{ id: "android", label: docs.android.title, icon: Smartphone }]),
     { id: "shortcuts", label: "Keyboard shortcuts", icon: Keyboard },
+    { id: "themes", label: docs.themes.title, icon: Palette },
     { id: "signatures", label: docs.signatures.title, icon: PenLine },
     // Not on a phone: the chat window is desktop only.
     ...(isDesktop() ? [{ id: "chat", label: docs.chat.title, icon: MessagesSquare }] : []),

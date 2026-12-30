@@ -144,7 +144,7 @@ async fn exchange(state: &AppState, j: &Joined) -> CallResult<Vec<String>> {
     let mut changed = Vec::new();
 
     loop {
-        let since: i64 = state.db.with(|c| Ok(db::get_setting(c, store::KEY_CURSOR)?.and_then(|v| v.parse().ok()).unwrap_or(0))).map_err(db_err)?;
+        let since: i64 = state.db.with(|c| store::cursor(c)).map_err(db_err)?;
         let page = api.pull(since).await?;
         state
             .db
@@ -153,7 +153,7 @@ async fn exchange(state: &AppState, j: &Joined) -> CallResult<Vec<String>> {
                 for it in &page.items {
                     changed.extend(merge(&tx, &j.key, &it.id, it.seq, &it.blob)?);
                 }
-                db::set_setting(&tx, store::KEY_CURSOR, &page.cursor.to_string())?;
+                store::set_cursor(&tx, page.cursor)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -375,6 +375,22 @@ mod tests {
             assert_eq!(merge(c, &key, &id, 5, &blob)?, Some("undo_send_secs".into()));
             assert_eq!(db::get_setting(c, "undo_send_secs")?.as_deref(), Some("30"));
             assert!(!store::local(c, "undo_send_secs")?.unwrap().dirty);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn reading_an_item_again_changes_nothing_and_keeps_a_waiting_edit() {
+        let key = MasterKey::generate();
+        with_db(|c| {
+            let (id, blob) = seal(&key, "undo_send_secs", Some("20"), "0000000002000:0000:b");
+            assert!(merge(c, &key, &id, 4, &blob)?.is_some());
+            assert_eq!(merge(c, &key, &id, 4, &blob)?, None);
+            assert!(!store::local(c, "undo_send_secs")?.unwrap().dirty);
+            db::set_setting(c, "undo_send_secs", "5")?;
+            assert_eq!(merge(c, &key, &id, 4, &blob)?, None);
+            assert_eq!(db::get_setting(c, "undo_send_secs")?.as_deref(), Some("5"));
+            assert!(store::local(c, "undo_send_secs")?.unwrap().dirty);
             Ok(())
         });
     }

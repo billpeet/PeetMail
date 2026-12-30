@@ -204,7 +204,7 @@
 </script>
 
 {#if error}
-  <p data-testid="message-body-error" class="px-6 py-4 text-sm text-red-300 select-text">Couldn't load this message: {error}</p>
+  <p data-testid="message-body-error" class="px-6 py-4 text-sm text-danger select-text">Couldn't load this message: {error}</p>
 {:else if html === null}
   <div data-testid="message-body-loading" style:height="{height || 64}px" class="animate-pulse rounded bg-white/90"></div>
 {:else}

@@ -146,7 +146,7 @@ What other apps hand PeetMail (shares, the sign-in redirect, notification taps) 
 Not done:
 - Snooze and send-later reminders as scheduled notifications that fire with the app closed. Reminders still come from the sync loop; Stage 5's worker is where they belong.
 - Gmail sign-in on Android is still untried.
-- The status bar text is dark over the app's dark chrome on some screens (the composer, Settings). It needs `WindowInsetsController` light/dark icons following the theme.
+- The status bar icons follow the theme (`setBarIcons` in `PeetPlugin.kt`, called by `themes::paint_window`), but this hasn't been checked on a phone yet. Before, they were dark over the app's dark chrome on some screens (the composer, Settings).
 
 ## Stage 5: background sync (required for v1)
 

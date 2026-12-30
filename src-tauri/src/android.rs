@@ -137,6 +137,11 @@ pub async fn share_file(path: &Path, name: &str, title: &str) -> Result<()> {
     call_async::<Value>("shareFile", json!({ "path": path_str(path), "name": name, "title": title })).await.map(|_| ())
 }
 
+/// Dark icons in the status and navigation bars, for a light theme; light ones for a dark theme.
+pub async fn set_bar_icons(dark: bool) -> Result<()> {
+    call_async::<Value>("setBarIcons", json!({ "dark": dark })).await.map(|_| ())
+}
+
 pub async fn open_notification_settings() -> Result<()> {
     call_async::<Value>("openNotificationSettings", json!({})).await.map(|_| ())
 }

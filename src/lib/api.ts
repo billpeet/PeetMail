@@ -2,6 +2,7 @@
 // Keep these in sync by hand for now (tauri-specta codegen is a candidate for later).
 import type { Recurrence } from "./recurrence";
 import type { Snippet } from "./snippets";
+import type { Appearance, Theme, ThemeSettings } from "./themes";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -675,6 +676,22 @@ export const onUpdateStatus = (cb: (s: UpdateStatus) => void): Promise<UnlistenF
 
 export const onSyncStatus = (cb: (s: SyncStatus) => void): Promise<UnlistenFn> =>
   listen<SyncStatus>("sync-status", (e) => cb(e.payload));
+
+// ---------- themes (src-tauri/src/themes.rs) ----------
+
+export const themesApi = {
+  get: () => invoke<ThemeSettings>("get_themes"),
+  /** Saves only what's given. */
+  set: (choice: { theme?: string; appearance?: Appearance }) => invoke<void>("set_theme", choice),
+  /** Saves one of the user's own; an empty id makes a new one. Returns its id. */
+  save: (theme: Theme) => invoke<string>("save_theme", { theme }),
+  delete: (id: string) => invoke<void>("delete_theme", { id }),
+  /** The window's own background follows the page's (and so do Android's status bar icons). `keep`: the next start opens in it. */
+  paintWindow: (background: string, dark: boolean, keep: boolean) => invoke<void>("paint_window", { background, dark, keep }),
+};
+
+/** The theme, or the user's own ones, changed in some window of this PC. */
+export const onThemesChanged = (cb: () => void): Promise<UnlistenFn> => listen("themes-changed", () => cb());
 
 // ---------- settings sync (src-tauri/src/sync, docs/SYNC.md) ----------
 

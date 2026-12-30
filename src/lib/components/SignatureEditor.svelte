@@ -59,7 +59,7 @@
   {:else}
     <p class="text-sm text-ink-500">Add an account first.</p>
   {/each}
-  {#if error}<p data-testid="signature-error" class="text-xs text-red-300">{error}</p>{/if}
+  {#if error}<p data-testid="signature-error" class="text-xs text-danger">{error}</p>{/if}
   <div class="flex items-center justify-end gap-3">
     {#if saved}<span class="text-xs text-ink-500">Saved</span>{/if}
     <button data-testid="signature-save" class="rounded-md border border-ink-700 px-2.5 py-1 text-xs text-ink-300 hover:text-ink-100">Save signatures</button>

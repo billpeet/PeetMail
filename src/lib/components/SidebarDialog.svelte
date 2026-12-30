@@ -2,6 +2,14 @@
   import type { Component } from "svelte";
 
   export type SidebarPage = { id: string; label: string; icon: Component<{ size?: number; class?: string }>; separatorBefore?: boolean };
+
+  const claims: (() => void)[] = [];
+  /** Back (Esc, Android's back, the header's arrow) closes something inside the page, such as
+   *  an editor, before the page or the dialog. Returns the function that gives it up. */
+  export function claimBack(close: () => void) {
+    claims.push(close);
+    return () => void claims.splice(claims.indexOf(close), 1);
+  }
 </script>
 
 <script lang="ts">
@@ -32,12 +40,19 @@
     browsing = false;
   }
 
+  function back() {
+    const claimed = claims.at(-1);
+    if (claimed) claimed();
+    else browsing = true;
+  }
+
   /** Esc inside a section goes back to the list first, before the keymap closes the dialog. */
   function backFirst(e: KeyboardEvent) {
-    if (e.key !== "Escape" || !layout.compact || browsing || e.defaultPrevented) return;
+    if (e.key !== "Escape" || e.isComposing || e.defaultPrevented) return;
+    if (!claims.length && (!layout.compact || browsing)) return;
     e.preventDefault();
     e.stopPropagation();
-    browsing = true;
+    back();
   }
 
   function navKeys(e: KeyboardEvent) {
@@ -62,7 +77,7 @@
     {#if layout.compact}
       <header class="flex h-14 shrink-0 items-center gap-1 border-b border-ink-800 px-2">
         {#if !browsing}
-          <button data-testid="{testid}-back" aria-label="Back to {title}" onclick={() => (browsing = true)} class="icon-btn size-11"><ArrowLeft size={20} /></button>
+          <button data-testid="{testid}-back" aria-label="Back" onclick={back} class="icon-btn size-11"><ArrowLeft size={20} /></button>
         {/if}
         <h2 class="min-w-0 flex-1 truncate px-2 text-base font-semibold text-ink-100">{browsing ? title : label}</h2>
         <button data-testid="{testid}-close" aria-label="Close {title}" onclick={() => (mail.overlay = null)} class="icon-btn size-11"><X size={20} /></button>

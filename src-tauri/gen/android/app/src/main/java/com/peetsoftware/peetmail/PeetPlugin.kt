@@ -12,6 +12,7 @@ import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
@@ -182,6 +183,24 @@ class PeetPlugin(private val activity: Activity) : Plugin(activity) {
       activity.startActivity(
         Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
       )
+      invoke.resolve()
+    } catch (e: Exception) {
+      invoke.reject(e.message)
+    }
+  }
+
+  /** The status and navigation bars' icons sit on the page (edge to edge): dark ones on a
+   *  light theme, light ones on a dark theme. */
+  @Command
+  fun setBarIcons(invoke: Invoke) {
+    try {
+      val dark = invoke.getArgs().optBoolean("dark", false)
+      activity.runOnUiThread {
+        WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
+          isAppearanceLightStatusBars = dark
+          isAppearanceLightNavigationBars = dark
+        }
+      }
       invoke.resolve()
     } catch (e: Exception) {
       invoke.reject(e.message)

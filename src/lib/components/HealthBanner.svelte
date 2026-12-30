@@ -16,10 +16,10 @@
         role={issue.severity === "error" ? "alert" : "status"}
         class={[
           "flex items-start gap-3 rounded-lg border px-4 py-3 text-sm shadow-xl",
-          issue.severity === "error" ? "border-red-900/70 bg-red-950 text-red-100" : "border-amber-900/70 bg-amber-950 text-amber-100",
+          issue.severity === "error" ? "border-danger/40 bg-danger-surface text-ink-100" : "border-warning/40 bg-warning-surface text-ink-100",
         ]}
       >
-        {#if issue.severity === "error"}<CircleAlert size={18} class="mt-0.5 shrink-0 text-red-300" />{:else}<TriangleAlert size={18} class="mt-0.5 shrink-0 text-amber-300" />{/if}
+        {#if issue.severity === "error"}<CircleAlert size={18} class="mt-0.5 shrink-0 text-danger" />{:else}<TriangleAlert size={18} class="mt-0.5 shrink-0 text-warning" />{/if}
         <div class="min-w-0 flex-1">
           <div class="font-medium">{issue.title}</div>
           <div class="mt-0.5 text-xs leading-relaxed opacity-80 select-text">{issue.detail}</div>

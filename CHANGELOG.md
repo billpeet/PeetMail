@@ -32,6 +32,7 @@ Unreleased into that version's section when cutting a stable release.
 - Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.
 - If a message you're sending mentions an attachment and has none, PeetMail asks before it goes. Press **Ctrl+Enter** again to send it anyway.
 - PeetMail reminds you about meetings and other events at the time set on each one, with a **Join** button for online meetings (on a computer). Click the reminder to open the event. If another calendar app already reminds you, turn these off under **Settings → Notifications & startup → Event reminders**.
+- Themes: pick from eight under **Settings → Appearance** or with **Ctrl+K**, each with a dark and a light look, or have PeetMail match your system. Make your own from a background and an accent colour, and share it as text. PeetMail stays dark until you change it. See Help (**F1**) → Themes.
 - New and existing events can get a Teams meeting (Google Meet on Google calendars): tick **Teams meeting** in the event editor or press **Ctrl+M**, and the join link is added when you save.
 - Invitations to recurring meetings now show the RSVP card, with the next meeting and how the series repeats. Answering covers the whole series, and **Show in calendar** opens the series, so deleting or editing it there says it means every meeting.
 - The calendar shows your events on any date. Before, weeks more than about four months ahead (or a month back) looked empty even when they weren't. If they can't be loaded, it says so.

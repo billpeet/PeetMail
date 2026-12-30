@@ -158,7 +158,7 @@
             </button>
           {/each}
           {#if d.getTime() === todayMs}
-            <div data-testid="week-now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-red-400" style:top="{((now.getTime() - todayMs) / 3_600_000) * HOUR}px"></div>
+            <div data-testid="week-now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-danger" style:top="{((now.getTime() - todayMs) / 3_600_000) * HOUR}px"></div>
           {/if}
         </div>
       {/each}
