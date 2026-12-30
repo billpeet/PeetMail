@@ -199,12 +199,6 @@ impl Draft {
     pub fn own_html(&self) -> String {
         if self.html.trim().is_empty() { sanitize::compose_html(&self.body) } else { sanitize::compose_rich(&self.html) }
     }
-
-    /// Needs more than a single Graph call: files or pictures to add, or forwarded files to
-    /// take out.
-    pub fn has_file_changes(&self) -> bool {
-        !self.attachments.is_empty() || self.html.contains("<img") || (self.kind == DraftKind::Forward && !self.dropped_attachments.is_empty())
-    }
 }
 
 /// A send waiting in the outbox (undo window or scheduled).
@@ -744,11 +738,8 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
             };
             (Method::POST, format!("{}/move", msg_url(rid()?)), json!({ "destinationId": destination }))
         }
-        // The one-call send doesn't say which conversation the message is in.
-        Op::Send(d) if d.has_file_changes() || d.remind_at.is_some() => {
-            return crate::graph_send::send(state, row.id, row.account_id, row.remote_id.as_deref(), d, row.handoff.clone()).await;
-        }
-        Op::Send(d) => send_request(base, row.remote_id.as_deref(), d)?,
+        // Never the one-call send: if its answer is lost there's no telling whether it went.
+        Op::Send(d) => return crate::graph_send::send(state, row.id, row.account_id, row.remote_id.as_deref(), d, row.handoff.clone()).await,
         Op::Respond { response } => (
             Method::POST,
             format!("{base}/me/events/{}/{}", rid()?, response.action()),
@@ -840,8 +831,9 @@ fn recipients(list: &[String]) -> Value {
     Value::Array(list.iter().map(|a| json!({ "emailAddress": { "address": a } })).collect())
 }
 
-/// Graph request for a draft. Replies and forwards use the dedicated actions so Graph
-/// threads them and quotes the original.
+/// What Graph's one-call send would be for a draft (`graph_send::draft_request` makes the same
+/// message as a draft). Replies and forwards use the dedicated actions so Graph threads them
+/// and quotes the original.
 pub fn send_request(base: &str, reply_to: Option<&str>, d: &Draft) -> Result<(Method, String, Value)> {
     let html = d.html_body();
     let target = || reply_to.ok_or_else(|| AppError::Other("reply has no original message".into()));

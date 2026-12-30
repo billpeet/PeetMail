@@ -127,7 +127,7 @@ test("a forward lists the original's attachments; one taken out stays behind and
   ]);
 });
 
-test("a forward with its attachments untouched still goes in one call", async ({ inbox: page, fake }) => {
+test("a forward with its attachments untouched takes them all along", async ({ inbox: page, fake }) => {
   await row(page, "conv-attach").click();
   await page.keyboard.press("Enter");
   await page.keyboard.press("f");
@@ -135,8 +135,7 @@ test("a forward with its attachments untouched still goes in one call", async ({
   await page.getByTestId("compose-to").fill("sam.carter@contoso.com");
   await page.keyboard.press("Control+Enter");
   await expect.poll(() => sentOfKind(fake, "forward").length, { timeout: 10_000 }).toBe(1);
-  expect(fake.state.requests.some((r) => r.path.endsWith("/forward"))).toBe(true);
-  expect(fake.state.requests.some((r) => r.path.endsWith("/createForward"))).toBe(false);
+  expect(sentOfKind(fake, "forward")[0].attachments.map((a: Sent) => a.name)).toContain("Q4 plan.pdf");
 });
 
 test("a reply with a file threads and quotes like any reply", async ({ inbox: page, fake }) => {
@@ -228,6 +227,27 @@ test("a send Graph took but whose answer was lost isn't sent twice", async ({ in
   expect(sentOfKind(fake, "new")).toHaveLength(1);
   expect(fake.state.drafts.size).toBe(0); // and nothing left half-built in Drafts
 });
+
+for (const kind of ["new", "reply", "forward"] as const) {
+  test(`a plain message (${kind}) whose answer was lost isn't sent twice either`, async ({ inbox: page, fake }) => {
+    await fake.control("config", { dropSendResponse: 1 });
+    if (kind === "new") {
+      await startNew(page, "priya@fabrikam.io", "Only once");
+    } else {
+      await row(page, "conv-plain").click();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press(kind === "reply" ? "r" : "f");
+      if (kind === "forward") await page.getByTestId("compose-to").fill("priya@fabrikam.io");
+    }
+    await page.getByTestId("compose-body").fill("Just words");
+    await page.keyboard.press("Control+Enter");
+    await expect.poll(() => sentOfKind(fake, kind).length, { timeout: 10_000 }).toBe(1);
+    await page.waitForTimeout(5000);
+    expect(sentOfKind(fake, kind)).toHaveLength(1);
+    expect(fake.state.drafts.size).toBe(0);
+    await expect(page.getByTestId("outbox-pending")).toHaveCount(0);
+  });
+}
 
 test("a send whose answer was lost isn't repeated when asking what became of it fails too", async ({ inbox: page, fake }) => {
   await fake.control("config", { dropSendResponse: 1, failDraftLookup: 1 });

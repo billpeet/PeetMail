@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- A message sent from an Outlook account goes out once, even if the connection drops just as it's sent. Before, one without attachments could go twice.
 - Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
 - In a draft started in Outlook, a file you swap for another of the same name is the one that's sent. Before, the old one went.
 - Editing or sending a draft started in Outlook no longer drops what PeetMail can't show, such as an attached email.
