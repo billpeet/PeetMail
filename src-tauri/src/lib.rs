@@ -36,6 +36,7 @@ mod meeting_links;
 mod notify;
 mod out_of_office;
 mod outbox;
+mod people;
 mod pictures;
 mod query;
 mod recurrence;
@@ -666,6 +667,9 @@ pub fn run() {
             commands::outbox_status,
             commands::send_message,
             commands::suggest_contacts,
+            commands::search_people,
+            commands::people_access,
+            commands::connect_people,
             commands::list_splits,
             commands::set_splits,
             commands::get_message_body_with_images,

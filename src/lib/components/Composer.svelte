@@ -22,11 +22,11 @@
   import { mail } from "#lib/mail.svelte.js";
   import { BellRing, Bold, Image, Italic, Link2, List, ListOrdered, Paperclip, Trash2, Underline, X } from "@lucide/svelte";
   import { formatSendAt, attachmentRoom, fileSize } from "#lib/format.js";
-  import { latestOnly, STALE } from "#lib/latest.js";
-  import { narrow } from "#lib/contacts.js";
+  import { PeopleSearch, pickedName } from "#lib/people.svelte.js";
   import { parseSendTime } from "#lib/quickAdd.js";
   import { remindPresets } from "#lib/snooze.js";
   import { expandSnippet, matchSnippets, snippetTrigger, type Snippet } from "#lib/snippets.js";
+  import PeopleSuggestions from "./PeopleSuggestions.svelte";
   import { SIGNATURE_CLASS } from "#lib/signatures.js";
   import { SignatureNode } from "#lib/signatureNode.js";
   import { PictureNode } from "#lib/pictureNode.js";
@@ -318,7 +318,8 @@
     let person = first ? { name: null as string | null, address: first } : null;
     if (person) {
       const known = (await api.suggestContacts(person.address).catch(() => [])).find((c) => c.address.toLowerCase() === person!.address.toLowerCase());
-      if (known?.name) person = { ...person, name: known.name };
+      const name = known?.name ?? pickedName(person.address);
+      if (name) person = { ...person, name };
     }
     const acct = mail.accountOf(from);
     const me = acct ? { name: acct.displayName, address: acct.email } : null;
@@ -542,25 +543,13 @@
   });
 
   // ----- contact suggestions for the field being typed in -----
-  let suggestions = $state<Contact[]>([]);
-  let active = $state(0);
+  const people = new PeopleSearch(() => from);
   type Field = "to" | "cc" | "bcc";
   let field = $state<Field | null>(null);
 
-  // One lookup per keystroke; only the latest may update the list, or a slow reply for
-  // "p" could replace the one for "priya" and Enter would pick the wrong person.
-  const lookup = latestOnly(async (prefix: string) => (prefix ? api.suggestContacts(prefix) : []));
-
-  async function suggest(which: Field, value: string) {
+  function suggest(which: Field, value: string) {
     field = which;
-    const text = value.split(/[,;]/).pop()?.trim() ?? "";
-    // Instantly keep only what still matches; the fresh lookup replaces it when it lands.
-    suggestions = text ? narrow(suggestions, text) : [];
-    active = 0;
-    const found = await lookup(text);
-    if (found === STALE) return;
-    suggestions = found;
-    active = 0;
+    void people.search(value.split(/[,;]/).pop() ?? "");
   }
 
   function accept(which: Field, contact: Contact) {
@@ -570,33 +559,25 @@
     if (which === "to") to = next;
     else if (which === "cc") cc = next;
     else bcc = next;
-    lookup.cancel(); // a lookup still in flight mustn't reopen the list
-    suggestions = [];
+    people.pick(contact);
   }
 
   function fieldKeys(which: Field, e: KeyboardEvent) {
-    if (!suggestions.length || field !== which) return;
+    if (!people.open || field !== which) return;
     // Ctrl+Enter sends, even while suggestions are up (they arrive a moment after typing,
     // so taking it as a pick made a quick Ctrl+Enter silently not send).
     if (e.key === "Enter" && e.ctrlKey) {
-      lookup.cancel();
-      suggestions = [];
+      people.close();
       return;
     }
-    if (e.key === "ArrowDown") active = (active + 1) % suggestions.length;
-    else if (e.key === "ArrowUp") active = (active - 1 + suggestions.length) % suggestions.length;
-    else if (e.key === "Enter" || e.key === "Tab") accept(which, suggestions[active]);
     // Esc closes the list first (the next Esc closes the composer).
-    else if (e.key === "Escape") closeSuggestions();
+    if (e.key === "Escape") people.close();
+    else if (!people.list.length) return;
+    else if (e.key === "ArrowDown") people.move(1);
+    else if (e.key === "ArrowUp") people.move(-1);
+    else if (e.key === "Enter" || e.key === "Tab") accept(which, people.list[people.active]);
     else return;
     e.preventDefault();
-  }
-
-  /** Leaving an address field: its list goes, and a lookup still on its way mustn't bring it
-   * back (an open list would hold up Esc in the text). */
-  function closeSuggestions() {
-    lookup.cancel();
-    suggestions = [];
   }
 
   function revealBcc() {
@@ -625,7 +606,8 @@
       { id: "compose.remind", keys: "ctrl+shift+h", label: "Remind me if nobody replies", group: "Compose", when: () => mail.composerActive, run: () => ask("remind") },
       { id: "compose.later.close", keys: "Escape", label: "Close the time picker", group: "Compose", when: () => mail.composerActive && asking !== null && forgot === null, run: closeAsking },
       { id: "compose.snippet", keys: "ctrl+;", label: "Insert snippet", group: "Compose", when: () => mail.composerActive && asking === null, run: openSnippets },
-      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !suggestions.length && asking === null && linkUrl === null && !snipOpen && forgot === null, run: close },
+      { id: "compose.close", keys: "Escape", label: "Close composer", group: "Compose", when: () => mail.composerActive && !people.open && asking === null && linkUrl === null && !snipOpen && forgot === null, run: close },
+      { id: "compose.people", keys: "", label: "Look in your contacts and organisation for this name", group: "Compose", when: () => mail.composerActive && people.asking && !people.connecting, run: () => people.connect() },
       { id: "compose.discard", keys: "ctrl+shift+d", label: "Discard draft", group: "Compose", when: () => mail.composerActive, run: () => mail.discardComposer() },
       { id: "compose.cc", keys: "ctrl+shift+c", label: "Show Cc", group: "Compose", when: () => mail.composerActive, run: () => (showCc = true) },
       { id: "compose.bcc", keys: "ctrl+shift+b", label: "Show Bcc", group: "Compose", when: () => mail.composerActive, run: revealBcc },
@@ -654,20 +636,8 @@
 {/snippet}
 
 {#snippet suggestionList(which: Field)}
-  {#if field === which && suggestions.length}
-    <ul data-testid="contact-suggestions" class="absolute top-full left-0 z-10 mt-1 w-80 overflow-hidden rounded-md border border-ink-700 bg-ink-900 shadow-xl">
-      {#each suggestions as s, i (s.address)}
-        <li>
-          <button
-            type="button"
-            onmousedown={(e) => { e.preventDefault(); accept(which, s); }}
-            class={["block w-full px-3 py-1.5 text-left text-sm", i === active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
-          >
-            {s.name ?? s.address} <span class="text-ink-500">{s.name ? s.address : ""}</span>
-          </button>
-        </li>
-      {/each}
-    </ul>
+  {#if field === which}
+    <PeopleSuggestions {people} account={mail.accountOf(from)} testid="contact-suggestions" onpick={(c) => accept(which, c)} />
   {/if}
 {/snippet}
 
@@ -733,7 +703,7 @@
           bind:value={to}
           oninput={() => suggest("to", to)}
           onkeydown={(e) => fieldKeys("to", e)}
-          onblur={closeSuggestions}
+          onblur={() => people.close()}
           spellcheck="false"
           autocomplete="off"
           class="min-w-0 flex-1 bg-transparent text-ink-100 outline-none select-text"
@@ -754,7 +724,7 @@
             bind:value={cc}
             oninput={() => suggest("cc", cc)}
             onkeydown={(e) => fieldKeys("cc", e)}
-            onblur={closeSuggestions}
+            onblur={() => people.close()}
             spellcheck="false"
             autocomplete="off"
             class="min-w-0 flex-1 bg-transparent text-ink-100 outline-none select-text"
@@ -771,7 +741,7 @@
             bind:value={bcc}
             oninput={() => suggest("bcc", bcc)}
             onkeydown={(e) => fieldKeys("bcc", e)}
-            onblur={closeSuggestions}
+            onblur={() => people.close()}
             spellcheck="false"
             autocomplete="off"
             class="min-w-0 flex-1 bg-transparent text-ink-100 outline-none select-text"

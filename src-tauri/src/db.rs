@@ -41,6 +41,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0029_events_outside.sql"),
     include_str!("../migrations/0030_pictures.sql"),
     include_str!("../migrations/0031_draft_file_remote.sql"),
+    include_str!("../migrations/0032_saved_contacts.sql"),
 ];
 
 pub struct Db {
@@ -1492,31 +1493,64 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
 pub struct Contact {
     pub name: Option<String>,
     pub address: String,
+    /// Where they were found: "mail", "contacts" or "directory" (people.rs).
+    pub source: &'static str,
 }
 
 /// People you've exchanged mail with, best match first: senders (not of junk) plus
-/// recipients of mail you sent.
+/// recipients of mail you sent. Then those only in your saved contacts.
 pub fn suggest_contacts(conn: &Connection, prefix: &str, limit: i64) -> Result<Vec<Contact>> {
     let like = format!("%{}%", prefix.to_lowercase());
     let mut stmt = conn.prepare_cached(
         "WITH people AS (
-           SELECT m.from_name AS name, lower(m.from_address) AS address
+           SELECT m.from_name AS name, lower(m.from_address) AS address, 1 AS mail
            FROM messages m JOIN folders f ON f.id = m.folder_id
            WHERE m.from_address IS NOT NULL AND COALESCE(f.role, '') <> 'junkemail'
            UNION ALL
-           SELECT json_extract(j.value, '$.name'), lower(json_extract(j.value, '$.address'))
+           SELECT json_extract(j.value, '$.name'), lower(json_extract(j.value, '$.address')), 1
            FROM messages m JOIN folders f ON f.id = m.folder_id, json_each(m.to_json) j
            WHERE f.role = 'sentitems'
+           UNION ALL
+           SELECT name, address, 0 FROM saved_contacts
          )
-         SELECT MAX(name), address, COUNT(*) AS n FROM people
+         SELECT COALESCE(MAX(CASE WHEN mail THEN name END), MAX(name)), address, SUM(mail) AS n FROM people
          WHERE address IS NOT NULL AND (address LIKE ?1 OR lower(name) LIKE ?1)
-         GROUP BY address ORDER BY n DESC LIMIT ?2",
+         GROUP BY address ORDER BY n DESC, lower(COALESCE(MAX(name), address)) LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![like, limit], |r| Ok(Contact { name: r.get(0)?, address: r.get(1)? }))?;
+    let rows = stmt.query_map(params![like, limit], |r| {
+        Ok(Contact { name: r.get(0)?, address: r.get(1)?, source: if r.get::<_, i64>(2)? > 0 { "mail" } else { "contacts" } })
+    })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// (account_id, remote_id) for a cached message.
+/// When an account's saved contacts were fetched. None: it doesn't let PeetMail see them.
+pub fn contacts_at(conn: &Connection, account_id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT contacts_at FROM accounts WHERE id = ?1", [account_id], |r| r.get(0)).optional()?.flatten())
+}
+
+pub fn set_contacts_at(conn: &Connection, account_id: i64, at: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
+    conn.execute("UPDATE accounts SET contacts_at = ?2 WHERE id = ?1", params![account_id, at.map(|t| t.to_rfc3339())])?;
+    Ok(())
+}
+
+/// An account's saved contacts, (address in lower case, name), in place of those it had. Of an
+/// address there twice, the first name counts.
+pub fn replace_saved_contacts(conn: &Connection, account_id: i64, people: &[(String, Option<String>)]) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM saved_contacts WHERE account_id = ?1", [account_id])?;
+    {
+        let mut add = tx.prepare(
+            "INSERT INTO saved_contacts (account_id, address, name) VALUES (?1, ?2, ?3)
+             ON CONFLICT (account_id, address) DO UPDATE SET name = COALESCE(name, excluded.name)",
+        )?;
+        for (address, name) in people {
+            add.execute(params![account_id, address, name])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Whether any message of this conversation is cached.
 pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<bool> {
     Ok(conn.query_row(
@@ -1538,6 +1572,7 @@ pub fn answered_message(conn: &Connection, message_id: i64, conversation_id: Opt
         .optional()?)
 }
 
+/// (account_id, remote_id) for a cached message.
 pub fn message_remote(conn: &Connection, message_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn
         .query_row("SELECT account_id, remote_id FROM messages WHERE id = ?1", [message_id], |r| {
@@ -2567,6 +2602,30 @@ mod tests {
             let found = |p: &str| suggest_contacts(c, p, 8).unwrap().into_iter().map(|x| x.address).collect::<Vec<_>>();
             assert_eq!(found("sam"), ["sam@contoso.com"]);
             assert!(found("scam").is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn saved_contacts_are_suggested_after_the_people_you_write_with() {
+        let (db, a, inbox) = seed();
+        db.with(|c| {
+            let from = MessageUpsert { from_name: Some("Sam Carter".into()), from_address: Some("Sam@contoso.com".into()), ..msg("i1", "i1", "2026-10-01T10:00:00Z", true) };
+            upsert_message(c, a, inbox, &from)?;
+            let saved = |list: &[(&str, Option<&str>)]| replace_saved_contacts(c, a, &list.iter().map(|(x, n)| (x.to_string(), n.map(String::from))).collect::<Vec<_>>());
+            saved(&[("abby@home.com", Some("Abby Samson")), ("sam@contoso.com", Some("Sammy from work")), ("abby@home.com", None)])?;
+            let found = |p: &str| suggest_contacts(c, p, 8).unwrap().into_iter().map(|x| (x.name.unwrap(), x.address, x.source)).collect::<Vec<_>>();
+            assert_eq!(found("sam"), [("Sam Carter".into(), "sam@contoso.com".into(), "mail"), ("Abby Samson".into(), "abby@home.com".into(), "contacts")]);
+            // By the name you saved them under, too.
+            assert_eq!(found("from work"), [("Sammy from work".into(), "sam@contoso.com".into(), "contacts")]);
+            // One deleted from your contacts goes.
+            saved(&[])?;
+            assert_eq!(found("abby"), []);
+            // So do they all with the account.
+            saved(&[("abby@home.com", Some("Abby"))])?;
+            c.execute("DELETE FROM accounts", [])?;
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM saved_contacts", [], |r| r.get::<_, i64>(0))?, 0);
             Ok(())
         })
         .unwrap();

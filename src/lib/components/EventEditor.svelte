@@ -13,8 +13,8 @@
   import { mail } from "#lib/mail.svelte.js";
   import { describeRecurrence, recurrenceProblem, sameRecurrence, type Recurrence } from "#lib/recurrence.js";
   import { senderName } from "#lib/format.js";
-  import { narrow } from "#lib/contacts.js";
-  import { latestOnly, STALE } from "#lib/latest.js";
+  import { PeopleSearch } from "#lib/people.svelte.js";
+  import PeopleSuggestions from "./PeopleSuggestions.svelte";
   import RichText from "./RichText.svelte";
   import RepeatEditor from "./RepeatEditor.svelte";
 
@@ -174,7 +174,8 @@
     return keymap.register([
       { id: "editor.save", keys: "ctrl+Enter", label: "Save event", group: "Event editor", when: () => mail.overlay === "editevent", run: save },
       { id: "editor.online", keys: "ctrl+m", label: "Add an online meeting (Teams, Meet)", group: "Event editor", when: () => mail.overlay === "editevent" && canAddOnline, run: () => (online = !online) },
-      { id: "editor.close", keys: "Escape", label: "Close the editor", group: "Event editor", when: () => mail.overlay === "editevent" && !suggestions.length && !roomOpen, run: close },
+      { id: "editor.people", keys: "", label: "Look in your contacts and organisation for this name", group: "Event editor", when: () => mail.overlay === "editevent" && people.asking && !people.connecting, run: () => people.connect() },
+      { id: "editor.close", keys: "Escape", label: "Close the editor", group: "Event editor", when: () => mail.overlay === "editevent" && !people.open && !roomOpen, run: close },
     ]);
   });
 
@@ -324,28 +325,19 @@
 
   // ----- guests -----
   let guestText = $state("");
-  let suggestions = $state<Contact[]>([]);
-  let active = $state(0);
-  const lookup = latestOnly(async (prefix: string) => (prefix ? api.suggestContacts(prefix) : []));
-
-  async function suggest() {
-    const text = guestText.trim();
-    suggestions = text ? narrow(suggestions, text) : [];
-    active = 0;
-    const found = await lookup(text);
-    if (found === STALE) return;
-    const taken = new Set(attendees.map((a) => a.address.toLowerCase()));
-    suggestions = found.filter((c) => !taken.has(c.address.toLowerCase()));
-    active = 0;
-  }
+  const people = new PeopleSearch(() => accountId, () => attendees.map((a) => a.address));
 
   function addGuest(c: { name: string | null; address: string }) {
     const address = c.address.trim();
     if (!address.includes("@") || attendees.some((a) => a.address.toLowerCase() === address.toLowerCase())) return;
     attendees = [...attendees, { name: c.name, address, optional: false, response: null }];
     guestText = "";
-    suggestions = [];
-    lookup.cancel();
+    people.close();
+  }
+
+  function addSuggested(c: Contact) {
+    addGuest(c);
+    people.pick(c);
   }
 
   /** "Name <a@b>" or "a@b". */
@@ -357,20 +349,20 @@
   }
 
   function guestKeys(e: KeyboardEvent) {
-    if (suggestions.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    if (people.list.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
       e.preventDefault();
-      active = (active + (e.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length;
+      people.move(e.key === "ArrowDown" ? 1 : -1);
     } else if (e.key === "Enter" || e.key === "Tab" || e.key === "," || e.key === ";") {
       if (e.key === "Enter" && e.ctrlKey) return; // save
-      const pick = suggestions[active] ?? parseGuest(guestText);
+      const pick = people.list[people.active] ?? parseGuest(guestText);
       if (pick) {
         e.preventDefault();
         addGuest(pick);
       }
-    } else if (e.key === "Escape" && suggestions.length) {
+    } else if (e.key === "Escape" && people.open) {
       e.preventDefault();
       e.stopPropagation();
-      suggestions = [];
+      people.close();
     } else if (e.key === "Backspace" && !guestText && guestChips.length) {
       removeAttendee(guestChips[guestChips.length - 1]);
     }
@@ -703,10 +695,10 @@
                 <input
                   data-testid="editor-attendee-input"
                   bind:value={guestText}
-                  oninput={suggest}
+                  oninput={() => people.search(guestText)}
                   onkeydown={guestKeys}
                   onfocus={() => clearTimeout(guestCloseTimer)}
-                  onblur={() => (guestCloseTimer = setTimeout(() => (suggestions = []), 150))}
+                  onblur={() => (guestCloseTimer = setTimeout(() => people.close(), 150))}
                   placeholder={attendees.length ? "" : "Invite people (name or address)"}
                   spellcheck="false"
                   autocomplete="off"
@@ -714,17 +706,7 @@
                 />
               {/if}
             </div>
-            {#if suggestions.length}
-              <ul data-testid="editor-attendee-suggestions" class="absolute top-full left-0 z-10 mt-1 w-80 overflow-hidden rounded-md border border-ink-700 bg-ink-900 shadow-xl">
-                {#each suggestions as s, i (s.address)}
-                  <li>
-                    <button type="button" tabindex="-1" onmousedown={(e) => { e.preventDefault(); addGuest(s); }} class={["block w-full px-3 py-1.5 text-left text-sm", i === active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}>
-                      {s.name ?? s.address} <span class="text-ink-500">{s.name ? s.address : ""}</span>
-                    </button>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
+            <PeopleSuggestions {people} account={mail.accountOf(accountId)} testid="editor-attendee-suggestions" onpick={addSuggested} />
           </div>
 
           <span class="self-start pt-2">Description</span>

@@ -199,7 +199,10 @@ export type Draft = {
 export type Signature = { address: string; html: string; replies: boolean; managed: boolean };
 /** A send that hasn't gone out yet. */
 export type QueuedSend = { id: number; accountId: number; sendAt: string; draft: Draft };
-export type Contact = { name: string | null; address: string };
+/** `source`: people in your mail, in your saved contacts, or in your organisation's directory. */
+export type Contact = { name: string | null; address: string; source: "mail" | "contacts" | "directory" };
+/** What an account lets PeetMail look in for people to suggest. */
+export type PeopleAccess = { contacts: boolean; directory: boolean };
 /** `id`: stable through renames and reorders; absent on a split not saved yet. */
 export type Split = { id?: string; name: string; query: string };
 /** A tab of the split inbox. The first is the built-in Inbox (`builtin`): mail no split claims. */
@@ -490,7 +493,13 @@ export const api = {
   dropEmptyDraft: (id: number, had: number[] | null) => invoke<boolean>("delete_draft", { id, keepFiles: true, had }),
   cancelSend: (id: number) => invoke<QueuedSend | null>("cancel_send", { id }),
   scheduledSends: () => invoke<QueuedSend[]>("scheduled_sends"),
+  /** People from your mail and saved contacts, on this PC. */
   suggestContacts: (prefix: string) => invoke<Contact[]>("suggest_contacts", { prefix }),
+  /** People in the account's organisation; nobody if it hasn't allowed that or can't be asked. */
+  searchPeople: (accountId: number, text: string) => invoke<Contact[]>("search_people", { accountId, text }),
+  peopleAccess: (accountId: number) => invoke<PeopleAccess>("people_access", { accountId }),
+  /** Asks for the permissions in the browser, then fetches the contacts. */
+  connectPeople: (accountId: number) => invoke<PeopleAccess>("connect_people", { accountId }),
   /** `folderId` null: the unified inbox (every signed-in account). */
   listSplits: (folderId: number | null, hidden: number[] = []) => invoke<SplitInfo[]>("list_splits", { folderId, hidden }),
   setSplits: (splits: Split[]) => invoke<void>("set_splits", { splits }),

@@ -27,6 +27,7 @@ Unreleased into that version's section when cutting a stable release.
 - Choose where you go after archiving or deleting a conversation: the next one, the one before or back to the list, under **Settings → Mail → Reading**.
 - Search older mail: in a search, **Ctrl+Enter** (or **Search the server for older mail** under the results) asks Microsoft or Gmail for matches from before your mail window. They show among the other results and open, reply and file like any mail, without filling up your PC.
 - Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
+- Address people you haven't emailed before: as you type a name in a message or an invitation, PeetMail can also suggest your saved Outlook or Google contacts and people in your organisation. It offers when nobody in your mail has that name, and asks for permission once; **Settings → Mail → Address suggestions** has it too.
 - Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.
 - Paste a picture into a message and it goes in the text, where the cursor is, instead of being attached. **Ctrl+Shift+P**, or the picture button, picks one from a file. Drafts from Outlook and Gmail keep theirs too.
 - Signatures can have a logo: paste it, or use the picture button, under **Settings → Mail → Signatures**.

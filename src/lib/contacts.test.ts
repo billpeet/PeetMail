@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { narrow } from "./contacts";
 
-const receipts = { name: null, address: "receipts@stripe.com" };
-const priya = { name: "Priya Nair", address: "priya@fabrikam.io" };
+const receipts = { name: null, address: "receipts@stripe.com", source: "mail" as const };
+const priya = { name: "Priya Nair", address: "priya@fabrikam.io", source: "mail" as const };
 
 describe("narrow", () => {
   it("drops suggestions from a shorter prefix that no longer match", () => {
