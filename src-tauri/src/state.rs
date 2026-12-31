@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -60,9 +62,39 @@ pub const DEFAULT_CACHE_DAYS: i64 = 90;
 /// A phone has less room, and its storage is shared with photos and apps.
 pub const DEFAULT_BODY_CACHE_MB: i64 = if cfg!(target_os = "android") { 100 } else { 500 };
 
-pub(crate) static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SYNCS: SyncQueue = SyncQueue::new();
 pub(crate) static OUTBOX_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static SETTLED: crate::outbox::Settled = crate::outbox::Settled::new();
+
+/// Runs one sync at a time. Whoever asks while one is running shares the next: one of their own
+/// each would only fetch the same again. A first sync can take minutes, and everything you do
+/// meanwhile asks for one.
+pub struct SyncQueue {
+    running: tokio::sync::Mutex<()>,
+    began: AtomicU64,
+    /// The last one that got to its end, by its number in `began`.
+    finished: AtomicU64,
+}
+
+impl SyncQueue {
+    const fn new() -> Self {
+        Self { running: tokio::sync::Mutex::const_new(()), began: AtomicU64::new(0), finished: AtomicU64::new(0) }
+    }
+
+    /// Runs `sync`, or waits for one that began after this was asked for: it has whatever made
+    /// you ask. One that was already running may have been past it.
+    pub async fn run(&self, sync: impl Future<Output = Result<()>>) -> Result<()> {
+        let asked = self.began.load(Ordering::SeqCst);
+        let _running = self.running.lock().await;
+        if self.finished.load(Ordering::SeqCst) > asked {
+            return Ok(());
+        }
+        let this = self.began.fetch_add(1, Ordering::SeqCst) + 1;
+        sync.await?;
+        self.finished.store(this, Ordering::SeqCst);
+        Ok(())
+    }
+}
 
 pub struct AppState {
     pub db: Db,
@@ -74,7 +106,7 @@ pub struct AppState {
     refused: std::sync::Mutex<HashMap<i64, (String, String, std::time::Instant)>>,
     /// Serializes sync runs so the timer and "sync now" never overlap. One per process, not
     /// per state: on Android a background job's state can sit beside the app's (context.rs).
-    pub sync_lock: &'static tokio::sync::Mutex<()>,
+    pub syncs: &'static SyncQueue,
     /// Cancels the sign-in currently waiting on the browser, if any.
     pub sign_in_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Held while the outbox worker drains, so only one drain runs (per process, as above:
@@ -178,7 +210,8 @@ impl AppState {
             http,
             tokens: Default::default(),
             refused: Default::default(),
-            sync_lock: &SYNC_LOCK,
+            // Tests run side by side, each with its own database: one's sync isn't another's.
+            syncs: if cfg!(test) { Box::leak(Box::new(SyncQueue::new())) } else { &SYNCS },
             sign_in_cancel: Default::default(),
             outbox_lock: &OUTBOX_LOCK,
             settled: &SETTLED,
@@ -529,5 +562,47 @@ mod tests {
         assert!(!state.sign_in_refused(a));
         assert!(state.refresh(a, &cfg, &tokens("new")).await.is_err());
         assert_eq!(asked.load(Ordering::SeqCst), 2, "a new sign-in gets its own answer");
+    }
+}
+
+#[cfg(test)]
+mod sync_queue_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn everyone_who_asks_during_a_sync_shares_the_next() {
+        let (q, runs) = (SyncQueue::new(), AtomicUsize::new(0));
+        let sync = || q.run(async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(())
+        });
+        // The first is running when the others ask, so it may have missed what they're after.
+        let (a, b, c, d) = tokio::join!(sync(), sync(), sync(), sync());
+        assert!([a, b, c, d].iter().all(|r| r.is_ok()));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        sync().await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "asked for later, it's a new one");
+    }
+
+    #[tokio::test]
+    async fn a_sync_that_didnt_finish_does_for_nobody() {
+        let (q, runs) = (SyncQueue::new(), AtomicUsize::new(0));
+        let good = || q.run(async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(())
+        });
+        let bad = q.run(async { Err(AppError::Other("the database is busy".into())) });
+        let (first, failed, after) = tokio::join!(good(), bad, good());
+        assert!(first.is_ok() && failed.is_err() && after.is_ok());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // Stopped halfway, as Android does to a background run.
+        let cut = tokio::time::timeout(Duration::from_millis(5), q.run(std::future::pending()));
+        let (cut, after) = tokio::join!(cut, good());
+        assert!(cut.is_err() && after.is_ok());
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }

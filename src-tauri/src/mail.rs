@@ -112,15 +112,17 @@ pub async fn graph_bytes(state: &AppState, account_id: i64, url: &str) -> Result
     }
 }
 
-/// Syncs every account. Errors are reported per account and don't stop the others.
+/// Syncs every account. Errors are reported per account and don't stop the others. Asked for
+/// while a sync is running, it's one with the others asked for meanwhile.
 pub async fn sync_all(app: impl Into<Core>) -> Result<()> {
     let core = app.into();
-    crate::telemetry::traced("sync.run", vec![], sync_all_accounts(&core)).await
+    // Boxed: a whole sync is a large future, and a command's is put together on the main thread,
+    // where Windows has 1 MB of stack for it and every copy made on the way.
+    core.state().syncs.run(Box::pin(crate::telemetry::traced("sync.run", vec![], sync_all_accounts(&core)))).await
 }
 
 async fn sync_all_accounts(app: &Core) -> Result<()> {
     let state = app.state();
-    let _guard = state.sync_lock.lock().await;
     let accounts = state.db.with(|c| db::list_accounts(c))?;
     let _ = app.emit(EVENT_SYNC_STATUS, SyncStatus { state: "syncing", message: None });
 
@@ -1067,6 +1069,13 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_for_a_sync_takes_little_stack() {
+        let core = Core::headless(AppState::new(db::Db::open_in_memory().unwrap()));
+        let size = std::mem::size_of_val(&sync_all(&core));
+        assert!(size < 2048, "{size} bytes: PeetMail crashed on Windows when this was a whole sync");
+    }
 
     #[test]
     fn file_names_are_made_safe() {
