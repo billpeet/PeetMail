@@ -120,6 +120,10 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `B` | Block or unblock the sender | ✓ |
 | `Ctrl+U` | Mark everything in the view as read | ✓ |
 | `q` | Show / hide quoted text in the open conversation | ✓ |
+| `A` / `D` | Look at the attachments / save them all | ✓ |
+| `Ctrl+P` | Print the open messages, or save them as PDF | ✓ |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger / smaller messages / their own size | ✓ |
+| `W` | Open the message in Outlook or Gmail on the web | ✓ |
 | `U` | Unsubscribe from the mailing list the conversation is from | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
@@ -278,7 +282,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - [x] **Finding people you haven't written to** (`people.rs`, `people.svelte.ts`). Saved contacts are copied to `saved_contacts` (migration 0032; every 6 hours, whole) because Graph documents no search for them, and are suggested after the people in your mail. The organisation's directory (Graph `/users` with `startswith`, Google's `searchDirectoryPeople`) is asked as you type, after a 200 ms pause, for the account you're writing from; what it finds goes below what's showing, so nothing you're about to pick moves. Permission (`Contacts.Read` and `User.ReadBasic.All`; Google's `contacts.readonly`, `contacts.other.readonly` and, not for gmail.com, `directory.readonly`) is asked for on first use, offered when a name finds nobody; a directory already allowed for rooms or Teams chat is searched without asking. Not `/me/people`: Microsoft has it in maintenance. PeetMail's own Google project has to turn on the People API and list the three scopes. Not done: groups and distribution lists (they need an admin's approval), Outlook contacts in folders other than the default, a contacts list.
 - [x] **Mark everything read** in a view, split, folder or search (`Ctrl+U`, `mark_view_read`), however much of it is loaded, as one undo step.
 - **"Archive everything older than…"** in a view.
-- **Copy a link / open in Outlook or Gmail**, to hand off to the web client for anything PeetMail doesn't do.
+- [x] **Copy a link / open in Outlook or Gmail** (`W`, `mail::web_link`): Graph's `webLink`, and for Gmail the conversation at `#all/<thread id>` with `authuser`. A shared mailbox's `webLink` looks for the message in your own mailbox, so PeetMail makes the page Outlook would have ended up at, with the mailbox in it (`/mail/<address>/deeplink/read/<id>`; undocumented, checked on a real one). Outlook's site wants the ordinary message id for it, not the immutable one.
 - [x] **Clicking a notification opens the conversation.** The notification plugin (2.8) reports clicks to `on_action`; `handoff.rs` keeps the conversation from the toast's `extra` until the page asks (`take_pending`), as Android's plugin does. A summary of several messages just brings the window back. Not done: on Windows a toast that has moved to the notification centre reports nothing; that needs toast activation (a COM activator, or a `peetmail://` URL scheme as the toast's launch action).
 - [x] **Default mail app.** Email links (`mailto:`) from other apps, and in messages and events, start a message (`mailto.ts`; attachments and other headers in a link are ignored, Bcc always shows). Windows: `installer/hooks.nsh` registers PeetMail under HKCU, Settings opens Windows' own page (only the user may choose) and `AssocQueryStringW` says whether it's the default. Linux: the installed launcher has `MimeType=x-scheme-handler/mailto` and `%u`, and GIO sets the default (`mimeapps.list`). A link waits for the first sign-in, and for an event being edited. Not done: Android (an intent filter and a case in `PeetPlugin.kt`).
 - **Editable keyboard shortcuts**, stored as overrides on the keymap registry ids.
@@ -296,11 +300,11 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - **Rules.** Show server inbox rules, and "always move mail from this sender to…" from a conversation.
 - **Read receipts**: ask for one when sending, and answer or ignore requests.
 - [x] **"You forgot the attachment"**: sending a message that mentions one and has none asks first, in the composer (`forgotten.ts`; English; the signature, quotes and "your attachment" don't count). `ctrl+Enter` again sends it anyway, Esc goes back to writing. Scheduling asks too.
-- **Attachments**: a preview without opening another app, and "save all".
+- [x] **Attachments**: a preview without opening another app (`AttachmentViewer.svelte`; `A`, or a click) and "save all" (`D`). Pictures are data URLs in an `<img>`; PDFs are drawn by PDF.js (`pdf.ts`, its `legacy` build, loaded on first use) as only WebView2 has a viewer of its own; text is shown as text. HTML attachments aren't shown: one can look like PeetMail. The name decides what a file is, not the sender's type. Not done: selecting text in a PDF, and PDFs whose CJK fonts rely on Adobe's character maps (1 MB more to ship). Its decoders for scans are in the app under `/pdfjs/` (vite.config.js).
 - [x] **Always load images from this sender** (`I`, or the link above a message; `image_sender:<address>`, synced). They still go through Rust and are inlined, so the page itself never reaches the network. Not in Junk or Trash, where the address in From is most likely made up. A Gmail message with several addresses in From counts as from none of them.
-- **Print / save as PDF** for a conversation.
+- [x] **Print / save as PDF** (`Ctrl+P`, `print.ts`): the open messages as they are on screen, in a frame of their own whose `print()` is called, each message in a shadow root so its styles reach nothing else. No sender's script runs there either. Not on Android, whose webview can't print without Kotlin (`PrintManager`).
 - [x] **Find in a conversation** (`Ctrl+F`, `find.svelte.ts`, `findText.ts`): opens every message and marks matches in their pages with elements, as older WebKitGTK lacks the CSS highlight API. Without case or accents, across formatting but not across lines; what's hidden (folded quotes) is left out.
-- **Zoom** for message bodies.
+- [x] **Zoom** for message bodies (`zoom.ts`, `message_zoom`, each PC's own): the CSS `zoom` of each body, and Ctrl+wheel.
 - **Composer in its own window**, to write while reading other mail.
 
 ### Calendar

@@ -5,6 +5,13 @@ const ev = (key: string, mods: Partial<Record<"ctrlKey" | "altKey" | "metaKey" |
   ({ key, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, isComposing: false, defaultPrevented: false, target, preventDefault: vi.fn(), ...mods }) as unknown as KeyboardEvent;
 
 describe("normalizeKey", () => {
+  it("takes every way to press Ctrl and plus as one", () => {
+    const ctrl = (key: string, shiftKey = false) => normalizeKey({ key, shiftKey, ctrlKey: true, altKey: false, metaKey: false });
+    expect([ctrl("="), ctrl("+", true), ctrl("+"), ctrl("=", true)]).toEqual(Array(4).fill("ctrl+="));
+    expect([ctrl("-"), ctrl("0")]).toEqual(["ctrl+-", "ctrl+0"]);
+    expect(normalizeKey({ key: "=", shiftKey: false, ctrlKey: true, altKey: true, metaKey: false })).toBe("ctrl+alt+=");
+  });
+
   it("keeps printable keys as typed, including shifted ones", () => {
     expect(normalizeKey(ev("j"))).toBe("j");
     expect(normalizeKey(ev("G", { shiftKey: true }))).toBe("G");

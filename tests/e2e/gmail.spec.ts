@@ -62,9 +62,13 @@ test("bodies, inline images, attachments and Latin-1 text come from the MIME par
   const chip = page.getByTestId("attachment");
   await expect(chip).toHaveCount(1); // the inline pixel isn't listed
   await expect(chip).toContainText("plan.pdf");
-  await chip.click();
+  await page.getByTestId("attachment-save").click();
   await expect(page.getByTestId("toast")).toContainText("Saved plan.pdf");
   expect(await readFile(join(app.dataDir, "downloads", "plan.pdf"), "utf8")).toBe("%PDF-1.4 fake plan");
+
+  // W: the conversation on Gmail's own site, in this account.
+  await page.keyboard.press("W");
+  await expect.poll(() => readFile(join(app.dataDir, "opened.txt"), "utf8").catch(() => "")).toMatch(/^https:\/\/mail\.google\.com\/mail\/\?authuser=[^#]+%40[^#]+#all\/g-thread-photos$/m);
 
   await page.keyboard.press("Escape");
   await row(page, "g-thread-latin").click();

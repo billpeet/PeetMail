@@ -3,13 +3,32 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import adapter from "@sveltejs/adapter-static";
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
+import { readFileSync } from "node:fs";
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
+
+/**
+ * PDF.js's decoders for scanned pages (src/lib/pdf.ts), next to the app under the names PDF.js
+ * asks for. In development they come from node_modules.
+ * @returns {import("vite").Plugin}
+ */
+const pdfDecoders = () => ({
+  name: "pdf-decoders",
+  apply: "build",
+  applyToEnvironment: (env) => env.name === "client",
+  generateBundle() {
+    const dir = new URL("./node_modules/pdfjs-dist/wasm/", import.meta.url);
+    for (const file of ["jbig2.wasm", "jbig2_nowasm_fallback.js", "openjpeg.wasm", "openjpeg_nowasm_fallback.js", "qcms_bg.wasm", "LICENSE_JBIG2", "LICENSE_OPENJPEG", "LICENSE_QCMS"]) {
+      this.emitFile({ type: "asset", fileName: `pdfjs/${file}`, source: readFileSync(new URL(file, dir)) });
+    }
+  },
+});
 
 // https://v2.tauri.app/start/frontend/sveltekit/
 export default defineConfig(() => ({
   plugins: [
     tailwindcss(),
+    pdfDecoders(),
     sveltekit({
       preprocess: vitePreprocess(),
       // Tauri has no Node server to do SSR, so adapter-static with an index.html fallback

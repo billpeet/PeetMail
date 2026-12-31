@@ -43,6 +43,9 @@
   import { startHandoff } from "#lib/handoff.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { outOfOffice } from "#lib/outOfOffice.svelte.js";
+  import AttachmentViewer from "#lib/components/AttachmentViewer.svelte";
+  import { openInApp, save, saveAll, viewer } from "#lib/attachments.svelte.js";
+  import { printConversation } from "#lib/print.js";
   import { find } from "#lib/find.svelte.js";
 
   // `base`: signed in, nothing modal open (global keys). `ready`: base, in the mail views
@@ -75,6 +78,8 @@
   const between = () => reading() && mail.thread.length > 1;
   /** ctrl+f finds in the conversation on screen, also while you're answering it. */
   const canFind = () => !!mail.current && !mail.batching && mail.overlay === null && (mail.view === "reader" || (mail.view === "list" && mail.previewing)) && (!mail.composerActive || mail.composerInline) && !!mail.thread.length;
+  /** An attachment is being looked at. */
+  const inViewer = () => mail.overlay === "attachment" && !!viewer.item && viewer.messageId !== null;
   const inInbox = () => ready() && mail.search === null && mail.mailbox === "inbox";
   /** Focus is in a text field (the search box). */
   const typing = () => {
@@ -278,6 +283,24 @@
       { id: "find.next", keys: "F3", label: "Next match", group: "Read", when: () => find.open && canFind(), run: () => find.step(1) },
       { id: "find.prev", keys: "shift+F3", label: "Previous match", group: "Read", when: () => find.open && canFind(), run: () => find.step(-1) },
       { id: "find.list", keys: "ctrl+f", label: "Search", group: "Go to", when: () => inList() && !canFind(), run: focusSearch },
+      { id: "reader.print", keys: "ctrl+p", label: "Print, or save as PDF", group: "Read", when: () => canFind() && isDesktop(), run: () => void printConversation() },
+      // Left to the webview, it would print PeetMail's window.
+      { id: "print.none", keys: "ctrl+p", label: "Print (with a message open)", group: "Read", when: () => !!mail.account && isDesktop() && !canFind(), run: () => mail.showToast({ text: inViewer() ? "Open it in its own app to print it" : "Open a message to print it" }) },
+      { id: "reader.zoom.in", keys: "ctrl+=", label: "Larger messages", group: "Read", when: canFind, run: () => mail.zoomBy(1) },
+      { id: "reader.zoom.out", keys: "ctrl+-", label: "Smaller messages", group: "Read", when: canFind, run: () => mail.zoomBy(-1) },
+      { id: "reader.zoom.reset", keys: "ctrl+0", label: "Messages at their own size", group: "Read", when: canFind, run: () => mail.setZoom(100) },
+      { id: "reader.attachments", keys: "A", label: "Look at the attachments", group: "Read", when: reading, run: () => void viewer.showCurrent() },
+      { id: "reader.attachments.save", keys: "D", label: "Save all attachments", group: "Read", when: reading, run: () => void viewer.saveCurrent() },
+      { id: "reader.web", keys: "W", label: "Open in Outlook or Gmail on the web", group: "Read", when: hasOne, run: () => void mail.onTheWeb("open") },
+      { id: "reader.web.copy", keys: "", label: "Copy Outlook or Gmail link", group: "Read", when: hasOne, run: () => void mail.onTheWeb("copy") },
+      { id: "attachment.next", keys: "ArrowRight", label: "Next attachment", group: "Attachments", when: inViewer, run: () => viewer.step(1) },
+      { id: "attachment.prev", keys: "ArrowLeft", label: "Previous attachment", group: "Attachments", when: inViewer, run: () => viewer.step(-1) },
+      { id: "attachment.save", keys: "s", label: "Save it to Downloads", group: "Attachments", when: inViewer, run: () => void save(viewer.messageId!, viewer.item!, " to Downloads") },
+      { id: "attachment.saveAll", keys: "D", label: "Save all to Downloads", group: "Attachments", when: inViewer, run: () => void saveAll(viewer.messageId!) },
+      { id: "attachment.open", keys: "o", label: "Open it in its app", group: "Attachments", when: inViewer, run: () => void openInApp(viewer.messageId!, viewer.item!) },
+      { id: "attachment.zoom.in", keys: "ctrl+=", label: "Larger", group: "Attachments", when: inViewer, run: () => viewer.zoomBy(1) },
+      { id: "attachment.zoom.out", keys: "ctrl+-", label: "Smaller", group: "Attachments", when: inViewer, run: () => viewer.zoomBy(-1) },
+      { id: "attachment.zoom.reset", keys: "ctrl+0", label: "Fit", group: "Attachments", when: inViewer, run: () => (viewer.zoom = 100) },
       { id: "reader.images", keys: "i", label: "Load images", group: "Read", when: inReader, run: () => (mail.imagesFor = mail.threadFor) },
       { id: "reader.images.always", keys: "I", label: "Always load images from this sender, or stop", group: "Read", when: reading, run: () => mail.toggleSenderImages() },
       { id: "reader.quotes", keys: "q", label: "Show or hide quoted text", group: "Read", when: () => inReader() || (inThreads() && mail.previewing), run: () => mail.toggleQuotes() },
@@ -607,6 +630,7 @@
 {#if mail.overlay === "whatsnew"}<WhatsNew mode="new" />{/if}
 {#if mail.overlay === "changelog"}<WhatsNew mode="all" />{/if}
 {#if mail.overlay === "settings"}<Settings />{/if}
+{#if mail.overlay === "attachment"}<AttachmentViewer />{/if}
 {#if mail.overlay === "palette"}<Palette />{/if}
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}

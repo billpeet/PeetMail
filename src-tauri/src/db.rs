@@ -1635,6 +1635,15 @@ pub fn answered_message(conn: &Connection, account_id: i64, message_id: i64, con
         .optional()?)
 }
 
+/// The address of the account a message is in, and its conversation's id.
+pub fn account_and_conversation(conn: &Connection, message_id: i64) -> Result<(String, String)> {
+    Ok(conn.query_row(
+        "SELECT a.email, m.conversation_id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
+        [message_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
 /// (account_id, remote_id) for a cached message.
 pub fn message_remote(conn: &Connection, message_id: i64) -> Result<Option<(i64, String)>> {
     Ok(conn

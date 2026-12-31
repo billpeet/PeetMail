@@ -3,6 +3,15 @@
 
   /** Last measured content height per message, so reopening reserves the right space at once. */
   const measured = new Map<number, number>();
+  /** The zoom they were measured at. */
+  let measuredAt = 100;
+  /** At another zoom they'd leave too much room, which a page then keeps: it's never shorter
+   * than its frame. */
+  function forgetHeights(zoom: number) {
+    if (zoom === measuredAt) return;
+    measured.clear();
+    measuredAt = zoom;
+  }
 
   /**
    * Bodies with remote images inlined, by message (in-flight requests included). A re-render
@@ -37,6 +46,8 @@
   import { pageSwipe } from "#lib/gestures.js";
   import { foldQuote } from "#lib/quotes.js";
   import { FRAME_SANDBOX, frameDocument } from "#lib/mailFrame.js";
+  import { shownBodies } from "#lib/print.js";
+  import { wheelZoom } from "#lib/zoom.js";
 
   // `images`: fetch remote images through Rust and inline them (press i in the reader, or
   // always, for senders you've said so about). `sender`: whose mail it is, to offer that for.
@@ -48,7 +59,7 @@
   let html = $state<string | null>(untrack(() => peekBody(messageId) ?? null));
   let error = $state<string | null>(null);
   let frame: HTMLIFrameElement | undefined = $state();
-  let height = $state(untrack(() => measured.get(messageId) ?? 0));
+  let height = $state(untrack(() => (forgetHeights(mail.zoom), measured.get(messageId) ?? 0)));
   let ready = $state(false);
   let shownFor: number | null = null;
   /** How far a body laid out wider than the frame was shrunk to fit it (phones only). */
@@ -94,7 +105,18 @@
   });
   // `frame` itself may be unbound by then.
   let found: HTMLIFrameElement | undefined;
-  onDestroy(() => find.remove(messageId, found));
+  let printed: HTMLElement | undefined;
+  onDestroy(() => {
+    find.remove(messageId, found);
+    if (printed && shownBodies.get(messageId) === printed) shownBodies.delete(messageId);
+  });
+
+  /** Lays the body out again at another zoom, once it's there. */
+  let rezoom: (() => void) | null = null;
+  $effect(() => {
+    void mail.zoom;
+    untrack(() => rezoom?.());
+  });
 
   const BASE_STYLE = `
     html { color-scheme: light; }
@@ -126,14 +148,30 @@
     // frame's width on a phone, as a phone's browser would, instead of scrolling sideways.
     // Zooming the body (not the root) lets the root's height include the zoom.
     const fitWidth = () => {
-      if (!layout.compact) return;
+      const zoom = mail.zoom / 100;
+      // How it fits is about its own size: the zoom comes on top, or it would only undo it.
       doc.body.style.zoom = "";
-      scale = fitScale(doc.documentElement.clientWidth, doc.documentElement.scrollWidth);
-      if (scale < 1) doc.body.style.zoom = String(scale);
+      if (layout.compact) scale = fitScale(doc.documentElement.clientWidth, doc.documentElement.scrollWidth);
+      if (zoom * scale !== 1) doc.body.style.zoom = String(zoom * scale);
     };
     const fit = () => {
       height = doc.documentElement.scrollHeight;
       measured.set(id, height);
+    };
+    rezoom = () => {
+      if (!frame) return;
+      forgetHeights(mail.zoom);
+      const box = frame.closest<HTMLElement>("[data-testid=reader]");
+      const [was, top] = [frame.offsetHeight, box?.scrollTop ?? 0];
+      /** How much of it is above what you see. */
+      const above = box ? Math.min(Math.max(box.getBoundingClientRect().top - frame.getBoundingClientRect().top, 0), was) : 0;
+      fitWidth();
+      // The page is never shorter than its frame, so it's measured without one.
+      frame.style.height = "0";
+      fit();
+      frame.style.height = `${height}px`;
+      // You stay at the same words.
+      if (box && was) box.scrollTop = top + above * (height / was - 1);
     };
     showQuote = null;
     const quote = foldable ? foldQuote(doc.body) : null;
@@ -176,6 +214,9 @@
     shownFor = id;
     new ResizeObserver(fit).observe(doc.body);
     found = frame!;
+    printed = doc.body;
+    shownBodies.set(id, printed);
+    doc.addEventListener("wheel", wheelZoom((by) => mail.zoomBy(by)), { passive: false });
     find.add(id, found, doc.body);
 
     doc.addEventListener("click", (e) => {

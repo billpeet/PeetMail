@@ -38,6 +38,7 @@ import { attached, going } from "./pictures";
 import { calendar } from "./calendar.svelte";
 import { layout } from "./layout.svelte";
 import { visibility } from "./accounts.svelte";
+import { stepZoom } from "./zoom";
 import * as selection from "./selection";
 import { folderLabel } from "./folders";
 import { MAILBOX_TITLES } from "./mailboxes";
@@ -57,7 +58,7 @@ const TOAST_MS = 5000;
 const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
-export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind";
+export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind" | "attachment";
 /** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder (`Mail.folderId`). */
 export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 
@@ -482,6 +483,17 @@ class MailStore {
     return this.threadFor !== null && this.threadFor === t.conversationId && this.threadAccount === t.accountId;
   }
 
+  /** Waits for the conversation you've gone to: what's loaded is still the one before it for a
+   * moment. False when none is on screen, or it doesn't come. */
+  async whenOpen(): Promise<boolean> {
+    for (let i = 0; i < 60; i++) {
+      if (!this.current || !this.#onScreen) return false;
+      if (this.#shows(this.current)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  }
+
   /** Puts the cursor in the open composer. */
   focusComposer() {
     this.composerFocusTick++;
@@ -722,6 +734,20 @@ class MailStore {
     this.boot = { ...this.boot, preferences };
     if (key === "weekStartsOn") calendar.setWeekStartsOn(value as number);
     await api.setPreferences(preferences);
+  }
+
+  /** How large messages are shown, in percent. */
+  get zoom(): number {
+    return this.boot?.preferences.messageZoom ?? 100;
+  }
+
+  setZoom(zoom: number) {
+    if (zoom !== this.zoom) void this.setPreference("messageZoom", zoom);
+    this.showToast({ text: `Messages at ${zoom}%` });
+  }
+
+  zoomBy(by: 1 | -1) {
+    this.setZoom(stepZoom(this.zoom, by));
   }
 
   async setHideEmptySplits(hide: boolean) {
@@ -1404,6 +1430,27 @@ class MailStore {
 
   get focusedMessage(): MessageRow | undefined {
     return this.focusedId === null || !this.#onScreen ? undefined : this.thread.find((m) => m.id === this.focusedId);
+  }
+
+  /** W: the message you're on (else the newest) on Outlook's or Gmail's own site, for what
+   * PeetMail doesn't do. Or its address, to give to somebody else who can see that mailbox. */
+  async onTheWeb(what: "open" | "copy") {
+    const t = this.current;
+    if (!t || t.draftId !== undefined) return;
+    const id = (this.#onScreen && this.#shows(t) ? (this.focusedMessage ?? this.thread.at(-1))?.id : undefined) ?? t.messageId;
+    try {
+      const url = await api.messageWebLink(id);
+      if (what === "open") return await api.openExternal(url);
+      await navigator.clipboard.writeText(url);
+      this.showToast({ text: "Link copied" });
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** What the current conversation's account is called on the web. */
+  get webName(): string {
+    return this.accountOf(this.current?.accountId ?? -1)?.provider === "google" ? "Gmail" : "Outlook";
   }
 
   /** Where you are in the conversation: the message you're on, else the first one open. */

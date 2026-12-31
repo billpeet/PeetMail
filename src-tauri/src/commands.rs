@@ -1966,25 +1966,76 @@ pub async fn download_attachment(
     attachment_id: String,
     name: String,
 ) -> Result<String> {
+    let saved = save_attachment(&app, &state, message_id, &attachment_id, &name).await?;
+    reveal_saved(&app, std::slice::from_ref(&saved));
+    Ok(saved)
+}
+
+/// What became of saving all of a message's attachments.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAll {
+    pub saved: Vec<String>,
+    /// The names of those that couldn't be, and why the first couldn't.
+    pub failed: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Saves every attachment of a message to Downloads. One that fails doesn't stop the rest.
+#[tauri::command]
+pub async fn save_all_attachments(app: AppHandle, state: State<'_, AppState>, message_id: i64) -> Result<SavedAll> {
+    let mut out = SavedAll::default();
+    for a in mail::list_attachments(&state, message_id).await? {
+        match save_attachment(&app, &state, message_id, &a.id, &a.name).await {
+            Ok(path) => out.saved.push(path),
+            Err(e) => {
+                out.failed.push(a.name);
+                out.error.get_or_insert(e.to_string());
+            }
+        }
+    }
+    reveal_saved(&app, &out.saved);
+    Ok(out)
+}
+
+/// Puts an attachment in Downloads. Returns its path, or on Android its name.
+async fn save_attachment(app: &AppHandle, state: &AppState, message_id: i64, attachment_id: &str, name: &str) -> Result<String> {
     // Android: apps can't write to Downloads directly; the file goes through the cache.
     #[cfg(target_os = "android")]
     if crate::testenv::get("PEETMAIL_DOWNLOAD_DIR").is_none() {
-        let dir = attachments_dir(&app)?.join("saving");
-        let path = mail::download_attachment(&state, message_id, &attachment_id, &name, &dir).await?;
-        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+        let dir = attachments_dir(app)?.join("saving");
+        let path = mail::download_attachment(state, message_id, attachment_id, name, &dir).await?;
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string());
         let saved = crate::android::save_to_downloads(&path, &file).await;
         let _ = std::fs::remove_file(&path);
         return saved;
     }
     let dir = match crate::testenv::get("PEETMAIL_DOWNLOAD_DIR") {
         Some(d) => std::path::PathBuf::from(d),
-        None => tauri::Manager::path(&app).download_dir().map_err(|e| AppError::Other(e.to_string()))?,
+        None => tauri::Manager::path(app).download_dir().map_err(|e| AppError::Other(e.to_string()))?,
     };
-    let path = mail::download_attachment(&state, message_id, &attachment_id, &name, &dir).await?;
-    if crate::testenv::get("PEETMAIL_DOWNLOAD_DIR").is_none() {
-        let _ = app.opener().reveal_item_in_dir(&path);
-    }
+    let path = mail::download_attachment(state, message_id, attachment_id, name, &dir).await?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Shows saved files in Explorer or the file manager, selected. Android has its own way.
+fn reveal_saved(app: &AppHandle, paths: &[String]) {
+    if cfg!(target_os = "android") || paths.is_empty() || crate::testenv::get("PEETMAIL_DOWNLOAD_DIR").is_some() {
+        return;
+    }
+    let _ = app.opener().reveal_items_in_dir(paths);
+}
+
+/// An attachment's bytes, to show in PeetMail. They reach the page as an ArrayBuffer.
+#[tauri::command]
+pub async fn attachment_preview(state: State<'_, AppState>, message_id: i64, attachment_id: String) -> Result<tauri::ipc::Response> {
+    Ok(tauri::ipc::Response::new(mail::attachment_preview(&state, message_id, &attachment_id).await?))
+}
+
+/// The address of a message on Outlook's or Gmail's own site.
+#[tauri::command]
+pub async fn message_web_link(state: State<'_, AppState>, message_id: i64) -> Result<String> {
+    mail::web_link(&state, message_id).await
 }
 
 /// Where attachments are copied to be opened. Windows: the user's own temp folder. Linux:

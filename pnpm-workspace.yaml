@@ -13,3 +13,7 @@ allowBuilds:
 overrides:
   # drizzle-kit's loader pins a 0.18 with a dev server any website can read (GHSA-67mh-4wv8-2f99).
   "@esbuild-kit/core-utils>esbuild": ^0.25.0
+
+ignoredOptionalDependencies:
+  # pdfjs-dist draws on it in Node only: tens of MB per platform that the app never loads.
+  - "@napi-rs/canvas"

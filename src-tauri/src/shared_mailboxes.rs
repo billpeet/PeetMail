@@ -71,7 +71,7 @@ pub fn set_notify(c: &Connection, a: &Account, on: bool) -> Result<()> {
 
 /// An address as a segment of a path. The @ stays, so logs and reports know it for an address
 /// and leave it out (scrub.rs).
-fn segment(address: &str) -> String {
+pub fn segment(address: &str) -> String {
     address
         .bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"@.-_".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })

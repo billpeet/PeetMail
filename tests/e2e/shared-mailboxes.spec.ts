@@ -1,5 +1,7 @@
 // Shared mailboxes: opened with your own account, at /users/{address} on Graph. In the fake each
 // is a second mailbox (fake.addSharedMailbox), which checks the permissions Microsoft would.
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { closed, expect, openSettings, row, showSettingsPage, snap, syncNow, test, toasts, waitForQuiet, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { makeMessage, type Sender } from "../harness/fixtures.ts";
@@ -43,7 +45,7 @@ async function addSupport(page: Page) {
   await expect(row(page, "support-conv-printer")).toBeVisible({ timeout: 15_000 });
 }
 
-test("a shared mailbox is added once you allow it, with a tab of its own; its mail is read, answered and filed there", async ({ inbox: page, fake }, testInfo) => {
+test("a shared mailbox is added once you allow it, with a tab of its own; its mail is read, answered and filed there", async ({ inbox: page, app, fake }, testInfo) => {
   const support = (await share(fake)).fake;
   const signIns = fake.state.authorizations.length;
   await fillForm(page, "  Support@PeetMail.test ");
@@ -70,6 +72,11 @@ test("a shared mailbox is added once you allow it, with a tab of its own; its ma
   await row(page, "support-conv-printer").click();
   await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", "support-conv-printer");
   await expect.poll(async () => (await support.control("message?id=support-1")).isRead, { timeout: 10_000 }).toBe(true);
+  // On the web, it's looked for in that mailbox rather than yours.
+  await page.keyboard.press("W");
+  await expect
+    .poll(() => readFile(join(app.dataDir, "opened.txt"), "utf8").catch(() => ""))
+    .toContain(`https://outlook.cloud.microsoft/mail/${SUPPORT.mail}/deeplink/read/web-support-1?ItemID=web%2Fsupport-1&exvsurl=1`);
   await page.keyboard.press("a");
   await expect(page.getByTestId("compose-from").locator("option:checked")).toContainText(SUPPORT.mail);
   // The mailbox itself isn't someone to answer.
