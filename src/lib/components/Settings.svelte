@@ -209,7 +209,7 @@
         </SettingRow>
       </SettingsCard>
       <SettingsCard title="Address suggestions" description="Who comes up as you type a name in a message or an invitation. PeetMail can also look in your saved contacts and your organisation's directory.">
-        {#each mail.accounts as a (a.id)}
+        {#each mail.ownAccounts as a (a.id)}
           <SettingRow>
             {#snippet block()}<PeopleAccess account={a} />{/snippet}
           </SettingRow>
@@ -227,7 +227,7 @@
     {:else if page === "away"}
       {@render heading("Out of office", "Automatic replies while you're away. Outlook or Gmail sends them, so they go out with PeetMail closed.")}
       <SettingsCard>
-        {#each mail.accounts as a (a.id)}
+        {#each mail.ownAccounts as a (a.id)}
           <SettingRow>
             {#snippet block()}<OutOfOffice account={a} />{/snippet}
           </SettingRow>
@@ -268,6 +268,13 @@
           <SettingRow label="Include mail filed in folders" hint="Also for new mail that a rule puts straight into one of your Outlook folders.">
             <input type="checkbox" aria-label="Include mail filed in folders" data-testid="notify-folders" checked={mail.boot?.preferences.notifyFolders ?? false} onchange={(e) => mail.setPreference("notifyFolders", e.currentTarget.checked)} class="size-4 accent-accent" />
           </SettingRow>
+        {/if}
+        {#if (mail.boot?.preferences.notify ?? "focused") !== "off"}
+          {#each mail.accounts.filter((a) => a.sharedVia) as a (a.id)}
+            <SettingRow label="New mail in {a.displayName ?? a.email}" hint="{a.displayName ? `${a.email}, a` : "A"} shared mailbox.">
+              <input type="checkbox" aria-label="Notifications for {a.email}" data-testid="notify-shared" data-email={a.email} checked={a.notify} onchange={(e) => mail.setSharedNotify(a.id, e.currentTarget.checked)} class="size-4 accent-accent" />
+            </SettingRow>
+          {/each}
         {/if}
         <SettingRow label="Event reminders" hint={reminderHint(isDesktop(), mail.boot?.preferences.checkMail ?? "15")}>
           <input type="checkbox" aria-label="Event reminders" data-testid="event-reminders" checked={mail.boot?.preferences.eventReminders ?? true} onchange={(e) => {

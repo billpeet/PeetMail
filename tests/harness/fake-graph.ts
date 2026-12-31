@@ -87,9 +87,17 @@ const SYSTEM_FOLDERS: Record<string, { id: string; displayName: string }> = {
   conversationhistory: { id: "AAMkAGI2-history", displayName: "Aufgezeichnete Unterhaltungen" },
 };
 /** A message being put together (POST /me/messages, createReply...), not yet sent. */
-type Draft = { kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string; going?: boolean };
+type Draft = { kind: string; from?: Json; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc: Json[]; attachments: FakeAttachment[]; modified?: string; going?: boolean };
 /** An attachment upload session: the chunks received so far. */
 type Upload = { draftId: string; name: string; contentType: string; isInline: boolean; contentId?: string; size: number; chunks: Buffer[]; received: number; ranges: string[] };
+/** A shared mailbox the account may be able to open: a fake of its own, reached at /users/{address}. */
+export type SharedMailbox = {
+  fake: { graphUrl: string; account: { displayName: string; mail: string }; state: any; control(route: string, body?: Json): Promise<any>; close(): Promise<void> };
+  /** Everything in it (Full Access), just its inbox, or nothing. */
+  access: "full" | "inbox" | "none";
+  /** Whether mail may be sent as it. */
+  sendAs: boolean;
+};
 type ChangeKind = "upsert" | "partial" | "remove";
 type Change = { seq: number; id: string; kind: ChangeKind; fields?: Json; folders: string[] };
 type Session = { items: Json[]; pageSize: number; deltaLink: string };
@@ -196,6 +204,7 @@ export type FakeOptions = {
 };
 
 export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose = false, account = ACCOUNT, prefix = "", calendar }: FakeOptions = {}) {
+  const sharedMailboxes = new Map<string, SharedMailbox>();
   const state = {
     messages: new Map<string, GraphMessage>(),
     seq: 0,
@@ -455,6 +464,8 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     }
 
     if (p === "/me") return reply(200, { id: state.config.personal ? "0f1e2d3c4b5a6978" : objectId(account.mail), ...account, userPrincipalName: account.mail });
+    const inShared = p.match(/^\/users\/([^/]+@[^/]+?)(\/.*)?$/);
+    if (inShared) return sharedRequest(req, url, reply, decodeURIComponent(inShared[1]).toLowerCase(), inShared[2] ?? "", granted);
     if (/^\/(me\/chats|chats|users)(\/|$)/.test(p)) {
       const r = chats.handle(method, p, url.searchParams, isWrite ? await readBody(req) : {}, granted);
       if (r.bytes) return reply.bytes(200, r.bytes, "image/png");
@@ -500,8 +511,15 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       // GETs of folders, which is all the app batches. Answers come back in any order.
       const b = await readBody(req);
       if ((b.requests ?? []).length > 20) return graphError(reply, 400, "BadRequest", "Too many requests in the batch");
+      const shared = new Map<string, Json>();
+      for (const r of b.requests as Json[]) {
+        const m = String(r.url).match(/^\/users\/([^/]+@[^/]+?)(\/.*)$/);
+        if (!m) continue;
+        const inside = await toShared(decodeURIComponent(m[1]).toLowerCase(), m[2], granted, { method: "GET" });
+        shared.set(r.id, { status: inside.status, body: JSON.parse(inside.text()) });
+      }
       const throttled = (url: string) => url.includes("/me/messages/") && state.config.throttleBatched > 0 && state.config.throttleBatched-- && { status: 429, headers: { "Retry-After": "1" }, body: { error: { code: "TooManyRequests", message: "Too many" } } };
-      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(throttled(String(r.url)) || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
+      const responses = (b.requests as Json[]).map((r) => ({ id: r.id, ...(shared.get(r.id) || throttled(String(r.url)) || (folderGet(new URL(`${origin}${r.url}`)) ?? whereabouts(r.url as string) ?? { status: 404, body: { error: { code: "NotFound", message: r.url } } })) }));
       return reply(200, { responses: responses.reverse() });
     }
     if (method === "GET") {
@@ -525,7 +543,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     if (method === "POST" && p === "/me/messages") {
       const m = await readBody(req);
       const id = `draft-${++draftCount}`;
-      state.drafts.set(id, { kind: "new", subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp(), conversationId: `conv-${id}` });
+      state.drafts.set(id, { kind: "new", from: m.from, subject: m.subject ?? "", html: m.body?.content ?? "", to: m.toRecipients ?? [], cc: m.ccRecipients ?? [], bcc: m.bccRecipients ?? [], attachments: [], modified: stamp(), conversationId: `conv-${id}` });
       state.sent.push({ kind: "draft-create", id });
       return reply(201, { id, subject: m.subject ?? "", conversationId: `conv-${id}`, internetMessageId: `<${id}@fake>` });
     }
@@ -604,6 +622,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const prefix = kind === "forward" ? "FW: " : "RE: ";
       const fields = {
         kind,
+        from: b.message?.from as Json | undefined,
         messageId: msg.id,
         conversationId: msg.conversationId,
         subject: prefix + msg.subject.replace(/^(re|fw):\s*/i, ""),
@@ -926,6 +945,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const b = await readBody(req);
       if ("subject" in b) d.subject = b.subject;
       if (b.body?.content !== undefined) d.html = b.body.content;
+      if (b.from) d.from = b.from;
       if (b.toRecipients) d.to = b.toRecipients;
       if (b.ccRecipients) d.cc = b.ccRecipients;
       if (b.bccRecipients) d.bcc = b.bccRecipients;
@@ -1034,6 +1054,51 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     return graphError(reply, 404, "NotFound", `No fake route for ${method} draft ${rest}`);
   }
 
+  // ---------- shared mailboxes ----------
+
+  /** What a shared mailbox answers to a request for what's at `path` in it. */
+  async function toShared(address: string, path: string, granted: string[], init: { method: string; headers?: Record<string, string>; body?: string }) {
+    const refuse = (status: number, code: string, message: string) => ({ status, contentType: "application/json", bytes: Buffer.from(JSON.stringify({ error: { code, message } })), text() { return this.bytes.toString(); } });
+    const box = sharedMailboxes.get(address);
+    const bare = path.split("?")[0];
+    if (!bare) {
+      // Someone's name is the directory's to tell.
+      if (!granted.includes("user.readbasic.all")) return refuse(403, "Authorization_RequestDenied", "Insufficient privileges to complete the operation.");
+      return box ? { ...refuse(200, "", ""), bytes: Buffer.from(JSON.stringify({ displayName: box.fake.account.displayName })) } : refuse(404, "Request_ResourceNotFound", "Resource does not exist.");
+    }
+    const sending = /\/(send|sendMail)$/.test(bare);
+    if (!granted.includes(sending ? "mail.send.shared" : "mail.readwrite.shared")) return refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+    if (!box) return refuse(404, "ErrorInvalidUser", `The requested user '${address}' is invalid.`);
+    // Someone else's calendar, contacts and settings need permissions the app doesn't ask for.
+    const inboxOnly = box.access === "inbox" && !/^\/mailFolders\/(inbox|AAMkAGI2-inbox)(\/|$)/i.test(decodeURIComponent(bare));
+    if (box.access === "none" || inboxOnly || !/^\/(mailFolders|messages|sendMail)(\/|$)/.test(bare)) return refuse(403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+    if (sending && !box.sendAs) return refuse(403, "ErrorSendAsDenied", "The user account which was used to submit this request does not have the right to send mail on behalf of the specified sending account. Cannot submit message.");
+    const token = "shared-mailbox";
+    box.fake.state.accessTokens.set(token, Date.now() + 3600_000);
+    const r = await fetch(`${box.fake.graphUrl}/me${path}`, { ...init, headers: { ...init.headers, authorization: `Bearer ${token}` } });
+    const contentType = r.headers.get("content-type") ?? "application/json";
+    let bytes = Buffer.from(await r.arrayBuffer());
+    // Its links lead back here.
+    if (contentType.includes("json")) bytes = Buffer.from(bytes.toString().replaceAll(`${box.fake.graphUrl}/me/`, `${origin}/v1.0/users/${address}/`));
+    return { status: r.status, contentType, bytes, text() { return this.bytes.toString(); } };
+  }
+
+  async function sharedRequest(req: IncomingMessage, url: URL, reply: Reply, address: string, path: string, granted: string[]) {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c);
+    const headers: Record<string, string> = {};
+    for (const k of ["prefer", "content-type"]) if (typeof req.headers[k] === "string") headers[k] = req.headers[k];
+    const r = await toShared(address, path + url.search, granted, { method: req.method ?? "GET", headers, body: chunks.length ? Buffer.concat(chunks).toString() : undefined });
+    reply.bytes(r.status, r.bytes, r.contentType);
+  }
+
+  /** Gives the account a shared mailbox to open. */
+  async function addSharedMailbox(who: { displayName: string; mail: string }, messages: GraphMessage[], { access = "full", sendAs = true }: Partial<Omit<SharedMailbox, "fake">> = {}): Promise<SharedMailbox> {
+    const box = { fake: await startFakeGraph({ account: who, mailbox: messages, calendar: [] }), access, sendAs };
+    sharedMailboxes.set(who.mail.toLowerCase(), box);
+    return box;
+  }
+
   /** PUT to an upload session URL. It's pre-authorized: a bearer token gets 401, like Graph. */
   async function uploadChunk(req: IncomingMessage, url: URL, reply: Reply) {
     const sid = url.pathname.split("/")[2];
@@ -1065,12 +1130,12 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
   let sentCount = 0;
   let createdCount = 0;
   /** Puts a copy of something you sent into Sent Items and logs it for assertions. */
-  function sendCopy(s: { id?: string; kind: string; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc?: Json[]; attachments?: FakeAttachment[] }) {
+  function sendCopy(s: { id?: string; kind: string; from?: Json; messageId?: string; conversationId?: string; subject: string; html: string; to: Json[]; cc: Json[]; bcc?: Json[]; attachments?: FakeAttachment[] }) {
     const id = s.id ?? `msg-sent-new-${++sentCount}`;
     const msg = makeMessage({
       id,
       conversationId: s.conversationId,
-      sender: ME,
+      sender: s.from ? [s.from.emailAddress.name ?? s.from.emailAddress.address, s.from.emailAddress.address] : ME,
       to: s.to.map((r) => [r.emailAddress?.name ?? r.emailAddress?.address, r.emailAddress?.address] as Sender),
       folder: "sentitems",
       subject: s.subject,
@@ -1089,7 +1154,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     state.messages.set(id, msg);
     change(id, "upsert");
     state.sent.push({
-      kind: s.kind, messageId: s.messageId, id, subject: s.subject, html: s.html, to: s.to, cc: s.cc, bcc: s.bcc ?? [],
+      kind: s.kind, from: s.from?.emailAddress?.address, messageId: s.messageId, id, subject: s.subject, html: s.html, to: s.to, cc: s.cc, bcc: s.bcc ?? [],
       attachments: attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: a.size, isInline: a.isInline, contentId: a.contentId, content: a.contentBytes })),
     });
   }
@@ -1491,7 +1556,9 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     graphUrl: `${origin}/v1.0`,
     authorityUrl: `${origin}/oauth`,
     clientId: CLIENT_ID,
+    account,
     state,
+    addSharedMailbox,
     /** Teams chats: `chats.receive(chatId, html, from)` is someone writing. */
     chats,
     /** Calls the control API, e.g. control("deliver", { subject: "Hi" }). */
@@ -1509,7 +1576,10 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     requestsSince(since = 0): RequestRecord[] {
       return state.requests.slice(since);
     },
-    close: () => new Promise<void>((r) => server.close(() => r())),
+    async close() {
+      for (const b of sharedMailboxes.values()) await b.fake.close();
+      await new Promise<void>((r) => server.close(() => r()));
+    },
   };
 }
 

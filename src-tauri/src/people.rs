@@ -62,11 +62,16 @@ pub async fn scopes_for(state: &AppState, account_id: i64) -> Result<Vec<String>
     let scopes: &[&str] = if account.provider == "google" {
         if is_gmail(&account.email) { &[GOOGLE_CONTACTS, GOOGLE_OTHER_CONTACTS] } else { &[GOOGLE_CONTACTS, GOOGLE_OTHER_CONTACTS, GOOGLE_DIRECTORY] }
     } else {
-        let me = graph_call(state, account_id, Method::GET, &format!("{}/me?$select=id", graph::base()), None, &[]).await?;
-        // Outlook.com accounts have short ids.
-        if me["id"].as_str().is_some_and(crate::commands::is_guid) { &[SCOPE_CONTACTS, SCOPE_DIRECTORY] } else { &[SCOPE_CONTACTS] }
+        if in_organisation(state, account_id).await? { &[SCOPE_CONTACTS, SCOPE_DIRECTORY] } else { &[SCOPE_CONTACTS] }
     };
     Ok(scopes.iter().map(|s| s.to_string()).collect())
+}
+
+/// Whether a Microsoft account is a work or school one.
+pub async fn in_organisation(state: &AppState, account_id: i64) -> Result<bool> {
+    let me = graph_call(state, account_id, Method::GET, &format!("{}/me?$select=id", graph::base()), None, &[]).await?;
+    // Outlook.com accounts have short ids.
+    Ok(me["id"].as_str().is_some_and(crate::commands::is_guid))
 }
 
 fn is_gmail(email: &str) -> bool {

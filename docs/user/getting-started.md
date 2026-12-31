@@ -30,6 +30,18 @@ Google shows **"Google hasn't verified this app"**, because PeetMail is for a sm
 
 Add more accounts under **Settings → Accounts** (**Ctrl+,**). They share one inbox; a coloured dot shows which account each message belongs to, and `account:work` in a search shows one account.
 
+### Shared mailboxes
+
+If your organisation gave you a shared mailbox, such as `support@` or `sales@`, or access to a colleague's mail, add it under **Settings → Accounts → Add shared mailbox** and type its address. Microsoft can't tell PeetMail which ones you have. The first time, your browser asks you to allow PeetMail to use shared mail; some organisations want an administrator to approve that. You need **Full Access** to the mailbox, and **Send As** or **Send on Behalf** to write from it.
+
+- **Give it its own tab** keeps its mail out of your **Inbox** tab. Without it, its mail joins yours there. Change or remove the tab under **Settings → Mail → Split inboxes**.
+- Replies go out from the shared mailbox's address, and a copy goes in its own Sent Items. For a new message, choose it in **From**.
+- What you do in it is done for everyone who uses it. Archiving, deleting, snoozing and marking as read all show for your colleagues, and so do drafts you leave there. Their drafts show in yours.
+- You aren't notified about its new mail unless you turn that on under **Settings → Notifications & startup**.
+- **Remove** takes it out of PeetMail and changes nothing in the mailbox.
+
+Its calendar isn't included, so an invitation sent to it can't be answered from PeetMail. Outlook.com and Gmail accounts don't have shared mailboxes.
+
 ## Find your way around
 
 Everything has a keyboard shortcut. The ones to start with:

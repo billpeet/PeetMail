@@ -209,7 +209,7 @@ async fn exchange(state: &AppState, j: &Joined) -> CallResult<Vec<String>> {
 async fn link_accounts(state: &AppState, j: &Joined) -> Result<()> {
     let accounts = state.db.with(|c| db::list_accounts(c))?;
     let now = chrono::Utc::now().timestamp();
-    for a in accounts.iter().filter(|a| a.signed_in) {
+    for a in accounts.iter().filter(|a| a.signed_in && a.shared_via.is_none()) {
         let key = store::link_key(a.id);
         let current = state.db.with(|c| db::get_setting(c, &key))?;
         let skip = match current.as_deref() {

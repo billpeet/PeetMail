@@ -151,7 +151,11 @@ pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<
         }
         state.db.with(|c| set_handoff(c, row, None))?;
     }
-    let (url, body) = draft_request(graph::base(), reply_to, d)?;
+    let (url, mut body) = draft_request(graph::base(), reply_to, d)?;
+    if let Some(from) = crate::shared_mailboxes::from(state, account_id)? {
+        let message = if d.kind == DraftKind::New { &mut body } else { &mut body["message"] };
+        message["from"] = from;
+    }
     let created = graph_call(state, account_id, Method::POST, &url, Some(&body), &[PREFER_IMMUTABLE]).await?;
     let h = Handoff::new(&created, true)?;
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;

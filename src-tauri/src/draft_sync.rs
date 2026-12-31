@@ -95,13 +95,16 @@ async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
     let base = graph::base();
     let a = row.account_id;
     let content = content_of(doc);
-    let fields = json!({
+    let mut fields = json!({
         "subject": doc.subject,
         "body": { "contentType": "HTML", "content": content.html },
         "toRecipients": recipients(&doc.to),
         "ccRecipients": recipients(&doc.cc),
         "bccRecipients": recipients(&doc.bcc),
     });
+    if let Some(from) = crate::shared_mailboxes::from(state, a)? {
+        fields["from"] = from;
+    }
     let mut rid = row.remote_id.clone();
     if let Some(r) = &rid {
         match graph_call(state, a, Method::PATCH, &format!("{base}/me/messages/{r}"), Some(&fields), &[PREFER_IMMUTABLE]).await {

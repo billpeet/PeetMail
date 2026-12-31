@@ -175,6 +175,7 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>, provider: Optio
 /// for granting a permission a feature needs (rooms). It must be the same account.
 #[tauri::command]
 pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, account_id: i64, add_scopes: Option<Vec<String>>) -> Result<Account> {
+    let account_id = state.signer(account_id)?;
     let account = state
         .db
         .with(|c| db::list_accounts(c))?
@@ -212,15 +213,69 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     Ok(Account { signed_in: true, ..account })
 }
 
+/// Adds a shared mailbox (shared_mailboxes.rs), opened with the account `owner_id`, which is asked
+/// for the permission in the browser the first time. `own_tab`: its mail gets a tab of its own
+/// rather than joining the Inbox one.
+#[tauri::command]
+pub async fn add_shared_mailbox(app: AppHandle, state: State<'_, AppState>, owner_id: i64, address: String, own_tab: bool) -> Result<Account> {
+    use crate::shared_mailboxes as shared;
+    let address = shared::parse_address(&address)?;
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    let owner = accounts
+        .iter()
+        .find(|a| a.id == owner_id && a.provider == "microsoft" && a.shared_via.is_none())
+        .cloned()
+        .ok_or_else(|| AppError::Other("Shared mailboxes are opened with a Microsoft 365 account.".into()))?;
+    if accounts.iter().any(|a| a.email.eq_ignore_ascii_case(&address)) {
+        return Err(AppError::Other(format!("{address} is already in PeetMail.")));
+    }
+    if !shared::allowed(&state, owner_id).await? {
+        if !crate::people::in_organisation(&state, owner_id).await? {
+            return Err(AppError::Other("Only work and school accounts have shared mailboxes, and this is a personal one.".into()));
+        }
+        reconnect_account(app.clone(), state.clone(), owner_id, Some(shared::SCOPES.map(String::from).to_vec())).await?;
+    }
+    let name = shared::look(&state, owner_id, &address).await?;
+    let account = state.db.with(|c| shared::remember(c, &owner, &address, name.as_deref()))?;
+    if own_tab {
+        let mut splits = load_splits(&state)?;
+        let query = shared::split_query(&address);
+        if !splits.iter().any(|s| s.query == query) {
+            // First, so a split such as Other doesn't take its mail.
+            let name = account.display_name.clone().unwrap_or_else(|| address.split('@').next().unwrap_or(&address).to_string());
+            splits.insert(0, Split { id: None, name, query });
+            let clean = clean_splits(splits);
+            state.db.with(|c| items::save_ordered(c, SPLIT_PREFIX, &clean))?;
+        }
+    }
+    crate::crash::refresh_known(&state.db);
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = mail::sync_all(&app2).await;
+    });
+    Ok(account)
+}
+
+/// Turns notifications for a shared mailbox's new mail on or off.
+#[tauri::command]
+pub fn set_shared_mailbox_notify(state: State<'_, AppState>, account_id: i64, on: bool) -> Result<()> {
+    state.db.with(|c| {
+        let account = db::list_accounts(c)?.into_iter().find(|a| a.id == account_id).ok_or_else(|| AppError::Other("no such account".into()))?;
+        crate::shared_mailboxes::set_notify(c, &account, on)
+    })
+}
+
 /// Whether an account lets PeetMail see its saved contacts and its organisation's directory.
 #[tauri::command]
 pub async fn people_access(state: State<'_, AppState>, account_id: i64) -> Result<crate::people::Access> {
-    crate::people::access(&state, account_id).await
+    // A shared mailbox's messages are written by you, to the people you know.
+    crate::people::access(&state, state.signer(account_id)?).await
 }
 
 /// Asks the user to let PeetMail see them, in the browser, and fetches the contacts.
 #[tauri::command]
 pub async fn connect_people(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<crate::people::Access> {
+    let account_id = state.signer(account_id)?;
     let scopes = crate::people::scopes_for(&state, account_id).await?;
     reconnect_account(app, state.clone(), account_id, Some(scopes)).await?;
     crate::people::connected(&state, account_id).await
@@ -229,7 +284,7 @@ pub async fn connect_people(app: AppHandle, state: State<'_, AppState>, account_
 /// People in the account's organisation (`suggest_contacts` has everyone known here).
 #[tauri::command]
 pub async fn search_people(state: State<'_, AppState>, account_id: i64, text: String) -> Result<Vec<Contact>> {
-    crate::people::search(&state, account_id, &text).await
+    crate::people::search(&state, state.signer(account_id)?, &text).await
 }
 
 /// An account's out-of-office replies on its server, if it lets PeetMail see them.
@@ -256,19 +311,37 @@ pub async fn set_out_of_office(state: State<'_, AppState>, account_id: i64, chan
 /// this PC just stops offering it.
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>, account_id: i64, everywhere: Option<bool>) -> Result<()> {
-    let account = state.db.with(|c| db::list_accounts(c))?.into_iter().find(|a| a.id == account_id);
-    if let Some(a) = &account {
-        state.db.with(|c| {
-            if everywhere == Some(true) {
-                crate::sync::accounts::forget_everywhere(c, &a.provider, &a.email)
-            } else {
-                crate::sync::accounts::forget_here(c, &a.provider, &a.email)
-            }
-        })?;
-    }
+    let everywhere = everywhere == Some(true);
+    state.db.with(|c| forget_account(c, account_id, everywhere))?;
     let gone = remove_account(&state, account_id).await;
     crate::chat::live::accounts_changed(&app);
     gone
+}
+
+/// What signing an account out does to the settings about it, and about its shared mailboxes.
+fn forget_account(c: &mut rusqlite::Connection, account_id: i64, everywhere: bool) -> Result<()> {
+    use crate::sync::accounts::{forget_everywhere, forget_here, SHARED};
+    let syncs = db::get_setting(c, crate::sync::store::KEY_SECRET)?.is_some();
+    let going = db::list_accounts(c)?.into_iter().filter(|a| a.id == account_id || a.shared_via == Some(account_id));
+    for a in going {
+        let provider = if a.shared_via.is_some() { SHARED } else { a.provider.as_str() };
+        if everywhere {
+            forget_everywhere(c, provider, &a.email)?;
+        } else if a.id == account_id {
+            // Its shared mailboxes aren't offered without it anyway, and are again with it.
+            forget_here(c, provider, &a.email)?;
+        }
+        // Its tab would stay empty. Splits sync, so not while another PC may still use it.
+        if a.shared_via.is_some() && (everywhere || !syncs) {
+            let query = crate::shared_mailboxes::split_query(&a.email);
+            let splits = items::load_ordered::<StoredSplit>(c, SPLIT_PREFIX)?;
+            let left: Vec<_> = splits.iter().filter(|(_, s)| s.query != query).cloned().collect();
+            if left.len() < splits.len() {
+                items::save_ordered(c, SPLIT_PREFIX, &left)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Removes an account and everything kept for it on this PC.
@@ -1706,7 +1779,7 @@ pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String, 
     let range = crate::calendar::Range { from: utc(&from)?, to: utc(&to)?, from_date, to_date };
     let accounts = state.db.with(|c| db::list_accounts(c))?;
     let mut failed = Vec::new();
-    for a in accounts.iter().filter(|a| a.signed_in) {
+    for a in accounts.iter().filter(|a| a.signed_in && a.shared_via.is_none()) {
         if let Err(e) = crate::calendar::fetch_range(&state, a, &range).await {
             log::warn!("days outside the synced calendar failed for account {}: {e}", a.id);
             failed.push(a.email.clone());
@@ -1729,7 +1802,7 @@ pub fn create_event(
     event.details.stamp_meeting_request();
     let created = state.db.with(|c| {
         let accounts = db::list_accounts(c)?;
-        let me = accounts.iter().find(|a| a.id == account_id).ok_or_else(|| AppError::Other("unknown account".into()))?;
+        let me = accounts.iter().find(|a| a.id == account_id && a.shared_via.is_none()).ok_or_else(|| AppError::Other("unknown account".into()))?;
         crate::calendar::create(c, account_id, &event, (&me.email, me.display_name.as_deref()))
     })?;
     outbox::emit_status(&app, &state);
@@ -1950,6 +2023,8 @@ pub async fn open_file(app: &AppHandle, path: &std::path::Path, name: &str) -> R
 
 #[cfg(test)]
 mod tests {
+    use crate::{db, items};
+
     #[test]
     fn file_bytes_arrive_raw_or_as_androids_json_array() {
         use tauri::ipc::InvokeBody;
@@ -2009,6 +2084,41 @@ mod tests {
         assert!(clean_snippets(vec![snip("a", "x"), snip("A", "y")]).unwrap_err().to_string().contains("already"));
         assert!(clean_snippets(vec![snip("", "body only")]).unwrap_err().to_string().contains("needs a name"));
         assert!(clean_snippets(vec![snip("two words", "x")]).unwrap_err().to_string().contains("spaces"));
+    }
+
+    #[test]
+    fn signing_out_takes_the_shared_mailboxes_tab_unless_another_pc_may_use_it() {
+        use crate::shared_mailboxes as shared;
+        let set_up = |c: &mut rusqlite::Connection| -> crate::error::Result<(i64, i64)> {
+            let own = db::upsert_account(c, "microsoft", "sam@contoso.com", None, b"t")?;
+            let mailbox = shared::remember(c, &own, "support@contoso.com", None)?;
+            let split = |n: &str, q: &str| (n.to_lowercase(), super::StoredSplit { name: n.into(), query: q.into() });
+            items::save_ordered(c, super::SPLIT_PREFIX, &[split("Support", "account:support@contoso.com"), split("Other", "is:other")])?;
+            Ok((own.id, mailbox.id))
+        };
+        let tabs = |c: &rusqlite::Connection| -> crate::error::Result<Vec<String>> { Ok(items::load_ordered::<super::StoredSplit>(c, super::SPLIT_PREFIX)?.into_iter().map(|(_, s)| s.name).collect()) };
+        // (signs out the owner, settings sync is on, everywhere) -> (tabs left, still on the list)
+        for (owner, syncs, everywhere, left, listed) in [
+            (false, false, false, vec!["Other"], true),
+            (true, false, false, vec!["Other"], true),
+            (false, true, false, vec!["Support", "Other"], true),
+            (true, true, true, vec!["Other"], false),
+            (false, true, true, vec!["Other"], false),
+        ] {
+            db::Db::open_in_memory()
+                .unwrap()
+                .with(|c| {
+                    let (own, mailbox) = set_up(c)?;
+                    if syncs {
+                        db::set_setting(c, crate::sync::store::KEY_SECRET, "sealed")?;
+                    }
+                    super::forget_account(c, if owner { own } else { mailbox }, everywhere)?;
+                    assert_eq!(tabs(c)?, left, "{owner} {syncs} {everywhere}");
+                    assert_eq!(shared::stored(c, "support@contoso.com")?.is_some(), listed);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 
     #[test]

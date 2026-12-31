@@ -69,7 +69,7 @@ pub fn status_of(state: &AppState) -> Result<Status> {
         accounts: accounts
             .into_iter()
             .zip(links)
-            .filter(|(a, _)| a.signed_in)
+            .filter(|(a, _)| a.signed_in && a.shared_via.is_none())
             .map(|(a, link)| AccountLink {
                 account_id: a.id,
                 email: a.email,
@@ -140,7 +140,7 @@ pub async fn settings_sync_connect(app: AppHandle, state: State<'_, AppState>, s
             if health.protocol > client::PROTOCOL_VERSION { "PeetMail" } else { "the server" }
         )));
     }
-    let accounts: Vec<_> = state.db.with(|c| db::list_accounts(c))?.into_iter().filter(|a| a.signed_in).collect();
+    let accounts: Vec<_> = state.db.with(|c| db::list_accounts(c))?.into_iter().filter(|a| a.signed_in && a.shared_via.is_none()).collect();
     if accounts.is_empty() {
         return Err(AppError::Other("Add a mail account first: it's how you sign in to sync.".into()));
     }

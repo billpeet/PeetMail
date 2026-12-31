@@ -151,5 +151,5 @@ export class PeopleSearch {
 export function refusal(e: unknown): string | null {
   const msg = String(e);
   if (msg.endsWith("cancelled")) return null;
-  return /AADSTS90094|AADSTS65001|admin|access_denied/i.test(msg) ? "Your organisation needs an admin to approve this." : msg;
+  return /AADSTS90094|AADSTS65001|admin(istrator)? (approval|consent)|access_denied/i.test(msg) ? "Your organisation needs an admin to approve this." : msg;
 }

@@ -15,7 +15,7 @@ use url::Url;
 use crate::db::{self, Account, Folder, MessageUpsert};
 use crate::error::{AppError, Result};
 use crate::graph::{self, Again, PREFER_IMMUTABLE};
-use crate::{outbox, sanitize};
+use crate::{outbox, sanitize, shared_mailboxes};
 use crate::state::AppState;
 
 const MESSAGE_FIELDS: &str = "id,conversationId,subject,from,toRecipients,ccRecipients,receivedDateTime,\
@@ -55,7 +55,8 @@ pub async fn fetch_profile(http: &reqwest::Client, token: &str) -> Result<(Strin
     Ok((email, me["displayName"].as_str().map(String::from)))
 }
 
-/// Graph request with the account's token. A 401 means the token was revoked or expired
+/// Graph request with the account's token, for its mailbox (`/me/`, also for a shared one: see
+/// shared_mailboxes.rs). A 401 means the token was revoked or expired
 /// early (password change, admin action, clock skew), so drop it, refresh, and retry once.
 pub async fn graph_call(
     state: &AppState,
@@ -65,6 +66,7 @@ pub async fn graph_call(
     body: Option<&Value>,
     prefer: &[&str],
 ) -> Result<Value> {
+    let url = &*shared_mailboxes::mailbox_url(state, account_id, url)?;
     let token = state.access_token(account_id).await?;
     match graph::request(&state.http, &token, method.clone(), url, body, prefer).await {
         Err(AppError::Graph { status: 401, .. }) => {
@@ -81,6 +83,7 @@ pub async fn graph_call(
 /// 401 always: that's a clear no.)
 #[allow(clippy::too_many_arguments)]
 pub async fn graph_call_again(state: &AppState, account_id: i64, method: Method, url: &str, body: Option<&Value>, prefer: &[&str], again: Again) -> Result<Value> {
+    let url = &*shared_mailboxes::mailbox_url(state, account_id, url)?;
     let token = state.access_token(account_id).await?;
     match graph::request_again(&state.http, &token, method.clone(), url, body, prefer, again).await {
         Err(AppError::Graph { status: 401, .. }) => {
@@ -97,6 +100,7 @@ async fn graph_get(state: &AppState, account_id: i64, url: &str, prefer: &[&str]
 }
 
 pub async fn graph_bytes(state: &AppState, account_id: i64, url: &str) -> Result<Vec<u8>> {
+    let url = &*shared_mailboxes::mailbox_url(state, account_id, url)?;
     let token = state.access_token(account_id).await?;
     match graph::get_bytes(&state.http, &token, url).await {
         Err(AppError::Graph { status: 401, .. }) => {
@@ -219,7 +223,9 @@ async fn sync_account(app: &Core, state: &AppState, account: &Account) -> Result
         Ok(false) => {}
         Err(e) => log::warn!("drafts sync failed for account {}: {e}", account.id),
     }
-    crate::people::keep_fresh(state, account.id).await;
+    if account.shared_via.is_none() {
+        crate::people::keep_fresh(state, account.id).await;
+    }
     Ok(())
 }
 
@@ -236,8 +242,12 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         }
         return Ok(());
     }
-    let complete = sync_mail(app, state, account.id).await?;
+    let shared = account.shared_via.is_some();
+    let complete = sync_mail(app, state, account.id).await.map_err(|e| if shared { shared_mailboxes::explain(e) } else { e })?;
     state.db.with(|c| if complete { db::set_mail_checked(c, account.id, began) } else { db::set_mail_partly_checked(c, account.id, began) })?;
+    if shared {
+        return Ok(());
+    }
     // Calendar problems (e.g. a tenant that blocks calendar access) mustn't stop mail.
     if let Err(e) = traced("sync.calendar", vec![attr(Key::Provider, "microsoft")], crate::calendar::sync_account(app, state, account.id)).await {
         log::warn!("calendar sync failed for {}: {e}", account.email);
@@ -285,6 +295,9 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     use crate::telemetry::{attr, traced, Key};
     let began = state.db.with(|c| db::resyncs(c))?;
     let mut complete = true;
+    // Someone can share just their inbox with you.
+    let shared = state.db.with(|c| db::shared_address(c, account_id))?.is_some();
+    let out_of_bounds = |e: &AppError, role: &str| shared && role != "inbox" && matches!(e, AppError::Graph { status: 403 | 404, .. });
     for (role, name) in SYNCED_FOLDERS {
         let folder = match ensure_folder(state, account_id, role, name).await {
             Ok(f) => f,
@@ -292,9 +305,17 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
                 log::info!("no {role} folder for account {account_id}, not syncing it");
                 continue;
             }
+            Err(e) if out_of_bounds(&e, role) => {
+                log::info!("the {role} folder of shared mailbox {account_id} can't be opened, not syncing it");
+                continue;
+            }
             Err(e) => return Err(e),
         };
-        complete &= traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await?;
+        match traced("sync.folder", vec![attr(Key::Folder, *role)], sync_folder(app, state, account_id, &folder, began)).await {
+            Ok(all) => complete &= all,
+            Err(e) if out_of_bounds(&e, role) => log::info!("the {role} folder of shared mailbox {account_id} can't be opened any more"),
+            Err(e) => return Err(e),
+        }
     }
 
     // Trouble listing them mustn't stop the rest; the next sync tries again.

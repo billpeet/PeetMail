@@ -123,7 +123,7 @@ async fn has_access(state: &AppState, account_id: i64) -> Result<bool> {
 async fn connected(state: &AppState) -> Result<Vec<i64>> {
     let mut out = Vec::new();
     for a in state.db.with(|c| db::list_accounts(c))? {
-        if a.provider == "microsoft" && a.signed_in && has_access(state, a.id).await? {
+        if a.provider == "microsoft" && a.signed_in && a.shared_via.is_none() && has_access(state, a.id).await? {
             out.push(a.id);
         }
     }
@@ -134,7 +134,7 @@ async fn connected(state: &AppState) -> Result<Vec<i64>> {
 pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     let mut out = Vec::new();
     for a in state.db.with(|c| db::list_accounts(c))? {
-        if a.provider == "microsoft" && a.signed_in {
+        if a.provider == "microsoft" && a.signed_in && a.shared_via.is_none() {
             let connected = has_access(state, a.id).await?;
             let id = AccountId::teams(a.id);
             let unread = if connected { state.chats.unread(&id.key(state)?)? } else { 0 };

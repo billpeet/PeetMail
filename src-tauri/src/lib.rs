@@ -50,6 +50,7 @@ mod screen;
 mod scrub;
 mod secure;
 mod server_search;
+mod shared_mailboxes;
 mod state;
 mod support;
 mod sync;
@@ -575,6 +576,8 @@ pub fn run() {
             commands::sign_in,
             commands::cancel_sign_in,
             commands::sign_out,
+            commands::add_shared_mailbox,
+            commands::set_shared_mailbox_notify,
             commands::list_folders,
             commands::list_threads,
             commands::get_thread,

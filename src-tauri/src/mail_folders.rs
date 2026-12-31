@@ -204,6 +204,7 @@ async fn batch(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec
 
 /// One `$batch`: each answer's status, body and `Retry-After`.
 async fn batch_once(state: &AppState, account_id: i64, urls: &[String]) -> Result<Vec<(u16, Value, Option<u64>)>> {
+    let urls: Vec<_> = urls.iter().map(|url| crate::shared_mailboxes::mailbox_url(state, account_id, url)).collect::<Result<_>>()?;
     let requests: Vec<Value> = urls
         .iter()
         .enumerate()

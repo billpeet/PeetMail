@@ -144,6 +144,8 @@ describe("PeopleSearch", () => {
     expect(p.error).toContain("admin to approve");
     expect(p.asking).toBe(true);
     expect(refusal("sign-in failed: cancelled")).toBeNull();
+    // An address isn't an administrator.
+    expect(refusal("You can't open admin@x.com.")).toBe("You can't open admin@x.com.");
   });
 
   it("remembers the name of someone picked from the directory", () => {

@@ -170,8 +170,8 @@ pub fn database_summary(c: &rusqlite::Connection) -> Result<Value> {
     }
 
     let accounts: Vec<Value> = c
-        .prepare("SELECT provider, oauth_app, token_blob IS NOT NULL FROM accounts ORDER BY id")?
-        .query_map([], |r| Ok(json!({ "provider": r.get::<_, String>(0)?, "app": r.get::<_, String>(1)?, "signedIn": r.get::<_, bool>(2)? })))?
+        .prepare("SELECT provider, oauth_app, id IN (SELECT id FROM signed_in), shared_via IS NOT NULL FROM accounts ORDER BY id")?
+        .query_map([], |r| Ok(json!({ "provider": r.get::<_, String>(0)?, "app": r.get::<_, String>(1)?, "signedIn": r.get::<_, bool>(2)?, "shared": r.get::<_, bool>(3)? })))?
         .collect::<rusqlite::Result<_>>()?;
     let outbox: Vec<Value> = c
         .prepare("SELECT json_extract(op, '$.type'), status, COUNT(*), MAX(attempts) FROM outbox GROUP BY 1, 2 ORDER BY 1, 2")?
@@ -432,7 +432,7 @@ mod tests {
             .unwrap();
         let text = v.to_string();
         assert_eq!(v["integrity"], "ok");
-        assert_eq!(v["accounts"], json!([{ "provider": "microsoft", "app": "custom", "signedIn": true }]));
+        assert_eq!(v["accounts"], json!([{ "provider": "microsoft", "app": "custom", "signedIn": true, "shared": false }]));
         assert_eq!(v["settings"]["cache_days"], "90");
         assert_eq!(v["settings"]["split:*"], 2, "the default Other split and Boss, counted");
         assert_eq!(v["settings"]["signature:*"], 1);

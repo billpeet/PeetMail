@@ -6,6 +6,7 @@ import type { Page } from "@playwright/test";
 import { test, expect, openSettings, waitForSyncIdle } from "./fixtures";
 import { launchApp, signIn, type LaunchedApp } from "../harness/app.ts";
 import { WORK_ACCOUNT } from "../harness/fake-pair.ts";
+import { makeMessage } from "../harness/fixtures.ts";
 import { startSyncServer, type SyncServer } from "../harness/sync-server.ts";
 
 const PASSPHRASE = "correct horse battery staple";
@@ -192,6 +193,47 @@ it("plain http is only for this PC, and an address that isn't a sync server says
   await a.getByTestId("sync-server").fill(fake.authorityUrl.replace(/\/oauth$/, ""));
   await a.getByTestId("sync-connect").click();
   await expect(a.getByTestId("sync-error")).toContainText("isn't a PeetMail sync server");
+});
+
+it("a shared mailbox added on one PC is offered on the other with its tab, and removing it everywhere takes both", async ({ inbox: a, fake, server }) => {
+  const SUPPORT = { displayName: "Support", mail: "support@peetmail.test" };
+  await fake.addSharedMailbox(SUPPORT, [makeMessage({ id: "support-1", conversationId: "support-conv", sender: ["Ana Ruiz", "ana@fabrikam.io"], to: [[SUPPORT.displayName, SUPPORT.mail]], subject: "Printer on fire", receivedAt: Date.now() - 3_600_000 })]);
+  const mailbox = (page: Page) => page.locator(`[data-testid=account-row][data-email="${SUPPORT.mail}"]`);
+  const tab = (page: Page) => page.getByTestId("split-tab").filter({ hasText: "Support" });
+  await turnOnFirst(a, server);
+  await openSettings(a, "accounts");
+  await a.getByTestId("shared-add").click();
+  await a.getByTestId("shared-address").fill(SUPPORT.mail);
+  await a.getByTestId("shared-save").click();
+  await expect(mailbox(a)).toBeVisible({ timeout: 15_000 });
+  await syncSettings(a);
+
+  const b = await secondDevice(fake);
+  try {
+    await connectExisting(b.page, server);
+    await unlock(b.page, PASSPHRASE);
+    await expect(b.page.getByTestId("toast")).toContainText(`${SUPPORT.mail} is on your other PC. Add here`, { timeout: 15_000 });
+    await b.page.keyboard.press("Escape");
+    await openSettings(b.page, "accounts");
+    await expect(b.page.getByTestId("synced-account")).toHaveCount(1);
+    await b.page.getByTestId("synced-account-signin").click();
+    await expect(mailbox(b.page)).toHaveAttribute("data-shared", "true", { timeout: 15_000 });
+    await expect(b.page.getByTestId("synced-account")).toHaveCount(0);
+    await b.page.keyboard.press("Escape");
+    await expect(tab(b.page)).toHaveCount(1);
+
+    await mailbox(a).getByTestId("account-signout").click();
+    await mailbox(a).getByTestId("account-signout-everywhere").click();
+    await expect(mailbox(a)).toHaveCount(0);
+    await syncSettings(a);
+    await syncSettings(b.page);
+    await expect(tab(b.page)).toHaveCount(0, { timeout: 15_000 });
+    await openSettings(b.page, "accounts");
+    await expect(b.page.getByTestId("account-row")).toHaveCount(1);
+    await expect(b.page.getByTestId("synced-account")).toHaveCount(0);
+  } finally {
+    await b.close();
+  }
 });
 
 it.describe("with two accounts", () => {

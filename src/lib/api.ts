@@ -15,6 +15,10 @@ export type Account = {
   signedIn: boolean;
   /** The OAuth app it signed in with: the one built into this build, or the user's own. */
   oauthApp: OAuthApp;
+  /** A shared mailbox: the account it's opened with. It has mail, but no calendar, chat or contacts of its own. */
+  sharedVia: number | null;
+  /** Its new mail is announced (as Settings > Notifications says). Off for a shared mailbox until asked for. */
+  notify: boolean;
 };
 
 /** "builtin": the app compiled into this build. "custom": the user's own (Settings → Advanced). */
@@ -365,6 +369,9 @@ export const api = {
   setGoogleClient: (clientId: string, clientSecret: string | null) => invoke<void>("set_google_client", { clientId, clientSecret }),
   cancelSignIn: () => invoke<void>("cancel_sign_in"),
   /** `everywhere` (settings sync): sign it out on every PC that syncs, not just this one. */
+  /** Adds a shared mailbox, opened with the account `ownerId` (which asks for the permission in the browser the first time). */
+  addSharedMailbox: (ownerId: number, address: string, ownTab: boolean) => invoke<Account>("add_shared_mailbox", { ownerId, address, ownTab }),
+  setSharedMailboxNotify: (accountId: number, on: boolean) => invoke<void>("set_shared_mailbox_notify", { accountId, on }),
   signOut: (accountId: number, everywhere = false) => invoke<void>("sign_out", { accountId, everywhere }),
   listFolders: (accountId: number) => invoke<Folder[]>("list_folders", { accountId }),
   /** Folders to open or move mail to, in every signed-in account. */
@@ -719,14 +726,14 @@ export type SyncConnected = { next: "join" | "create"; accounts: { id: number; e
 export type SyncDevice = { id: number; name: string; createdAt: string; lastSeenAt: string; current: boolean };
 export type SyncIdentity = { id: number; provider: "microsoft" | "google"; email: string | null; linkedAt: string };
 
-/** An account another PC syncs that this one doesn't have. */
-export type ElsewhereAccount = { provider: Provider; email: string; oauthApp: OAuthApp; displayName: string | null };
+/** An account or shared mailbox another PC syncs that this one doesn't have. `via`: the account that opens the mailbox. */
+export type ElsewhereAccount = { provider: Provider | "shared"; email: string; oauthApp: OAuthApp; displayName: string | null; via: string | null };
 
 export const settingsSyncApi = {
   status: () => invoke<SettingsSyncStatus>("settings_sync_status"),
   /** Accounts on other PCs that sync, not on this one (none while sync is off). */
   elsewhere: () => invoke<ElsewhereAccount[]>("synced_accounts"),
-  dismissElsewhere: (provider: Provider, email: string) => invoke<void>("dismiss_synced_account", { provider, email }),
+  dismissElsewhere: (provider: ElsewhereAccount["provider"], email: string) => invoke<void>("dismiss_synced_account", { provider, email }),
   connect: (server: string) => invoke<SyncConnected>("settings_sync_connect", { server }),
   /** The passphrase or the recovery key. */
   join: (secret: string) => invoke<SettingsSyncStatus>("settings_sync_join", { secret }),

@@ -195,14 +195,21 @@ class MailStore {
   boot = $state<Bootstrap | null>(null);
   /** Signed-in accounts; their inboxes make up the unified inbox. */
   accounts = $derived(this.boot?.accounts.filter((a) => a.signedIn) ?? []);
-  /** The first signed-in account: the default for new mail and events. */
-  account = $derived(this.accounts[0] ?? null);
+  /** Those you sign in to yourself: the ones with a calendar, contacts and chat. The rest are shared mailboxes. */
+  ownAccounts = $derived(this.accounts.filter((a) => !a.sharedVia));
+  /** The first of them: the default for new mail and events. */
+  account = $derived(this.ownAccounts[0] ?? null);
 
   accountOf(id: number) {
     return this.boot?.accounts.find((a) => a.id === id) ?? null;
   }
 
-  /** True for any of your own addresses. */
+  /** The account a shared mailbox is opened with; any other account is its own. */
+  ownerOf(id: number) {
+    const a = this.accountOf(id);
+    return a?.sharedVia ? this.accountOf(a.sharedVia) : a;
+  }
+
   /** The signature settings for an account, if it has any. */
   signatureOf(accountId: number): Signature | null {
     const email = this.accountOf(accountId)?.email.toLowerCase();
@@ -214,6 +221,7 @@ class MailStore {
     return startingSignature(this.signatureOf(accountId), kind);
   }
 
+  /** True for any of your own addresses. */
   isMe(address: string | null | undefined): boolean {
     const a = address?.toLowerCase();
     return !!a && (this.boot?.accounts.some((x) => x.email.toLowerCase() === a) ?? false);
@@ -222,6 +230,16 @@ class MailStore {
   /** Accounts toggled off in the footer legend (still signed in). */
   get hiddenIds(): number[] {
     return visibility.among(this.accounts.map((a) => a.id));
+  }
+
+  /** Announce a shared mailbox's new mail, or don't. */
+  async setSharedNotify(id: number, on: boolean) {
+    try {
+      await api.setSharedMailboxNotify(id, on);
+      if (this.boot) this.boot = { ...this.boot, accounts: this.boot.accounts.map((a) => (a.id === id ? { ...a, notify: on } : a)) };
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
   }
 
   /** Footer legend click: hide or show an account's mail and events. */
@@ -651,15 +669,16 @@ class MailStore {
   /** Settings another device changed (settings sync): shows their new values. */
   async reloadSettings(keys: string[]) {
     if (!this.boot) return;
-    if (keys.some((k) => k.startsWith("account:"))) {
+    if (keys.some((k) => /^(account|shared_mailbox):/.test(k))) {
       // An account added on another PC is offered here (once, as it arrives); one signed out
       // everywhere has gone from this PC too.
       const before = new Set(this.elsewhere.map((a) => `${a.provider}:${a.email}`));
       await this.init();
-      const arrived = this.elsewhere.filter((a) => !before.has(`${a.provider}:${a.email}`) && keys.includes(`account:${a.provider}:${a.email}`));
+      const key = (a: ElsewhereAccount) => (a.provider === "shared" ? `shared_mailbox:${a.email}` : `account:${a.provider}:${a.email}`);
+      const arrived = this.elsewhere.filter((a) => !before.has(`${a.provider}:${a.email}`) && keys.includes(key(a)));
       if (arrived.length) {
         const who = arrived.length === 1 ? arrived[0].email : `${arrived.length} accounts`;
-        this.showToast({ text: `${who} ${arrived.length === 1 ? "is" : "are"} on your other PC. Sign in here from Settings → Accounts.` });
+        this.showToast({ text: `${who} ${arrived.length === 1 ? "is" : "are"} on your other PC. ${arrived.every((a) => a.provider === "shared") ? "Add" : "Sign in"} here from Settings → Accounts.` });
       }
       return;
     }

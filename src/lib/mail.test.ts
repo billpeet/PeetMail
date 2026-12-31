@@ -44,6 +44,20 @@ type ComposerState = import("./mail.svelte").ComposerState;
 
 const row = (id: string) => ({ accountId: 1, conversationId: id, sortAt: "2026-10-28T00:00:00Z", messageId: 1 }) as never;
 
+describe("shared mailboxes", () => {
+  it("write from their address, but aren't where new mail and events start", () => {
+    const account = (id: number, email: string, sharedVia: number | null) => ({ id, provider: "microsoft", email, displayName: null, signedIn: true, sharedVia });
+    // A lower id than its own account's: ids are used again.
+    mail.boot = { accounts: [account(1, "support@b.c", 2), account(2, "a@b.c", null)], preferences: {} } as never;
+    expect(mail.accounts.map((a) => a.id)).toEqual([1, 2]);
+    expect(mail.ownAccounts.map((a) => a.id)).toEqual([2]);
+    expect(mail.account?.email).toBe("a@b.c");
+    expect(mail.ownerOf(1)?.id).toBe(2);
+    expect(mail.ownerOf(2)?.id).toBe(2);
+    expect(mail.isMe("Support@b.c")).toBe(true);
+  });
+});
+
 describe("list refresh", () => {
   it("keeps a selection moved while the refresh was in flight", async () => {
     mail.boot = { accounts: [{ id: 1, provider: "microsoft", email: "a@b.c", displayName: null, signedIn: true }], preferences: {} } as never;

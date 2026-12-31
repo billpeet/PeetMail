@@ -10,7 +10,7 @@ Settings, signatures, snippets, splits, the list of accounts and (later) shared 
 | 2 Sync server | Done (image built in CI, not yet published) |
 | 3 Client sync and Settings → Sync | Done (Microsoft accounts tested end to end; Google untested, see Risks) |
 | 4 Synced account list | Done |
-| 5 Shared mailboxes and send-as | Not started (feature itself is new, see PLAN.md Tier 3) |
+| 5 Shared mailboxes and send-as | Shared mailboxes done; send-as addresses not started (PLAN.md, Tier 3) |
 
 ## Decisions
 
@@ -235,7 +235,9 @@ The engine, crypto, Settings → Sync (server URL, connect, then unlock with the
 
 ### Stage 5: shared mailboxes and send-as
 
-The feature from PLAN.md Tier 3, with its per-account configuration stored as synced items from the start (`shared_mailboxes:<address>`, `send_as:<address>`). Planned separately when it starts.
+A shared mailbox is one item, `shared_mailbox:<lowercase address>` = `{via, name, notify}`: `via` is the address of the account it's opened with, `notify` whether its new mail is announced. It joins the list of accounts from stage 4: `elsewhere` offers it (as provider `shared`) on a PC that has the `via` account, **Remove** asks **This PC only** or **Everywhere**, and a tombstone takes it off a PC that has it. Its tab is an ordinary split, so it arrives with the splits; removing the mailbox removes the tab too, unless that is for this PC only while sync is on, as another PC may still use it. Signing out the `via` account takes its shared mailboxes along.
+
+Send-as addresses (`send_as:<address>`) aren't started.
 
 ## Risks and open questions
 

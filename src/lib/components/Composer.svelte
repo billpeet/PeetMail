@@ -543,7 +543,7 @@
   });
 
   // ----- contact suggestions for the field being typed in -----
-  const people = new PeopleSearch(() => from);
+  const people = new PeopleSearch(() => mail.ownerOf(from)?.id ?? from);
   type Field = "to" | "cc" | "bcc";
   let field = $state<Field | null>(null);
 
@@ -637,7 +637,7 @@
 
 {#snippet suggestionList(which: Field)}
   {#if field === which}
-    <PeopleSuggestions {people} account={mail.accountOf(from)} testid="contact-suggestions" onpick={(c) => accept(which, c)} />
+    <PeopleSuggestions {people} account={mail.ownerOf(from)} testid="contact-suggestions" onpick={(c) => accept(which, c)} />
   {/if}
 {/snippet}
 

@@ -324,6 +324,11 @@ impl AppState {
         secure::protect(&serde_json::to_vec(tokens)?)
     }
 
+    /// The account whose tokens this one uses: a shared mailbox has none of its own.
+    pub fn signer(&self, account_id: i64) -> Result<i64> {
+        self.db.with(|c| db::signs_in_as(c, account_id))
+    }
+
     pub async fn remember_tokens(&self, account_id: i64, tokens: TokenSet) {
         self.tokens.lock().await.insert(account_id, tokens);
         self.refused.lock().unwrap_or_else(|e| e.into_inner()).remove(&account_id);
@@ -332,6 +337,7 @@ impl AppState {
     /// Marks the cached access token as expired so the next call refreshes it.
     /// Loads from the DB first so the refresh token survives.
     pub async fn invalidate_access_token(&self, account_id: i64) {
+        let account_id = self.signer(account_id).unwrap_or(account_id);
         let mut cache = self.tokens.lock().await;
         if let Some(t) = cache.get_mut(&account_id) {
             t.expires_at = 0;
@@ -352,6 +358,7 @@ impl AppState {
 
     /// The scopes an account's tokens were granted (the provider's defaults for older sign-ins).
     pub async fn granted_scopes(&self, account_id: i64) -> Result<String> {
+        let account_id = self.signer(account_id)?;
         self.access_token(account_id).await?;
         let cached = self.tokens.lock().await.get(&account_id).and_then(|t| t.scopes.clone());
         Ok(match cached {
@@ -363,6 +370,7 @@ impl AppState {
     /// What an account's saved sign-in was granted, without going to the network. None when
     /// it has no saved sign-in, or one from before scopes were recorded.
     pub async fn stored_scopes(&self, account_id: i64) -> Result<Option<String>> {
+        let account_id = self.signer(account_id)?;
         if let Some(t) = self.tokens.lock().await.get(&account_id) {
             return Ok(t.scopes.clone());
         }
@@ -422,11 +430,13 @@ impl AppState {
 
     /// Whether an account has to sign in again, as far as its last request showed.
     pub fn sign_in_refused(&self, account_id: i64) -> bool {
+        let account_id = self.signer(account_id).unwrap_or(account_id);
         self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(&account_id).is_some_and(|(_, _, at)| at.elapsed() < REFUSED_FOR)
     }
 
     /// Returns a valid access token, refreshing and persisting a new token set if needed.
     pub async fn access_token(&self, account_id: i64) -> Result<String> {
+        let account_id = self.signer(account_id)?;
         let mut cache = self.tokens.lock().await;
         let current = match cache.get(&account_id) {
             Some(t) => t.clone(),
