@@ -112,15 +112,15 @@ pub async fn graph_bytes(state: &AppState, account_id: i64, url: &str) -> Result
     }
 }
 
-/// Syncs every account. Errors are reported per account and don't stop the others.
+/// Syncs every account. Errors are reported per account and don't stop the others. Asked for
+/// while a sync is running, it's one with the others asked for meanwhile.
 pub async fn sync_all(app: impl Into<Core>) -> Result<()> {
     let core = app.into();
-    crate::telemetry::traced("sync.run", vec![], sync_all_accounts(&core)).await
+    core.state().syncs.run(crate::telemetry::traced("sync.run", vec![], sync_all_accounts(&core))).await
 }
 
 async fn sync_all_accounts(app: &Core) -> Result<()> {
     let state = app.state();
-    let _guard = state.sync_lock.lock().await;
     let accounts = state.db.with(|c| db::list_accounts(c))?;
     let _ = app.emit(EVENT_SYNC_STATUS, SyncStatus { state: "syncing", message: None });
 

@@ -34,6 +34,26 @@ test("a sync with no changes costs one request per synced folder, the folder lis
   expect(reqs.filter((r) => r.path.endsWith("/delta")).every((r) => r.query.includes("deltatoken"))).toBe(true);
 });
 
+test("whoever asks for a sync while a slow one is running shares the next, which has what they asked for", async ({ inbox: page, fake }) => {
+  const INBOX = "/v1.0/me/mailFolders/AAMkAGI2-inbox/messages/delta";
+  const ask = (n: number) => page.evaluate((n) => Promise.all(Array.from({ length: n }, () => (window as any).__TAURI_INTERNALS__.invoke("sync_now"))).then(() => {}), n);
+  const before = fake.state.requests.length;
+  let release = () => {};
+  fake.state.config.holdOnly = /inbox\/messages\/delta/;
+  fake.state.config.hold = new Promise<void>((r) => (release = r));
+  const slow = ask(1);
+  await expect(page.getByTestId("sync-status")).toHaveAttribute("data-state", "syncing");
+  const others = ask(6);
+  await fake.control("deliver", { subject: "While it was busy", from: ["Priya Nair", "priya@fabrikam.io"] });
+  // They're commands of their own: each has got to the app by the time this one is answered.
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("outbox_status"));
+  fake.state.config.hold = null;
+  release();
+  await Promise.all([slow, others]);
+  expect(fake.requestsSince(before).filter((r) => r.path === INBOX)).toHaveLength(2);
+  await expect(page.getByTestId("thread-row").first()).toContainText("While it was busy");
+});
+
 test("archived and deleted mail syncs too, including what's moved there elsewhere", async ({ inbox: page, fake }) => {
   // Done before PeetMail, in another client.
   await expect.poll(() => folderConversations(page, "archive")).toContain("conv-archived");
