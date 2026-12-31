@@ -2,7 +2,7 @@ import { closed, test, expect, row, syncNow, waitForSyncIdle } from "./fixtures"
 import type { Page } from "@playwright/test";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { killTree, launchApp } from "../harness/app.ts";
+import { launchApp } from "../harness/app.ts";
 
 type Sent = Record<string, any>;
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
@@ -351,8 +351,7 @@ test("a file swapped before the update that notes which is which is still the on
   await syncNow(page, fake);
   await goToDrafts(page);
   await expect(draftRows(page)).toHaveCount(1);
-  await app.browser.close().catch(() => {});
-  killTree(app.proc.pid);
+  await app.kill();
   // As the version before left it: swapped here, and Outlook's draft not brought up to date.
   const db = new DatabaseSync(join(app.dataDir, "peetmail.db"));
   db.exec("UPDATE draft_files SET remote_id = ''; UPDATE drafts SET remote_meta = '{}', dirty = 1");
@@ -375,8 +374,7 @@ test("after the update, a corrected file that never got to Outlook stays, and on
   await syncNow(page, fake);
   await goToDrafts(page);
   await expect(draftRows(page)).toHaveCount(2);
-  await app.browser.close().catch(() => {});
-  killTree(app.proc.pid);
+  await app.kill();
   // As the version before left them, after the migration: both count as brought up to date.
   const file = join(app.dataDir, "peetmail.db");
   let db = new DatabaseSync(file);

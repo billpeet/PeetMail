@@ -58,8 +58,9 @@ test("new mail appears after Ctrl+R", async ({ inbox: page, fake }) => {
 
 Drive the app the way a user does: keyboard first (`page.keyboard.press("j")`), selectors by `data-testid`. Wait on observable state (`toHaveAttribute("data-state", "idle")`, a visible element) before the next step, since saves and syncs are async.
 
-Three waits that are easy to miss, and only fail now and then:
+Four waits that are easy to miss, and only fail now and then:
 
+- To open the app's files or start it again on the same data dir, end it with `await app.kill()`. It waits until Windows has ended the process, which `killTree` doesn't.
 - The fake server has a send or a save a moment before the app closes the window it came from. Before pressing another key, wait with `closed(page, "composer")` or `closed(page, "event-editor")`.
 - A file the app writes can be read half-written. Read notifications with `toasts(app)`, and treat a file that doesn't parse yet as not there yet.
 - The editor hears of a new selection just after it's made. Check `getSelection()` before clicking a toolbar button.

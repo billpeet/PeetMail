@@ -1,6 +1,6 @@
 import { closed, test, expect, row, waitForSyncIdle } from "./fixtures";
 import type { Page } from "@playwright/test";
-import { killTree, launchApp } from "../harness/app.ts";
+import { launchApp } from "../harness/app.ts";
 
 type Sent = Record<string, any>;
 const sentOfKind = (fake: { state: { sent: Sent[] } }, kind: string) => fake.state.sent.filter((s) => s.kind === kind);
@@ -140,8 +140,7 @@ test("what you were writing survives PeetMail being killed, attachment included"
   await page.waitForTimeout(1200); // the last keystrokes' save
 
   // No chance to close anything: the process just ends.
-  await app.browser.close().catch(() => {});
-  killTree(app.proc.pid);
+  await app.kill();
   const again = await launchApp({ fake, dataDir: app.dataDir });
   try {
     const p = again.page;
@@ -158,8 +157,7 @@ test("what you were writing survives PeetMail being killed, attachment included"
     const [a] = sentOfKind(fake, "new")[0].attachments;
     expect(Buffer.from(a.content, "base64").toString()).toBe("keep me");
   } finally {
-    await again.browser.close().catch(() => {});
-    killTree(again.proc.pid);
+    await again.close();
   }
 });
 
