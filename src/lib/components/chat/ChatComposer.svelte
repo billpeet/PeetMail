@@ -8,9 +8,9 @@
 
   let { c, input = $bindable() }: { c: Chat; input?: HTMLTextAreaElement } = $props();
 
-  const MAX_BYTES = 3 * 1024 * 1024; // chat/teams/mod.rs has the same limit
+  const takes = $derived(chat.service.pictures);
   const editing = $derived(chat.editing);
-  const draft = $derived(chat.draft(c.id));
+  const draft = $derived(chat.draft(c.key));
   let editText = $state("");
   const text = $derived(editing ? editText : draft.text);
   const canSend = $derived(!!text.trim() || (!editing && draft.images.length > 0));
@@ -38,7 +38,7 @@
 
   function setText(v: string) {
     if (editing) editText = v;
-    else chat.setDraft(c.id, { text: v });
+    else chat.setDraft(c.key, { text: v });
   }
 
   function oninput(e: Event & { currentTarget: HTMLTextAreaElement }) {
@@ -52,7 +52,7 @@
     if (!typed) return;
     const start = typed.start;
     const after = text.slice(caret).replace(/^ /, "");
-    chat.setDraft(c.id, { text: `${text.slice(0, start)}@${p.name} ${after}`, mentions: [...draft.mentions, { id: p.id!, name: p.name }] });
+    chat.setDraft(c.key, { text: `${text.slice(0, start)}@${p.name} ${after}`, mentions: [...draft.mentions, { id: p.id!, name: p.name }] });
     caret = start + p.name.length + 2;
     await tick();
     input?.focus();
@@ -99,7 +99,7 @@
     } else if (e.key === "Escape") {
       e.preventDefault();
       if (editing) chat.editing = null;
-      else if (draft.quote) chat.setDraft(c.id, { quote: null });
+      else if (draft.quote) chat.setDraft(c.key, { quote: null });
       else input?.blur();
     } else if (e.key === "ArrowUp" && !text && !editing) {
       const mine = chat.thread?.messages.findLast((m) => m.mine && !m.deleted && !m.pending && !m.event);
@@ -110,13 +110,13 @@
   }
 
   async function addImages(files: File[]) {
-    const id = c.id;
-    const pictures = files.filter((f) => ["image/png", "image/jpeg", "image/gif"].includes(f.type));
-    if (pictures.length < files.length) chat.show({ text: `Only PNG, JPEG and GIF pictures can be sent from here. Send other files from ${chat.service}.`, error: true });
+    const { key } = c;
+    const pictures = files.filter((f) => takes.types.includes(f.type));
+    if (pictures.length < files.length) chat.show({ text: `Only ${takes.named} pictures can be sent from here. Send other files from ${chat.service.name}.`, error: true });
     const added = await Promise.all(pictures.map(async (f) => ({ contentType: f.type, data: await base64(f) })));
-    const images = [...chat.draft(id).images, ...added];
-    if (images.reduce((n, i) => n + (i.data.length * 3) / 4, 0) > MAX_BYTES) chat.show({ text: "Those pictures are too big: 3 MB at most in one message.", error: true });
-    else if (added.length) chat.setDraft(id, { images });
+    const images = [...chat.draft(key).images, ...added];
+    if (images.reduce((n, i) => n + (i.data.length * 3) / 4, 0) > takes.maxMb * 1024 * 1024) chat.show({ text: `Those pictures are too big: ${takes.maxMb} MB at most in one message.`, error: true });
+    else if (added.length) chat.setDraft(key, { images });
   }
 
   function base64(f: File): Promise<string> {
@@ -161,7 +161,7 @@
     <div data-testid="chat-quoting" class="mb-2 flex items-center gap-2 rounded-md bg-ink-900 py-1 pr-1 pl-2.5 text-xs text-ink-300">
       <Reply size={13} class="shrink-0 text-accent" />
       <span class="min-w-0 flex-1 truncate"><span class="font-semibold">{draft.quote.from}</span> {draft.quote.preview}</span>
-      <button data-testid="chat-quoting-cancel" title="Don't quote it (Esc)" aria-label="Don't quote it" onclick={() => chat.setDraft(c.id, { quote: null })} class="icon-btn size-6"><X size={13} /></button>
+      <button data-testid="chat-quoting-cancel" title="Don't quote it (Esc)" aria-label="Don't quote it" onclick={() => chat.setDraft(c.key, { quote: null })} class="icon-btn size-6"><X size={13} /></button>
     </div>
   {/if}
   {#if !editing && draft.images.length}
@@ -173,7 +173,7 @@
             data-testid="chat-picture-remove"
             title="Remove"
             aria-label="Remove picture"
-            onclick={() => chat.setDraft(c.id, { images: draft.images.filter((_, n) => n !== i) })}
+            onclick={() => chat.setDraft(c.key, { images: draft.images.filter((_, n) => n !== i) })}
             class="absolute top-1 right-1 rounded-full bg-chrome p-0.5 text-ink-100"><X size={12} /></button
           >
         </span>
@@ -194,7 +194,7 @@
       aria-label="Write a message"
       class="min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm text-ink-100 outline-none select-text"></textarea>
     {#if !editing}
-      <input bind:this={picker} type="file" accept="image/png,image/jpeg,image/gif" multiple hidden onchange={(e) => (addImages([...(e.currentTarget.files ?? [])]), (e.currentTarget.value = ""))} />
+      <input bind:this={picker} type="file" accept={takes.types.join(",")} multiple hidden onchange={(e) => (addImages([...(e.currentTarget.files ?? [])]), (e.currentTarget.value = ""))} />
       <button data-testid="chat-add-picture" title="Add a picture (or paste one)" aria-label="Add a picture" onclick={() => picker?.click()} class="icon-btn"><ImagePlus size={16} /></button>
     {/if}
     <button data-testid="chat-send" title={editing ? "Save (Enter)" : "Send (Enter)"} aria-label={editing ? "Save" : "Send"} disabled={!canSend} onclick={() => submit()} class={["icon-btn", canSend ? "bg-accent text-chrome hover:bg-ink-100 hover:text-chrome" : "opacity-40"]}

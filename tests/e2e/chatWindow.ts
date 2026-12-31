@@ -1,4 +1,4 @@
-// Driving the Teams chat window (chat.spec.ts, chat-live.spec.ts).
+// Driving the chat window (chat.spec.ts, chat-live.spec.ts, chat-whatsapp.spec.ts).
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
 import { isChat, waitForKeyboard } from "../harness/app.ts";
@@ -44,7 +44,8 @@ export function hold(fake: Fake, only: RegExp | null = null): () => void {
   };
 }
 
-export const chatRow = (w: Page, id: string) => w.locator(`[data-testid=chat-row][data-chat-id="${id}"]`);
+/** `account`: for an id two accounts have a chat by. */
+export const chatRow = (w: Page, id: string, account = "") => w.locator(`[data-testid=chat-row][data-chat-id="${id}"]${account && `[data-account-id="${account}"]`}`);
 export const bubble = (w: Page, text: string) => w.getByTestId("chat-message").filter({ hasText: text });
 
 export async function open(w: Page, id: string) {

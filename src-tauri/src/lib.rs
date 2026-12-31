@@ -1,3 +1,6 @@
+// The WhatsApp library's types nest deeper than the compiler looks by default.
+#![recursion_limit = "512"]
+
 mod actions;
 #[cfg(target_os = "android")]
 mod android;
@@ -204,7 +207,7 @@ fn window_builder<'a, M: Manager<tauri::Wry>>(app: &'a M, label: &str, url: taur
     builder
 }
 
-/// Teams chat's window (chat/mod.rs): opens it, or brings it to the front.
+/// The chat window (chat/mod.rs): opens it, or brings it to the front.
 #[cfg(desktop)]
 fn show_chat_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(w) = app.get_webview_window("chat") {
@@ -223,7 +226,7 @@ fn create_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open = MenuItem::with_id(app, "open", "Open PeetMail", true, None::<&str>)?;
-    let chat = MenuItem::with_id(app, "chat", "Open Teams chat", true, None::<&str>)?;
+    let chat = MenuItem::with_id(app, "chat", "Open chat", true, None::<&str>)?;
     let sync = MenuItem::with_id(app, "sync", "Sync now", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit PeetMail", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &chat, &sync, &PredefinedMenuItem::separator(app)?, &quit])?;
@@ -531,6 +534,8 @@ pub fn run() {
                     background::wake_snoozes(&core);
                     background::check_followups(&core);
                     chat::live::wake_snoozes(&chats);
+                    #[cfg(desktop)]
+                    chat::whatsapp::expire(&chats);
                     if until_reminders == 0 {
                         reminders::remind(&core);
                         until_reminders = 5;
@@ -542,6 +547,8 @@ pub fn run() {
 
             sync::engine::start(app.handle(), sync_interval);
             chat::teams::live::start(app.handle());
+            #[cfg(desktop)]
+            chat::whatsapp::start(app.handle());
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -716,16 +723,28 @@ pub fn run() {
             chat::chat_done,
             chat::chat_snooze,
             chat::live::chat_live,
+            chat::live::chat_wanted,
             chat::live::chat_mute,
             chat::chat_search,
             chat::chat_people,
             chat::chat_create,
             chat::chat_image,
+            chat::chat_file,
+            #[cfg(desktop)]
+            chat::whatsapp::chat_whatsapp_link,
+            #[cfg(desktop)]
+            chat::whatsapp::chat_whatsapp_cancel,
+            #[cfg(desktop)]
+            chat::whatsapp::chat_whatsapp_unlink,
+            #[cfg(desktop)]
+            chat::whatsapp::chat_whatsapp_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
+                #[cfg(desktop)]
+                chat::whatsapp::quit();
                 telemetry::shutdown();
                 crash::flush();
             }

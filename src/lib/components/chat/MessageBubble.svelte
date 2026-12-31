@@ -2,29 +2,30 @@
   import { FileText, Pencil, Reply, SmilePlus, Trash2 } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
-  import { REACTIONS, tone, type ChatMessage } from "#lib/chat.js";
+  import { REACTIONS, tone, type AccountId, type ChatMessage } from "#lib/chat.js";
   import { pictures } from "#lib/chatPictures.js";
   import { longDate } from "#lib/format.js";
   import { openLinksExternally } from "#lib/markdown.js";
   import Avatar from "./Avatar.svelte";
 
-  let { m, first, group, onquote, onjump }: { m: ChatMessage; first: boolean; group: boolean; onquote: () => void; onjump: (id: string) => void } = $props();
+  let { m, accountId, first, group, onquote, onjump }: { m: ChatMessage; accountId: AccountId; first: boolean; group: boolean; onquote: () => void; onjump: (id: string) => void } = $props();
 
   const selected = $derived(chat.messageId === m.id);
   const time = $derived(new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(m.createdAt)));
 
   // Every refresh replaces the message with an equal one. Going by the text itself leaves the
-  // body alone then; writing it again would throw its pictures away and load new ones.
+  // body alone then; writing it again would throw its pictures away and load new ones. The
+  // account is read through the chat, which is replaced as well.
   const html = $derived(m.html);
+  const account = $derived(accountId);
 
   function load(img: HTMLImageElement, url: string) {
     // Drawn with the rest of the message, not a frame later.
     img.decoding = "sync";
-    const id = chat.accountId!;
-    const have = pictures.now(id, url);
+    const have = pictures.now(account, url);
     if (have) img.src = have;
     else
-      pictures.load(id, url).then(
+      pictures.load(account, url).then(
         (data) => (img.src = data),
         () => {
           img.alt = "This picture couldn't be loaded";
@@ -34,7 +35,7 @@
   }
 
   const MAX_HEIGHT = 320;
-  /** Takes the room the picture will need, when Teams says how big it is. */
+  /** Takes the room the picture will need, when the service says how big it is. */
   function reserve(img: HTMLImageElement) {
     const [w, h] = ["width", "height"].map((a) => Number(img.getAttribute(a)));
     // The box below replaces them: together with a height limit they'd stretch it.
@@ -45,7 +46,7 @@
     img.style.aspectRatio = `auto ${w} / ${h}`;
   }
 
-  /** Rust leaves pictures without a src: Teams' own are fetched now, others when asked. */
+  /** Rust leaves pictures without a src: the service's own are fetched now, others when asked. */
   function fill(html: string) {
     return (body: HTMLElement) => {
       body.innerHTML = html;
@@ -112,12 +113,12 @@
         {#each m.deleted ? [] : m.attachments as a}
           <button
             data-testid="chat-attachment"
-            disabled={!a.url}
-            onclick={() => a.url && api.openExternal(a.url)}
-            title={a.url ? "Open in the browser" : undefined}
+            disabled={!a.url && !a.kept}
+            onclick={() => (a.kept ? chat.openFile(m) : a.url && api.openExternal(a.url))}
+            title={a.kept ? "Open" : a.url ? "Open in the browser" : undefined}
             class="mt-1.5 flex max-w-full items-center gap-2 rounded-md border border-ink-700 px-2 py-1.5 text-xs text-ink-300 enabled:hover:text-ink-100"
           >
-            <FileText size={14} class="shrink-0" /><span class="truncate">{a.name}</span>
+            <FileText size={14} class="shrink-0" /><span class="truncate">{a.name}</span>{#if chat.fetching === m.id}<span class="shrink-0 text-ink-500">Opening…</span>{/if}
           </button>
         {/each}
         {#if m.edited && !m.deleted}<span data-testid="chat-edited" class="text-xs text-ink-300">Edited</span>{/if}

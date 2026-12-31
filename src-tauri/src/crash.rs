@@ -45,12 +45,31 @@ static INSTALL_ID: RwLock<Option<String>> = RwLock::new(None);
 /// flaky network can't flood Sentry with sync errors.
 pub struct TrailLogger(pub Box<dyn log::Log>);
 
+/// The WhatsApp library writes its own lines, and some name accounts. None of them leave this
+/// PC, and what goes in the log here has no long numbers.
+fn is_whatsapp(record: &log::Record<'_>) -> bool {
+    record.module_path().is_some_and(|m| m.starts_with("whatsapp_rust") || m.starts_with("wacore") || m.starts_with("waproto"))
+}
+
+/// Text without anything that could be a phone number or an account's id.
+pub fn without_numbers(text: &str) -> String {
+    static LONG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\b[0-9A-Fa-f]{12,}\b|[0-9A-Fa-f]*[0-9]{6,}[0-9A-Fa-f]*").expect("regex"));
+    LONG.replace_all(text, "<id>").into_owned()
+}
+
 impl log::Log for TrailLogger {
     fn enabled(&self, md: &log::Metadata<'_>) -> bool {
         self.0.enabled(md)
     }
 
     fn log(&self, record: &log::Record<'_>) {
+        if is_whatsapp(record) {
+            if record.level() <= log::Level::Warn {
+                let text = without_numbers(&record.args().to_string());
+                self.0.log(&log::Record::builder().level(record.level()).target("whatsapp").args(format_args!("{text}")).build());
+            }
+            return;
+        }
         self.0.log(record);
         crate::telemetry::export_log(record);
         if record.level() <= log::Level::Info {
@@ -404,5 +423,13 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn what_the_whatsapp_library_logs_is_kept_apart_and_has_no_numbers() {
+        let from = |m: &'static str| is_whatsapp(&log::Record::builder().module_path(Some(m)).build());
+        assert!(from("whatsapp_rust::client") && from("wacore::pair") && from("wacore_binary::jid"));
+        assert!(!from("peetmail_lib::chat::whatsapp::link") && !from("reqwest"));
+        assert_eq!(without_numbers("sent to 61400000002@s.whatsapp.net as 3EB0A1B2C3D4E5F60718, try 2 of 5"), "sent to <id>@s.whatsapp.net as <id>, try 2 of 5");
     }
 }

@@ -6,7 +6,7 @@ These pages are also in PeetMail itself: press **F1**, or **Ctrl+K** → Help.
 - [PeetMail on Android](android.md): installing on a phone, gestures, attachments and notifications
 - [Themes](themes.md): light and dark, the built-in themes, and making your own
 - [Signatures](signatures.md): your signature for each account, and organisations that add their own
-- [Teams chat](chat.md): your Teams chats in a window of their own (early version)
+- [Chat](chat.md): your Teams and WhatsApp chats in a window of their own (early version)
 - [Syncing settings](sync.md): the same settings on every PC you use, through a sync server
 - [Updates](updates.md): how PeetMail updates itself, Stable and Canary
 - [Privacy](privacy.md): what's kept on your PC, and what's sent to help fix problems

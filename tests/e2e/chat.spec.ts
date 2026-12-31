@@ -731,7 +731,7 @@ test("the ? overlay lists the chat keys, and a failed load can be tried again", 
 test.describe("with two accounts", () => {
   test.use({ secondAccount: true });
 
-  test("each account connects by itself, and switching shows its own chats", async ({ inbox: page, app, pair }) => {
+  test("each account connects by itself, and a chat both are in is there twice, each its own", async ({ inbox: page, app, pair, fake }, testInfo) => {
     pair.signInAs("b");
     await openSettings(page, "accounts");
     await page.getByTestId("account-add").click();
@@ -740,11 +740,42 @@ test.describe("with two accounts", () => {
     pair.second.chats.receive(SAM_CHAT, "<p>Only at work</p>");
     pair.signInAs("a");
     const w = await connected(app);
+    const home = w.getByTestId("chat-account").filter({ hasNotText: "boris@work.example" });
+    const work = w.getByTestId("chat-account").filter({ hasText: "boris@work.example" });
     await expect(chatRow(w, SAM_CHAT)).toContainText("before lunch");
-    await w.getByTestId("chat-account").selectOption({ label: "boris@work.example" });
+    await expect(w.getByTestId("chat-row").getByTestId("chat-account-dot"), "nothing to tell apart yet").toHaveCount(0);
+
+    // The first account's chats stay beside the question.
+    await work.click();
     await expect(w.getByTestId("chat-connect")).toBeVisible();
+    await expect(chatRow(w, SAM_CHAT)).toBeVisible();
+    await w.keyboard.press("Escape");
+    await expect(w.getByTestId("chat-connect")).toHaveCount(0);
+    await work.click();
     pair.signInAs("b");
     await w.getByTestId("chat-connect-button").click();
-    await expect(chatRow(w, SAM_CHAT)).toContainText("Only at work", { timeout: 15_000 });
+    await expect(chatRow(w, SAM_CHAT)).toHaveCount(2, { timeout: 15_000 });
+    const [here, there] = [await home.getAttribute("data-account-id"), await work.getAttribute("data-account-id")];
+    await expect(chatRow(w, SAM_CHAT, there!)).toContainText("Only at work");
+    await expect(chatRow(w, SAM_CHAT, here!)).toContainText("before lunch");
+
+    const sent = (f: typeof fake) => f.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/messages")).length;
+    const before = sent(fake);
+    await chatRow(w, SAM_CHAT, there!).click();
+    await expect(w.getByTestId("chat-service")).toContainText("boris@work.example");
+    await expect(bubble(w, "Only at work")).toBeVisible();
+    await w.getByTestId("chat-input").fill("From work");
+    await w.keyboard.press("Enter");
+    await expect(bubble(w, "From work")).toHaveAttribute("data-state", "sent");
+    expect([sent(fake) - before, sent(pair.second)]).toEqual([0, 1]);
+    await snap(w, testInfo, "chat-two-teams");
+    await chatRow(w, SAM_CHAT, here!).click();
+    await expect(w.getByTestId("chat-messages")).not.toContainText("From work");
+
+    await work.click();
+    await expect(chatRow(w, SAM_CHAT)).toHaveCount(1);
+    await home.click();
+    await expect(w.getByTestId("chat-toast")).toContainText("At least one account stays visible");
+    await expect(chatRow(w, SAM_CHAT)).toHaveCount(1);
   });
 });

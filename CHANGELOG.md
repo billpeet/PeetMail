@@ -12,6 +12,9 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- WhatsApp in the chat window: link your phone with a code, and read, answer and search your chats beside Teams. WhatsApp doesn't officially allow other apps to connect, so read about the risk under **Help → Chat** first. It's an early version.
+- The chat window shows the chats of all your accounts in one list, Teams and WhatsApp together, each with a coloured dot for where it's from. Click an account at the bottom left to hide its chats or show them again, or press **a** to see one account at a time. It opens without a Microsoft account, too.
+- A program attached to a message can't get past PeetMail's refusal to open it by having an invisible character at the end of its name.
 - Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
 - Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
 - Act on several conversations at once: **x** selects one, **Shift+J** / **Shift+K** select as you move, and **Ctrl+A** selects everything in the view. **e**, **#**, **u**, **s** and **h** then archive, delete, mark read, flag or snooze them all, and one **z** undoes the lot. **Esc** clears the selection. With the mouse, Ctrl+click and Shift+click.

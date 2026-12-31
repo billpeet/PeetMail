@@ -15,6 +15,8 @@ use tauri::{AppHandle, State};
 use super::model::{Chat, Edited, Message, Outgoing, Person};
 use super::store::Before;
 use super::teams;
+#[cfg(desktop)]
+use super::whatsapp;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
@@ -22,6 +24,9 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
     Teams,
+    #[cfg(desktop)]
+    #[serde(rename = "whatsapp")]
+    WhatsApp,
 }
 
 /// An account at a service, as the window names it: "teams:3". The number is the service's
@@ -37,6 +42,8 @@ impl fmt::Display for AccountId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let provider = match self.provider {
             Provider::Teams => "teams",
+            #[cfg(desktop)]
+            Provider::WhatsApp => "whatsapp",
         };
         write!(f, "{provider}:{}", self.id)
     }
@@ -48,6 +55,8 @@ impl FromStr for AccountId {
     fn from_str(s: &str) -> Result<Self> {
         match s.split_once(':').map(|(provider, id)| (provider, id.parse())) {
             Some(("teams", Ok(id))) => Ok(Self::teams(id)),
+            #[cfg(desktop)]
+            Some(("whatsapp", Ok(id))) => Ok(Self { provider: Provider::WhatsApp, id }),
             _ => Err(AppError::Other("no such chat account".into())),
         }
     }
@@ -75,13 +84,21 @@ pub struct ChatAccount {
     pub provider: Provider,
     /// What the user knows it by: an address, say.
     pub name: String,
-    /// PeetMail may read and send its chats.
+    /// There's something to show: PeetMail may read its chats, or has them.
     pub connected: bool,
+    /// The service doesn't know PeetMail (any more). Connecting starts from scratch.
+    pub unlinked: bool,
+    /// Chats with something new in the inbox.
+    pub unread: u32,
 }
 
 /// Every account there is, connected or not. Local: no network.
 pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
-    teams::accounts(state).await
+    #[cfg_attr(mobile, allow(unused_mut))]
+    let mut all = teams::accounts(state).await?;
+    #[cfg(desktop)]
+    all.extend(whatsapp::accounts(state)?);
+    Ok(all)
 }
 
 impl AccountId {
@@ -94,13 +111,26 @@ impl AccountId {
     pub fn key(self, state: &AppState) -> Result<String> {
         match self.provider {
             Provider::Teams => teams::key_of(state, self.id),
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::key_of(state, self.id),
         }
+    }
+
+    /// The account the store knows by this key, if it's still here.
+    pub fn by_key(state: &AppState, key: &str) -> Option<Self> {
+        #[cfg(desktop)]
+        if let Some(a) = state.chats.wa_accounts().ok()?.into_iter().find(|a| a.acct == key) {
+            return Some(Self { provider: Provider::WhatsApp, id: a.id });
+        }
+        teams::by_key(state, key).map(Self::teams)
     }
 
     /// Asks the user for access.
     pub async fn connect(self, app: AppHandle, state: State<'_, AppState>) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::connect(app, state, self.id).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::connect(&app, &state, self.id),
         }
     }
 
@@ -108,6 +138,9 @@ impl AccountId {
     pub async fn refresh(self, state: &AppState) -> Result<Option<String>> {
         match self.provider {
             Provider::Teams => teams::refresh(state, self.id).await,
+            // It's all here already.
+            #[cfg(desktop)]
+            Provider::WhatsApp => Ok(None),
         }
     }
 
@@ -116,6 +149,9 @@ impl AccountId {
     pub async fn more_chats(self, state: &AppState, next: &str) -> Result<Option<String>> {
         match self.provider {
             Provider::Teams => teams::more_chats(state, self.id, next).await,
+            // It's all here already.
+            #[cfg(desktop)]
+            Provider::WhatsApp => Ok(None),
         }
     }
 
@@ -123,6 +159,8 @@ impl AccountId {
     pub async fn fetch(self, state: &AppState, chat_id: &str) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::fetch(state, self.id, chat_id).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::fetch(state, self.id, chat_id).await,
         }
     }
 
@@ -130,6 +168,9 @@ impl AccountId {
     pub async fn fetch_older(self, state: &AppState, chat_id: &str, before: &Before) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::fetch_older(state, self.id, chat_id, before).await,
+            // It's all here already.
+            #[cfg(desktop)]
+            Provider::WhatsApp => Ok(()),
         }
     }
 
@@ -137,19 +178,29 @@ impl AccountId {
     pub fn check(self, message: &Outgoing) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::check(message),
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::check(message),
         }
     }
 
-    /// Sends a message, and returns it as the service has it.
-    pub async fn post(self, state: &AppState, chat_id: &str, message: &Outgoing) -> Result<Message> {
+    /// Sends a message, and returns it as the service has it. `id` is its own in the outbox:
+    /// the same one again is the same message.
+    pub async fn post(self, state: &AppState, chat_id: &str, id: &str, message: &Outgoing) -> Result<Message> {
         match self.provider {
-            Provider::Teams => teams::post(state, self.id, chat_id, message).await,
+            Provider::Teams => {
+                let _ = id;
+                teams::post(state, self.id, chat_id, message).await
+            }
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::post(state, self.id, chat_id, id, message).await,
         }
     }
 
     pub async fn edit(self, state: &AppState, chat_id: &str, message_id: &str, text: &str) -> Result<Edited> {
         match self.provider {
             Provider::Teams => teams::edit(state, self.id, chat_id, message_id, text).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::edit(state, self.id, chat_id, message_id, text).await,
         }
     }
 
@@ -157,12 +208,16 @@ impl AccountId {
     pub async fn delete(self, state: &AppState, chat_id: &str, message_id: &str, undo: bool) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::delete(state, self.id, chat_id, message_id, undo).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::delete(state, self.id, chat_id, message_id, undo).await,
         }
     }
 
     pub async fn react(self, state: &AppState, chat_id: &str, message_id: &str, emoji: &str, on: bool) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::react(state, self.id, chat_id, message_id, emoji, on).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::react(state, self.id, chat_id, message_id, emoji, on).await,
         }
     }
 
@@ -170,6 +225,8 @@ impl AccountId {
     pub async fn mark(self, state: &AppState, chat_id: &str, unread: bool) -> Result<()> {
         match self.provider {
             Provider::Teams => teams::mark(state, self.id, chat_id, unread).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::mark(state, self.id, chat_id, unread).await,
         }
     }
 
@@ -177,6 +234,8 @@ impl AccountId {
     pub async fn people(self, state: &AppState, query: &str) -> Result<Vec<Person>> {
         match self.provider {
             Provider::Teams => teams::people(state, self.id, query).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::people(state, self.id, query).await,
         }
     }
 
@@ -184,6 +243,8 @@ impl AccountId {
     pub async fn create(self, state: &AppState, people: Vec<Person>, topic: Option<&str>) -> Result<Chat> {
         match self.provider {
             Provider::Teams => teams::create(state, self.id, people, topic).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::create(state, self.id, people, topic).await,
         }
     }
 
@@ -191,6 +252,65 @@ impl AccountId {
     pub fn keeps_picture(self, url: &str) -> bool {
         match self.provider {
             Provider::Teams => teams::keeps_picture(url),
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::keeps_picture(url),
+        }
+    }
+
+    /// The id a chat goes by now. WhatsApp's can change while something is on its way.
+    pub fn now(self, state: &AppState, acct: &str, chat_id: &str) -> Result<String> {
+        match self.provider {
+            Provider::Teams => {
+                let _ = (state, acct);
+                Ok(chat_id.into())
+            }
+            #[cfg(desktop)]
+            Provider::WhatsApp => state.chats.wa_chat_id(acct, chat_id),
+        }
+    }
+
+    /// Stores a picture that `keeps_picture`.
+    pub fn keep_picture(self, state: &AppState, acct: &str, url: &str, kind: &str, data: &[u8]) -> Result<()> {
+        match self.provider {
+            Provider::Teams => state.chats.save_picture(acct, url, kind, data, super::now()),
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::keep_picture(state, acct, url, kind, data),
+        }
+    }
+
+    /// A copy of the file in a message is about to be in this folder: it goes when the message does.
+    pub fn opened(self, state: &AppState, chat_id: &str, message_id: &str, folder: &std::path::Path) -> Result<()> {
+        match self.provider {
+            Provider::Teams => {
+                let _ = (state, chat_id, message_id, folder);
+                Ok(())
+            }
+            #[cfg(desktop)]
+            Provider::WhatsApp => state.chats.wa_opened(&self.key(state)?, chat_id, message_id, &folder.to_string_lossy()),
+        }
+    }
+
+    /// What the file in a message is called. Local: no network.
+    pub fn file_name(self, state: &AppState, chat_id: &str, message_id: &str) -> Result<String> {
+        match self.provider {
+            Provider::Teams => {
+                let _ = (state, chat_id, message_id);
+                Err(AppError::Other("Teams keeps its files in OneDrive".into()))
+            }
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::file_name(state, self.id, chat_id, message_id),
+        }
+    }
+
+    /// The file in a message, when the service keeps it.
+    pub async fn file(self, state: &AppState, chat_id: &str, message_id: &str) -> Result<Vec<u8>> {
+        match self.provider {
+            Provider::Teams => {
+                let _ = (state, chat_id, message_id);
+                Err(AppError::Other("Teams keeps its files in OneDrive".into()))
+            }
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::file(state, self.id, chat_id, message_id).await,
         }
     }
 
@@ -198,6 +318,8 @@ impl AccountId {
     pub async fn picture(self, state: &AppState, url: &str) -> Result<Vec<u8>> {
         match self.provider {
             Provider::Teams => teams::picture(state, self.id, url).await,
+            #[cfg(desktop)]
+            Provider::WhatsApp => whatsapp::picture(state, self.id, url).await,
         }
     }
 }
@@ -211,6 +333,11 @@ mod tests {
         let id = AccountId::teams(3);
         assert_eq!(serde_json::to_value(id).unwrap(), "teams:3");
         assert_eq!(serde_json::from_value::<AccountId>("teams:3".into()).unwrap(), id);
+        #[cfg(desktop)]
+        {
+            assert_eq!(serde_json::from_value::<AccountId>("whatsapp:1".into()).unwrap().to_string(), "whatsapp:1");
+            assert_eq!(serde_json::to_value(Provider::WhatsApp).unwrap(), "whatsapp");
+        }
         for bad in ["3", "teams:", "teams:x", "carrier-pigeon:3", ""] {
             assert!(serde_json::from_value::<AccountId>(bad.into()).is_err(), "{bad}");
         }

@@ -77,6 +77,12 @@ pub fn key_of(state: &AppState, account_id: i64) -> Result<String> {
     Ok(acct(&account(state, account_id)?.email))
 }
 
+/// The other way round.
+pub fn by_key(state: &AppState, key: &str) -> Option<i64> {
+    let accounts = state.db.with(|c| db::list_accounts(c)).ok()?;
+    accounts.into_iter().find(|a| a.provider == "microsoft" && acct(&a.email) == key).map(|a| a.id)
+}
+
 /// Whose chats: the store's key, and my object id in the account's directory.
 #[derive(Clone)]
 struct Me {
@@ -130,7 +136,9 @@ pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     for a in state.db.with(|c| db::list_accounts(c))? {
         if a.provider == "microsoft" && a.signed_in {
             let connected = has_access(state, a.id).await?;
-            out.push(ChatAccount { id: AccountId::teams(a.id), provider: Provider::Teams, name: a.email, connected });
+            let id = AccountId::teams(a.id);
+            let unread = if connected { state.chats.unread(&id.key(state)?)? } else { 0 };
+            out.push(ChatAccount { id, provider: Provider::Teams, name: a.email, connected, unlinked: !connected, unread });
         }
     }
     Ok(out)

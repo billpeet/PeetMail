@@ -6,7 +6,7 @@ const msg = (id: string, min: number, extra: Partial<ChatMessage> = {}): ChatMes
   id, fromId: "sam", fromName: "Sam", mine: false, createdAt: at(min), edited: false, deleted: false, html: id, editText: null, event: null, quotes: [], attachments: [], reactions: [], ...extra,
 });
 const chat = (id: string, min: number, extra: Partial<Chat> = {}): Chat => ({
-  id, kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, wakeAt: null, readAt: null, muted: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
+  id, key: `teams:1/${id}`, accountId: "teams:1", kind: "group", title: id, members: [], tenantId: null, preview: "", previewFrom: null, previewMine: false, previewEvent: false, done: false, wakeAt: null, readAt: null, muted: false, lastAt: at(min), unread: false, webUrl: null, ...extra,
 });
 const person = (name: string, id: string | null = name): Person => ({ id, name, email: null, guest: false });
 const ids = (m: { id: string }[]) => m.map((x) => x.id);
@@ -33,7 +33,7 @@ it("splits a search hit where it matched", () => {
 
 it("shows a message in the outbox as mine, with its quote and what went wrong", () => {
   const quote = { messageId: "1", from: "Sam", preview: "Hi" };
-  const p: Pending = { id: "local", chatId: "c", at: Date.parse(at(3)), state: "failed", error: "offline", out: { text: "x", mentions: [], images: [], quote } };
+  const p: Pending = { id: "local", chat: "teams:1/c", at: Date.parse(at(3)), state: "failed", error: "offline", out: { text: "x", mentions: [], images: [], quote } };
   expect(pendingBubble(p)).toMatchObject({ id: "local", mine: true, createdAt: at(3), quotes: [quote], pending: { state: "failed", error: "offline" } });
   expect(pendingBubble({ ...p, state: "queued", error: null }).pending!.state).toBe("sending");
 });
@@ -58,6 +58,11 @@ describe("toggleReaction", () => {
     expect(toggleReaction(added.list, "👍")).toEqual({ on: false, list: [] });
     const theirs = [{ emoji: "👍", names: ["Sam"], count: 1, mine: false }];
     expect(toggleReaction(theirs, "👍").list[0]).toMatchObject({ count: 2, mine: true });
+  });
+  it("takes the place of my last one, where a person has only one", () => {
+    const list = [{ emoji: "👍", names: ["Sam", "You"], count: 2, mine: true }, { emoji: "🎉", names: ["Kim"], count: 1, mine: false }];
+    expect(toggleReaction(list, "🎉", true)).toMatchObject({ on: true, list: [{ emoji: "👍", count: 1, mine: false }, { emoji: "🎉", count: 2, mine: true }] });
+    expect(toggleReaction(list, "👍", true)).toMatchObject({ on: false, list: [{ emoji: "👍", count: 1, mine: false }, { emoji: "🎉", count: 1 }] });
   });
 });
 

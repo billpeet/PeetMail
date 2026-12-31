@@ -2,15 +2,67 @@
 // that needs no window. State lives in chat.svelte.ts.
 import { invoke } from "@tauri-apps/api/core";
 
-/** A chat service, and what people call it. */
-export type Provider = "teams";
-export const SERVICE: Record<Provider, string> = { teams: "Teams" };
+export type Provider = "teams" | "whatsapp";
+/** What differs between chat services, as far as the window goes. Rust has its own rules (chat/provider.rs). */
+export type Service = {
+  /** What people call it. */
+  name: string;
+  /** A message I deleted can be brought back. Without that, PeetMail asks first. */
+  undoDelete: boolean;
+  /** One reaction per person: another takes its place. */
+  oneReaction: boolean;
+  /** Groups can be started from here. */
+  groups: boolean;
+  /** The list of chats is always all of them: one that isn't in it is gone, or has another id. */
+  whole: boolean;
+  newChatHint: string;
+  /** Why a message can't be edited, when it can't. */
+  noEdit: string;
+  /** Pictures that can be sent, and how much in one message (Rust has the same limit). */
+  pictures: { types: string[]; named: string; maxMb: number };
+  connecting: string;
+};
+export const SERVICES: Record<Provider, Service> = {
+  teams: {
+    name: "Teams",
+    undoDelete: true,
+    oneReaction: false,
+    groups: true,
+    whole: false,
+    newChatHint: "Name or address of someone in your organisation",
+    noEdit: "This message has formatting or pictures PeetMail can't edit. Edit it in Teams.",
+    pictures: { types: ["image/png", "image/jpeg", "image/gif"], named: "PNG, JPEG and GIF", maxMb: 3 },
+    connecting: "Connecting to your sync server…",
+  },
+  whatsapp: {
+    name: "WhatsApp",
+    undoDelete: false,
+    oneReaction: true,
+    groups: false,
+    whole: true,
+    newChatHint: "Name, or number with country code (+61…)",
+    noEdit: "PeetMail can change plain text that quotes nothing, and WhatsApp takes changes for 15 minutes.",
+    pictures: { types: ["image/png", "image/jpeg", "image/gif", "image/webp"], named: "PNG, JPEG, GIF and WebP", maxMb: 16 },
+    connecting: "Connecting to WhatsApp…",
+  },
+};
 /** An account at a service, as Rust names it: "teams:3". */
 export type AccountId = `${Provider}:${number}`;
-/** `name`: what the user knows it by, an address say. */
-export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean };
+/** `name`: what the user knows it by, an address say. `connected`: there's something to show.
+ * `unlinked`: connecting starts from scratch. `unread`: chats in the inbox with something new. */
+export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean; unlinked: boolean; unread: number };
+export const serviceOf = (id: AccountId): Service => SERVICES[id.slice(0, id.indexOf(":")) as Provider];
+/** What a chat, its draft and its messages go by in the window: two accounts can be in the same
+ * chat, and then it's there twice. */
+export type ChatKey = `${AccountId}/${string}`;
+export const keyOf = (accountId: AccountId, chatId: string): ChatKey => `${accountId}/${chatId}`;
+export function fromKey(key: ChatKey): { accountId: AccountId; chatId: string } {
+  const at = key.indexOf("/");
+  return { accountId: key.slice(0, at) as AccountId, chatId: key.slice(at + 1) };
+}
 export type Person = { id: string | null; name: string; email: string | null; guest: boolean };
-export type Chat = {
+/** A chat as Rust sends it. */
+export type AccountChat = {
   id: string;
   kind: "oneOnOne" | "group" | "meeting" | string;
   title: string;
@@ -33,6 +85,9 @@ export type Chat = {
   muted: boolean;
   webUrl: string | null;
 };
+/** A chat among those of every account. */
+export type Chat = AccountChat & { key: ChatKey; accountId: AccountId };
+export const ofAccount = (accountId: AccountId, chats: AccountChat[]): Chat[] => chats.map((c) => ({ ...c, accountId, key: keyOf(accountId, c.id) }));
 export type Quote = { messageId: string; from: string; preview: string };
 export type Reaction = { emoji: string; names: string[]; count: number; mine: boolean };
 export type ChatMessage = {
@@ -50,7 +105,8 @@ export type ChatMessage = {
   /** Something that happened ("Sam added Priya") rather than something said. */
   event: string | null;
   quotes: Quote[];
-  attachments: { name: string; url: string | null }[];
+  /** `kept`: the service has the file itself (`chatApi.file`); otherwise it's at `url`. */
+  attachments: { name: string; url: string | null; kept: boolean }[];
   reactions: Reaction[];
   /** Only on a message being sent from here, which has no id at the service yet. */
   pending?: { state: "sending" | "failed"; out: Outgoing; error: string | null };
@@ -60,18 +116,21 @@ export type OutImage = { contentType: string; data: string };
 export type Outgoing = { text: string; mentions: Mention[]; images: OutImage[]; quote: Quote | null };
 /** What's typed in a chat, kept while you look at another, and on disk. */
 export type Draft = { text: string; mentions: Mention[]; images: OutImage[]; quote: Quote | null };
-export type Pending = { id: string; chatId: string; at: number; state: "queued" | "sending" | "failed"; error: string | null; out: Outgoing };
+export type AccountPending = { id: string; chatId: string; at: number; state: "queued" | "sending" | "failed"; error: string | null; out: Outgoing };
+export type Pending = Omit<AccountPending, "chatId"> & { chat: ChatKey };
 /** Part of a chat, oldest first, and whether there's more before it. */
 export type Loaded = { messages: ChatMessage[]; more: boolean };
-export type Start = { chats: Chat[]; drafts: Record<string, Draft>; outbox: Pending[] };
-export type ChatListing = { chats: Chat[]; next: string | null };
+export type Start = { chats: AccountChat[]; drafts: Record<string, Draft>; outbox: AccountPending[] };
+export type ChatListing = { chats: AccountChat[]; next: string | null };
 /** How a send went (Rust's `chat-sent` event). */
 export type Sent = { accountId: AccountId; chatId: string; id: string; message?: ChatMessage; error?: string };
 
 /** Whether messages arrive by themselves (Rust's `chat-live-status` event). */
 export type LiveStatus = { state: "off" | "connecting" | "live" | "problem" | "leaving"; detail: string | null };
+/** How linking a phone goes (Rust's `chat-link` event). The code is one SVG path, `size` wide and high. */
+export type LinkEvent = { id: number } & ({ state: "code"; size: number; path: string } | { state: "done"; accountId: AccountId } | { state: "failed"; error: string });
 /** Something arrived (`chat-live`): the chats as they are now, and those whose messages changed. */
-export type LiveChange = { accountId: AccountId; chats: Chat[]; changed: string[] };
+export type LiveChange = { accountId: AccountId; chats: AccountChat[]; changed: string[] };
 
 /** A message found by its words. In `text` what matched is between U+0001 and U+0002. */
 export type Hit = { chatId: string; id: string; at: string; fromName: string; mine: boolean; text: string };
@@ -104,11 +163,38 @@ export const chatApi = {
   snooze: (accountId: AccountId, chatId: string, wakeAt: number) => invoke<void>("chat_snooze", { accountId, chatId, wakeAt }),
   mute: (accountId: AccountId, chatId: string, muted: boolean) => invoke<void>("chat_mute", { accountId, chatId, muted }),
   people: (accountId: AccountId, query: string) => invoke<Person[]>("chat_people", { accountId, query }),
-  create: (accountId: AccountId, people: Person[], topic: string | null) => invoke<Chat>("chat_create", { accountId, people, topic }),
+  create: (accountId: AccountId, people: Person[], topic: string | null) => invoke<AccountChat>("chat_create", { accountId, people, topic }),
   image: (accountId: AccountId, url: string) => invoke<string>("chat_image", { accountId, url }),
+  /** Fetches the file in a message and opens it. */
+  file: (accountId: AccountId, chatId: string, messageId: string) => invoke<void>("chat_file", { accountId, chatId, messageId }),
+  /** The account a notification was clicked for, once. */
+  wanted: () => invoke<AccountId | null>("chat_wanted"),
+  /** Links a phone; `chat-link` events with the returned id say how it goes. */
+  linkWhatsApp: () => invoke<number>("chat_whatsapp_link"),
+  cancelWhatsApp: (id: number) => invoke<void>("chat_whatsapp_cancel", { id }),
+  /** The id a WhatsApp chat goes by now: a hidden one can turn out to be a number. */
+  whatsAppChat: (accountId: AccountId, chatId: string) => invoke<string>("chat_whatsapp_now", { accountId, chatId }),
+  /** `forget`: and deletes its messages from this PC. Returns what's left for the user to do, if anything. */
+  unlinkWhatsApp: (accountId: AccountId, forget: boolean) => invoke<string | null>("chat_whatsapp_unlink", { accountId, forget }),
 };
 
-/** The reactions Teams puts first. */
+/** Dots that tell accounts apart, by service first: the first Teams account is always the same colour. */
+const DOTS: Record<Provider, string[]> = { teams: ["bg-tone-7", "bg-tone-8", "bg-tone-1"], whatsapp: ["bg-tone-5", "bg-tone-3", "bg-tone-2"] };
+export function dotOf(accounts: ChatAccount[], id: AccountId): string {
+  const a = accounts.find((x) => x.id === id);
+  if (!a) return "bg-ink-500";
+  const dots = DOTS[a.provider];
+  return dots[accounts.filter((x) => x.provider === a.provider).indexOf(a) % dots.length];
+}
+/** What to call an account: its service, and which one when there are two of those. */
+export function labelOf(accounts: ChatAccount[], id: AccountId): string {
+  const a = accounts.find((x) => x.id === id);
+  if (!a) return "";
+  const { name } = SERVICES[a.provider];
+  return accounts.filter((x) => x.provider === a.provider).length > 1 ? `${name} (${a.name})` : name;
+}
+
+/** The reactions Teams puts first; WhatsApp takes any. */
 export const REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 
 /** The two halves of the list. */
@@ -116,7 +202,8 @@ export type View = "inbox" | "done";
 
 /** When a chat last wanted attention: its last message, or the end of a snooze. */
 const stirred = (c: Chat) => Math.max(Date.parse(c.lastAt), c.done ? 0 : (c.wakeAt ?? 0));
-export const latestFirst = (chats: Chat[]) => [...chats].sort((a, b) => stirred(b) - stirred(a));
+/** At the same moment, always in the same order, whichever account was heard from last. */
+export const latestFirst = (chats: Chat[]) => [...chats].sort((a, b) => stirred(b) - stirred(a) || a.accountId.localeCompare(b.accountId));
 
 /** A hit's text in parts, those that matched marked. */
 export function hitParts(text: string): { text: string; hit: boolean }[] {
@@ -157,8 +244,11 @@ export function tone(key: string): string {
   return `var(--color-tone-${(h % TONES) + 1})`;
 }
 
-/** One of my reactions put on or taken off, before the service has said so. */
-export function toggleReaction(list: Reaction[], emoji: string): { list: Reaction[]; on: boolean } {
+/** One of my reactions put on or taken off, before the service has said so. `one`: it takes the
+ * place of the one I had. */
+export function toggleReaction(list: Reaction[], emoji: string, one = false): { list: Reaction[]; on: boolean } {
+  const other = one ? list.find((r) => r.mine && r.emoji !== emoji) : undefined;
+  if (other) return toggleReaction(toggleReaction(list, other.emoji).list, emoji);
   const had = list.find((r) => r.emoji === emoji);
   if (!had) return { list: [...list, { emoji, names: ["You"], count: 1, mine: true }], on: true };
   const on = !had.mine;

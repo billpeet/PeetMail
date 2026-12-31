@@ -27,6 +27,8 @@ allow = [
 # Linux only, build time: system-deps (finding GTK and WebKitGTK) uses it.
 exceptions = [
   { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+  # MIT without the attribution clause; in whatsapp-rust's tree.
+  { allow = ["MIT-0"], crate = "borrow-or-share" },
 ]
 
 [bans]

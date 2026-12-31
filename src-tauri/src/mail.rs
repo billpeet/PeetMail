@@ -943,7 +943,8 @@ const RISKY_EXTENSIONS: &[&str] = &[
 /// The extension, if it's one that runs code.
 pub fn risky_extension(name: &str) -> Option<String> {
     // Windows ignores trailing dots and spaces, so "evil.exe." still runs.
-    let name = name.trim_end_matches(['.', ' ']);
+    // `safe_file_name` drops every other kind of space too.
+    let name = name.trim_end_matches(|c: char| c == '.' || c.is_whitespace() || c.is_control());
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     RISKY_EXTENSIONS.contains(&ext.as_str()).then_some(ext)
 }
@@ -964,14 +965,28 @@ pub async fn attachment_for_opening(
             "PeetMail doesn't open .{ext} files directly, because they can run programs. Click it to save it to Downloads instead."
         )));
     }
+    copy_for_opening(&dir.join(message_id.to_string()), attachment_id, name, attachment_bytes(state, message_id, attachment_id)).await
+}
+
+/// The folder `copy_for_opening` puts a file in.
+pub fn folder_for_opening(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    dir.join(sha2::Sha256::digest(key.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// A copy of a file from outside to open: `dir/<key, hashed>/<name>`, marked as from the
+/// internet. The caller has said no to names that run; this makes sure of the one it gets.
+pub async fn copy_for_opening(dir: &std::path::Path, key: &str, name: &str, fetch: impl Future<Output = Result<Vec<u8>>>) -> Result<std::path::PathBuf> {
     // A folder per attachment (two can share a name), and an existing copy is opened as it
     // is: it may be open in its app, with edits not to be overwritten.
-    use sha2::Digest;
-    let key: String = sha2::Sha256::digest(attachment_id.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
-    let dir = dir.join(message_id.to_string()).join(key);
-    let path = dir.join(safe_file_name(name));
+    let dir = folder_for_opening(dir, key);
+    let safe = safe_file_name(name);
+    if let Some(ext) = risky_extension(&safe) {
+        return Err(AppError::Other(format!("PeetMail doesn't open .{ext} files directly, because they can run programs.")));
+    }
+    let path = dir.join(safe);
     if !path.exists() {
-        let bytes = attachment_bytes(state, message_id, attachment_id).await?;
+        let bytes = fetch.await?;
         std::fs::create_dir_all(&dir)?;
         std::fs::write(&path, &bytes)?;
     }
@@ -1035,6 +1050,10 @@ mod tests {
         assert_eq!(risky_extension("setup.EXE").as_deref(), Some("exe"));
         assert_eq!(risky_extension("invoice.pdf.js").as_deref(), Some("js"));
         assert_eq!(risky_extension("evil.exe. . ").as_deref(), Some("exe"), "Windows drops trailing dots and spaces");
+        for space in ['\u{a0}', '\u{3000}', '\u{2028}', '\t'] {
+            let name = format!("Invoice.exe{space}");
+            assert_eq!(risky_extension(&name).as_deref(), Some("exe"), "{name:?} is saved as {}", safe_file_name(&name));
+        }
         assert_eq!(risky_extension("Shortcut.lnk").as_deref(), Some("lnk"));
         assert_eq!(risky_extension("disk.iso").as_deref(), Some("iso"));
         assert_eq!(risky_extension("Q4 plan.pdf"), None);

@@ -5,6 +5,7 @@
   import { chat } from "#lib/chat.svelte.js";
   import { dayLabel, rows, type Chat } from "#lib/chat.js";
   import { count } from "#lib/format.js";
+  import AccountDot from "./AccountDot.svelte";
   import Avatar from "./Avatar.svelte";
   import ChatComposer from "./ChatComposer.svelte";
   import MessageBubble from "./MessageBubble.svelte";
@@ -76,15 +77,16 @@
     <Avatar chat={c} size={28} />
     <h1 data-testid="chat-title" class="truncate text-[15px] font-semibold text-ink-100">{c.title}</h1>
     {#if c.kind !== "oneOnOne"}<span title={people} class="shrink-0 text-xs text-ink-500">{count(c.members.length + 1, "person", "people")}</span>{/if}
+    {#if chat.connected.length > 1}<span data-testid="chat-service" class="flex min-w-0 shrink-[2] items-center gap-1.5 text-xs text-ink-500"><AccountDot id={c.accountId} /><span aria-hidden="true" class="truncate">{chat.labelOf(c.accountId)}</span></span>{/if}
     <button data-testid="chat-mute" title={c.muted ? "Muted. Hear from it again (M)" : "Mute (M)"} aria-label="Mute" aria-pressed={c.muted} onclick={() => chat.toggleMute(c)} class="icon-btn ml-auto">
       {#if c.muted}<BellOff size={16} />{:else}<Bell size={16} />{/if}
     </button>
-    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => ((chat.cursorId = c.id), (chat.overlay = "snooze"))} class="icon-btn"><AlarmClock size={16} /></button>
+    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => chat.askSnooze(c)} class="icon-btn"><AlarmClock size={16} /></button>
     <button data-testid="chat-toggle-done" title={c.done ? "Back to the inbox (E)" : "Done (E)"} aria-label={c.done ? "Back to the inbox" : "Done"} onclick={() => chat.toggleDone(c)} class="icon-btn">
       {#if c.done}<Undo2 size={16} />{:else}<Check size={17} />{/if}
     </button>
     {#if c.webUrl}
-      <button data-testid="chat-open-teams" title="Open in {chat.service}" aria-label="Open in {chat.service}" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn"><ExternalLink size={15} /></button>
+      <button data-testid="chat-open-teams" title="Open in {chat.service.name}" aria-label="Open in {chat.service.name}" onclick={() => api.openExternal(c.webUrl!)} class="icon-btn"><ExternalLink size={15} /></button>
     {/if}
   </header>
 
@@ -101,6 +103,7 @@
         {:else}
           <MessageBubble
             m={row.m}
+            accountId={c.accountId}
             first={row.first}
             group={c.kind !== "oneOnOne"}
             onjump={jump}
@@ -111,7 +114,7 @@
           />
         {/if}
       {:else}
-        <p class="py-10 text-center text-sm text-ink-500">{chat.thread ? "No messages yet." : chat.error ? "" : "Loading…"}</p>
+        <p class="py-10 text-center text-sm text-ink-500">{chat.thread ? "No messages yet." : chat.errors.some((e) => e.accountId === c.accountId) ? "" : "Loading…"}</p>
       {/each}
     </div>
   </div>

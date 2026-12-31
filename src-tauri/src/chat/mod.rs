@@ -1,5 +1,5 @@
-//! Chat (experimental), in a window of its own (`/chat`): Teams so far (teams/), through an
-//! interface any other service would fit (provider.rs).
+//! Chat (experimental), in a window of its own (`/chat`): Teams (teams/) and WhatsApp
+//! (whatsapp/), through an interface any other service would fit (provider.rs).
 //!
 //! The window shows what's in `chat.db` (store.rs), so it never waits for the network; the
 //! service only brings that up to date (`chat_refresh`, `chat_sync`) and carries what the user
@@ -7,12 +7,17 @@
 
 pub mod live;
 mod model;
+// Only WhatsApp stores names this way, and it isn't on phones.
+#[cfg_attr(mobile, allow(dead_code))]
+mod names;
 mod provider;
 pub mod store;
 pub mod teams;
+#[cfg(desktop)]
+pub mod whatsapp;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use serde::Serialize;
@@ -23,7 +28,8 @@ use crate::error::{AppError, Result};
 use crate::state::AppState;
 
 use model::{Chat, Edited, Outgoing, Person};
-use provider::{AccountId, ChatAccount};
+pub use provider::AccountId;
+use provider::ChatAccount;
 use store::{Before, Hit, Start, Window};
 
 /// The most a picture from a message may weigh.
@@ -35,6 +41,14 @@ const EVENT_SENT: &str = "chat-sent";
 /// Inbox chats whose new messages are fetched before they're opened.
 const AHEAD: usize = 12;
 const AHEAD_AT_ONCE: usize = 3;
+
+/// An account by the store's key, and a chat by the id it has there now: the window may still
+/// know it by the one before.
+fn here(state: &AppState, account_id: AccountId, chat_id: &str) -> Result<(String, String)> {
+    let acct = account_id.key(state)?;
+    let now = account_id.now(state, &acct, chat_id)?;
+    Ok((acct, now))
+}
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -158,7 +172,8 @@ pub async fn chat_older(state: State<'_, AppState>, account_id: AccountId, chat_
 #[tauri::command]
 pub async fn chat_send(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, chat_id: String, id: String, message: Outgoing) -> Result<()> {
     account_id.check(&message)?;
-    state.chats.queue(&account_id.key(&state)?, &chat_id, &id, &message, now())?;
+    let acct = account_id.key(&state)?;
+    state.chats.queue(&acct, &account_id.now(&state, &acct, &chat_id)?, &id, &message, now())?;
     tauri::async_runtime::spawn(drain(app, account_id));
     Ok(())
 }
@@ -178,15 +193,22 @@ pub async fn chat_discard(state: State<'_, AppState>, account_id: AccountId, id:
 
 #[tauri::command]
 pub async fn chat_draft(state: State<'_, AppState>, account_id: AccountId, chat_id: String, draft: Option<Value>) -> Result<()> {
-    state.chats.set_draft(&account_id.key(&state)?, &chat_id, draft.as_ref())
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.set_draft(&acct, &chat_id, draft.as_ref())
 }
 
-/// Held while messages are on their way out.
-static SENDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Held while an account's messages are on their way out. One service being slow doesn't
+/// hold up another.
+static SENDING: LazyLock<std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn sending(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id).or_default().clone()
+}
 
 /// Sends what's queued, one at a time so messages arrive in the order they were written.
 async fn drain(app: AppHandle, account_id: AccountId) {
-    let _turn = SENDING.lock().await;
+    let turn = sending(account_id);
+    let _turn = turn.lock().await;
     let state = app.state::<AppState>();
     let Ok(acct) = account_id.key(&state) else { return };
     loop {
@@ -196,9 +218,9 @@ async fn drain(app: AppHandle, account_id: AccountId) {
             Err(e) => return log::error!("chat outbox: {e}"),
         };
         let mut said = json!({ "accountId": account_id, "chatId": p.chat_id, "id": p.id });
-        let sent = match account_id.post(&state, &p.chat_id, &p.out).await {
+        let sent = match account_id.post(&state, &p.chat_id, &p.id, &p.out).await {
             // It has gone, whatever the store says next.
-            Ok(m) => state.chats.sent(&acct, &p.chat_id, &p.id, &m, &model::sent_preview(&p.out.text)).map(|_| m),
+            Ok(m) => state.chats.sent(&acct, &account_id.now(&state, &acct, &p.chat_id).unwrap_or_else(|_| p.chat_id.clone()), &p.id, &m, &model::sent_preview(&p.out.text)).map(|_| m),
             Err(e) => state.chats.failed(&p.id, &e.to_string()).and(Err(e)),
         };
         match sent {
@@ -240,7 +262,7 @@ pub async fn chat_react(state: State<'_, AppState>, account_id: AccountId, chat_
 /// Marks a chat read or unread, here and at the service.
 #[tauri::command]
 pub async fn chat_mark(state: State<'_, AppState>, account_id: AccountId, chat_id: String, unread: bool) -> Result<()> {
-    let acct = account_id.key(&state)?;
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
     // Here first, so a list on its way from the service doesn't undo it.
     state.chats.set_unread(&acct, &chat_id, unread)?;
     if let Err(e) = account_id.mark(&state, &chat_id, unread).await {
@@ -254,13 +276,15 @@ pub async fn chat_mark(state: State<'_, AppState>, account_id: AccountId, chat_i
 /// service has such a thing.
 #[tauri::command]
 pub async fn chat_done(state: State<'_, AppState>, account_id: AccountId, chat_id: String, done: bool) -> Result<()> {
-    state.chats.set_done(&account_id.key(&state)?, &chat_id, done)
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.set_done(&acct, &chat_id, done)
 }
 
 /// Puts a chat away until `wake_at` (milliseconds since 1970), or until somebody writes in it.
 #[tauri::command]
 pub async fn chat_snooze(state: State<'_, AppState>, account_id: AccountId, chat_id: String, wake_at: i64) -> Result<()> {
-    state.chats.snooze(&account_id.key(&state)?, &chat_id, wake_at)
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.snooze(&acct, &chat_id, wake_at)
 }
 
 /// People whose name or address starts with `query`.
@@ -307,12 +331,33 @@ pub async fn chat_image(state: State<'_, AppState>, account_id: AccountId, url: 
                 return Err(AppError::Other("that picture is too big to show".into()));
             }
             if kept {
-                state.chats.save_picture(&acct, &url, &kind, &bytes, now())?;
+                account_id.keep_picture(&state, &acct, &url, &kind, &bytes)?;
             }
             (kind, bytes)
         }
     };
     Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
+/// Opens the file in a message in its default app, from a copy in PeetMail's temp folder.
+#[tauri::command]
+pub async fn chat_file(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String) -> Result<()> {
+    let name = account_id.file_name(&state, &chat_id, &message_id)?;
+    if let Some(ext) = crate::mail::risky_extension(&name) {
+        return Err(AppError::Other(format!("PeetMail doesn't open .{ext} files from chats, because they can run programs.")));
+    }
+    let dir = crate::commands::attachments_dir(&app)?.join("chat");
+    let key = format!("{}/{chat_id}/{message_id}", account_id.key(&state)?);
+    let folder = crate::mail::folder_for_opening(&dir, &key);
+    account_id.opened(&state, &chat_id, &message_id, &folder)?;
+    let path = crate::mail::copy_for_opening(&dir, &key, &name, account_id.file(&state, &chat_id, &message_id)).await?;
+    // Again: the message can have gone while its file was coming, and then this must too. With
+    // the account gone as well there's nobody left to clear it up.
+    if let Err(e) = account_id.opened(&state, &chat_id, &message_id, &folder) {
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(e);
+    }
+    crate::commands::open_file(&app, &path, &name).await
 }
 
 /// Opens the chat window, or brings it to the front. Async: making a window from a sync
@@ -324,7 +369,7 @@ pub async fn open_chat(app: AppHandle) -> Result<()> {
     #[cfg(mobile)]
     {
         let _ = app;
-        Err(AppError::Other("Teams chat isn't available on phones yet.".into()))
+        Err(AppError::Other("Chat isn't available on phones yet.".into()))
     }
 }
 

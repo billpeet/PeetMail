@@ -2,17 +2,13 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { signIn } from "../harness/app.ts";
-import { test, expect, messageBody, openSettings, row, selectWithKeys, showCalendarPane, syncNow } from "./fixtures";
+import { clickNotification, test, expect, messageBody, openSettings, row, selectWithKeys, showCalendarPane, syncNow } from "./fixtures";
 import { chatPages } from "./chatWindow";
 
 // What reaches PeetMail from outside: email links and clicked notifications (handoff.rs).
 
 const invoke = (page: Page, cmd: string, args: Record<string, unknown> = {}) =>
   page.evaluate(([cmd, args]) => (window as any).__TAURI_INTERNALS__.invoke(cmd, args), [cmd, args] as const);
-
-/** A click on a notification, as the plugin reports it. */
-const clickNotification = (page: Page, extra: Record<string, unknown>) =>
-  invoke(page, "debug_notification_action", { action: { actionId: "tap", inputValue: null, notification: { id: 1, title: "Priya Nair", extra } } });
 
 const LINK = "mailto:sam@contoso.com?cc=kim@contoso.com&bcc=log@contoso.com&subject=Quote%20request&body=Hi%20Sam%2C%0D%0APlease%20quote.";
 
@@ -107,7 +103,7 @@ test("saving an event opened from a reminder doesn't send the message underneath
   expect(fake.state.sent.filter((s) => s.kind === "send")).toEqual([]);
 });
 
-test("clicking a Teams chat notification opens the chat window", async ({ inbox: page, app }) => {
+test("clicking a chat notification opens the chat window", async ({ inbox: page, app }) => {
   await clickNotification(page, { chat: true });
   await expect.poll(() => chatPages(app).length, { timeout: 20_000 }).toBe(1);
   await expect(chatPages(app)[0].getByTestId("chat")).toBeVisible({ timeout: 15_000 });
