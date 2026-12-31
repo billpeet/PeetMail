@@ -67,7 +67,8 @@ pub fn unknown(id: &str) -> String {
     match id.split_once('@') {
         Some((number, "s.whatsapp.net")) => format!("+{number}"),
         // A group, which goes by who's in it.
-        Some((_, "g.us")) => String::new(),
+        Some((_, "g.us" | "group")) => String::new(),
+        Some((_, "signal" | "pni")) => "Someone on Signal".into(),
         _ => "Unknown number".into(),
     }
 }

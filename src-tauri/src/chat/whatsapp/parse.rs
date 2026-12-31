@@ -1,14 +1,15 @@
 //! WhatsApp's messages (protobuf) as ours. What it says goes straight into the chat window's
 //! page, so everything here comes out escaped, with only the markup this file puts in.
 
-use std::sync::LazyLock;
 
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::Jid;
 
-use crate::chat::model::{Attachment, Message, Quote};
+pub use crate::chat::content::{event, message, summary, Content};
+use crate::chat::content::{escape, length, picture, place};
+use crate::chat::model::{Attachment, Quote};
 use crate::chat::names::{plain, token};
 
 /// Pictures in messages: `whatsapp:<chat>/<message>`.
@@ -65,26 +66,6 @@ pub enum Said {
     Nothing,
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub struct Content {
-    pub html: String,
-    pub event: Option<String>,
-    pub quotes: Vec<Quote>,
-    pub attachments: Vec<Attachment>,
-    /// What was typed, when there's nothing else to it.
-    pub typed: Option<String>,
-}
-
-impl Content {
-    pub fn note(text: &str) -> Self {
-        Self { html: format!("<em>{text}</em>"), ..Self::default() }
-    }
-}
-
-pub fn event(text: String) -> Content {
-    Content { event: Some(text), ..Content::default() }
-}
-
 /// `at` is where the message is, for its picture: `<chat>/<message>`.
 pub fn read(m: &wa::Message, at: &str, me: &Me) -> Said {
     use wa::message::protocol_message::Type;
@@ -122,6 +103,7 @@ fn content(m: &wa::Message, base: &wa::Message, at: &str, me: &Me) -> Option<Con
     if m.is_view_once() {
         return Some(Content::note(VIEW_ONCE));
     }
+    let at = format!("{PICTURE}{at}");
     let mentioned: Vec<String> = m.context_info().map(|c| c.mentioned_jid.iter().take(MENTIONS).filter_map(|j| bare(j)).collect()).unwrap_or_default();
     let words = |t: Option<&str>| rich(t.unwrap_or_default(), &mentioned, me);
     let file = |name: String| vec![Attachment { name, url: None, kept: true }];
@@ -129,13 +111,13 @@ fn content(m: &wa::Message, base: &wa::Message, at: &str, me: &Me) -> Option<Con
         return Some(Content { html: words(Some(t)), typed: mentioned.is_empty().then(|| plain(t)), ..Content::default() });
     }
     if let Some(i) = base.image_message.as_option() {
-        return Some(Content { html: picture(at, i.width, i.height, 100_000) + &words(i.caption.as_deref()), ..Content::default() });
+        return Some(Content { html: picture(&at, i.width, i.height, 100_000) + &words(i.caption.as_deref()), ..Content::default() });
     }
     if let Some(s) = base.sticker_message.as_option() {
         if s.is_lottie == Some(true) {
             return Some(Content::note("Animated sticker"));
         }
-        return Some(Content { html: picture(at, s.width, s.height, 128), ..Content::default() });
+        return Some(Content { html: picture(&at, s.width, s.height, 128), ..Content::default() });
     }
     if let Some(v) = base.video_message.as_option().or(base.ptv_message.as_option()) {
         let name = format!("Video{}", length(v.seconds));
@@ -196,27 +178,6 @@ fn content(m: &wa::Message, base: &wa::Message, at: &str, me: &Me) -> Option<Con
     (!silent).then(|| Content::note("Something PeetMail can't show yet. Open WhatsApp on your phone to see it."))
 }
 
-/// `(0:12)`, or nothing when it isn't known.
-fn length(seconds: Option<u32>) -> String {
-    seconds.filter(|s| *s > 0).map(|s| format!(" ({}:{:02})", s / 60, s % 60)).unwrap_or_default()
-}
-
-/// The page asks for the picture itself (`chat_image`) and keeps room for it.
-fn picture(at: &str, width: Option<u32>, height: Option<u32>, most: u32) -> String {
-    let size = match (width, height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => {
-            let scale = (f64::from(most) / f64::from(w.max(h))).min(1.0);
-            format!(r#" width="{:.0}" height="{:.0}""#, f64::from(w) * scale, f64::from(h) * scale)
-        }
-        _ => String::new(),
-    };
-    format!(r#"<img data-hosted="{PICTURE}{}"{size}>"#, escape(at))
-}
-
-fn place(lat: f64, lon: f64, name: &str) -> String {
-    format!(r#"📍 <a href="https://www.google.com/maps/search/?api=1&amp;query={lat},{lon}" rel="noopener noreferrer">{}</a>"#, escape(name))
-}
-
 /// A contact: the name and the numbers in the card.
 fn card(c: &wa::message::ContactMessage) -> String {
     let mut html = format!("👤 <strong>{}</strong>", escape(c.display_name.as_deref().unwrap_or("Contact")));
@@ -239,56 +200,6 @@ fn quote(cx: &wa::ContextInfo, me: &Me) -> Vec<Quote> {
         _ => String::new(),
     };
     vec![Quote { message_id: id, from, preview }]
-}
-
-/// A line for the list of chats, a notification or a quote.
-pub fn summary(c: &Content) -> String {
-    let words = c.event.clone().unwrap_or_else(|| crate::sanitize::html_to_text(&c.html));
-    let text: String = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let text = match (text.is_empty(), c.attachments.first()) {
-        (true, Some(a)) => a.name.clone(),
-        (true, None) if c.html.contains("<img") => "Picture".into(),
-        _ => text,
-    };
-    clip(&text, 200)
-}
-
-/// The first characters, but never half a name token.
-fn clip(text: &str, most: usize) -> String {
-    let short: String = text.chars().take(most).collect();
-    match (short.rfind('\u{2}'), short.rfind('\u{3}')) {
-        (Some(open), close) if close.is_none_or(|c| c < open) => short[..open].to_string(),
-        _ => short,
-    }
-}
-
-/// The parts put together as the message the window gets.
-pub fn message(c: Content, id: String, from: &str, mine: bool, at_ms: i64) -> Message {
-    let quoted = !c.quotes.is_empty();
-    Message {
-        id,
-        from_id: Some(from.to_string()),
-        from_name: token(from),
-        mine,
-        created_at: iso(at_ms),
-        edited: false,
-        deleted: false,
-        html: c.html,
-        // The edit replaces the whole message, quote and all.
-        edit_text: c.typed.filter(|_| mine && !quoted),
-        event: c.event,
-        quotes: c.quotes,
-        attachments: c.attachments,
-        reactions: vec![],
-    }
-}
-
-pub fn iso(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
-fn escape(text: &str) -> String {
-    plain(text).replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 /// Text with WhatsApp's own markup (`*bold*`, `_italic_`, `~struck~`, `` `code` ``), its
@@ -412,13 +323,6 @@ pub fn number(pn: &str) -> String {
     format!("+{}", pn.split('@').next().unwrap_or_default())
 }
 
-/// A phone number somebody typed, as WhatsApp wants it: digits, country code first.
-pub fn typed_number(text: &str) -> Option<String> {
-    static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^\s*(?:\+|00)([\d\s().-]{8,24})$").expect("regex"));
-    let digits: String = NUMBER.captures(text)?[1].chars().filter(char::is_ascii_digit).collect();
-    (8..=15).contains(&digits.len()).then_some(digits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,20 +413,5 @@ mod tests {
         assert_eq!(read(&keys, "", &me()), Said::Nothing);
         let order = built!(wa::Message { order_message: MessageField::some(built!(wa::message::OrderMessage { order_id: Some("1".into()) })) });
         assert!(said(&order).html.contains("can't show yet"));
-    }
-
-    #[test]
-    fn numbers_are_taken_only_with_a_country_code() {
-        assert_eq!(typed_number("+61 400 000 001").as_deref(), Some("61400000001"));
-        assert_eq!(typed_number("0061 400-000-001").as_deref(), Some("61400000001"));
-        for no in ["0400 000 001", "+61", "Sam", "+61 400 000 001 x"] {
-            assert_eq!(typed_number(no), None, "{no}");
-        }
-    }
-
-    #[test]
-    fn a_long_line_is_never_cut_inside_a_name() {
-        let text = format!("{} {}", "x".repeat(195), token("61400000001@s.whatsapp.net"));
-        assert_eq!(clip(&text, 200), format!("{} ", "x".repeat(195)));
     }
 }

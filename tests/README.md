@@ -98,4 +98,6 @@ Teams chats are in `fake-chat.ts`: `POST /_test/chat` with `{ "text": "<p>Hi</p>
 
 WhatsApp is `fake-whatsapp.ts`: a phone to link, then `phone.receive(chat, text)` is someone writing, `phone.happen({ type: … })` anything else, and `phone.of("send")` what the app sent. The app talks to it instead of WhatsApp when `PEETMAIL_WHATSAPP_URL` is set, so no test or drive session can reach the real one. `tests/e2e/chat-whatsapp.spec.ts` shows how to use it.
 
+Signal is `fake-signal.ts`, which stands in for the program that talks to it (`signal-helper/`): `signal.receive(chat, from, text)` is someone writing, `signal.tell({ type: … })` anything else that has to be kept, and `signal.of("send")` what the app sent. `PEETMAIL_SIGNAL_ADDR` says where it is. The program has tests of its own: `sh signal-helper/build.sh linux test`.
+
 When the app starts calling a new Graph endpoint, add it to `fake-graph.ts` with the real API's semantics, including its error cases, then test it through the app.

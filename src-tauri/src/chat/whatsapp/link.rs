@@ -8,7 +8,6 @@
 //! or replaced. Only the user starts it again.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -25,19 +24,18 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{async_trait, Client, EventDelivery, HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook, Jid, PresencePolicy};
 use whatsapp_rust::store::SqliteStore;
 
-use super::db::{acct_of, ms, muting, Called, Group, Incoming, PartKey, Read, Span};
+use super::db::{acct_of, ms, muting, Group, Incoming, PartKey, Read, Span};
 use super::keys::{Sealed, Vault};
 use super::parse::{self, bare_jid, Me};
 use super::wire::{Ack, Wire};
-use super::account;
+use super::{account, SERVICE};
+use crate::chat::kept::Called;
 use crate::chat::live::{self, Phase};
 use crate::chat::names::{plain, token};
+use crate::chat::phone::{self, EVENT_LINK};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-/// How linking goes: `{id, state: "code", size, path}`, `{id, state: "done", accountId}` or
-/// `{id, state: "failed", error}`.
-const EVENT_LINK: &str = "chat-link";
 /// How many events may wait their turn; any more are lost. A phone tells of every contact at once.
 const EVENTS: usize = 65_536;
 /// Between looking up one group and the next.
@@ -97,52 +95,18 @@ pub struct Session {
     unfinished: Mutex<Vec<(PartKey, Vec<u8>)>>,
 }
 
-/// Where a session's own file is.
-pub fn file(app: &AppHandle, id: i64) -> Result<PathBuf> {
-    let dir = app.state::<AppState>().chats.dir().ok_or_else(|| AppError::Other("there's nowhere to keep WhatsApp's session".into()))?;
-    Ok(dir.join(format!("whatsapp-{id}.db")))
-}
-
-/// False when some of it is still there: Windows doesn't delete a file that's open.
-fn remove_file(app: &AppHandle, id: i64) -> bool {
-    let Ok(path) = file(app, id) else { return true };
-    ["", "-wal", "-shm"].into_iter().all(|end| {
-        let mut name = path.clone().into_os_string();
-        name.push(end);
-        std::fs::remove_file(&name).err().is_none_or(|e| e.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
-/// Deletes a session's file, which something may still have open for a moment. What's left
-/// even so goes at the next start.
-pub async fn delete_file(app: &AppHandle, id: i64) {
-    for _ in 0..10 {
-        if remove_file(app, id) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    log::warn!("WhatsApp: an old session's file is still there; it goes at the next start");
-}
-
-/// The sessions with a file in this folder.
-fn files(dir: &std::path::Path) -> Vec<i64> {
-    let id = |f: std::fs::DirEntry| f.file_name().to_str()?.strip_prefix("whatsapp-")?.split_once(".db")?.0.parse().ok();
-    std::fs::read_dir(dir).map(|all| all.flatten().filter_map(id).collect()).unwrap_or_default()
-}
-
 /// Connects every linked account. Called once, at startup.
 pub fn start(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let accounts = match state.chats.wa_abandoned().and_then(|_| state.chats.wa_accounts()) {
+    let accounts = match state.chats.abandoned_links(SERVICE).and_then(|_| state.chats.links(SERVICE)) {
         Ok(accounts) => accounts,
         Err(e) => return log::error!("WhatsApp: {e}"),
     };
     // A session's file holds keys: none stays without a link that's still good.
     if state.chats.durable_if_used() {
-        let old = state.chats.dir().map(|d| files(&d)).unwrap_or_default();
+        let old = state.chats.dir().map(|d| phone::files(&d, SERVICE)).unwrap_or_default();
         old.into_iter().filter(|id| !accounts.iter().any(|a| a.linked && a.id == *id)).for_each(|id| {
-            remove_file(app, id);
+            phone::remove_file(app, SERVICE, id);
         });
     }
     for a in accounts {
@@ -160,7 +124,7 @@ pub fn connect(app: &AppHandle, id: i64) {
         return;
     }
     let state = app.state::<AppState>();
-    let who = state.chats.wa_account(id).and_then(|a| {
+    let who = state.chats.link(SERVICE, id).and_then(|a| {
         let acct = a.ok_or_else(|| AppError::Other("that account isn't linked".into()))?.acct;
         Ok(Who { me: state.chats.wa_me(&acct)?, acct })
     });
@@ -168,7 +132,7 @@ pub fn connect(app: &AppHandle, id: i64) {
         Ok(who) => who,
         Err(e) => return log::error!("WhatsApp: {e}"),
     };
-    let _ = state.chats.wa_stopped(id, true, None);
+    let _ = state.chats.link_stopped(id, true, None);
     live::set_status(app, account(id), Phase::Connecting, None);
     run(app, id, Some(who));
 }
@@ -183,7 +147,7 @@ pub fn link(app: &AppHandle) -> Result<i64> {
     if !state.chats.durable() {
         return Err(AppError::Other("PeetMail can't write to its chat database at the moment, so it can't keep WhatsApp messages. Restart PeetMail and try again.".into()));
     }
-    let id = state.chats.wa_new()?;
+    let id = state.chats.new_link(SERVICE)?;
     run(app, id, None);
     Ok(id)
 }
@@ -250,10 +214,10 @@ struct InStore(AppHandle, i64);
 
 impl Vault for InStore {
     fn load(&self) -> Result<Option<Vec<u8>>> {
-        self.0.state::<AppState>().chats.wa_keys(self.1)
+        self.0.state::<AppState>().chats.link_keys(self.1)
     }
     fn save(&self, sealed: &[u8]) -> Result<()> {
-        self.0.state::<AppState>().chats.wa_save_keys(self.1, sealed)
+        self.0.state::<AppState>().chats.save_link_keys(self.1, sealed)
     }
 }
 
@@ -361,7 +325,7 @@ impl Session {
     }
 
     async fn open(self: Arc<Self>) -> std::result::Result<(), Fault> {
-        let path = file(&self.app, self.id)?;
+        let path = phone::file(&self.app, SERVICE, self.id)?;
         let store = SqliteStore::open(&path.to_string_lossy()).await?;
         let events = Arc::downgrade(&self);
         let keeper = Arc::new(Keeper(Arc::downgrade(&self)));
@@ -437,7 +401,7 @@ impl Session {
                 }
                 None => {
                     let app = self.app.clone();
-                    tauri::async_runtime::spawn(async move { delete_file(&app, old).await });
+                    tauri::async_runtime::spawn(async move { phone::delete_file(&app, SERVICE, old).await });
                 }
             }
             live::set_status(&self.app, account(old), Phase::Off, None);
@@ -452,7 +416,7 @@ impl Session {
             // It was linked, and now it's being asked to link: the phone has let it go.
             return self.stop("unlinked", UNLINKED, false);
         }
-        match square(code) {
+        match phone::square(code) {
             Some((size, path)) => drop(self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "code", "size": size, "path": path }))),
             None => self.stop("failed", "PeetMail couldn't draw the code to scan.", false),
         }
@@ -522,7 +486,7 @@ impl Session {
                 if let Some(released) = released {
                     let _ = tokio::time::timeout(Duration::from_secs(10), released.wait()).await;
                 }
-                delete_file(&app, id).await;
+                phone::delete_file(&app, SERVICE, id).await;
             }
         });
     }
@@ -535,7 +499,7 @@ impl Session {
                 return;
             }
             self.finish();
-            let _ = self.state().chats.wa_gone(self.id);
+            let _ = self.state().chats.link_gone(self.id);
         }
         sessions().remove(&self.id);
         // The phone may have said yes a moment ago: off its list again.
@@ -562,7 +526,7 @@ impl Session {
             let _ = self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "failed", "error": words }));
             return self.cancel();
         }
-        if let Err(e) = self.state().chats.wa_stopped(self.id, linked, Some((code, words))) {
+        if let Err(e) = self.state().chats.link_stopped(self.id, linked, Some((code, words))) {
             log::error!("WhatsApp: {e}");
         }
         sessions().remove(&self.id);
@@ -829,13 +793,13 @@ impl Session {
                 let find = |end: &str| ids.iter().flatten().find(|i| i.ends_with(end)).cloned();
                 let (lid, pn) = (find("@lid"), find("@s.whatsapp.net"));
                 let Some(id) = pn.clone().or(lid.clone()) else { return };
-                self.called(vec![Called { id, saved, push: None }], lid.zip(pn).into_iter().collect()).await;
+                self.called(vec![Called { id, saved, push: None, number: None }], lid.zip(pn).into_iter().collect()).await;
             }
             Event::GroupUpdate(g) => self.group_changed(g).await,
             Event::MuteUpdate(m) => {
                 let Some(chat) = bare_jid(&m.jid) else { return };
                 let muting = muting(m.action.muted == Some(true), m.action.mute_end_timestamp);
-                self.change(move |who, state| Ok(vec![state.chats.wa_muted(&who.acct, &chat, muting)?])).await;
+                self.change(move |who, state| Ok(vec![state.chats.mute_until(&who.acct, &chat, muting)?])).await;
             }
             // What the phone lists when it catches up was in the history too.
             Event::ArchiveUpdate(a) if !a.from_full_sync => {
@@ -845,7 +809,7 @@ impl Session {
                     if done {
                         return until.map(|t| state.chats.wa_archived(&who.acct, &chat, &t)).transpose().map(|c| c.into_iter().collect());
                     }
-                    let chat = state.chats.wa_chat_id(&who.acct, &chat)?;
+                    let chat = state.chats.chat_id_now(&who.acct, &chat)?;
                     state.chats.set_done(&who.acct, &chat, false)?;
                     Ok(vec![chat])
                 })
@@ -858,7 +822,7 @@ impl Session {
                     return self.read_elsewhere(chat, Read::Until(until)).await;
                 }
                 self.change(move |who, state| {
-                    let chat = state.chats.wa_chat_id(&who.acct, &chat)?;
+                    let chat = state.chats.chat_id_now(&who.acct, &chat)?;
                     state.chats.set_unread(&who.acct, &chat, true)?;
                     Ok(vec![chat])
                 })
@@ -876,7 +840,7 @@ impl Session {
             }
             Event::DeleteMessageForMeUpdate(d) if !d.from_full_sync => {
                 let (Some(chat), id) = (bare_jid(&d.chat_jid), d.message_id.clone()) else { return };
-                self.change(move |who, state| Ok(vec![state.chats.wa_delete(&who.acct, &chat, &id)?])).await;
+                self.change(move |who, state| Ok(vec![state.chats.remove_message(&who.acct, &chat, &id)?])).await;
             }
 
             Event::LoggedOut(_) => self.stop("unlinked", UNLINKED, false),
@@ -915,20 +879,6 @@ impl Session {
     }
 }
 
-/// A QR code as one SVG path of `size` by `size`, with the quiet edge phones need around it.
-fn square(code: &str) -> Option<(usize, String)> {
-    const EDGE: usize = 4;
-    let qr = qrcode::QrCode::with_error_correction_level(code, qrcode::EcLevel::L).ok()?;
-    let width = qr.width();
-    let mut path = String::new();
-    for (i, colour) in qr.to_colors().into_iter().enumerate() {
-        if colour == qrcode::Color::Dark {
-            path.push_str(&format!("M{} {}h1v1h-1z", i % width + EDGE, i / width + EDGE));
-        }
-    }
-    Some((width + 2 * EDGE, path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,26 +900,5 @@ mod tests {
         assert_eq!(through(Some(&range(Some(T), &[(T - 9, "a"), (T, "b")])), None), Some(Span { through: T * 1000 - 1, with: vec!["b".into()] }), "of the last second only what's named");
         assert_eq!(through(Some(&range(Some(T + 5), &[(T, "b")])), None), all_of(T + 5), "names of earlier ones don't end it");
         assert_eq!((through(None, None), through(None, Some(0))), (None, None), "nothing goes on a guess");
-    }
-
-    #[test]
-    fn session_files_are_found_by_their_number() {
-        let dir = std::env::temp_dir().join(format!("peetmail-wa-files-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for f in ["whatsapp-3.db", "whatsapp-3.db-wal", "whatsapp-12.db-shm", "chat.db", "whatsapp-x.db", "whatsapp-4.txt"] {
-            std::fs::write(dir.join(f), "").unwrap();
-        }
-        let mut found = files(&dir);
-        found.sort_unstable();
-        assert_eq!(found, [3, 3, 12]);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_code_is_drawn_with_an_edge_around_it() {
-        let (size, path) = square("2@abc,def,ghi").unwrap();
-        assert!(size > 21 + 8 - 1);
-        // The top left corner of the finder pattern.
-        assert!(path.starts_with("M4 4h1v1h-1z"), "{path}");
     }
 }

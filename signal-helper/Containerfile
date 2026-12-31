@@ -1,0 +1,7 @@
+FROM docker.io/library/rust:1-bookworm
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+    clang libclang-dev cmake ninja-build protobuf-compiler libprotobuf-dev nasm \
+    g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix libz-mingw-w64-dev zlib1g-dev >/dev/null \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz | tar xz -C /usr/local
+ENV PATH=/usr/local/go/bin:$PATH

@@ -40,14 +40,14 @@
               <Plus size={13} class="-mx-0.5 shrink-0" /><span class="shrink-0 font-medium">{service}</span><span class="min-w-0 flex-1 truncate">{a.name}</span><span class="shrink-0">Connect</span>
             </button>
           {/if}
-          {#if a.provider === "whatsapp"}
+          {#if SERVICES[a.provider].phone}
             <button data-testid="chat-unlink" title="Unlink this phone" aria-label="Unlink {a.name}" onclick={() => chat.askUnlink(a.id)} class="icon-btn size-7"><Unplug size={13} /></button>
           {/if}
         </li>
       {/each}
     </ul>
   {/if}
-  {#if !all.some((a) => a.provider === "whatsapp")}
-    <button data-testid="chat-link-whatsapp" onclick={() => (chat.overlay = "link")} class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-ink-500 hover:text-ink-100"><Plus size={13} />Add WhatsApp</button>
-  {/if}
+  {#each chat.unlinked as p (p)}
+    <button data-testid="chat-link-{p}" onclick={() => chat.askLink(p)} class="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-ink-500 hover:text-ink-100"><Plus size={13} />Add {SERVICES[p].name}</button>
+  {/each}
 </div>

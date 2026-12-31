@@ -110,11 +110,11 @@
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div data-testid="chat-body" class="chat-body" onclick={openLinksExternally} {@attach fill(html)}></div>
         {/if}
-        {#each m.deleted ? [] : m.attachments as a}
+        {#each m.deleted ? [] : m.attachments as a, n}
           <button
             data-testid="chat-attachment"
             disabled={!a.url && !a.kept}
-            onclick={() => (a.kept ? chat.openFile(m) : a.url && api.openExternal(a.url))}
+            onclick={() => (a.kept ? chat.openFile(m, n) : a.url && api.openExternal(a.url))}
             title={a.kept ? "Open" : a.url ? "Open in the browser" : undefined}
             class="mt-1.5 flex max-w-full items-center gap-2 rounded-md border border-ink-700 px-2 py-1.5 text-xs text-ink-300 enabled:hover:text-ink-100"
           >

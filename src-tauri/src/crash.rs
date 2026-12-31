@@ -45,10 +45,14 @@ static INSTALL_ID: RwLock<Option<String>> = RwLock::new(None);
 /// flaky network can't flood Sentry with sync errors.
 pub struct TrailLogger(pub Box<dyn log::Log>);
 
-/// The WhatsApp library writes its own lines, and some name accounts. None of them leave this
-/// PC, and what goes in the log here has no long numbers.
-fn is_whatsapp(record: &log::Record<'_>) -> bool {
-    record.module_path().is_some_and(|m| m.starts_with("whatsapp_rust") || m.starts_with("wacore") || m.starts_with("waproto"))
+/// The WhatsApp library and the Signal program write their own lines, and some name accounts.
+/// None of them leave this PC, and what goes in the log here has no long numbers.
+fn stays_here(record: &log::Record<'_>) -> Option<&'static str> {
+    if record.target() == "signal" {
+        return Some("signal");
+    }
+    let whatsapp = record.module_path().is_some_and(|m| m.starts_with("whatsapp_rust") || m.starts_with("wacore") || m.starts_with("waproto"));
+    whatsapp.then_some("whatsapp")
 }
 
 /// Text without anything that could be a phone number or an account's id.
@@ -63,10 +67,10 @@ impl log::Log for TrailLogger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if is_whatsapp(record) {
+        if let Some(target) = stays_here(record) {
             if record.level() <= log::Level::Warn {
                 let text = without_numbers(&record.args().to_string());
-                self.0.log(&log::Record::builder().level(record.level()).target("whatsapp").args(format_args!("{text}")).build());
+                self.0.log(&log::Record::builder().level(record.level()).target(target).args(format_args!("{text}")).build());
             }
             return;
         }
@@ -427,9 +431,10 @@ mod tests {
 
     #[test]
     fn what_the_whatsapp_library_logs_is_kept_apart_and_has_no_numbers() {
-        let from = |m: &'static str| is_whatsapp(&log::Record::builder().module_path(Some(m)).build());
+        let from = |m: &'static str| stays_here(&log::Record::builder().module_path(Some(m)).build()) == Some("whatsapp");
         assert!(from("whatsapp_rust::client") && from("wacore::pair") && from("wacore_binary::jid"));
         assert!(!from("peetmail_lib::chat::whatsapp::link") && !from("reqwest"));
+        assert_eq!(stays_here(&log::Record::builder().target("signal").module_path(Some("peetmail_lib::chat::signal::link")).build()), Some("signal"));
         assert_eq!(without_numbers("sent to 61400000002@s.whatsapp.net as 3EB0A1B2C3D4E5F60718, try 2 of 5"), "sent to <id>@s.whatsapp.net as <id>, try 2 of 5");
     }
 }

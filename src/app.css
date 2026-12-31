@@ -190,6 +190,13 @@ kbd {
 .chat-body at[data-me] {
   @apply rounded bg-tone-3 px-1 py-0.5 font-semibold text-chrome;
 }
+/* Hidden by whoever wrote it, until it's looked at. */
+.chat-body [data-spoiler]:not(:hover) {
+  @apply rounded bg-ink-500 text-transparent;
+}
+.chat-body [data-spoiler]:not(:hover) * {
+  @apply bg-transparent text-transparent;
+}
 .chat-body blockquote {
   @apply rounded-md bg-ink-950/50 px-2 py-1.5 text-ink-300;
 }

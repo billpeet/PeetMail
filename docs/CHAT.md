@@ -1,12 +1,13 @@
 # Chat
 
-An experiment: Teams (over Microsoft Graph) and WhatsApp (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
+An experiment: Teams (over Microsoft Graph), WhatsApp and Signal (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
 
 ## Shape
 
 - `src-tauri/src/chat/` is the same for every service: the commands (`mod.rs`), our types (`model.rs`), what's kept on disk (`store.rs`), and telling the window and the user what arrived (`live.rs`).
 - `src-tauri/src/chat/teams/` is what's particular to Teams: Graph calls (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), listening for new messages (`live.rs`).
-- `src-tauri/src/chat/whatsapp/` is the same for WhatsApp (below).
+- `src-tauri/src/chat/whatsapp/` is the same for WhatsApp (below), and `signal/` for Signal.
+- `kept.rs` is what's stored for services that hand a message over once (WhatsApp, Signal), `content.rs` what their messages are made of, and `phone.rs` what linking a phone takes: the code to scan, session files, letting go of what disappears.
 - `provider.rs` is where they meet the rest.
 - `src/lib/chat.ts` (types, commands, pure list logic), `src/lib/chat.svelte.ts` (the window's state), `src/lib/components/chat/`, `src/routes/chat/`.
 - Teams shares accounts and tokens with mail, and nothing else does. Moving it into the main window means mounting the same components; splitting it out means taking `auth` along.
@@ -27,10 +28,10 @@ The window holds the chats of every connected account at once and shows those of
 
 ### Adding a service
 
-A variant of `Provider` in `provider.rs` and a module beside `teams/` and `whatsapp/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs an entry in `SERVICES` (`src/lib/chat.ts`), which says what it's called and what it can't do.
+A variant of `Provider` in `provider.rs` and a module beside `teams/`, `whatsapp/` and `signal/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs an entry in `SERVICES` (`src/lib/chat.ts`), which says what it's called and what it can't do.
 
 - The window knows an account as `teams:3`: the service, and a number that's the service's own business (for Teams, the mail account's).
-- The store knows it by a key that survives signing out and in again. Teams' is the bare email address. Any other service's starts with its name and a colon, as in `whatsapp:…`.
+- The store knows it by a key that survives signing out and in again. Teams' is the bare email address. Any other service's starts with its name and a colon, as in `whatsapp:…`. One linked to a phone has a row in `links`, and is told about in `Store::all_links`.
 - That colon matters. Teams' messages on disk are copies, dropped when they're old and fetched again when `PARSER` goes up. A service that hands a message over once has no second copy, so messages and pictures under a key with a colon are never dropped to make room or to be fetched again (`COPIES` in `store.rs`). A change to how those are stored has to be a migration.
 - A service that delivers messages itself saves them to the store, then calls `live::tell_window` and `live::announce`, as `teams/live.rs` does. The chat has to be listed first (`save_list`), and the messages go in with `save_older`: `save_changes` leaves out any older than what's there.
 
@@ -39,7 +40,7 @@ A variant of `Provider` in `provider.rs` and a module beside `teams/` and `whats
 
 ## What's on disk
 
-The window shows `chat.db`, and the services only bring that up to date. What follows is about Teams; WhatsApp's differences are under WhatsApp. It's a file of its own beside the mail database, because a new schema version there stops older PeetMail builds opening it. If it's damaged or from a newer PeetMail, chat runs in memory instead.
+The window shows `chat.db`, and the services only bring that up to date. What follows is about Teams; the differences of the others are under their names. It's a file of its own beside the mail database, because a new schema version there stops older PeetMail builds opening it. If it's damaged or from a newer PeetMail, chat runs in memory instead.
 
 - **Chats and messages.** A chat's cached messages are always an unbroken run up to the newest, with the latest `lastModifiedDateTime` seen. The next fetch asks only for what changed after that, which covers new messages, edits, deletes and reactions. If a full page (50) comes back there may be more, so the run starts over from the newest page. Older messages load from disk, then from Teams.
 - **Ahead of time.** After a refresh, new messages for up to 12 inbox chats are fetched, three at a time, so opening one is instant. A refresh only ever follows something the user did.
@@ -124,6 +125,36 @@ PeetMail links to the user's phone as WhatsApp Web does, with [whatsapp-rust](ht
 **Tests** use a fake phone (`tests/harness/fake-whatsapp.ts`, `PEETMAIL_WHATSAPP_URL`), which replaces the library and nothing else. What it can't show is how the real one behaves. Never seen with the real one so far: a message from somebody else arriving, a refused message, history that was cut off, two people in one group using the same message id (only the first is kept), a mention or quote in a group that hides numbers, a ban.
 
 Left out: status updates, calls, channels, making or managing groups, sending anything but text and pictures, voting in polls, and view-once messages (they say to look on the phone). Mute goes from the phone to PeetMail and not back, and archiving on the phone moves a chat to Done, but not the other way.
+
+## Signal
+
+PeetMail links to the user's phone as Signal Desktop does. Desktop only.
+
+**A program of its own.** `signal-helper/` (Go) does the talking: [signalmeow](https://github.com/mautrix/signal), the client inside a well-used Matrix bridge, on Signal's own libsignal. Both are AGPL-3.0, so they aren't linked into PeetMail, which is MIT: PeetMail starts the program and they exchange lines of JSON over its stdin and stdout. Its source and licence are in that folder, and whoever gets the program has to be able to get those. `signal-helper/build.sh linux|windows` builds it in a container into `signal-helper/out/`, where debug builds find it. Without the program, PeetMail doesn't offer Signal.
+
+**In the installers.** `.github/workflows/signal-helper.yml` builds it for both systems, on Linux, and `src-tauri/tauri.signal.conf.json` puts it beside `peetmail` with its licence (about 15 MB more to download). That file is only merged in by the workflows, so a local `tauri build` doesn't need the program. On Windows it's signed with the rest, and `installer/hooks.nsh` stops it before its file is replaced. The installer checks run it with `--check`, which needs no phone or network. Signal's library is cached by `libsignal.commit`; a new one takes a quarter of an hour.
+
+**What they say to each other** is `message.go` on one side and `wire.rs` on the other: change them together, and `protocol`/`PROTOCOL` when an older one wouldn't understand. The program turns Signal's protobufs, live or from the history, into one shape; everything about storing and showing them is PeetMail's. It ends when its stdin closes, so it can't outlive PeetMail.
+
+**Everything comes once.** The program tells Signal that a message arrived only after PeetMail has answered that it's committed to `chat.db` (`tell` in `pipe.go`, `Line::settle`). While PeetMail can't store it, it's told again and everything behind it waits. What the user writes on their phone counts as received whatever the program says next, so there the waiting is all that protects it: never let `client.event` return before `tell` does. The history is kept by the program until PeetMail has it, chat by chat, so one cut short carries on.
+
+**A message's name** is who sent it and when, `<milliseconds>.<uuid>`. Each edit has a time of its own, and what's done to the message after that goes by the newest; `versions` leads from any of them to the one it's stored under, and `sg_latest` gives the one to send. A message is sent under the time it was queued, so trying again is the same message to whoever has it already.
+
+**Disappearing messages** run from when they're read, or sent when they're mine. `messages.lasts` holds the seconds until `Store::expire` sees that the chat has been read past them. The chat's setting has a version, and an older one never replaces a newer.
+
+**Trust.** Only the sender's own edits and deletions count. Anybody in a group can send an administrator's deletion, so the program checks that they are one (`administers`). A changed safety number is accepted and mentioned in the chat, as in Signal's own apps.
+
+**Ordinary use only**, as with WhatsApp: Signal has no official way in for other apps, and its terms don't mention them. Nothing goes out unless the user did something, apart from what any linked device sends by itself: "delivered" receipts, asking again for a message that couldn't be read, and new keys. No typing indicators. Names of people and groups are looked up one a second, once per run. A number is looked up only when a chat with it is started. Unlinked or refused, it stops until the user presses **Connect again**; a program that keeps crashing does too, after five tries.
+
+**Keys.** The program's own file, `signal-<n>.db`, is encrypted whole, with its write-ahead log, because it holds the device's keys and messages PeetMail hasn't confirmed. The key is made by PeetMail, sealed as sign-ins are, kept in `chat.db` and handed over stdin.
+
+**Logs.** The program writes only what a line is about and what went wrong; PeetMail puts that in the local log without ids and numbers (`scrubbed` in `link.rs`), and none of it leaves the PC.
+
+**Tests.** `go test` in `signal-helper/` covers the translation, the pipe and the history. The app's tests use a stand-in for the program (`tests/harness/fake-signal.ts`, `PEETMAIL_SIGNAL_ADDR`). Never seen with the real Signal so far: a message from somebody else arriving, one that couldn't be read at first, a challenge, a group's change.
+
+**Updating.** Signal drops old clients, so signalmeow has to be kept up to date: `go get go.mau.fi/mautrix-signal@latest`, and `libsignal.commit` has to be the one it's made for (its `pkg/libsignalgo/version.go`).
+
+Left out: calls, stories, making or managing groups, sending anything but text and pictures, voting in polls, and view-once messages. Mute and archive are taken over from the phone when it's linked, and are separate after that. Unread is only here: Signal has no such thing between devices.
 
 ## Left out of Teams
 

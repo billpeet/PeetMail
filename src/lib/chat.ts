@@ -2,7 +2,7 @@
 // that needs no window. State lives in chat.svelte.ts.
 import { invoke } from "@tauri-apps/api/core";
 
-export type Provider = "teams" | "whatsapp";
+export type Provider = "teams" | "whatsapp" | "signal";
 /** What differs between chat services, as far as the window goes. Rust has its own rules (chat/provider.rs). */
 export type Service = {
   /** What people call it. */
@@ -21,6 +21,9 @@ export type Service = {
   /** Pictures that can be sent, and how much in one message (Rust has the same limit). */
   pictures: { types: string[]; named: string; maxMb: number };
   connecting: string;
+  /** For services linked to the user's phone: what that means, what they risk, and where the
+   * phone has it. `forget`: what becomes of messages deleted here. */
+  phone?: { about: string; risk: string; steps: string[]; after: string; forget: string };
 };
 export const SERVICES: Record<Provider, Service> = {
   teams: {
@@ -44,6 +47,31 @@ export const SERVICES: Record<Provider, Service> = {
     noEdit: "PeetMail can change plain text that quotes nothing, and WhatsApp takes changes for 15 minutes.",
     pictures: { types: ["image/png", "image/jpeg", "image/gif", "image/webp"], named: "PNG, JPEG, GIF and WebP", maxMb: 16 },
     connecting: "Connecting to WhatsApp…",
+    phone: {
+      about: "PeetMail becomes a linked device of your phone, like WhatsApp Web. Your recent messages are copied to this PC, and new ones arrive as they're sent.",
+      risk: "WhatsApp has no official way for other apps to do this, and its terms don't allow it. It could restrict or ban your number. That's rare with ordinary use, but it's a risk you take.",
+      steps: ["Open WhatsApp on your phone.", "Go to **Settings → Linked devices** (on Android, it's in the ⋮ menu).", "Choose **Link a device** and point your phone at this code."],
+      after: "Your phone may take a minute after you scan it.",
+      forget: "WhatsApp doesn't send old ones again, unless you link this phone anew.",
+    },
+  },
+  signal: {
+    name: "Signal",
+    undoDelete: false,
+    oneReaction: true,
+    groups: false,
+    whole: true,
+    newChatHint: "Name, or number with country code (+61…)",
+    noEdit: "PeetMail can change plain text that quotes nothing, and Signal takes changes for 24 hours.",
+    pictures: { types: ["image/png", "image/jpeg", "image/gif", "image/webp"], named: "PNG, JPEG, GIF and WebP", maxMb: 16 },
+    connecting: "Connecting to Signal…",
+    phone: {
+      about: "PeetMail becomes a linked device of your phone, like Signal's own desktop app. Your phone can send your messages along, and new ones arrive as they're sent.",
+      risk: "Signal has no official way for other apps to do this, and PeetMail isn't approved by it. We don't know of anyone who lost their account over it, but that's a risk you take, and it can stop working when Signal changes something. Your messages are kept on this PC unencrypted.",
+      steps: ["Open Signal on your phone.", "Go to **Settings → Linked devices** and choose **Link a new device**.", "Point your phone at this code, and choose to transfer your messages if you want them here."],
+      after: "A long history can take some minutes to arrive after you scan it.",
+      forget: "Signal doesn't send old ones again, unless you link this phone anew.",
+    },
   },
 };
 /** An account at a service, as Rust names it: "teams:3". */
@@ -165,21 +193,23 @@ export const chatApi = {
   people: (accountId: AccountId, query: string) => invoke<Person[]>("chat_people", { accountId, query }),
   create: (accountId: AccountId, people: Person[], topic: string | null) => invoke<AccountChat>("chat_create", { accountId, people, topic }),
   image: (accountId: AccountId, url: string) => invoke<string>("chat_image", { accountId, url }),
-  /** Fetches the file in a message and opens it. */
-  file: (accountId: AccountId, chatId: string, messageId: string) => invoke<void>("chat_file", { accountId, chatId, messageId }),
+  /** Fetches the nth file in a message and opens it. */
+  file: (accountId: AccountId, chatId: string, messageId: string, n: number) => invoke<void>("chat_file", { accountId, chatId, messageId, n }),
   /** The account a notification was clicked for, once. */
   wanted: () => invoke<AccountId | null>("chat_wanted"),
+  /** The services a phone can be linked for. */
+  linkable: () => invoke<Provider[]>("chat_linkable"),
   /** Links a phone; `chat-link` events with the returned id say how it goes. */
-  linkWhatsApp: () => invoke<number>("chat_whatsapp_link"),
-  cancelWhatsApp: (id: number) => invoke<void>("chat_whatsapp_cancel", { id }),
-  /** The id a WhatsApp chat goes by now: a hidden one can turn out to be a number. */
-  whatsAppChat: (accountId: AccountId, chatId: string) => invoke<string>("chat_whatsapp_now", { accountId, chatId }),
+  link: (provider: Provider) => invoke<number>("chat_link", { provider }),
+  cancelLink: (id: number) => invoke<void>("chat_link_cancel", { id }),
+  /** The id a chat goes by now: a hidden one can turn out to be a number's. */
+  now: (accountId: AccountId, chatId: string) => invoke<string>("chat_now", { accountId, chatId }),
   /** `forget`: and deletes its messages from this PC. Returns what's left for the user to do, if anything. */
-  unlinkWhatsApp: (accountId: AccountId, forget: boolean) => invoke<string | null>("chat_whatsapp_unlink", { accountId, forget }),
+  unlink: (accountId: AccountId, forget: boolean) => invoke<string | null>("chat_unlink", { accountId, forget }),
 };
 
 /** Dots that tell accounts apart, by service first: the first Teams account is always the same colour. */
-const DOTS: Record<Provider, string[]> = { teams: ["bg-tone-7", "bg-tone-8", "bg-tone-1"], whatsapp: ["bg-tone-5", "bg-tone-3", "bg-tone-2"] };
+const DOTS: Record<Provider, string[]> = { teams: ["bg-tone-7", "bg-tone-8", "bg-tone-1"], whatsapp: ["bg-tone-5", "bg-tone-3", "bg-tone-2"], signal: ["bg-tone-6", "bg-tone-4", "bg-tone-2"] };
 export function dotOf(accounts: ChatAccount[], id: AccountId): string {
   const a = accounts.find((x) => x.id === id);
   if (!a) return "bg-ink-500";
@@ -194,7 +224,7 @@ export function labelOf(accounts: ChatAccount[], id: AccountId): string {
   return accounts.filter((x) => x.provider === a.provider).length > 1 ? `${name} (${a.name})` : name;
 }
 
-/** The reactions Teams puts first; WhatsApp takes any. */
+/** The reactions Teams puts first; WhatsApp and Signal take any. */
 export const REACTIONS = ["👍", "❤️", "😆", "😮", "😢", "😡"];
 
 /** The two halves of the list. */

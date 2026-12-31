@@ -1,16 +1,24 @@
-//! Chat (experimental), in a window of its own (`/chat`): Teams (teams/) and WhatsApp
-//! (whatsapp/), through an interface any other service would fit (provider.rs).
+//! Chat (experimental), in a window of its own (`/chat`): Teams (teams/), WhatsApp (whatsapp/)
+//! and Signal (signal/), through an interface any other service would fit (provider.rs).
 //!
 //! The window shows what's in `chat.db` (store.rs), so it never waits for the network; the
 //! service only brings that up to date (`chat_refresh`, `chat_sync`) and carries what the user
 //! does. Sends go through an outbox there, so closing the window doesn't lose one.
 
+#[cfg(desktop)]
+mod content;
+#[cfg(desktop)]
+mod kept;
 pub mod live;
 mod model;
-// Only WhatsApp stores names this way, and it isn't on phones.
+// Only services that hand messages over once store names this way, and none is on phones.
 #[cfg_attr(mobile, allow(dead_code))]
 mod names;
+#[cfg(desktop)]
+pub mod phone;
 mod provider;
+#[cfg(desktop)]
+pub mod signal;
 pub mod store;
 pub mod teams;
 #[cfg(desktop)]
@@ -339,18 +347,18 @@ pub async fn chat_image(state: State<'_, AppState>, account_id: AccountId, url: 
     Ok(format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
-/// Opens the file in a message in its default app, from a copy in PeetMail's temp folder.
+/// Opens the nth file in a message in its default app, from a copy in PeetMail's temp folder.
 #[tauri::command]
-pub async fn chat_file(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String) -> Result<()> {
-    let name = account_id.file_name(&state, &chat_id, &message_id)?;
+pub async fn chat_file(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String, n: usize) -> Result<()> {
+    let name = account_id.file_name(&state, &chat_id, &message_id, n)?;
     if let Some(ext) = crate::mail::risky_extension(&name) {
         return Err(AppError::Other(format!("PeetMail doesn't open .{ext} files from chats, because they can run programs.")));
     }
     let dir = crate::commands::attachments_dir(&app)?.join("chat");
-    let key = format!("{}/{chat_id}/{message_id}", account_id.key(&state)?);
+    let key = format!("{}/{chat_id}/{message_id}/{n}", account_id.key(&state)?);
     let folder = crate::mail::folder_for_opening(&dir, &key);
     account_id.opened(&state, &chat_id, &message_id, &folder)?;
-    let path = crate::mail::copy_for_opening(&dir, &key, &name, account_id.file(&state, &chat_id, &message_id)).await?;
+    let path = crate::mail::copy_for_opening(&dir, &key, &name, account_id.file(&state, &chat_id, &message_id, n)).await?;
     // Again: the message can have gone while its file was coming, and then this must too. With
     // the account gone as well there's nobody left to clear it up.
     if let Err(e) = account_id.opened(&state, &chat_id, &message_id, &folder) {
@@ -358,6 +366,42 @@ pub async fn chat_file(app: AppHandle, state: State<'_, AppState>, account_id: A
         return Err(e);
     }
     crate::commands::open_file(&app, &path, &name).await
+}
+
+/// The services a phone can be linked for. Local: no network.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn chat_linkable() -> Result<Vec<provider::Provider>> {
+    Ok(provider::linkable())
+}
+
+/// Links a phone. `chat-link` events with the number this returns say how it goes: the code to
+/// scan, then the account.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn chat_link(app: AppHandle, provider: provider::Provider) -> Result<i64> {
+    provider::link(&app, provider)
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn chat_link_cancel(id: i64) -> Result<()> {
+    provider::cancel_link(id);
+    Ok(())
+}
+
+/// Takes PeetMail off the phone's list of linked devices, and with `forget` the account's
+/// messages off this PC. Returns what the user still has to do, if anything.
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn chat_unlink(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, forget: bool) -> Result<Option<String>> {
+    account_id.unlink(&app, &state, forget).await
+}
+
+/// Where a chat is now, if it went by another id when the window learned of it.
+#[tauri::command]
+pub async fn chat_now(state: State<'_, AppState>, account_id: AccountId, chat_id: String) -> Result<String> {
+    Ok(here(&state, account_id, &chat_id)?.1)
 }
 
 /// Opens the chat window, or brings it to the front. Async: making a window from a sync

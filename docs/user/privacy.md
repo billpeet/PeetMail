@@ -15,7 +15,9 @@ On Windows, uninstalling keeps your data unless you tick **Delete the applicatio
 
 If you link [WhatsApp](chat.md), PeetMail also connects to WhatsApp as one of your linked devices. It receives the messages your phone sends it and new ones as they arrive, and keeps them on this PC until you delete them. They aren't encrypted there; the keys that identify the link are. WhatsApp sees PeetMail on your list of linked devices.
 
-PeetMail talks to Microsoft, Google and WhatsApp directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
+If you link [Signal](chat.md), the same goes for Signal: PeetMail becomes one of your linked devices, and keeps your messages on this PC, unencrypted, until you delete them. When you start a chat with a number you typed, PeetMail asks Signal who has it, in a way that keeps the number from Signal itself.
+
+PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
 
 ## What it sends to help fix problems
 

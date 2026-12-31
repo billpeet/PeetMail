@@ -16,7 +16,7 @@ use super::model::{Chat, Edited, Message, Outgoing, Person};
 use super::store::Before;
 use super::teams;
 #[cfg(desktop)]
-use super::whatsapp;
+use super::{signal, whatsapp};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
@@ -27,6 +27,8 @@ pub enum Provider {
     #[cfg(desktop)]
     #[serde(rename = "whatsapp")]
     WhatsApp,
+    #[cfg(desktop)]
+    Signal,
 }
 
 /// An account at a service, as the window names it: "teams:3". The number is the service's
@@ -44,6 +46,8 @@ impl fmt::Display for AccountId {
             Provider::Teams => "teams",
             #[cfg(desktop)]
             Provider::WhatsApp => "whatsapp",
+            #[cfg(desktop)]
+            Provider::Signal => "signal",
         };
         write!(f, "{provider}:{}", self.id)
     }
@@ -57,6 +61,8 @@ impl FromStr for AccountId {
             Some(("teams", Ok(id))) => Ok(Self::teams(id)),
             #[cfg(desktop)]
             Some(("whatsapp", Ok(id))) => Ok(Self { provider: Provider::WhatsApp, id }),
+            #[cfg(desktop)]
+            Some(("signal", Ok(id))) => Ok(Self { provider: Provider::Signal, id }),
             _ => Err(AppError::Other("no such chat account".into())),
         }
     }
@@ -97,8 +103,36 @@ pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     #[cfg_attr(mobile, allow(unused_mut))]
     let mut all = teams::accounts(state).await?;
     #[cfg(desktop)]
-    all.extend(whatsapp::accounts(state)?);
+    {
+        all.extend(whatsapp::accounts(state)?);
+        all.extend(signal::accounts(state)?);
+    }
     Ok(all)
+}
+
+/// The services a phone can be linked for.
+#[cfg(desktop)]
+pub fn linkable() -> Vec<Provider> {
+    let signal = signal::offered().then_some(Provider::Signal);
+    std::iter::once(Provider::WhatsApp).chain(signal).collect()
+}
+
+/// Links a phone. `chat-link` events with the number this returns say how it goes: the code to
+/// scan, then the account.
+#[cfg(desktop)]
+pub fn link(app: &AppHandle, provider: Provider) -> Result<i64> {
+    match provider {
+        Provider::Teams => Err(AppError::Other("Teams isn't linked to a phone".into())),
+        Provider::WhatsApp => whatsapp::link(app),
+        Provider::Signal => signal::link(app),
+    }
+}
+
+/// Gives up linking a phone, whichever service it's for: the numbers are shared.
+#[cfg(desktop)]
+pub fn cancel_link(id: i64) {
+    whatsapp::cancel(id);
+    signal::cancel(id);
 }
 
 impl AccountId {
@@ -113,16 +147,30 @@ impl AccountId {
             Provider::Teams => teams::key_of(state, self.id),
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::key_of(state, self.id),
+            #[cfg(desktop)]
+            Provider::Signal => signal::key_of(state, self.id),
         }
     }
 
     /// The account the store knows by this key, if it's still here.
     pub fn by_key(state: &AppState, key: &str) -> Option<Self> {
         #[cfg(desktop)]
-        if let Some(a) = state.chats.wa_accounts().ok()?.into_iter().find(|a| a.acct == key) {
-            return Some(Self { provider: Provider::WhatsApp, id: a.id });
+        if let Some(a) = state.chats.all_links().ok()?.into_iter().find(|a| a.acct == key) {
+            let provider = if key.starts_with(signal::SERVICE) { Provider::Signal } else { Provider::WhatsApp };
+            return Some(Self { provider, id: a.id });
         }
         teams::by_key(state, key).map(Self::teams)
+    }
+
+    /// Takes PeetMail off the phone's list of linked devices, and with `forget` the account's
+    /// messages off this PC. Returns what the user still has to do, if anything.
+    #[cfg(desktop)]
+    pub async fn unlink(self, app: &AppHandle, state: &AppState, forget: bool) -> Result<Option<String>> {
+        match self.provider {
+            Provider::Teams => Err(AppError::Other("that account isn't linked to a phone".into())),
+            Provider::WhatsApp => whatsapp::unlink(app, state, self.id, forget).await,
+            Provider::Signal => signal::unlink(app, state, self.id, forget).await,
+        }
     }
 
     /// Asks the user for access.
@@ -131,6 +179,8 @@ impl AccountId {
             Provider::Teams => teams::connect(app, state, self.id).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::connect(&app, &state, self.id),
+            #[cfg(desktop)]
+            Provider::Signal => signal::connect(&app, &state, self.id),
         }
     }
 
@@ -141,6 +191,8 @@ impl AccountId {
             // It's all here already.
             #[cfg(desktop)]
             Provider::WhatsApp => Ok(None),
+            #[cfg(desktop)]
+            Provider::Signal => Ok(None),
         }
     }
 
@@ -152,6 +204,8 @@ impl AccountId {
             // It's all here already.
             #[cfg(desktop)]
             Provider::WhatsApp => Ok(None),
+            #[cfg(desktop)]
+            Provider::Signal => Ok(None),
         }
     }
 
@@ -161,6 +215,8 @@ impl AccountId {
             Provider::Teams => teams::fetch(state, self.id, chat_id).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::fetch(state, self.id, chat_id).await,
+            #[cfg(desktop)]
+            Provider::Signal => Ok(()),
         }
     }
 
@@ -171,6 +227,8 @@ impl AccountId {
             // It's all here already.
             #[cfg(desktop)]
             Provider::WhatsApp => Ok(()),
+            #[cfg(desktop)]
+            Provider::Signal => Ok(()),
         }
     }
 
@@ -180,6 +238,8 @@ impl AccountId {
             Provider::Teams => teams::check(message),
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::check(message),
+            #[cfg(desktop)]
+            Provider::Signal => signal::check(message),
         }
     }
 
@@ -193,6 +253,8 @@ impl AccountId {
             }
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::post(state, self.id, chat_id, id, message).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::post(state, self.id, chat_id, id, message).await,
         }
     }
 
@@ -201,6 +263,8 @@ impl AccountId {
             Provider::Teams => teams::edit(state, self.id, chat_id, message_id, text).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::edit(state, self.id, chat_id, message_id, text).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::edit(state, self.id, chat_id, message_id, text).await,
         }
     }
 
@@ -210,6 +274,8 @@ impl AccountId {
             Provider::Teams => teams::delete(state, self.id, chat_id, message_id, undo).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::delete(state, self.id, chat_id, message_id, undo).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::delete(state, self.id, chat_id, message_id, undo).await,
         }
     }
 
@@ -218,6 +284,8 @@ impl AccountId {
             Provider::Teams => teams::react(state, self.id, chat_id, message_id, emoji, on).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::react(state, self.id, chat_id, message_id, emoji, on).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::react(state, self.id, chat_id, message_id, emoji, on).await,
         }
     }
 
@@ -227,6 +295,8 @@ impl AccountId {
             Provider::Teams => teams::mark(state, self.id, chat_id, unread).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::mark(state, self.id, chat_id, unread).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::mark(state, self.id, chat_id, unread).await,
         }
     }
 
@@ -236,6 +306,8 @@ impl AccountId {
             Provider::Teams => teams::people(state, self.id, query).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::people(state, self.id, query).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::people(state, self.id, query).await,
         }
     }
 
@@ -245,6 +317,8 @@ impl AccountId {
             Provider::Teams => teams::create(state, self.id, people, topic).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::create(state, self.id, people, topic).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::create(state, self.id, people, topic).await,
         }
     }
 
@@ -254,10 +328,12 @@ impl AccountId {
             Provider::Teams => teams::keeps_picture(url),
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::keeps_picture(url),
+            #[cfg(desktop)]
+            Provider::Signal => signal::keeps_picture(url),
         }
     }
 
-    /// The id a chat goes by now. WhatsApp's can change while something is on its way.
+    /// The id a chat goes by now. It can change while something is on its way.
     pub fn now(self, state: &AppState, acct: &str, chat_id: &str) -> Result<String> {
         match self.provider {
             Provider::Teams => {
@@ -265,7 +341,9 @@ impl AccountId {
                 Ok(chat_id.into())
             }
             #[cfg(desktop)]
-            Provider::WhatsApp => state.chats.wa_chat_id(acct, chat_id),
+            Provider::WhatsApp => state.chats.chat_id_now(acct, chat_id),
+            #[cfg(desktop)]
+            Provider::Signal => state.chats.chat_id_now(acct, chat_id),
         }
     }
 
@@ -275,6 +353,8 @@ impl AccountId {
             Provider::Teams => state.chats.save_picture(acct, url, kind, data, super::now()),
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::keep_picture(state, acct, url, kind, data),
+            #[cfg(desktop)]
+            Provider::Signal => signal::keep_picture(state, acct, url, kind, data),
         }
     }
 
@@ -286,31 +366,37 @@ impl AccountId {
                 Ok(())
             }
             #[cfg(desktop)]
-            Provider::WhatsApp => state.chats.wa_opened(&self.key(state)?, chat_id, message_id, &folder.to_string_lossy()),
+            Provider::WhatsApp => state.chats.opened(&self.key(state)?, chat_id, message_id, &folder.to_string_lossy()),
+            #[cfg(desktop)]
+            Provider::Signal => state.chats.opened(&self.key(state)?, chat_id, message_id, &folder.to_string_lossy()),
         }
     }
 
-    /// What the file in a message is called. Local: no network.
-    pub fn file_name(self, state: &AppState, chat_id: &str, message_id: &str) -> Result<String> {
+    /// What the nth file in a message is called. Local: no network.
+    pub fn file_name(self, state: &AppState, chat_id: &str, message_id: &str, n: usize) -> Result<String> {
         match self.provider {
             Provider::Teams => {
-                let _ = (state, chat_id, message_id);
+                let _ = (state, chat_id, message_id, n);
                 Err(AppError::Other("Teams keeps its files in OneDrive".into()))
             }
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::file_name(state, self.id, chat_id, message_id),
+            #[cfg(desktop)]
+            Provider::Signal => signal::file_name(state, self.id, chat_id, message_id, n),
         }
     }
 
-    /// The file in a message, when the service keeps it.
-    pub async fn file(self, state: &AppState, chat_id: &str, message_id: &str) -> Result<Vec<u8>> {
+    /// The nth file in a message, when the service keeps it. WhatsApp never has more than one.
+    pub async fn file(self, state: &AppState, chat_id: &str, message_id: &str, n: usize) -> Result<Vec<u8>> {
         match self.provider {
             Provider::Teams => {
-                let _ = (state, chat_id, message_id);
+                let _ = (state, chat_id, message_id, n);
                 Err(AppError::Other("Teams keeps its files in OneDrive".into()))
             }
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::file(state, self.id, chat_id, message_id).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::file(state, self.id, chat_id, message_id, n).await,
         }
     }
 
@@ -320,6 +406,8 @@ impl AccountId {
             Provider::Teams => teams::picture(state, self.id, url).await,
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::picture(state, self.id, url).await,
+            #[cfg(desktop)]
+            Provider::Signal => signal::picture(state, self.id, url).await,
         }
     }
 }
@@ -337,6 +425,8 @@ mod tests {
         {
             assert_eq!(serde_json::from_value::<AccountId>("whatsapp:1".into()).unwrap().to_string(), "whatsapp:1");
             assert_eq!(serde_json::to_value(Provider::WhatsApp).unwrap(), "whatsapp");
+            assert_eq!(serde_json::from_value::<AccountId>("signal:2".into()).unwrap().to_string(), "signal:2");
+            assert_eq!(serde_json::to_value(Provider::Signal).unwrap(), "signal");
         }
         for bad in ["3", "teams:", "teams:x", "carrier-pigeon:3", ""] {
             assert!(serde_json::from_value::<AccountId>(bad.into()).is_err(), "{bad}");
