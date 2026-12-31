@@ -8,6 +8,7 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
   import { isMailto } from "#lib/mailto.js";
+  import { FRAME_SANDBOX, frameDocument } from "#lib/mailFrame.js";
 
   let { html, testid = "html-view" }: { html: string; testid?: string } = $props();
 
@@ -30,7 +31,7 @@
     a { color: #3b4fd8; }`;
   // Remote images stay out (the CSP blocks them anyway): park their URL, keep the layout.
   const srcdoc = $derived(
-    `<!doctype html><html><head><meta charset="utf-8"><style>${STYLE}</style></head><body>${html.replace(/(<img\b[^>]*?)\ssrc="(https?:[^"]*)"/gi, '$1 data-remote-src="$2"')}</body></html>`,
+    frameDocument(STYLE, html.replace(/(<img\b[^>]*?)\ssrc="(https?:[^"]*)"/gi, '$1 data-remote-src="$2"')),
   );
 
   function onload() {
@@ -63,7 +64,7 @@
   bind:this={frame}
   title="Description"
   data-testid={testid}
-  sandbox="allow-same-origin"
+  sandbox={FRAME_SANDBOX}
   {srcdoc}
   {onload}
   style:height="{height}px"

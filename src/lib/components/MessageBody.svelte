@@ -23,7 +23,7 @@
 </script>
 
 <script lang="ts">
-  // Renders sanitized HTML in a sandboxed iframe: no scripts (sandbox), no remote
+  // Renders sanitized HTML in a sandboxed iframe: no scripts (mailFrame.ts), no remote
   // loads (CSP inherited by srcdoc), no IPC access. The parent still handles link
   // clicks and forwards keystrokes so shortcuts keep working after clicking into mail.
   import { onDestroy, untrack } from "svelte";
@@ -36,6 +36,7 @@
   import { fitScale } from "#lib/fit.js";
   import { pageSwipe } from "#lib/gestures.js";
   import { foldQuote } from "#lib/quotes.js";
+  import { FRAME_SANDBOX, frameDocument } from "#lib/mailFrame.js";
 
   // `images`: fetch remote images through Rust and inline them (press i in the reader, or
   // always, for senders you've said so about). `sender`: whose mail it is, to offer that for.
@@ -114,7 +115,7 @@
   const srcdoc = $derived(
     html === null
       ? ""
-      : `<!doctype html><html><head><meta charset="utf-8"><style>${BASE_STYLE}${layout.compact ? COMPACT_STYLE : ""}</style></head><body>${neutralize(html)}</body></html>`,
+      : frameDocument(`${BASE_STYLE}${layout.compact ? COMPACT_STYLE : ""}`, neutralize(html)),
   );
 
   function onload() {
@@ -219,7 +220,7 @@
     bind:this={frame}
     title="Message body"
     data-testid="message-body"
-    sandbox="allow-same-origin"
+    sandbox={FRAME_SANDBOX}
     {srcdoc}
     {onload}
     style:height="{height}px"

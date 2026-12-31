@@ -69,7 +69,7 @@ Metadata for 90 days of a busy inbox is a few MB, so it isn't capped separately.
 
 Three layers:
 1. `ammonia` strips scripts, event handlers and `javascript:` URLs, and keeps layout markup and inline styles.
-2. The body renders in an iframe with `sandbox="allow-same-origin"`, so no script inside it can run.
+2. The body renders in a sandboxed iframe whose own CSP is `script-src 'none'`, so no script inside it can run (`src/lib/mailFrame.ts`). The sandbox leaves out `allow-scripts` too, except on WebKitGTK (Linux), which otherwise ignores the parent's key and click listeners in the frame.
 3. The srcdoc iframe inherits the app CSP. `img-src 'self' data:` blocks remote images and tracking pixels by default.
 
 The parent page handles link clicks, opening them in the system browser, and forwards keydowns from the iframe so shortcuts keep working after you click into a message.
