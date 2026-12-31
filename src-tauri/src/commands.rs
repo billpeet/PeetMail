@@ -212,6 +212,26 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
     Ok(Account { signed_in: true, ..account })
 }
 
+/// Whether an account lets PeetMail see its saved contacts and its organisation's directory.
+#[tauri::command]
+pub async fn people_access(state: State<'_, AppState>, account_id: i64) -> Result<crate::people::Access> {
+    crate::people::access(&state, account_id).await
+}
+
+/// Asks the user to let PeetMail see them, in the browser, and fetches the contacts.
+#[tauri::command]
+pub async fn connect_people(app: AppHandle, state: State<'_, AppState>, account_id: i64) -> Result<crate::people::Access> {
+    let scopes = crate::people::scopes_for(&state, account_id).await?;
+    reconnect_account(app, state.clone(), account_id, Some(scopes)).await?;
+    crate::people::connected(&state, account_id).await
+}
+
+/// People in the account's organisation (`suggest_contacts` has everyone known here).
+#[tauri::command]
+pub async fn search_people(state: State<'_, AppState>, account_id: i64, text: String) -> Result<Vec<Contact>> {
+    crate::people::search(&state, account_id, &text).await
+}
+
 /// An account's out-of-office replies on its server, if it lets PeetMail see them.
 #[tauri::command]
 pub async fn out_of_office(state: State<'_, AppState>, account_id: i64) -> Result<crate::out_of_office::Status> {

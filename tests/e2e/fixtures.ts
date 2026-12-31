@@ -108,7 +108,7 @@ export const test = base.extend<{ fake: Fake; app: App; page: Page; inbox: Page;
 
   app: async ({ fake, undoSendSecs, gmail, updates, updateFirstCheckSecs, sentry, telemetry, builtinApps, feedbackEmail, appEnv, appArgs, phone }, use, testInfo) => {
     const extraEnv: Record<string, string> = {
-      ...(gmail ? { PEETMAIL_GMAIL_URL: gmail.gmailUrl, PEETMAIL_GOOGLE_AUTH_URL: gmail.authUrl, PEETMAIL_GCAL_URL: `${gmail.origin}/calendar/v3` } : {}),
+      ...(gmail ? { PEETMAIL_GMAIL_URL: gmail.gmailUrl, PEETMAIL_GOOGLE_AUTH_URL: gmail.authUrl, PEETMAIL_GCAL_URL: `${gmail.origin}/calendar/v3`, PEETMAIL_PEOPLE_URL: `${gmail.origin}/people/v1` } : {}),
       ...(updates
         ? {
             PEETMAIL_UPDATE_URL: updates.url,

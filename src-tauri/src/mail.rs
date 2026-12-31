@@ -219,6 +219,7 @@ async fn sync_account(app: &Core, state: &AppState, account: &Account) -> Result
         Ok(false) => {}
         Err(e) => log::warn!("drafts sync failed for account {}: {e}", account.id),
     }
+    crate::people::keep_fresh(state, account.id).await;
     Ok(())
 }
 

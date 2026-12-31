@@ -26,6 +26,12 @@ import { defaultCalendar, makeEvent, type GraphEvent } from "./calendar-fixtures
 import { FakeChats } from "./fake-chat.ts";
 
 /** The only client ID the fake authority accepts. Anything else never redirects back, like Entra. */
+/** The account's saved contacts (/me/contacts), nobody you've had mail from. */
+export const CONTACTS = [
+  { displayName: "Dr Olive Marsh", emailAddresses: [{ name: "Olive Marsh", address: "Olive@marshdental.example" }] },
+  { displayName: "Pat (old Exchange entry)", emailAddresses: [{ name: "Pat", address: "/o=Contoso/ou=Exchange/cn=Recipients/cn=pat" }] },
+  { displayName: "Theo Lindqvist", emailAddresses: [{ name: "Theo", address: "theo@home.example" }] },
+];
 /** The tenant's meeting rooms (findRooms). */
 export const ROOMS = [
   { name: "Boardroom", address: "boardroom@contoso.com" },
@@ -453,6 +459,14 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const r = chats.handle(method, p, url.searchParams, isWrite ? await readBody(req) : {}, granted);
       if (r.bytes) return reply.bytes(200, r.bytes, "image/png");
       return reply(r.status, r.body ?? "");
+    }
+    if (p === "/me/contacts" && method === "GET") {
+      if (!granted.includes("contacts.read")) return graphError(reply, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+      // Pages can be any size.
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const next = new URL(url);
+      next.searchParams.set("$skip", String(skip + 2));
+      return reply(200, { value: CONTACTS.slice(skip, skip + 2), ...(CONTACTS.length > skip + 2 ? { "@odata.nextLink": next.toString() } : {}) });
     }
     if (/^\/subscriptions(\/|$)/.test(p)) {
       const r = await chats.handleSubscriptions(method, p.split("/")[2], method === "POST" || method === "PATCH" ? await readBody(req) : {}, granted);

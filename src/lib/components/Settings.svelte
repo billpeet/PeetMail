@@ -18,6 +18,7 @@
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
   import OutOfOffice from "./OutOfOffice.svelte";
+  import PeopleAccess from "./PeopleAccess.svelte";
   import SettingRow from "./SettingRow.svelte";
   import SettingsCard from "./SettingsCard.svelte";
   import SidebarDialog, { type SidebarPage } from "./SidebarDialog.svelte";
@@ -206,6 +207,13 @@
         <SettingRow label="Blocked senders" hint={mail.rules.blocked.length ? "New mail from them goes to Junk whenever PeetMail is running." : layout.compact ? "Nobody yet. Block a sender from a message's menu: their mail goes to Junk." : "Nobody yet. Press Shift+B in a message to block its sender: their mail goes to Junk."}>
           {#snippet block()}{@render addresses("blocked-sender", mail.rules.blocked, "Unblock", (a) => mail.unblock(a))}{/snippet}
         </SettingRow>
+      </SettingsCard>
+      <SettingsCard title="Address suggestions" description="Who comes up as you type a name in a message or an invitation. PeetMail can also look in your saved contacts and your organisation's directory.">
+        {#each mail.accounts as a (a.id)}
+          <SettingRow>
+            {#snippet block()}<PeopleAccess account={a} />{/snippet}
+          </SettingRow>
+        {/each}
       </SettingsCard>
       <SettingsCard title="Sending">
         <SettingRow label="Undo send" hint="How long a sent message waits, so z can take it back.">

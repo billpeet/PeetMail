@@ -292,13 +292,12 @@ pub async fn mark(state: &AppState, account_id: i64, chat_id: &str, unread: bool
 /// People in the organisation whose name or address starts with `query`.
 pub async fn people(state: &AppState, account_id: i64, query: &str) -> Result<Vec<Person>> {
     let me = me(state, account_id).await?;
-    let q = query.trim().replace('\'', "''");
+    let q = query.trim();
     if q.is_empty() {
         return Ok(vec![]);
     }
-    let filter = ["displayName", "givenName", "surname", "mail", "userPrincipalName"].map(|f| format!("startswith({f},'{q}')")).join(" or ");
     let mut u = url(&["users"])?;
-    u.query_pairs_mut().append_pair("$filter", &filter).append_pair("$select", "id,displayName,mail,userPrincipalName").append_pair("$top", "10");
+    u.query_pairs_mut().append_pair("$filter", &crate::people::starts_with(q)).append_pair("$select", "id,displayName,mail,userPrincipalName").append_pair("$top", "10");
     let found = parse::page(&get(state, account_id, u.as_str()).await?, parse::user);
     Ok(found.items.into_iter().filter(|p| p.id.as_deref() != Some(me.id.as_str())).collect())
 }

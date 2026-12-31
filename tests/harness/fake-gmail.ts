@@ -52,6 +52,13 @@ export type FakeGmailMessage = {
 
 export type GEvent = Json;
 
+const gPerson = (name: string | null, value: string) => ({ resourceName: `people/${value}`, ...(name ? { names: [{ displayName: name }] } : {}), emailAddresses: [{ value }] });
+/** Saved in Google Contacts, noted down by Gmail itself, and in the Workspace directory. */
+export const GOOGLE_PEOPLE = {
+  connections: [gPerson("Nadia Brook", "nadia@brook.example"), gPerson("Uncle Vic", "vic@home.example")],
+  otherContacts: [gPerson(null, "plumber@pipes.example")],
+};
+
 /** iCalendar text of an invitation. */
 export function inviteIcs(uid: string, method = "REQUEST", partstat = "NEEDS-ACTION") {
   return [
@@ -270,6 +277,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     refresh: new Set<string>(),
     config: {
       requireSecret: true,
+      /** Permissions left unticked on Google's consent page ("contacts.readonly"). */
+      unticked: [] as string[],
       pageSize: 500,
       /** Google's per-user limits: 15,000 units a minute; and a short-term ceiling. */
       quotaPerSecond: 250,
@@ -408,6 +417,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     }
 
     if (p.startsWith("/calendar/v3/")) return calendar(req, url, reply);
+    if (p.startsWith("/people/v1/")) return people(req, url, reply);
     const uploadBase = "/upload/gmail/v1/users/me";
     const upload = p.startsWith(uploadBase + "/");
     const uploadSend = p === "/upload/gmail/v1/users/me/messages/send";
@@ -608,6 +618,24 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       return reply(200, label);
     }
     reply(404, err(404, `No fake route for ${method} ${rest}`));
+  }
+
+  function people(req: IncomingMessage, url: URL, reply: (s: number, b: unknown) => void) {
+    const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    if (!state.tokens.has(token)) return reply(401, err(401, "Request had invalid authentication credentials."));
+    const refused = () => reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", status: "PERMISSION_DENIED" } });
+    const may = (scope: string) => state.scopes.some((s) => s.endsWith(`/auth/${scope}`)) && !state.config.unticked.includes(scope);
+    const rest = url.pathname.slice("/people/v1/".length);
+    if (rest === "people/me/connections") {
+      if (!may("contacts.readonly")) return refused();
+      if (!url.searchParams.get("personFields")) return reply(400, err(400, "personFields mask is required."));
+      // A page each.
+      const at = Number(url.searchParams.get("pageToken") ?? 0);
+      return reply(200, { connections: GOOGLE_PEOPLE.connections.slice(at, at + 1), ...(at + 1 < GOOGLE_PEOPLE.connections.length ? { nextPageToken: String(at + 1) } : {}) });
+    }
+    if (rest === "otherContacts") return may("contacts.other.readonly") ? reply(200, { otherContacts: GOOGLE_PEOPLE.otherContacts }) : refused();
+    // The account is a personal one: no organisation.
+    return reply(400, err(400, "Must be a G Suite domain user."));
   }
 
   async function calendar(req: IncomingMessage, url: URL, reply: (s: number, b: unknown) => void) {

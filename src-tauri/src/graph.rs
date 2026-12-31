@@ -95,6 +95,8 @@ pub fn api_of(url: &str) -> &'static str {
         "gmail"
     } else if url.contains("/calendar/v3") {
         "google_calendar"
+    } else if url.contains("people.googleapis.com") || url.contains("/people/v1/") {
+        "google_people"
     } else if url.contains("graph.microsoft.com") || url.contains("/v1.0/") || url.contains("/beta/") {
         "microsoft_graph"
     } else {

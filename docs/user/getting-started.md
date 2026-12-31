@@ -89,6 +89,8 @@ Format as you write: **Ctrl+B**, **Ctrl+I** and **Ctrl+U** for bold, italic and 
 
 To put a picture in the text, paste it (a screenshot, say), or press **Ctrl+Shift+P** or click the picture button to pick one. It goes where the cursor is. Click it and press **Delete** to take it out again. A kind of picture that some mail apps can't show, such as HEIC, is attached instead.
 
+As you type a name in **To**, or invite someone to an event, PeetMail suggests people from your mail: **↑** and **↓** choose, **Enter** adds. To have it suggest people you haven't written to as well, allow it once for each account, either when a name finds nobody (**Look there too**) or under **Settings → Mail → Address suggestions**. It then looks in your saved Outlook or Google contacts and, for a work or school account, in your organisation's directory. The directory is the one of the account you're writing from, and needs a connection. A contact you've just added can take a few hours to show up. Groups and distribution lists aren't suggested; type their address.
+
 **Ctrl+Shift+C** and **Ctrl+Shift+B** add Cc and Bcc. People in Bcc get the message, but no one else sees their addresses.
 
 To attach files, press **Ctrl+Shift+A** (or the paperclip) to pick them, drag them from Explorer (or your file manager) onto the message, or paste them. (A pasted picture goes in the text: drag it on to attach it.) A message can carry up to 25 MB of attachments and pictures. A forward lists the original's attachments; remove any you don't want to pass on with its **×**. If your message mentions an attachment (in English) and has none, PeetMail asks before sending: attach it, or press **Ctrl+Enter** again to send without.
