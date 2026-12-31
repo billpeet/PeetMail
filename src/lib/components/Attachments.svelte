@@ -10,12 +10,16 @@
 
   let items = $state.raw<Attachment[] | null>(null);
 
+  // The conversation is read again when it's marked read, say, which sets off effects on
+  // `messageId` even for the same message. A derived one only changes with its value, so the
+  // buttons stay, and the focus with them.
+  const current = $derived(messageId);
   $effect(() => {
-    const id = messageId;
+    const id = current;
     items = null;
     listAttachments(id).then(
-      (a) => id === messageId && (items = a),
-      () => id === messageId && (items = []),
+      (a) => id === current && (items = a),
+      () => id === current && (items = []),
     );
   });
 

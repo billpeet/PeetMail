@@ -275,7 +275,7 @@ test.describe("on a phone", () => {
     await row(page, "conv-plain").click();
     await page.getByTestId("reader-more").click();
     await page.getByTestId("reader-remind").click();
-    await preset(page, "days").click();
+    await preset(page, "week").click(); // "days" isn't there on a Friday: it's Monday then
     await expect(page.getByTestId("reader-reminder")).toContainText("if nobody replies");
     await snap(page, testInfo, "phone-reminder");
   });

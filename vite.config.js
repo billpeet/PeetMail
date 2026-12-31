@@ -41,6 +41,8 @@ export default defineConfig(() => ({
   ],
 
   // Unit tests for pure TS modules. E2E lives in tests/e2e (Playwright).
+  // Tests get Svelte's browser build: its server one can't show a component.
+  ...(process.env.VITEST ? { resolve: { conditions: ["browser"] } } : {}),
   test: {
     include: ["src/**/*.test.ts", "scripts/**/*.test.ts"],
     environment: "node",
