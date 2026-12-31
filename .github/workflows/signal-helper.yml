@@ -1,0 +1,53 @@
+name: Signal program
+
+# Builds signal-helper/ (the program that talks to Signal) for the installers. Both are built
+# on Linux: the Windows one is cross-compiled, because Signal's library needs a compiler there
+# that Go can link with. Signal's library takes a quarter of an hour and hardly ever changes,
+# so it's cached; the program around it takes seconds.
+
+on:
+  workflow_call:
+    inputs:
+      prefix:
+        description: What the artifacts are called, before -windows and -linux
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Signal program (${{ matrix.os }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        os: [windows, linux]
+    env:
+      CACHE: ${{ github.workspace }}/.signal-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # Not what building Signal's library itself leaves behind: that's gigabytes.
+          path: |
+            .signal-cache/lib
+            .signal-cache/go
+            .signal-cache/gocache
+          key: signal-${{ matrix.os }}-${{ hashFiles('signal-helper/libsignal.commit', 'signal-helper/Containerfile', 'signal-helper/inside.sh') }}-${{ hashFiles('signal-helper/go.sum') }}
+          restore-keys: signal-${{ matrix.os }}-${{ hashFiles('signal-helper/libsignal.commit', 'signal-helper/Containerfile', 'signal-helper/inside.sh') }}-
+
+      - name: Build${{ matrix.os == 'linux' && ' and test' || '' }}
+        run: |
+          JOBS=$(nproc) sh signal-helper/build.sh ${{ matrix.os }} test
+          # The container may have made these as root.
+          sudo chown -R "$(id -u):$(id -g)" .signal-cache signal-helper/out
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.prefix }}-${{ matrix.os }}
+          path: signal-helper/out/peetmail-signal-*
+          retention-days: 7
+          if-no-files-found: error

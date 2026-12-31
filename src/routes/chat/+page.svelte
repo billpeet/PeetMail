@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { fromKey, REACTIONS, serviceOf, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
+  import { fromKey, REACTIONS, serviceOf, SERVICES, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Provider, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -12,7 +12,7 @@
   import ConnectChat from "#lib/components/chat/ConnectChat.svelte";
   import NewChat from "#lib/components/chat/NewChat.svelte";
   import Ask from "#lib/components/chat/Ask.svelte";
-  import LinkWhatsApp from "#lib/components/chat/LinkWhatsApp.svelte";
+  import LinkPhone from "#lib/components/chat/LinkPhone.svelte";
   import SnoozePicker from "#lib/components/SnoozePicker.svelte";
   import ShortcutList from "#lib/components/ShortcutList.svelte";
 
@@ -29,7 +29,7 @@
   const unlinking = $derived(chat.accounts?.find((a) => a.id === chat.unlinking) ?? null);
 
   const base = () => chat.connected.length > 0 && chat.overlay === null;
-  const phones = () => chat.connected.filter((a) => a.provider === "whatsapp");
+  const phones = (p: Provider) => chat.connected.filter((a) => a.provider === p);
   const inChat = () => base() && !!chat.open;
   const onChat = () => base() && !!chat.current;
   const onMessage = () => inChat() && !!chat.target;
@@ -79,8 +79,10 @@
       { id: "chat.new", keys: "c", label: "New chat", group: "Chats", when: base, run: () => (chat.overlay = "new") },
       { id: "chat.search", keys: "/", label: "Search chats, people and messages", group: "Chats", when: base, run: jump },
       { id: "chat.account.next", keys: "a", label: "Show one account at a time, then all", group: "Chats", when: () => base() && chat.connected.length > 1, run: () => chat.nextAccount() },
-      { id: "chat.whatsapp.link", keys: "", label: "Link a phone with WhatsApp", group: "Chats", when: base, run: () => (chat.overlay = "link") },
-      { id: "chat.whatsapp.unlink", keys: "", label: "Unlink this WhatsApp phone", group: "Chats", when: () => base() && phones().length === 1, run: () => chat.askUnlink(phones()[0].id) },
+      ...(["whatsapp", "signal"] as const).flatMap((p) => [
+        { id: `chat.${p}.link`, keys: "", label: `Link a phone with ${SERVICES[p].name}`, group: "Chats", when: () => base() && chat.linkable.includes(p), run: () => chat.askLink(p) },
+        { id: `chat.${p}.unlink`, keys: "", label: `Unlink this ${SERVICES[p].name} phone`, group: "Chats", when: () => base() && phones(p).length === 1, run: () => chat.askUnlink(phones(p)[0].id) },
+      ]),
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
 
       { id: "chat.write", keys: "r", label: "Write a message", group: "Messages", when: inChat, run: () => input?.focus() },
@@ -152,7 +154,7 @@
 {#if chat.overlay === "jump"}<Jump active={runnable} onopen={write} />{/if}
 {#if chat.overlay === "snooze" && snoozing}<SnoozePicker target={snoozing.title} onchoose={(at) => chat.snooze(at)} onclose={() => (chat.overlay = null)} />{/if}
 {#if chat.overlay === "new"}<NewChat onopen={write} />{/if}
-{#if chat.overlay === "link"}<LinkWhatsApp />{/if}
+{#if chat.overlay === "link"}<LinkPhone />{/if}
 {#if chat.overlay === "delete" && chat.deleting}
   <Ask testid="chat-ask-delete" title="Delete this message for everyone?" action="Delete" onyes={() => chat.confirmDelete()}>
     <p>{serviceOf(fromKey(chat.deleting.chat).accountId).name} can't bring it back.</p>
@@ -160,8 +162,8 @@
 {/if}
 {#if chat.overlay === "unlink" && unlinking}
   <Ask testid="chat-ask-unlink" title="Unlink {unlinking.name}?" action="Unlink" onyes={() => chat.unlink(forget)}>
-    <p>PeetMail stops sending and receiving its WhatsApp messages. Nothing changes on your phone.</p>
-    <label class="flex items-start gap-2"><input data-testid="chat-unlink-forget" type="checkbox" bind:checked={forget} class="mt-0.5" /><span>Also delete its messages from this PC. WhatsApp doesn't send old ones again, unless you link this phone anew.</span></label>
+    <p>PeetMail stops sending and receiving its {SERVICES[unlinking.provider].name} messages. Nothing changes on your phone.</p>
+    <label class="flex items-start gap-2"><input data-testid="chat-unlink-forget" type="checkbox" bind:checked={forget} class="mt-0.5" /><span>Also delete its messages from this PC. {SERVICES[unlinking.provider].phone?.forget}</span></label>
   </Ask>
 {/if}
 {#if chat.overlay === "help"}

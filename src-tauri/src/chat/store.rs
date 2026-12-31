@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0003_live.sql"),
     include_str!("../../migrations/chat/0004_whatsapp.sql"),
     include_str!("../../migrations/chat/0005_whatsapp_gone.sql"),
+    include_str!("../../migrations/chat/0006_signal.sql"),
 ];
 
 /// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
@@ -44,8 +45,10 @@ const PICTURE_BYTES: i64 = 200 * 1024 * 1024;
 /// A chat seen for the first time starts out done when it's read and this old.
 const SETTLED_MS: i64 = 7 * 86_400_000;
 
-/// How long after sending it a message can be changed. Only WhatsApp has a limit.
-const EDITABLE_MS: i64 = 15 * 60_000;
+/// How long after sending it a message can be changed, for services that set a limit.
+fn editable_ms(acct: &str) -> i64 {
+    if acct.starts_with("signal:") { 24 * 3_600_000 } else { 15 * 60_000 }
+}
 
 pub struct Store {
     path: Option<PathBuf>,
@@ -113,7 +116,7 @@ pub enum Known {
 
 /// SQL: the account (`?1`) is still here. Only an account that's the one place its messages
 /// are kept has to be asked: nothing may be stored for it once the user deleted them.
-const HERE: &str = "(?1 NOT LIKE '%:%' OR EXISTS (SELECT 1 FROM whatsapp WHERE acct = ?1))";
+const HERE: &str = "(?1 NOT LIKE '%:%' OR EXISTS (SELECT 1 FROM links WHERE acct = ?1))";
 
 fn open(path: &Path) -> Result<Option<Connection>> {
     let mut c = Connection::open(path)?;
@@ -203,7 +206,7 @@ fn chats_of(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<(
         if named_later(&acct) {
             let who = by_acct.entry(acct.clone()).or_insert_with(|| Names::new(&acct));
             if who.me(c) == Some(chat.id.as_str()) {
-                chat.title = "Message yourself".into();
+                chat.title = if acct.starts_with("signal:") { "Note to Self" } else { "Message yourself" }.into();
             }
             names::fill_chat(&mut chat, |id| who.name(c, id));
         }
@@ -250,7 +253,7 @@ impl Names {
         if self.me(c) == Some(id.as_str()) {
             return "You".into();
         }
-        let sql = "SELECT COALESCE(MAX(name), MAX(push_name)) FROM people WHERE acct = ?1 AND (id = ?2 OR id IN (SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2))";
+        let sql = "SELECT COALESCE(MAX(name), MAX(push_name), MAX(number)) FROM people WHERE acct = ?1 AND (id = ?2 OR id IN (SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2))";
         let found = c.prepare_cached(sql).and_then(|mut q| q.query_row([&self.acct, &id], |r| r.get::<_, Option<String>>(0)));
         found.ok().flatten().unwrap_or_else(|| names::unknown(&id))
     }
@@ -258,7 +261,7 @@ impl Names {
     /// Fills in what a stored message leaves open: names, reactions, whether it can still be edited.
     fn complete(&mut self, c: &Connection, chat_id: &str, m: &mut Message) -> Result<()> {
         names::fill_message(m, |id| self.name(c, id));
-        if millis(&m.created_at).is_none_or(|at| at < super::now() - EDITABLE_MS) {
+        if millis(&m.created_at).is_none_or(|at| at < super::now() - editable_ms(&self.acct)) {
             m.edit_text = None;
         }
         m.reactions.clear();
@@ -414,7 +417,7 @@ impl Store {
         }
         self.with(|c| {
             let tx = c.transaction()?;
-            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed"] {
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed", "versions"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
             }
             tx.commit()?;

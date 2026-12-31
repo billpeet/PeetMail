@@ -161,7 +161,7 @@ describe("components", () => {
     "lib/pictures.ts": ["#fff"],
     "lib/components/HtmlView.svelte": ["bg-white", "#1a1a1f", "#fff", "#3b4fd8"],
     // A code to scan is black on white, whatever the theme.
-    "lib/components/chat/LinkWhatsApp.svelte": ["bg-white", "#000"],
+    "lib/components/chat/LinkPhone.svelte": ["bg-white", "#000"],
     // The logo, and the close button's red.
     "lib/components/TitleBar.svelte": ["#bcc1ff", "#8f97ff", "#5d64cc", "#1c1c1f", "#c42b1c", "#da4453"],
     "lib/themes.ts": ["*"],

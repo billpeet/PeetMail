@@ -191,8 +191,8 @@ it("deleting asks first only where it can't be undone", async () => {
 
 it("shows only the code of the link being waited for", async () => {
   const code = (id: number) => ({ id, state: "code" as const, size: 29, path: `M${id}` });
-  vi.spyOn(chatApi, "linkWhatsApp").mockResolvedValue(7);
-  const cancelled = vi.spyOn(chatApi, "cancelWhatsApp").mockResolvedValue();
+  vi.spyOn(chatApi, "link").mockResolvedValue(7);
+  const cancelled = vi.spyOn(chatApi, "cancelLink").mockResolvedValue();
   chat.overlay = null;
   await chat.linked(code(6));
   expect(chat.link).toBeNull();
@@ -210,8 +210,8 @@ it("shows only the code of the link being waited for", async () => {
 
 it("a link given up earlier doesn't end the one being made", async () => {
   await both([], []);
-  vi.spyOn(chatApi, "linkWhatsApp").mockResolvedValue(7);
-  vi.spyOn(chatApi, "cancelWhatsApp").mockResolvedValue();
+  vi.spyOn(chatApi, "link").mockResolvedValue(7);
+  vi.spyOn(chatApi, "cancelLink").mockResolvedValue();
   chat.overlay = "link";
   await chat.startLink();
   await chat.linked({ id: 6, state: "done", accountId: "whatsapp:1" });
@@ -253,7 +253,7 @@ it("a chat that turns out to be with a number goes on under that, with what's be
   const was = { ...unread("111@lid"), unread: false };
   const is = { ...unread("222@s.whatsapp.net"), unread: false };
   await both([], [was]);
-  vi.spyOn(chatApi, "whatsAppChat").mockResolvedValue(is.id);
+  vi.spyOn(chatApi, "now").mockResolvedValue(is.id);
   vi.spyOn(chatApi, "draft").mockResolvedValue();
   await chat.openChat(keyOf("whatsapp:1", was.id));
   chat.setDraft(keyOf("whatsapp:1", was.id), { text: "half a sent" });
@@ -278,7 +278,7 @@ const PN = keyOf("whatsapp:1", known.id);
 
 it("a draft and a message that didn't go stay with a chat that gets another id while it isn't open", async () => {
   await both([unread("a")], [gone]);
-  vi.spyOn(chatApi, "whatsAppChat").mockResolvedValue(known.id);
+  vi.spyOn(chatApi, "now").mockResolvedValue(known.id);
   const saved = vi.spyOn(chatApi, "draft").mockResolvedValue();
   vi.spyOn(chatApi, "send").mockRejectedValue("offline");
   await chat.openChat(LID);
@@ -295,7 +295,7 @@ it("a draft and a message that didn't go stay with a chat that gets another id w
 
 it("snoozing is about the chat it was asked for, not the one highlighted by then", async () => {
   await both([unread("a")], [gone]);
-  vi.spyOn(chatApi, "whatsAppChat").mockResolvedValue(known.id);
+  vi.spyOn(chatApi, "now").mockResolvedValue(known.id);
   const snoozed = vi.spyOn(chatApi, "snooze").mockResolvedValue();
   const ask = () => {
     chat.cursorKey = chat.chats.find((c) => c.accountId === "whatsapp:1")!.key;
@@ -444,8 +444,8 @@ it("of two looks at the accounts the last one counts", async () => {
 it("word of an earlier link that beats this one's number neither ends nor cancels it", async () => {
   await both([], []);
   let number = (_: number) => {};
-  vi.spyOn(chatApi, "linkWhatsApp").mockImplementation(() => new Promise((done) => (number = done)));
-  const cancelled = vi.spyOn(chatApi, "cancelWhatsApp").mockResolvedValue();
+  vi.spyOn(chatApi, "link").mockImplementation(() => new Promise((done) => (number = done)));
+  const cancelled = vi.spyOn(chatApi, "cancelLink").mockResolvedValue();
   chat.overlay = "link";
   const begun = chat.startLink();
   await chat.linked({ id: 6, state: "done", accountId: "whatsapp:1" });

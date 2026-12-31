@@ -1,6 +1,6 @@
 # Chat
 
-PeetMail can show your Microsoft Teams and WhatsApp chats in a window of its own. This is an early version: it reads and writes chats, and leaves the rest to Teams and WhatsApp.
+PeetMail can show your Microsoft Teams, WhatsApp and Signal chats in a window of its own. This is an early version: it reads and writes chats, and leaves the rest to those apps.
 
 Press **3** (or the speech bubble on the left, or **Open chat** on the tray icon) to open it.
 
@@ -28,6 +28,18 @@ If WhatsApp disconnects PeetMail, tells it to slow down or restricts your number
 
 To disconnect, press the unplug button beside your number. You choose whether its messages are deleted from this PC as well.
 
+## Connecting Signal
+
+**Know the risk first.** Signal has no official way for other apps to connect, and PeetMail isn't approved by it. We don't know of anyone who lost their account over it, but that's a risk you take. It can also stop working when Signal changes something, until you update PeetMail.
+
+Choose **Link Signal** (or **Add Signal**, at the bottom left) and **Show the code**. On your phone, go to **Settings → Linked devices → Link a new device** and scan it. Signal then asks whether to transfer your messages: say yes if you want your chats here, and keep Signal open until they've arrived. Without that you only get what's new. Pictures and files from more than about six weeks ago often stay on your phone.
+
+After that, messages show as they arrive. When PeetMail is closed they wait, and come in the next time it runs. Signal unlinks PeetMail if you don't run it for about a month.
+
+If your phone unlinks PeetMail, or Signal refuses it, PeetMail says so under the list and waits until you press **Connect again**. Your messages stay on this PC. To disconnect, press the unplug button beside your number.
+
+The part of PeetMail that talks to Signal is a program of its own, built on Signal's library and [mautrix-signal](https://github.com/mautrix/signal). It's free software under the GNU AGPL, version 3. Its source is in the `signal-helper` folder of [PeetMail's](https://github.com/billpeet/PeetMail/tags): pick your version there (**Settings → Updates** shows it).
+
 ## New messages from Teams
 
 Microsoft doesn't allow an app like this to keep checking Teams for new messages. By itself, PeetMail checks when you open the chat window, come back to it, open a chat, or press **Ctrl+R**.
@@ -42,19 +54,19 @@ PeetMail tells you about new messages (from Teams, if settings sync is on) even 
 
 Press **m** to mute a chat. You then only hear from it when someone names you. This is separate from muting in Teams, which PeetMail can't see. Muting a chat in WhatsApp on your phone mutes it here too, but not the other way around.
 
-To turn all chat notifications off, use **Settings → Notifications & startup**. If Teams or WhatsApp is running too, you'll be told twice unless you turn one of the two off.
+To turn all chat notifications off, use **Settings → Notifications & startup**. If Teams, WhatsApp or Signal is running too, you'll be told twice unless you turn one of the two off.
 
 ## Inbox and Done
 
 Chats work like your mail. **Inbox** holds the ones you haven't dealt with. Press **e** when you're finished with one and it moves to **Done**, where it stays until somebody else writes in it. The first time, chats you've read and answered, and read ones more than a week old, start in Done.
 
-A chat you answer stays in the inbox until you press **e**. To do both at once, send with **Ctrl+Enter**. Marking a chat done also marks it read in Teams or WhatsApp, but Done itself is only in PeetMail on this PC. Chats you archive on your phone go to Done here.
+A chat you answer stays in the inbox until you press **e**. To do both at once, send with **Ctrl+Enter**. Marking a chat done also marks it read in Teams, WhatsApp or Signal, but Done itself is only in PeetMail on this PC. Chats you archive on your phone go to Done here.
 
 Press **h** to snooze a chat instead. It waits in Done and comes back on top of the inbox at the time you pick, or sooner if somebody writes in it. PeetMail reminds you when its time comes, with or without a sync server.
 
 ## Finding things
 
-Press **/** or **Ctrl+K** and type. You get chats from every account you haven't hidden, people (in your organisation, or in WhatsApp's contacts), messages, and commands. Choosing a message opens its chat at that place. Search covers the messages kept on this PC: the chats you've opened, and those in your inbox. For anything older, search in Teams. In WhatsApp it covers everything PeetMail has received.
+Press **/** or **Ctrl+K** and type. You get chats from every account you haven't hidden, people (in your organisation, or in WhatsApp's or Signal's contacts), messages, and commands. Choosing a message opens its chat at that place. Search covers the messages kept on this PC: the chats you've opened, and those in your inbox. For anything older, search in Teams. In WhatsApp and Signal it covers everything PeetMail has received.
 
 A **New** line in a chat shows where you'd read to. If something new arrives while you're reading further up, the round arrow gets a dot. Press **G** to go to the latest message.
 
@@ -84,9 +96,9 @@ A **New** line in a chat shows where you'd read to. If something new arrives whi
 | **Esc** | Close the chat |
 | **?** | All the keys |
 
-While you're writing, **Enter** sends, **Ctrl+Enter** sends and marks the chat done, **Shift+Enter** starts a new line, **@** names someone in a group, **↑** in an empty box edits your last message, and **Esc** leaves the box so the keys above work. Paste a picture or drop one on the box to send it, up to 3 MB in a message for Teams and 16 MB for WhatsApp.
+While you're writing, **Enter** sends, **Ctrl+Enter** sends and marks the chat done, **Shift+Enter** starts a new line, **@** names someone in a group, **↑** in an empty box edits your last message, and **Esc** leaves the box so the keys above work. Paste a picture or drop one on the box to send it, up to 3 MB in a message for Teams and 16 MB for WhatsApp and Signal.
 
-If a message can't be sent, or WhatsApp turns it down, it stays in the chat, marked **Not sent**, with **Try again** and **Discard**. Closing the window doesn't lose it, or a message you're still writing.
+If a message can't be sent, or the service turns it down, it stays in the chat, marked **Not sent**, with **Try again** and **Discard**. Closing the window doesn't lose it, or a message you're still writing.
 
 ## What's different in WhatsApp
 
@@ -98,6 +110,17 @@ If a message can't be sent, or WhatsApp turns it down, it stays in the chat, mar
 - Disappearing messages disappear here too, and so does what you clear or delete on your phone.
 - Calls, status updates, new groups, polls, sending files and view-once messages stay on your phone.
 
+## What's different in Signal
+
+- People you write to see that you've read their messages when you open the chat, unless you've turned read receipts off in Signal.
+- When a message, or a change to one, doesn't reach everyone in a group, the chat says so.
+- You can change a message for 24 hours, if it's plain text, and delete it for everyone in that time. That can't be undone, so PeetMail asks first.
+- Each person has one reaction to a message. Another takes its place.
+- To write to somebody new, press **c** and type their name, or their number with the country code (**+61…**). Some people don't let others find them by number.
+- Disappearing messages disappear here too, once you've read them, and so does what you delete on your phone. Text hidden as a spoiler shows when you point at it.
+- Muting or archiving a chat on your phone counts when you link it. After that, the two are separate.
+- Calls, stories, new groups, polls, sending files and view-once messages stay on your phone.
+
 ## What stays in Teams
 
 Channels, calls, sending files, who's online, and starting a chat with someone outside your organisation. **Open in Teams**, at the top right of a chat, takes you to the same chat there. Messages with formatting, pictures, names or quotes can only be edited in Teams.
@@ -106,4 +129,4 @@ Channels, calls, sending files, who's online, and starting a chat with someone o
 
 PeetMail keeps the Teams chats you've loaded on this PC, for the same number of days as your mail, so they open straight away. Like your mail, they aren't encrypted. Signing the account out of PeetMail removes them.
 
-WhatsApp is different: it hands each message over once, so PeetMail keeps them all until you unlink your phone and choose to delete them. They aren't encrypted either. If you lose this PC, unlink it from your phone under **Linked devices**, so nobody can use the link.
+WhatsApp and Signal are different: they hand each message over once, so PeetMail keeps them all until you unlink your phone and choose to delete them. They aren't encrypted either, though both apps protect them on your phone. If you lose this PC, unlink it from your phone under **Linked devices**, so nobody can use the link.

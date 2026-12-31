@@ -6,7 +6,7 @@
 //
 // Never reload on a timer (src-tauri/src/chat/teams/mod.rs says why). `refresh` runs because the
 // user did something: opened the window, came back to it, opened a chat, pressed Ctrl+R. Rust
-// also says when something has arrived (`arrived`): Teams with a sync server, WhatsApp always.
+// also says when something has arrived (`arrived`): Teams with a sync server, WhatsApp and Signal always.
 import { chatVisibility } from "./accounts.svelte";
 import {
   chatApi,
@@ -34,6 +34,7 @@ import {
   type LiveChange,
   type LiveStatus,
   type Loaded,
+  type Provider,
   type Outgoing,
   type Pending,
   type Person,
@@ -80,6 +81,9 @@ class ChatStore {
   unlinking = $state<AccountId | null>(null);
   toast = $state<{ text: string; undo?: boolean; error?: boolean } | null>(null);
   overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "delete" | null>(null);
+  /** Services a phone can be linked for, and the one the dialog is about. */
+  linkable = $state<Provider[]>([]);
+  linkFor = $state<Provider>("whatsapp");
   /** Linking a phone: the code to scan, or what went wrong. Null until either. */
   link = $state.raw<{ state: "code"; size: number; path: string } | { state: "failed"; error: string } | null>(null);
   /** What a dialog is about, from when it opened: what's highlighted or open can change under it.
@@ -179,6 +183,7 @@ class ChatStore {
   }
 
   async init() {
+    chatApi.linkable().then((all) => (this.linkable = all), () => {});
     const wanted = await chatApi.wanted().catch(() => null);
     if (wanted) this.#unhide(wanted);
     await this.#reload();
@@ -294,7 +299,7 @@ class ChatStore {
     try {
       await this.#reload();
       const now = this.accounts?.find((a) => a.id === id);
-      if (now?.unlinked) this.overlay = "link";
+      if (now?.unlinked) this.askLink(now.provider);
       else if (now) await chatApi.connect(id);
     } catch (e) {
       this.#fail(String(e));
@@ -303,6 +308,16 @@ class ChatStore {
 
   // ---------- linking a phone ----------
 
+  /** Services whose phone isn't linked, or never was. */
+  get unlinked(): Provider[] {
+    return this.linkable.filter((p) => !this.accounts?.some((a) => a.provider === p));
+  }
+
+  askLink(provider: Provider) {
+    this.linkFor = provider;
+    this.overlay = "link";
+  }
+
   async startLink() {
     const attempt = ++this.#attempt;
     this.link = null;
@@ -310,12 +325,12 @@ class ChatStore {
     this.#linkHeard = [];
     let id: number | null = null;
     try {
-      id = await chatApi.linkWhatsApp();
+      id = await chatApi.link(this.linkFor);
     } catch (e) {
       if (attempt === this.#attempt) this.link = { state: "failed", error: String(e) };
     }
     // Closed, or begun again, before the answer came.
-    if (attempt !== this.#attempt || this.overlay !== "link") return id === null ? undefined : void chatApi.cancelWhatsApp(id).catch(() => {});
+    if (attempt !== this.#attempt || this.overlay !== "link") return id === null ? undefined : void chatApi.cancelLink(id).catch(() => {});
     this.#linking = id;
     const heard = this.#linkHeard ?? [];
     this.#linkHeard = null;
@@ -324,7 +339,7 @@ class ChatStore {
 
   /** The dialog closed. */
   cancelLink() {
-    if (this.#linking !== null) chatApi.cancelWhatsApp(this.#linking).catch(() => {});
+    if (this.#linking !== null) chatApi.cancelLink(this.#linking).catch(() => {});
     this.#attempt++;
     this.#linking = this.link = this.#linkHeard = null;
   }
@@ -355,7 +370,7 @@ class ChatStore {
     this.overlay = this.unlinking = null;
     if (id === null) return;
     try {
-      const left = await chatApi.unlinkWhatsApp(id, forget);
+      const left = await chatApi.unlink(id, forget);
       await this.#reload();
       this.show({ text: left ?? "Your phone is no longer linked", error: !!left });
     } catch (e) {
@@ -551,7 +566,7 @@ class ChatStore {
 
   /** What these chats go by now. One that couldn't be asked about isn't among them. */
   async #moves(accountId: AccountId, keys: ChatKey[]): Promise<[ChatKey, ChatKey][]> {
-    const asked = await Promise.all(keys.map((was) => chatApi.whatsAppChat(accountId, fromKey(was).chatId).then((id): [ChatKey, ChatKey] => [was, keyOf(accountId, id)], () => null)));
+    const asked = await Promise.all(keys.map((was) => chatApi.now(accountId, fromKey(was).chatId).then((id): [ChatKey, ChatKey] => [was, keyOf(accountId, id)], () => null)));
     return asked.filter((m) => m !== null);
   }
 
@@ -965,13 +980,13 @@ class ChatStore {
     }
   }
 
-  /** Opens the file in a message. */
-  async openFile(m: ChatMessage) {
+  /** Opens the nth file in a message. */
+  async openFile(m: ChatMessage, n = 0) {
     if (!this.openKey || this.fetching) return;
     const { accountId, chatId } = fromKey(this.openKey);
     this.fetching = m.id;
     try {
-      await chatApi.file(accountId, chatId, m.id);
+      await chatApi.file(accountId, chatId, m.id, n);
     } catch (e) {
       this.#fail(String(e));
     } finally {
@@ -982,7 +997,7 @@ class ChatStore {
   quote(m: ChatMessage) {
     if (!this.openKey) return;
     this.editing = null;
-    const quote: Quote = { messageId: m.id, from: m.mine ? "You" : m.fromName, preview: plainText(m.html) };
+    const quote: Quote = { messageId: m.id, from: m.mine ? "You" : m.fromName, preview: plainText(concealed(m.html)) };
     this.setDraft(this.openKey, { quote });
   }
 
@@ -1065,6 +1080,11 @@ class ChatStore {
     if (this.toast?.undo) this.toast = null;
     run?.();
   }
+}
+
+/** What its writer hid isn't given away by whoever answers it. */
+export function concealed(html: string): string {
+  return html.replace(/<span data-spoiler="">.*?<\/span>/g, "■■■■");
 }
 
 /** Text of a message's (sanitized) HTML. Parsed inertly: nothing in it loads or runs. */

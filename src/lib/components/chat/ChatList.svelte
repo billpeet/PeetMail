@@ -135,7 +135,7 @@
   {#each lives.filter((l) => l.state === "problem" || l.detail) as l (l.account.id)}
     <div data-testid="chat-live-{l.state === 'problem' ? 'problem' : 'detail'}" class="border-t border-ink-800 px-3 py-2 text-xs text-ink-500 select-text">
       <p>{l.text}</p>
-      {#if l.state === "problem" && l.account.provider === "whatsapp"}
+      {#if l.state === "problem" && SERVICES[l.account.provider].phone}
         <button data-testid="chat-reconnect" onclick={() => chat.reconnect(l.account.id)} class="mt-1.5 font-medium text-accent hover:text-ink-100">Connect again</button>
       {/if}
     </div>

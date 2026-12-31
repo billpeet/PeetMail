@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, settingsSyncApi } from "#lib/api.js";
   import { chat } from "#lib/chat.svelte.js";
-  import type { AccountId } from "#lib/chat.js";
+  import { SERVICES, type AccountId } from "#lib/chat.js";
 
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -58,12 +58,12 @@
       <h2 class="font-semibold text-ink-100">Teams</h2>
       <p>Sign in to a Microsoft work or school account in PeetMail first (Settings → Accounts), then open this window again.</p>
     {/if}
-    {#if !chat.accounts?.some((a) => a.provider === "whatsapp")}
+    {#each chat.unlinked as p (p)}
       <div class="space-y-4 border-t border-ink-800 pt-4">
-        <h2 class="font-semibold text-ink-100">WhatsApp</h2>
-        <p>Link your phone, and your WhatsApp chats show here too.</p>
-        <button data-testid="chat-connect-whatsapp" onclick={() => (chat.overlay = "link")} disabled={busy} class="rounded-md border border-ink-700 px-4 py-2 font-medium text-ink-100 hover:bg-ink-900 disabled:opacity-40">Link WhatsApp</button>
+        <h2 class="font-semibold text-ink-100">{SERVICES[p].name}</h2>
+        <p>Link your phone, and your {SERVICES[p].name} chats show here too.</p>
+        <button data-testid="chat-connect-{p}" onclick={() => chat.askLink(p)} disabled={busy} class="rounded-md border border-ink-700 px-4 py-2 font-medium text-ink-100 hover:bg-ink-900 disabled:opacity-40">Link {SERVICES[p].name}</button>
       </div>
-    {/if}
+    {/each}
   </div>
 </div>

@@ -11,6 +11,7 @@
 //! | PEETMAIL_GCAL_URL             | Google Calendar API base (…/calendar/v3)                 |
 //! | PEETMAIL_PEOPLE_URL           | Google People API base (…/people/v1)                     |
 //! | PEETMAIL_GOOGLE_AUTH_URL      | Google OAuth base (serves /authorize and /token)         |
+//! | PEETMAIL_SIGNAL_ADDR          | host:port of a stand-in for the Signal program (tests/harness/fake-signal.ts), so nothing reaches the real Signal |
 //! | PEETMAIL_WHATSAPP_URL         | A stand-in for WhatsApp (tests/harness/fake-whatsapp.ts), so nothing reaches the real one |
 //! | PEETMAIL_AUTH_AUTOFOLLOW=1    | Follow the authorize URL with reqwest, not a browser     |
 //! | PEETMAIL_SYNC_INTERVAL_SECS   | Background sync interval (default 60)                    |

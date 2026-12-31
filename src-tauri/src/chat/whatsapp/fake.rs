@@ -13,10 +13,11 @@ use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use super::db::{Called, Group, Incoming, Read, Span};
+use super::db::{Group, Incoming, Read, Span};
 use super::link::Session;
 use super::parse::Me;
 use super::wire::Ack;
+use crate::chat::kept::Called;
 use crate::error::{AppError, Result};
 
 #[derive(Clone)]
@@ -271,7 +272,7 @@ async fn happen(s: &Arc<Session>, e: Happening) -> Result<()> {
         Happening::History { progress, chats, push_names, aliases } => s.history(history(progress, chats, push_names, aliases)).await?,
         Happening::Messages { messages } => s.arrived(messages.iter().map(Msg::incoming).collect()).await?,
         Happening::Read { chat, ids } => s.read_elsewhere(chat, Read::These(ids)).await,
-        Happening::Contact { id, name, lid } => s.called(vec![Called { id: id.clone(), saved: Some(name), push: None }], lid.map(|l| (l, id)).into_iter().collect()).await,
+        Happening::Contact { id, name, lid } => s.called(vec![Called { id: id.clone(), saved: Some(name), push: None, number: None }], lid.map(|l| (l, id)).into_iter().collect()).await,
         Happening::LoggedOut => s.stop("unlinked", super::link::UNLINKED, false),
         Happening::Banned { seconds } => s.banned(Duration::from_secs(seconds)),
         Happening::Limited => s.limited(),

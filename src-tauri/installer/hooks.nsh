@@ -10,6 +10,27 @@
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 !macroend
 
+; The program that talks to Signal ends when PeetMail does, but not always before its file is
+; replaced. It can be stopped at any time: what PeetMail hasn't stored Signal still has.
+; PeetMail itself has to be closed first, or it starts it again. Tauri's template does that
+; right after this, too late.
+!macro PEET_STOP_SIGNAL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  nsis_tauri_utils::KillProcessCurrentUser "peetmail-signal.exe"
+  Pop $R0
+  ${If} $R0 = 0
+    Sleep 500
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro PEET_STOP_SIGNAL
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro PEET_STOP_SIGNAL
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   WriteRegStr HKCU "${PEET_MAILTO}" "" "PeetMail email link"
   WriteRegStr HKCU "${PEET_MAILTO}" "URL Protocol" ""

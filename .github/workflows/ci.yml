@@ -15,6 +15,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  signal:
+    uses: ./.github/workflows/signal-helper.yml
+    with:
+      prefix: signal-ci
+
   # The Windows app is built once (windows-app); the E2E shards and the installer test use
   # that build. Everything else runs beside it, so a run takes about as long as the build
   # and one shard.
@@ -205,7 +210,7 @@ jobs:
 
   installer:
     name: Windows installer (smoke test)
-    needs: windows-app
+    needs: [windows-app, signal]
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -228,6 +233,12 @@ jobs:
         with:
           name: e2e-app
 
+      - name: Get the program that talks to Signal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signal-ci-windows
+          path: signal-helper/out
+
       # The hosted runner is disposable. Never install over an existing copy.
       - name: Smoke-test the Windows installer
         timeout-minutes: 8
@@ -238,7 +249,7 @@ jobs:
           if ((Test-Path $exe) -or (Test-Path $link)) { throw "Expected a clean Windows runner" }
           node scripts/windows-package.ts
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          pnpm tauri bundle --debug --bundles nsis --config src-tauri/target/windows-package/bundle.json
+          pnpm tauri bundle --debug --bundles nsis --config src-tauri/target/windows-package/bundle.json --config src-tauri/tauri.signal.conf.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $setup = Join-Path $env:CARGO_TARGET_DIR "debug/bundle/nsis/PeetMail_${version}_x64-setup.exe"
@@ -258,11 +269,15 @@ jobs:
             Start-Sleep -Seconds 1
           }
           if (!$app) { throw "Installed app did not launch" }
+          # The program that talks to Signal is there, and runs on this Windows.
+          $signal = & (Join-Path $env:LOCALAPPDATA 'PeetMail/peetmail-signal.exe') --check
+          if ($LASTEXITCODE -or $signal -notmatch '^OK') { throw "The Signal program doesn't run: $signal" }
           Stop-Process -InputObject $app
 
   linux:
     name: Linux (clippy, Rust tests, AppImage smoke test)
     # The release's Linux build runs here too: the oldest supported Ubuntu LTS.
+    needs: signal
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     env:
@@ -305,10 +320,18 @@ jobs:
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
 
+      - name: Get the program that talks to Signal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signal-ci-linux
+          path: signal-helper/out
+
       # The E2E suite drives WebView2 over CDP, which WebKitGTK doesn't have, so on Linux
       # the check is that a real AppImage builds and starts.
       - name: Build a debug AppImage
-        run: pnpm tauri build --debug --bundles appimage
+        run: |
+          chmod +x signal-helper/out/peetmail-signal-*
+          pnpm tauri build --debug --bundles appimage --config src-tauri/tauri.signal.conf.json
 
       - name: Smoke-test the AppImage
         # Offline, as the release build's smoke test runs: this checks that works on the runner.

@@ -40,6 +40,11 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  signal:
+    uses: ./.github/workflows/signal-helper.yml
+    with:
+      prefix: signal-release
+
   version:
     name: Work out the version
     runs-on: ubuntu-latest
@@ -76,7 +81,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.os }})
-    needs: version
+    needs: [version, signal]
     permissions:
       contents: read
       id-token: write
@@ -186,6 +191,12 @@ jobs:
           if ((Get-FileHash "$client.zip").Hash -ne '3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f') { throw "Signing client checksum mismatch" }
           Expand-Archive "$client.zip" -DestinationPath $client -Force
 
+      - name: Get the program that talks to Signal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signal-release-${{ matrix.os }}
+          path: signal-helper/out
+
       - name: Build the installer
         # tauri.release.conf.json turns on the signed updater artifacts (needs the key below)
         # and skips the frontend build: the step above did it. On Linux, tauri.linux.conf.json
@@ -197,10 +208,11 @@ jobs:
             node scripts/update-manifest.ts --version "$VERSION" --channel "$CHANNEL" --write-compatibility "$RUNNER_TEMP/compatibility.json"
             pnpm tauri signer sign "$RUNNER_TEMP/compatibility.json"
             export CARGO_PROFILE_RELEASE_STRIP=false
-            pnpm tauri build --config src-tauri/tauri.release.conf.json \
+            chmod +x signal-helper/out/peetmail-signal-*
+            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.signal.conf.json \
               --config '{"build":{"beforeBundleCommand":"sh scripts/split-debuginfo.sh"}}'
           else
-            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/target/windows-package/bundle.json
+            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/target/windows-package/bundle.json --config src-tauri/tauri.signal.conf.json
           fi
         env:
           # Signs the installer for the updater (minisign; unrelated to Authenticode).
@@ -226,7 +238,7 @@ jobs:
         if: matrix.os == 'windows' && vars.PEETMAIL_SIGNING_PROFILE != ''
         shell: pwsh
         run: |
-          foreach ($path in @('src-tauri/target/release/peetmail.exe', "src-tauri/target/release/bundle/nsis/PeetMail_$($env:VERSION)_x64-setup.exe")) {
+          foreach ($path in @('src-tauri/target/release/peetmail.exe', 'signal-helper/out/peetmail-signal-x86_64-pc-windows-msvc.exe', "src-tauri/target/release/bundle/nsis/PeetMail_$($env:VERSION)_x64-setup.exe")) {
             $signature = Get-AuthenticodeSignature -LiteralPath $path
             if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw "Missing or invalid timestamped signature on $path" }
             "Publisher: $($signature.SignerCertificate.Subject)" >> $env:GITHUB_STEP_SUMMARY

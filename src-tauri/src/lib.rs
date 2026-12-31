@@ -535,7 +535,7 @@ pub fn run() {
                     background::check_followups(&core);
                     chat::live::wake_snoozes(&chats);
                     #[cfg(desktop)]
-                    chat::whatsapp::expire(&chats);
+                    chat::phone::expire(&chats);
                     if until_reminders == 0 {
                         reminders::remind(&core);
                         until_reminders = 5;
@@ -548,7 +548,10 @@ pub fn run() {
             sync::engine::start(app.handle(), sync_interval);
             chat::teams::live::start(app.handle());
             #[cfg(desktop)]
-            chat::whatsapp::start(app.handle());
+            {
+                chat::whatsapp::start(app.handle());
+                chat::signal::start(app.handle());
+            }
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -731,13 +734,14 @@ pub fn run() {
             chat::chat_image,
             chat::chat_file,
             #[cfg(desktop)]
-            chat::whatsapp::chat_whatsapp_link,
+            chat::chat_linkable,
             #[cfg(desktop)]
-            chat::whatsapp::chat_whatsapp_cancel,
+            chat::chat_link,
             #[cfg(desktop)]
-            chat::whatsapp::chat_whatsapp_unlink,
+            chat::chat_link_cancel,
             #[cfg(desktop)]
-            chat::whatsapp::chat_whatsapp_now,
+            chat::chat_unlink,
+            chat::chat_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

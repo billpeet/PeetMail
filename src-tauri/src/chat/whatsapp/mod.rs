@@ -27,9 +27,8 @@ mod wire;
 
 use std::sync::Arc;
 
-use base64::Engine;
 use sha2::Digest;
-use tauri::{AppHandle, Manager, State};
+use tauri::AppHandle;
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -39,23 +38,26 @@ use link::Session;
 use parse::{Me, PICTURE};
 use wire::{Target, Wire};
 
+use super::kept::Linked;
 use super::live::{self, Phase};
 use super::model::{Chat, Edited, Image, Message, Outgoing, Person};
+use super::phone::{self, jpeg};
 use super::provider::{AccountId, ChatAccount, Provider};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-pub use link::{quit, start};
+pub use link::{link, quit, start};
+
+/// Its name in the store.
+pub const SERVICE: &str = "whatsapp";
 
 /// How long WhatsApp takes changes to a message for.
 const EDITABLE_MS: i64 = 15 * 60_000;
 /// Longer than anybody types, and what WhatsApp itself stops at.
 const MAX_TEXT: usize = 65_536;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// The longest side of a picture as WhatsApp sends it, and of the preview that goes along.
+/// The longest side of a picture as WhatsApp sends it.
 const PICTURE_SIDE: u32 = 1600;
-const PREVIEW_SIDE: u32 = 72;
-
 fn other(text: &str) -> AppError {
     AppError::Other(text.into())
 }
@@ -66,39 +68,26 @@ fn account(id: i64) -> AccountId {
 
 /// Every number that is or was linked. Those that aren't any more still show their messages.
 pub fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
-    let one = |a: db::Linked| {
+    let one = |a: Linked| {
         let name = parse::number(a.acct.trim_start_matches("whatsapp:"));
         Ok(ChatAccount { id: account(a.id), provider: Provider::WhatsApp, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)? })
     };
-    state.chats.wa_accounts()?.into_iter().map(one).collect()
+    state.chats.links(SERVICE)?.into_iter().map(one).collect()
 }
 
 pub fn key_of(state: &AppState, id: i64) -> Result<String> {
-    Ok(state.chats.wa_account(id)?.ok_or_else(|| other("that WhatsApp account isn't here any more"))?.acct)
+    Ok(state.chats.link(SERVICE, id)?.ok_or_else(|| other("that WhatsApp account isn't here any more"))?.acct)
 }
 
-/// Links a phone. `chat-link` events say how it goes: the code to scan, then the account.
-#[tauri::command]
-pub async fn chat_whatsapp_link(app: AppHandle) -> Result<i64> {
-    link::link(&app)
-}
-
-#[tauri::command]
-pub async fn chat_whatsapp_cancel(id: i64) -> Result<()> {
+pub fn cancel(id: i64) {
     link::cancel_link(id);
-    Ok(())
 }
 
 /// Takes PeetMail off the phone's list of linked devices, and with `forget` its messages off
 /// this PC. Returns what the user still has to do, if anything.
-#[tauri::command]
-pub async fn chat_whatsapp_unlink(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, forget: bool) -> Result<Option<String>> {
-    let acct = account_id.key(&state)?;
-    if account_id.provider != Provider::WhatsApp {
-        return Err(other("that isn't a WhatsApp account"));
-    }
-    let id = account_id.id;
-    let was_linked = state.chats.wa_account(id)?.is_some_and(|a| a.linked);
+pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) -> Result<Option<String>> {
+    let acct = key_of(state, id)?;
+    let was_linked = state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked);
     let mut confirmed = !was_linked;
     if let Some(s) = link::session(id) {
         if let Some(wire) = s.wire() {
@@ -107,69 +96,27 @@ pub async fn chat_whatsapp_unlink(app: AppHandle, state: State<'_, AppState>, ac
         s.end();
     } else {
         let files = app.clone();
-        tauri::async_runtime::spawn(async move { link::delete_file(&files, id).await });
+        tauri::async_runtime::spawn(async move { phone::delete_file(&files, SERVICE, id).await });
     }
     if forget {
         // The row first: without it nothing more can be stored under the account.
-        state.chats.wa_gone(id)?;
+        state.chats.link_gone(id)?;
         state.chats.forget(&acct)?;
-        live::set_status(&app, account_id, Phase::Off, None);
+        live::set_status(app, account(id), Phase::Off, None);
     } else {
-        state.chats.wa_stopped(id, false, Some(("unlinked", link::UNLINKED)))?;
-        live::set_status(&app, account_id, Phase::Problem, Some(link::UNLINKED.into()));
+        state.chats.link_stopped(id, false, Some(("unlinked", link::UNLINKED)))?;
+        live::set_status(app, account(id), Phase::Problem, Some(link::UNLINKED.into()));
     }
     Ok((!confirmed).then(|| "WhatsApp didn't confirm it. On your phone, look under Settings → Linked devices, and log PeetMail out if it's still there.".into()))
 }
 
-/// Connects again after it stopped. Once the phone has let go of it that takes linking anew,
-/// which is `chat_whatsapp_link`.
+/// Connects again after it stopped. Once the phone has let go of it that takes linking anew.
 pub fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
-    if !state.chats.wa_account(id)?.is_some_and(|a| a.linked) {
+    if !state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked) {
         return Err(other(link::UNLINKED));
     }
     link::connect(app, id);
     Ok(())
-}
-
-/// Where a chat is now, if it went by another id when the window learned of it.
-#[tauri::command]
-pub async fn chat_whatsapp_now(state: State<'_, AppState>, account_id: AccountId, chat_id: String) -> Result<String> {
-    state.chats.wa_chat_id(&account_id.key(&state)?, &chat_id)
-}
-
-/// Deletes the copies made to open files whose message is gone. One that's open in its app
-/// may not let go; then it's for the next time.
-fn tidy(app: &AppHandle, state: &AppState) {
-    let left = state.chats.wa_leftovers().unwrap_or_default();
-    if left.is_empty() {
-        return;
-    }
-    let Ok(ours) = crate::commands::attachments_dir(app).map(|d| d.join("chat")) else { return };
-    for dir in left {
-        let path = std::path::Path::new(&dir);
-        let gone = path.parent() != Some(ours.as_path()) || std::fs::remove_dir_all(path).err().is_none_or(|e| e.kind() == std::io::ErrorKind::NotFound);
-        if gone {
-            let _ = state.chats.wa_cleared(&dir);
-        }
-    }
-}
-
-/// Lets go of messages that were meant to disappear, and of files left from messages that
-/// are gone. Local and cheap: run every second.
-pub fn expire(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    tidy(app, &state);
-    let gone = match state.chats.wa_expire(super::now()) {
-        Ok(gone) if gone.is_empty() => return,
-        Ok(gone) => gone,
-        Err(e) => return log::error!("disappearing messages: {e}"),
-    };
-    for a in state.chats.wa_accounts().unwrap_or_default() {
-        let changed: Vec<String> = gone.iter().filter(|(acct, _)| *acct == a.acct).map(|(_, chat)| chat.clone()).collect();
-        if !changed.is_empty() {
-            live::tell_window(app, account(a.id), state.chats.chats(&a.acct).unwrap_or_default(), &changed);
-        }
-    }
 }
 
 /// The connection, for something the user wants done now.
@@ -208,41 +155,6 @@ fn message_id(outbox: &str, n: usize) -> String {
     let hash = sha2::Sha256::digest(format!("{outbox}/{n}").as_bytes());
     let hex: String = hash.iter().take(9).map(|b| format!("{b:02X}")).collect();
     format!("3EB0{hex}")
-}
-
-/// A picture as WhatsApp's own apps send it: a JPEG of a moderate size, and a tiny one to show
-/// until that has loaded.
-struct Jpeg {
-    data: Vec<u8>,
-    preview: Vec<u8>,
-    width: u32,
-    height: u32,
-}
-
-fn jpeg(i: &Image) -> Result<Jpeg> {
-    let unreadable = || other("That picture can't be read. WhatsApp takes PNG, JPEG, GIF and WebP.");
-    let bytes = base64::engine::general_purpose::STANDARD.decode(&i.data).map_err(|_| unreadable())?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(20_000);
-    limits.max_image_height = Some(20_000);
-    reader.limits(limits);
-    let picture = reader.decode().map_err(|_| unreadable())?;
-    let fitted = if picture.width().max(picture.height()) > PICTURE_SIDE { picture.resize(PICTURE_SIDE, PICTURE_SIDE, image::imageops::FilterType::Triangle) } else { picture };
-    // JPEG has no transparency: what's see-through goes on white, as on a page.
-    let mut flat = image::RgbImage::from_pixel(fitted.width(), fitted.height(), image::Rgb([255; 3]));
-    for (to, from) in flat.pixels_mut().zip(fitted.to_rgba8().pixels()) {
-        let a = u32::from(from[3]);
-        for c in 0..3 {
-            to[c] = u8::try_from((u32::from(from[c]) * a + 255 * (255 - a)) / 255).unwrap_or(255);
-        }
-    }
-    let encode = |p: &image::DynamicImage, quality| {
-        let mut out = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(p).map(|()| out).map_err(|_| unreadable())
-    };
-    let flat = image::DynamicImage::ImageRgb8(flat);
-    Ok(Jpeg { data: encode(&flat, 85)?, preview: encode(&flat.thumbnail(PREVIEW_SIDE, PREVIEW_SIDE), 60)?, width: flat.width(), height: flat.height() })
 }
 
 /// What goes around a message: whose message it answers, and who's named in it.
@@ -292,7 +204,7 @@ fn text_message(text: String, around: &Around) -> wa::Message {
 /// Hands a picture over, and makes the message for it. The words go under the first one.
 async fn picture_message(wire: &Wire, image: &Image, words: Option<(&str, &Around)>) -> Result<wa::Message> {
     let image = image.clone();
-    let j = tokio::task::spawn_blocking(move || jpeg(&image)).await.map_err(|e| AppError::Other(e.to_string()))??;
+    let j = tokio::task::spawn_blocking(move || jpeg(&image, PICTURE_SIDE)).await.map_err(|e| AppError::Other(e.to_string()))??;
     let (width, height, preview) = (j.width, j.height, j.preview);
     let up = wire.upload(j.data).await?;
     let picture = built!(wa::message::ImageMessage {
@@ -318,7 +230,7 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
     // Each picture is a message of its own, and the window is only told of the first. When one
     // didn't go, those before it have.
     if out.images.len() > 1 {
-        session.tell(&[state.chats.wa_chat_id(&key_of(state, id)?, chat_id)?]);
+        session.tell(&[state.chats.chat_id_now(&key_of(state, id)?, chat_id)?]);
     }
     done
 }
@@ -326,7 +238,7 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
 async fn deliver(state: &AppState, id: i64, session: &Session, wire: &Wire, chat_id: &str, outbox: &str, out: &Outgoing) -> Result<Message> {
     let acct = key_of(state, id)?;
     let me = state.chats.wa_me(&acct)?;
-    let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
+    let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let (address, vanish) = state.chats.wa_address(&acct, chat_id)?;
     if session.no_strangers() && !address.ends_with("@g.us") && state.chats.wa_unanswered(&acct, chat_id)? {
         return Err(other("WhatsApp doesn't let you write to people who haven't written to you at the moment. Trying anyway could make it worse, so PeetMail didn't send it."));
@@ -408,7 +320,7 @@ pub async fn edit(state: &AppState, id: i64, chat_id: &str, message_id: &str, te
     use wa::message::protocol_message::Type;
     let (_, wire) = online(state, id)?;
     let acct = key_of(state, id)?;
-    let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
+    let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let (target, original) = own(state, &acct, chat_id, message_id)?;
     if original.at < super::now() - EDITABLE_MS {
         return Err(other("WhatsApp only lets you change a message in the first 15 minutes."));
@@ -428,7 +340,7 @@ pub async fn delete(state: &AppState, id: i64, chat_id: &str, message_id: &str, 
     }
     let (_, wire) = online(state, id)?;
     let acct = key_of(state, id)?;
-    let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
+    let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let (target, _) = own(state, &acct, chat_id, message_id)?;
     wire.revoke(&target).await?;
     take(state, &acct, &target, built!(wa::message::ProtocolMessage { r#type: Some(Type::REVOKE) }))
@@ -438,12 +350,12 @@ pub async fn delete(state: &AppState, id: i64, chat_id: &str, message_id: &str, 
 pub async fn react(state: &AppState, id: i64, chat_id: &str, message_id: &str, emoji: &str, on: bool) -> Result<()> {
     let (_, wire) = online(state, id)?;
     let acct = key_of(state, id)?;
-    let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
+    let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let o = state.chats.wa_original(&acct, chat_id, message_id)?.ok_or_else(|| other("That message can't be reacted to."))?;
     let (chat, _) = state.chats.wa_address(&acct, chat_id)?;
     let emoji = if on { emoji } else { "" };
     let at = wire.react(&Target { chat, id: message_id.into(), author: o.author, mine: o.mine }, emoji).await?;
-    state.chats.wa_react(&acct, chat_id, message_id, emoji, at)
+    state.chats.react_here(&acct, chat_id, message_id, emoji, at.map(|s| s * 1000))
 }
 
 /// Read: the people who wrote hear it, as they would from the phone. Unread: only the user's
@@ -452,19 +364,19 @@ pub async fn mark(state: &AppState, id: i64, chat_id: &str, unread: bool) -> Res
     // Not connected: it's read here, and the others hear along with the next one.
     let Ok((_, wire)) = online(state, id) else { return Ok(()) };
     let acct = key_of(state, id)?;
-    let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
+    let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let (chat, _) = state.chats.wa_address(&acct, chat_id)?;
     if unread {
         return wire.flag(&chat, true).await;
     }
-    let (waiting, through) = state.chats.wa_unreceipted(&acct, chat_id)?;
+    let (waiting, through) = state.chats.unreceipted(&acct, chat_id)?;
     if waiting.is_empty() {
         return wire.flag(&chat, false).await;
     }
     for (author, ids) in waiting {
         wire.read(&chat, &author, &ids).await?;
     }
-    state.chats.wa_receipted(&acct, chat_id, through)
+    state.chats.receipted(&acct, chat_id, through)
 }
 
 /// People the phone has told of, and anybody by their number. Local: nobody is looked up
@@ -474,7 +386,7 @@ pub async fn people(state: &AppState, id: i64, query: &str) -> Result<Vec<Person
         return Ok(vec![]);
     }
     let mut found = state.chats.wa_people(&key_of(state, id)?, query)?;
-    if let Some(number) = parse::typed_number(query) {
+    if let Some(number) = phone::typed_number(query) {
         let jid = format!("{number}@s.whatsapp.net");
         if found.iter().all(|p| p.id.as_deref() != Some(jid.as_str())) {
             found.push(Person { name: parse::number(&jid), id: Some(jid), email: None, guest: false });
@@ -494,7 +406,7 @@ pub async fn create(state: &AppState, id: i64, people: Vec<Person>, _: Option<&s
         let (_, wire) = online(state, id)?;
         who = wire.look_up(&number).await?.ok_or_else(|| AppError::Other(format!("{} isn't on WhatsApp.", parse::number(&number))))?;
     }
-    let chat = state.chats.wa_open(&acct, &who)?;
+    let chat = state.chats.open_with(&acct, &who)?;
     state.chats.chat(&acct, &chat)?.ok_or_else(|| other("That chat couldn't be opened."))
 }
 
@@ -522,7 +434,7 @@ pub async fn picture(state: &AppState, id: i64, url: &str) -> Result<Vec<u8>> {
 
 pub fn keep_picture(state: &AppState, acct: &str, url: &str, kind: &str, data: &[u8]) -> Result<()> {
     let Some((chat, id)) = url.strip_prefix(PICTURE).and_then(|u| u.split_once('/')) else { return Ok(()) };
-    state.chats.wa_save_picture(acct, chat, id, kind, data)
+    state.chats.save_hosted_picture(acct, url, (chat, id), kind, data)
 }
 
 pub fn file_name(state: &AppState, id: i64, chat_id: &str, message_id: &str) -> Result<String> {
@@ -571,17 +483,6 @@ mod tests {
         assert_ne!(message_id("a", 0), message_id("b", 0));
         let id = message_id("a", 0);
         assert!(id.len() == 22 && id.starts_with("3EB0") && id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()), "{id}");
-    }
-
-    #[test]
-    fn a_picture_goes_out_as_a_jpeg_on_white_with_a_preview() {
-        let mut png = Vec::new();
-        image::RgbaImage::from_pixel(3200, 100, image::Rgba([0, 0, 0, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        let j = jpeg(&Image { content_type: "image/png".into(), data: base64::engine::general_purpose::STANDARD.encode(png) }).unwrap();
-        assert_eq!((j.width, j.height), (1600, 50));
-        assert!(j.data.starts_with(&[0xFF, 0xD8, 0xFF]) && j.preview.starts_with(&[0xFF, 0xD8, 0xFF]));
-        assert!(image::load_from_memory(&j.data).unwrap().to_rgb8().get_pixel(5, 5).0.iter().all(|c| *c > 250));
-        assert!(jpeg(&Image { content_type: "image/png".into(), data: "bm90IGEgcGljdHVyZQ==".into() }).is_err());
     }
 
     #[test]

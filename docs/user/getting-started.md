@@ -61,7 +61,7 @@ Everything has a keyboard shortcut. The ones to start with:
 | **Ctrl+U** | Mark everything in the view as read |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
-| **3** | [Chat](chat.md) (Teams and WhatsApp), in its own window (early version) |
+| **3** | [Chat](chat.md) (Teams, WhatsApp and Signal), in its own window (early version) |
 | **Ctrl+K** | Every command, searchable |
 | **?** | All keyboard shortcuts |
 
