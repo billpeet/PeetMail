@@ -13,16 +13,19 @@
 //! your other PCs (sync/accounts.rs offers them there).
 
 use std::borrow::Cow;
+use std::time::{Duration, Instant};
 
 use reqwest::Method;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::context::Core;
 use crate::db::{self, Account};
 use crate::error::{AppError, Result};
 use crate::graph;
 use crate::mail::graph_call;
+use crate::outbox;
 use crate::state::AppState;
 
 /// What the account you open it with has to allow. Users can consent to both themselves, unless
@@ -105,9 +108,13 @@ pub fn from(state: &AppState, account_id: i64) -> Result<Option<Value>> {
     Ok(address.map(|a| json!({ "emailAddress": { "address": a } })))
 }
 
-/// A sync's failure, said so that it's clear what to do when the mailbox was taken away from you.
-pub fn explain(e: AppError) -> AppError {
+/// A sync's failure, said so that it's clear what to do when the mailbox was taken away from you,
+/// or `permitted` is false: the account that opens it was signed in to without the permission.
+pub fn explain(e: AppError, permitted: bool) -> AppError {
     match e {
+        AppError::Graph { status: 403, .. } if !permitted => {
+            AppError::Other("PeetMail may no longer open shared mailboxes. Choose Reconnect for your account under Settings → Accounts to allow it again".into())
+        }
         AppError::Graph { status: 403 | 404, .. } => {
             AppError::Other("you can't open this shared mailbox any more. Ask for access again, or remove it under Settings → Accounts".into())
         }
@@ -129,6 +136,23 @@ pub fn parse_address(typed: &str) -> Result<String> {
 pub async fn allowed(state: &AppState, owner: i64) -> Result<bool> {
     let scopes = state.stored_scopes(owner).await?.unwrap_or_default();
     Ok(SCOPES.iter().all(|s| crate::auth::has_scope(&scopes, s)))
+}
+
+/// Whether any shared mailbox is opened with this account, which then needs `SCOPES`.
+pub fn opened_with(c: &Connection, owner: i64) -> Result<bool> {
+    Ok(db::list_accounts(c)?.iter().any(|a| a.shared_via == Some(owner)))
+}
+
+/// Whether a Microsoft sign-in may be that of an account that's signed out and opens shared
+/// mailboxes. `address`: whose it is, if that's known.
+pub fn needed_by_sign_in(c: &Connection, address: Option<&str>) -> Result<bool> {
+    let address = address.map(str::trim).filter(|a| !a.is_empty());
+    for a in db::list_accounts(c)?.iter().filter(|a| a.shared_via.is_none() && !a.signed_in && address.is_none_or(|w| w.eq_ignore_ascii_case(&a.email))) {
+        if opened_with(c, a.id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Opens the mailbox once, so a mistyped address or missing access shows now rather than as a
@@ -159,6 +183,45 @@ pub fn remember(c: &mut Connection, owner: &Account, address: &str, name: Option
     db::delete_setting(&tx, &crate::sync::accounts::dismissed_key(crate::sync::accounts::SHARED, address))?;
     tx.commit()?;
     db::list_accounts(c)?.into_iter().find(|a| a.id == id).ok_or_else(|| AppError::Other("the mailbox wasn't saved".into()))
+}
+
+// ---------- removing one ----------
+
+/// How long to wait for the server to have put snoozed mail back.
+const PUT_BACK_WAIT: Duration = Duration::from_secs(20);
+
+/// Before a mailbox is taken off this PC (`account_id`: it, or the account it's opened with):
+/// what you snoozed in it goes back to its inbox. It's in a hidden folder on the server, and with
+/// the snooze gone nothing would bring it back, for anyone.
+pub async fn put_back_snoozed(app: &Core, account_id: i64) -> Result<()> {
+    let state = app.state();
+    for id in state.db.with(|c| wake_all(c, account_id))? {
+        let asked = Instant::now();
+        while state.db.with(|c| outbox::moves_waiting(c, id))? {
+            if state.sign_in_refused(id) {
+                log::warn!("removing shared mailbox {id} with mail still to be moved: its account has to sign in again");
+                break;
+            }
+            if asked.elapsed() > PUT_BACK_WAIT {
+                return Err(AppError::Other("Mail you moved or snoozed in this shared mailbox hasn't been put in its place on the server yet. Try again once you're online.".into()));
+            }
+            outbox::kick(app.clone());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Ends the snoozes in the shared mailboxes that go with an account. Returns those mailboxes.
+fn wake_all(c: &mut Connection, account_id: i64) -> Result<Vec<i64>> {
+    let going: Vec<i64> = db::list_accounts(c)?.iter().filter(|a| a.shared_via.is_some() && (a.id == account_id || a.shared_via == Some(account_id))).map(|a| a.id).collect();
+    for id in &going {
+        let snoozed: Vec<String> = c.prepare("SELECT conversation_id FROM snoozes WHERE account_id = ?1")?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for conversation in snoozed {
+            crate::actions::wake(c, Some((*id, &conversation)))?;
+        }
+    }
+    Ok(going)
 }
 
 /// The split that gives a mailbox a tab of its own.
@@ -252,10 +315,75 @@ mod tests {
         state
             .db
             .with(|c| {
-                assert_eq!(db::upsert_account(c, "microsoft", "support@contoso.com", None, b"t2")?.id, shared);
+                // As Microsoft has it, capitals and all.
+                assert_eq!(db::upsert_account(c, "microsoft", "Support@Contoso.com", None, b"t2")?.id, shared);
                 db::delete_account(c, own)?;
                 let left = db::list_accounts(c)?;
                 assert_eq!((left.len(), left[0].shared_via, left[0].signed_in), (1, None, true));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn another_providers_sign_in_never_takes_over_a_mailbox() {
+        let (state, own, shared) = state();
+        state
+            .db
+            .with(|c| {
+                for address in ["support@contoso.com", "Sam@contoso.com"] {
+                    let e = db::upsert_account(c, "google", address, None, b"google").unwrap_err().to_string();
+                    assert!(e.contains("already in PeetMail as a Microsoft mailbox"), "{e}");
+                }
+                assert_eq!(db::get_token_blob(c, own)?.as_deref(), Some(&b"t"[..]));
+                assert_eq!(db::signs_in_as(c, shared)?, own);
+                db::upsert_account(c, "google", "me@gmail.com", None, b"t")?;
+                assert!(db::upsert_account(c, "microsoft", "me@gmail.com", None, b"t").is_err());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn signing_in_again_asks_for_what_shared_mailboxes_need() {
+        let (state, own, shared) = state();
+        state
+            .db
+            .with(|c| {
+                let other = db::upsert_account(c, "microsoft", "ana@contoso.com", None, b"t")?.id;
+                assert_eq!((opened_with(c, own)?, opened_with(c, shared)?, opened_with(c, other)?), (true, false, false));
+                assert!(!needed_by_sign_in(c, None)?, "nobody is signed out: this is a new account");
+                db::clear_app_tokens(c, "microsoft", "builtin")?;
+                assert!(needed_by_sign_in(c, None)? && needed_by_sign_in(c, Some(" SAM@contoso.com "))?);
+                assert!(!needed_by_sign_in(c, Some("ana@contoso.com"))?);
+                Ok(())
+            })
+            .unwrap();
+        let said = |status, permitted| explain(AppError::Graph { status, message: "no".into() }, permitted).to_string();
+        assert!(said(403, false).contains("Reconnect"));
+        assert!(said(403, true).contains("Ask for access") && said(404, false).contains("Ask for access"));
+        assert!(said(503, false).contains("503"));
+    }
+
+    #[test]
+    fn whats_snoozed_in_it_goes_back_to_its_inbox_before_its_removed() {
+        let (state, own, shared) = state();
+        state
+            .db
+            .with(|c| {
+                for a in [own, shared] {
+                    let inbox = db::insert_folder(c, a, &format!("INBOX{a}"), "inbox", "Inbox")?.id;
+                    let m = db::MessageUpsert { remote_id: format!("m{a}"), conversation_id: Some("c".into()), received_at: Some("2026-11-01T10:00:00Z".into()), ..Default::default() };
+                    db::upsert_message(c, a, inbox, &m)?;
+                    crate::actions::snooze(c, a, "c", chrono::Utc::now() + chrono::Duration::days(3), None)?;
+                }
+                c.execute("DELETE FROM outbox", [])?; // both are in the server's folder by now
+                assert_eq!(wake_all(c, own)?, [shared], "with the account it's opened with");
+                let left: Vec<i64> = c.prepare("SELECT account_id FROM snoozes")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                assert_eq!(left, [own], "your own are yours");
+                assert!(outbox::moves_waiting(c, shared)? && !outbox::moves_waiting(c, own)?);
+                let to: String = c.query_row("SELECT json_extract(op, '$.destination') FROM outbox WHERE remote_id = ?1 AND json_extract(op, '$.type') = 'move'", [format!("m{shared}")], |r| r.get(0))?;
+                assert_eq!(to, "inbox");
                 Ok(())
             })
             .unwrap();

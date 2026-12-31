@@ -352,6 +352,8 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>> {
 /// The number a new account gets: never one a removed account had (see delete_account).
 const NEXT_ACCOUNT_ID: &str = "MAX(COALESCE((SELECT MAX(id) FROM accounts), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'account_id_floor'), 0)) + 1";
 
+/// Saves a sign-in: a new account, or the one with that address, which keeps its mail. A shared
+/// mailbox you sign in to yourself becomes an account of its own.
 pub fn upsert_account(
     conn: &Connection,
     provider: &str,
@@ -359,6 +361,15 @@ pub fn upsert_account(
     display_name: Option<&str>,
     token_blob: &[u8],
 ) -> Result<Account> {
+    // However either is capitalized: the address was typed for a shared mailbox.
+    let here: Option<(String, String)> =
+        conn.query_row("SELECT provider, email FROM accounts WHERE email = ?1 COLLATE NOCASE", [email], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    // Its mail is the other provider's, and would be asked for with this one's sign-in.
+    if let Some((other, _)) = here.as_ref().filter(|(p, _)| p != provider) {
+        let other = if other == "google" { "Google" } else { "Microsoft" };
+        return Err(AppError::Other(format!("{email} is already in PeetMail as a {other} mailbox. Remove that one under Settings → Accounts first.")));
+    }
+    let email = here.as_ref().map_or(email, |(_, e)| e.as_str());
     let (id, oauth_app): (i64, String) = conn.query_row(
         &format!("INSERT INTO accounts (id, provider, email, display_name, token_blob)
          VALUES ({NEXT_ACCOUNT_ID}, ?1, ?2, ?3, ?4)
@@ -1612,12 +1623,13 @@ pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &st
 }
 
 /// The server id of the message a reply or forward answers. None if it's gone, or if the id
-/// means another conversation's message now (it could before 0022).
-pub fn answered_message(conn: &Connection, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
+/// means another conversation's message now (it could before 0022), or another account's: two
+/// mailboxes can have the same conversation.
+pub fn answered_message(conn: &Connection, account_id: i64, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2)",
-            params![message_id, conversation_id],
+            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2) AND account_id = ?3",
+            params![message_id, conversation_id, account_id],
             |r| r.get(0),
         )
         .optional()?)
@@ -1836,9 +1848,10 @@ mod tests {
         let id: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'other'", [], |r| r.get(0)).unwrap();
         assert_eq!(id, 10);
         // And one whose id was given away before the update.
-        assert_eq!(answered_message(&c, id, Some("c-gone")).unwrap(), None);
-        assert_eq!(answered_message(&c, id, Some("c-other")).unwrap().as_deref(), Some("other"));
-        assert_eq!(answered_message(&c, id, None).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 1, id, Some("c-gone")).unwrap(), None);
+        assert_eq!(answered_message(&c, 1, id, Some("c-other")).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 1, id, None).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 2, id, Some("c-other")).unwrap(), None, "another account's");
     }
 
     #[test]

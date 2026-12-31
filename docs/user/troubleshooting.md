@@ -21,6 +21,7 @@
 - **Pictures in a message don't show**: they're blocked until you press **i**.
 
 - **You can't open a shared mailbox.** Check its address. You need **Full Access** to it, which your administrator gives you, and new access can take an hour to work. If it worked before, your access was probably taken away.
+- **"PeetMail may no longer open shared mailboxes"**: choose **Reconnect** for your own account under **Settings → Accounts**, and allow it in the browser.
 - **"does not have the right to send mail on behalf of…"** You can read that shared mailbox but not write from it. Ask your administrator for **Send As** or **Send on Behalf**.
 
 ## PeetMail itself

@@ -38,9 +38,10 @@ If your organisation gave you a shared mailbox, such as `support@` or `sales@`, 
 - Replies go out from the shared mailbox's address, and a copy goes in its own Sent Items. For a new message, choose it in **From**.
 - What you do in it is done for everyone who uses it. Archiving, deleting, snoozing and marking as read all show for your colleagues, and so do drafts you leave there. Their drafts show in yours.
 - You aren't notified about its new mail unless you turn that on under **Settings → Notifications & startup**.
-- **Remove** takes it out of PeetMail and changes nothing in the mailbox.
+- Senders you've blocked for your own mail still reach it. **B** on one of its messages blocks the sender there, for everyone who uses it.
+- **Remove** takes it out of PeetMail. Mail you had snoozed goes back to its inbox first; nothing else in the mailbox changes.
 
-Its calendar isn't included, so an invitation sent to it can't be answered from PeetMail. Outlook.com and Gmail accounts don't have shared mailboxes.
+Its calendar isn't included, so an invitation sent to it can't be answered from PeetMail. Outlook.com and Gmail accounts don't have shared mailboxes. Microsoft has known trouble with attaching files of 3 MB or more in a shared mailbox, so such a message may come back to you unsent.
 
 ## Find your way around
 

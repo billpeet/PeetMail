@@ -15,11 +15,14 @@ const hads: (number[] | null)[] = [];
 let takenBack: unknown = null;
 /** An emptied draft stays, as a file was attached to it elsewhere. */
 let staysFor = false;
+let splits: unknown[] = [];
+/** The split of each list asked for. */
+const listed: (number | null)[] = [];
 let listDrafts: () => Promise<unknown[]> = () => Promise.resolve([]);
 vi.mock("./api", () => ({
   api: {
-    listSplits: () => Promise.resolve([]),
-    listThreads: () => new Promise((r) => (resolveRows = r)),
+    listSplits: () => Promise.resolve(splits),
+    listThreads: (_mailbox: unknown, _query: string, split: number | null) => (listed.push(split), new Promise((r) => (resolveRows = r))),
     listSnoozed: () => Promise.resolve([]),
     getThread: (_account: number, id: string) => Promise.resolve([{ id: 1, subject: id }]),
     recordOpen: () => Promise.resolve(),
@@ -54,11 +57,36 @@ describe("shared mailboxes", () => {
     expect(mail.account?.email).toBe("a@b.c");
     expect(mail.ownerOf(1)?.id).toBe(2);
     expect(mail.ownerOf(2)?.id).toBe(2);
-    expect(mail.isMe("Support@b.c")).toBe(true);
+    expect(mail.isMe("Support@b.c", 1)).toBe(true);
+    expect(mail.isMe("Support@b.c", 2), "in your own mail it's whoever wrote from it").toBe(false);
+    expect(mail.isMe("A@b.c", 1)).toBe(true);
+    mail.rules = { blocked: ["ann@x.com"], blockedIn: [{ accountId: 1, address: "sam@x.com" }], images: [], muted: [] };
+    expect([mail.isBlocked("Ann@x.com", 2), mail.isBlocked("ann@x.com", 1), mail.isBlocked("sam@x.com", 2), mail.isBlocked("Sam@x.com", 1)]).toEqual([true, false, false, true]);
+    mail.rules = { blocked: [], blockedIn: [], images: [], muted: [] };
   });
 });
 
 describe("list refresh", () => {
+  it("stays on its tab when a shared mailbox's comes or goes before it, and is back on Inbox when its own goes", async () => {
+    const tab = (id: string) => ({ id, name: id, query: `account:${id}`, builtin: false, count: 0, unread: 0 });
+    const inbox = { name: "Inbox", query: "", builtin: true, count: 0, unread: 0 };
+    mail.boot = { accounts: [{ id: 1, provider: "microsoft", email: "a@b.c", displayName: null, signedIn: true }], preferences: {} } as never;
+    mail.splits = [inbox, tab("other")] as never;
+    mail.splitIndex = 1;
+    for (const [now, at] of [[[inbox, tab("support"), tab("other")], 2], [[inbox, tab("other")], 1], [[inbox, tab("support")], 0]] as const) {
+      splits = [...now];
+      listed.length = 0;
+      const done = mail.refresh();
+      resolveRows([row("another tab's")]);
+      await vi.waitFor(() => expect(listed).toHaveLength(2));
+      resolveRows([row("its own")]);
+      await done;
+      expect([mail.splitIndex, listed.at(-1), mail.current?.conversationId]).toEqual([at, at, "its own"]);
+    }
+    splits = [];
+    mail.splits = [];
+  });
+
   it("keeps a selection moved while the refresh was in flight", async () => {
     mail.boot = { accounts: [{ id: 1, provider: "microsoft", email: "a@b.c", displayName: null, signedIn: true }], preferences: {} } as never;
     mail.threads = [row("a"), row("b"), row("c"), row("d")];
@@ -294,6 +322,7 @@ describe("drafts", () => {
     mail.selected = 0;
     mail.view = "reader";
     mail.threadFor = "a";
+    mail.threadAccount = 1;
     let answerSave = () => {};
     slowSave = new Promise((r) => (answerSave = r));
     // The list has the draft from its save until it's deleted.
@@ -347,6 +376,7 @@ describe("drafts", () => {
       mail.selected = 0;
       mail.view = "reader";
       mail.threadFor = "a";
+      mail.threadAccount = 1;
       mail.composer = composer({ ...answer, body: "final", draftId: 17 });
       mail.drafts = stale;
       // A list asked for just before still has it, and arrives after.
@@ -410,6 +440,28 @@ it("back from the calendar, the reading pane shows the list's conversation, not 
   mail.boot = boot;
   mail.view = "list";
   mail.threadFor = null;
+});
+
+it("a reply stays with its mailbox when the same conversation is opened in another", async () => {
+  const at = (accountId: number) => ({ ...(row("both") as object), accountId }) as never;
+  mail.threads = [at(1), at(2)];
+  mail.selected = 0;
+  await mail.open();
+  mail.composer = {
+    accountId: 1, kind: "reply", referenceMessageId: 1, conversationId: "both",
+    to: "p@x.com", cc: "", bcc: "", subject: "RE: both", body: "from me", html: "", attachments: [], droppedAttachments: [], draftId: null,
+  };
+  mail.followScreen();
+  expect(mail.composerInline).toBe(true);
+  mail.selected = 1;
+  expect(mail.composerInline, "before it has loaded").toBe(false);
+  await mail.open();
+  expect(mail.composerInline).toBe(false);
+  mail.followScreen();
+  expect(mail.composer).toBeNull();
+  mail.view = "list";
+  mail.threadFor = null;
+  mail.threads = [];
 });
 
 describe("sending", () => {

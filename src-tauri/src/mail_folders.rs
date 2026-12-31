@@ -117,18 +117,25 @@ fn is_transient(status: u16) -> bool {
     matches!(status, 408 | 429) || status >= 500
 }
 
+/// What an answer says about where a message is.
+fn whereabouts(status: u16, body: &Value, shared: bool) -> Whereabouts {
+    match (status, body["parentFolderId"].as_str()) {
+        (200, Some(folder)) => Whereabouts::In(folder.into()),
+        (404, _) => Whereabouts::Gone,
+        // In a folder of a shared mailbox you weren't given: gone from where you can look.
+        (403, _) if shared => Whereabouts::Gone,
+        _ => Whereabouts::Unknown,
+    }
+}
+
 /// Asks where messages are now, by their ids (which a move doesn't change).
 pub async fn locate(state: &AppState, account_id: i64, ids: &[String]) -> Result<HashMap<String, Whereabouts>> {
+    let shared = state.db.with(|c| db::shared_address(c, account_id))?.is_some();
     let mut out = HashMap::new();
     for chunk in ids.chunks(BATCH_MAX) {
         let urls: Vec<String> = chunk.iter().map(|id| format!("/me/messages/{id}?$select=id,parentFolderId")).collect();
         for (id, (status, body)) in chunk.iter().zip(batch(state, account_id, &urls).await?) {
-            let at = match (status, body["parentFolderId"].as_str()) {
-                (200, Some(folder)) => Whereabouts::In(folder.into()),
-                (404, _) => Whereabouts::Gone,
-                _ => Whereabouts::Unknown,
-            };
-            out.insert(id.clone(), at);
+            out.insert(id.clone(), whereabouts(status, &body, shared));
         }
     }
     Ok(out)
@@ -252,6 +259,14 @@ mod tests {
             db::set_delta_link(c, f.id, Some("link")).unwrap();
             db::set_seen_counts(c, f.id, *total, *unread).unwrap();
         }
+    }
+
+    #[test]
+    fn a_message_in_a_folder_you_werent_given_is_gone_only_from_a_shared_mailbox() {
+        assert_eq!(whereabouts(403, &Value::Null, true), Whereabouts::Gone);
+        assert_eq!(whereabouts(403, &Value::Null, false), Whereabouts::Unknown);
+        assert_eq!(whereabouts(503, &Value::Null, true), Whereabouts::Unknown);
+        assert_eq!(whereabouts(200, &json!({ "parentFolderId": "F" }), true), Whereabouts::In("F".into()));
     }
 
     #[test]

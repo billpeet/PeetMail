@@ -1,6 +1,6 @@
 # Cloud sync plan
 
-Settings, signatures, snippets, splits, the list of accounts and (later) shared mailboxes follow you between devices, through a small server you host yourself. The server stores only ciphertext. Work is split into stages; each one ships on its own and leaves `pnpm verify` green.
+Settings, signatures, snippets, splits, the list of accounts and shared mailboxes follow you between devices, through a small server you host yourself. The server stores only ciphertext. Work is split into stages; each one ships on its own and leaves `pnpm verify` green.
 
 ## Status
 
@@ -32,7 +32,7 @@ Settings, signatures, snippets, splits, the list of accounts and (later) shared 
 | Splits, hide empty splits, signatures, snippets, undo-send delay, week start, notifications, where to go after archiving, blocked senders, muted conversations, senders whose images always load, theme, light or dark, custom themes (`theme:<id>`) | Pane and list widths, layout (depends on the screen), close to tray |
 | The list of accounts: provider, address, which OAuth app, display name (stage 4) | Tokens, cache window, body cache size |
 | | Update channel, install ID, changelog seen, privacy notice seen, restart-to-update |
-| Later: shared mailboxes and send-as per account, "my organisation adds my signature", editable shortcuts | Crash reports and usage data consent (a new machine asks for itself) |
+| Later: send-as per account, "my organisation adds my signature", editable shortcuts | Crash reports and usage data consent (a new machine asks for itself) |
 | | Sync cursors and per-account bookkeeping (`history_key`, `all_folders_key`, snooze label keys) |
 | | The user's own Microsoft client ID and Google client ID/secret, for now: changing them signs out the accounts that use them, so a change arriving from another device would sign accounts out unannounced. They can sync once that's handled (they'd be safe to send, encrypted). |
 | | Settings sync's own state: the server, the sealed device token and key, the cursor, the clock's node id, which accounts are linked |
@@ -48,7 +48,7 @@ Today `splits`, `snippets` and `signatures` are each one JSON value. With last-w
 - `signature:<lowercase address>` → `{html, replies, managed}`
 - `snippet:<name, ASCII-lowercased>` → `{name, body, order}`. Names are already unique ignoring case, so the same snippet made on two devices lands on one key, and no ids are needed.
 - `split:<random id>` → `{name, query, order}`. The id travels to the UI and back (`Split.id`), so renames keep it. A new install's default Other tab has the fixed id `split:other`, so devices that sync later share one instead of each adding theirs.
-- `blocked_sender:<lowercase address>` → `{since}`, `image_sender:<lowercase address>` → `1`, and `muted:<lowercase address of the account>:<conversation id>` → `{since}` (`screen.rs`). The account's address, since account ids are each device's own. `since` is the newest mail there was when the rule was made, or a later message you moved back to the inbox: only later mail is moved.
+- `blocked_sender:<lowercase address>` → `{since}` (`blocked_in:<shared mailbox>:<lowercase address>` for one blocked in a shared mailbox), `image_sender:<lowercase address>` → `1`, and `muted:<lowercase address of the account>:<conversation id>` → `{since}` (`screen.rs`). The account's address, since account ids are each device's own. `since` is the newest mail there was when the rule was made, or a later message you moved back to the inbox: only later mail is moved.
 - Scalars stay as they are (`undo_send_secs`, `week_starts_on`, …).
 
 `order` is a number between the neighbours' (`items::assign_orders`): a save keeps the order of the longest run of entries still in sequence and renumbers only the ones that moved, falling back to 1, 2, 3… when floating-point gaps run out. Saving writes only entries whose value changed and deletes removed ones (`items::replace`), so a later sync pushes only real edits.
@@ -235,7 +235,7 @@ The engine, crypto, Settings → Sync (server URL, connect, then unlock with the
 
 ### Stage 5: shared mailboxes and send-as
 
-A shared mailbox is one item, `shared_mailbox:<lowercase address>` = `{via, name, notify}`: `via` is the address of the account it's opened with, `notify` whether its new mail is announced. It joins the list of accounts from stage 4: `elsewhere` offers it (as provider `shared`) on a PC that has the `via` account, **Remove** asks **This PC only** or **Everywhere**, and a tombstone takes it off a PC that has it. Its tab is an ordinary split, so it arrives with the splits; removing the mailbox removes the tab too, unless that is for this PC only while sync is on, as another PC may still use it. Signing out the `via` account takes its shared mailboxes along.
+A shared mailbox is one item, `shared_mailbox:<lowercase address>` = `{via, name, notify}`: `via` is the address of the account it's opened with, `notify` whether its new mail is announced. It joins the list of accounts from stage 4: `elsewhere` offers it (as provider `shared`) on a PC that has the `via` account, **Remove** asks **This PC only** or **Everywhere**, and a tombstone takes it off a PC that has it. Its tab is an ordinary split, so it arrives with the splits; removing the mailbox removes the tab too, unless that is for this PC only while sync is on, as another PC may still use it. Signing out the `via` account takes its shared mailboxes along; everywhere, that includes ones this PC was only offered.
 
 Send-as addresses (`send_as:<address>`) aren't started.
 

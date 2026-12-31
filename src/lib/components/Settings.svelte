@@ -145,6 +145,7 @@
   const select = "rounded-md border border-ink-700 bg-ink-950 px-2 py-1 text-sm text-ink-100 outline-none focus:border-accent disabled:opacity-50";
   const button = "rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100 disabled:opacity-50";
   const number = "w-24 rounded-md border border-ink-700 bg-ink-950 px-2 py-1 text-right text-sm text-ink-100 outline-none focus:border-accent";
+  const blockedIn = (accountId: number) => mail.rules.blockedIn.filter((b) => b.accountId === accountId).map((b) => b.address);
 </script>
 
 {#snippet heading(title: string, description: string)}
@@ -204,8 +205,14 @@
         <SettingRow label="Images always load from" hint={mail.rules.images.length ? undefined : layout.compact ? "Nobody yet. Use the link above a message to add its sender." : "Nobody yet. Press Shift+I in a message, or use the link above it, to add its sender."}>
           {#snippet block()}{@render addresses("image-sender", mail.rules.images, "Remove", (a) => mail.toggleSenderImages(a))}{/snippet}
         </SettingRow>
-        <SettingRow label="Blocked senders" hint={mail.rules.blocked.length ? "New mail from them goes to Junk whenever PeetMail is running." : layout.compact ? "Nobody yet. Block a sender from a message's menu: their mail goes to Junk." : "Nobody yet. Press Shift+B in a message to block its sender: their mail goes to Junk."}>
-          {#snippet block()}{@render addresses("blocked-sender", mail.rules.blocked, "Unblock", (a) => mail.unblock(a))}{/snippet}
+        <SettingRow label="Blocked senders" hint={mail.rules.blocked.length || mail.rules.blockedIn.length ? "New mail from them goes to Junk whenever PeetMail is running." : layout.compact ? "Nobody yet. Block a sender from a message's menu: their mail goes to Junk." : "Nobody yet. Press Shift+B in a message to block its sender: their mail goes to Junk."}>
+          {#snippet block()}{@render addresses("blocked-sender", mail.rules.blocked, "Unblock", (a) => mail.unblock(a))}
+            {#each mail.accounts.filter((a) => a.sharedVia) as box (box.id)}
+              {#if blockedIn(box.id).length}
+                <p class="mt-2 text-xs text-ink-500">In {box.email}</p>
+                {@render addresses("blocked-sender", blockedIn(box.id), "Unblock", (a) => mail.unblock(a, box.id))}
+              {/if}
+            {/each}{/snippet}
         </SettingRow>
       </SettingsCard>
       <SettingsCard title="Address suggestions" description="Who comes up as you type a name in a message or an invitation. PeetMail can also look in your saved contacts and your organisation's directory.">

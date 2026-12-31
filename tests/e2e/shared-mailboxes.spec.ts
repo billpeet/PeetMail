@@ -86,7 +86,7 @@ test("a shared mailbox is added once you allow it, with a tab of its own; its ma
   await page.keyboard.press("Escape");
   await page.keyboard.press("c");
   await expect(page.getByTestId("compose-from").locator("option:checked")).toContainText("boris@peetmail.test");
-  await page.getByTestId("compose-from").selectOption({ label: `Support <${SUPPORT.mail}>` });
+  await page.getByTestId("compose-from").selectOption({ label: SUPPORT.mail }) /* its name needs the directory, which nobody allowed */;
   await page.getByTestId("compose-to").fill("olu@contoso.com");
   await page.getByTestId("compose-subject").fill("Your invoice");
   await page.getByTestId("compose-body").fill("Here it is.");
@@ -157,9 +157,21 @@ test("access that's taken away shows as that mailbox's trouble, and your own mai
   await expect(status).toHaveAttribute("title", /support@peetmail\.test: you can't open this shared mailbox any more/);
   await tab(page, "Inbox").first().click();
   await expect(page.getByTestId("thread-row").filter({ hasText: "Still arriving" })).toBeVisible();
-  // Someone who shared just their inbox with you is fine.
+  // Someone who shared just their inbox with you is fine: it syncs, the rest is left out. (Opening
+  // its messages isn't tested: nobody has seen what Graph allows then.)
   box.access = "inbox";
+  await box.fake.control("deliver", { subject: "Just the inbox", from: ["Ana Ruiz", "ana@fabrikam.io"] });
   await syncNow(page, fake);
+  await tab(page, "Support").click();
+  await expect(page.getByTestId("thread-row").filter({ hasText: "Just the inbox" })).toBeVisible();
+
+  // Signing in again keeps the permission, also when the old sign-in is no use any more.
+  fake.state.refreshTokens.clear();
+  await openSettings(page, "accounts");
+  const signIns = fake.state.authorizations.length;
+  await account(page, "boris@peetmail.test").getByTestId("account-reconnect").click();
+  await expect.poll(() => fake.state.authorizations.length, { timeout: 15_000 }).toBe(signIns + 1);
+  expect(fake.state.authorizations.at(-1)!.scope.split(" ")).toEqual(expect.arrayContaining(["Mail.ReadWrite", "Mail.ReadWrite.Shared", "Mail.Send.Shared"]));
 });
 
 test("its new mail is announced only once you ask for it", async ({ inbox: page, app, fake }) => {
@@ -183,6 +195,12 @@ test("its new mail is announced only once you ask for it", async ({ inbox: page,
 test("it has no calendar or out-of-office replies, and removing it takes its mail and tab, not what's in it", async ({ inbox: page, fake }) => {
   const box = await share(fake);
   await addSupport(page);
+  // Snoozed by you, for everyone: it's back in the inbox when you leave.
+  const invoice = async () => (await box.fake.control("message?id=support-2")).parentFolderId;
+  await row(page, "support-conv-invoice").click();
+  await page.keyboard.press("h");
+  await page.locator("[data-testid=snooze-preset][data-id=tomorrow]").click();
+  await expect.poll(invoice, { timeout: 10_000 }).not.toBe("AAMkAGI2-inbox");
   await page.keyboard.press("Control+,");
   await showSettingsPage(page, "away");
   await expect(page.getByTestId("settings")).toContainText("boris@peetmail.test");
@@ -193,7 +211,8 @@ test("it has no calendar or out-of-office replies, and removing it takes its mai
   await waitForQuiet(fake);
   const [mine, theirs] = [fake.state.sent.length, box.fake.state.sent.length];
   await account(page).getByTestId("account-signout").click();
-  await expect(account(page)).toHaveCount(0);
+  await expect(account(page)).toHaveCount(0, { timeout: 30_000 });
+  expect(await invoice()).toBe("AAMkAGI2-inbox");
   await page.keyboard.press("Escape");
   await expect(tab(page, "Support")).toHaveCount(0);
   await expect(row(page, "conv-plain")).toBeVisible();

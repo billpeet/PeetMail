@@ -222,10 +222,28 @@ pub fn install_id(conn: &rusqlite::Connection) -> Result<String> {
     Ok(id)
 }
 
+/// What gives an account away. Not a shared mailbox's name when it's one word: "Support" or
+/// "Info" says nothing about anyone, and is in half of what a log says.
+fn known_of(a: db::Account) -> Vec<String> {
+    let name = a.display_name.filter(|n| a.shared_via.is_none() || n.trim().contains(char::is_whitespace));
+    std::iter::once(a.email).chain(name).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn a_shared_mailboxs_one_word_name_isnt_taken_out_of_reports() {
+    let a = |name: &str, shared_via| db::Account {
+        id: 1, provider: "microsoft".into(), email: "a@x.com".into(), display_name: Some(name.into()), signed_in: true, oauth_app: "builtin".into(), shared_via, notify: true,
+    };
+    assert_eq!(known_of(a("Support", Some(2))), ["a@x.com"]);
+    assert_eq!(known_of(a("Dana Fox", Some(2))), ["a@x.com", "Dana Fox"]);
+    assert_eq!(known_of(a("Dana", None)), ["a@x.com", "Dana"]);
+}
+
 /// Accounts' addresses and names, for the scrubber. Call after accounts change.
 pub fn refresh_known(db: &db::Db) {
     match db.with(|c| db::list_accounts(c)) {
-        Ok(accounts) => crate::scrub::set_known(accounts.into_iter().flat_map(|a| [Some(a.email), a.display_name]).flatten()),
+        Ok(accounts) => crate::scrub::set_known(accounts.into_iter().flat_map(known_of)),
         Err(e) => log::error!("crash reports: listing accounts: {e}"),
     }
 }

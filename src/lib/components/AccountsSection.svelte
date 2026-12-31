@@ -138,7 +138,7 @@
             <button
               data-testid="account-signout"
               onclick={() => (settingsSync.on ? (choosing = a.id) : signOut(a.id))}
-              title={a.sharedVia ? "Take it out of PeetMail. Nothing in the mailbox changes." : undefined}
+              title={a.sharedVia ? "Take it out of PeetMail. Mail you snoozed goes back to its inbox." : undefined}
               class="text-xs text-ink-500 hover:text-danger">{a.sharedVia ? "Remove" : "Sign out"}</button
             >
           {/if}

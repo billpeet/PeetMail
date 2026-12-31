@@ -140,6 +140,10 @@ pub async fn sign_in(app: AppHandle, state: State<'_, AppState>, provider: Optio
     if let Some(hint) = login_hint.as_deref().filter(|h| !h.trim().is_empty()) {
         cfg = cfg.with_login_hint(hint);
     }
+    if provider == "microsoft" && state.db.with(|c| crate::shared_mailboxes::needed_by_sign_in(c, login_hint.as_deref()))? {
+        let scopes = auth::merge_scopes(cfg.scopes(), &crate::shared_mailboxes::SCOPES);
+        cfg = cfg.with_scopes(scopes);
+    }
     // Starting a new sign-in abandons any earlier one still waiting on the browser.
     cancel_pending_sign_in(&state);
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -183,9 +187,13 @@ pub async fn reconnect_account(app: AppHandle, state: State<'_, AppState>, accou
         .find(|a| a.id == account_id)
         .ok_or_else(|| AppError::Other("no such account".into()))?;
     let base = state.oauth_for_account(account_id)?;
-    // Keep what the account already granted; a stale or missing token just means the defaults.
-    let had = state.granted_scopes(account_id).await.unwrap_or_else(|_| base.scopes().to_string());
-    let extra: Vec<&str> = add_scopes.iter().flatten().map(String::as_str).collect();
+    // Keep what the account already granted, also when its sign-in no longer works; without one
+    // it's the defaults.
+    let had = state.stored_scopes(account_id).await.ok().flatten().unwrap_or_else(|| base.scopes().to_string());
+    let mut extra: Vec<&str> = add_scopes.iter().flatten().map(String::as_str).collect();
+    if state.db.with(|c| crate::shared_mailboxes::opened_with(c, account_id))? {
+        extra.extend(crate::shared_mailboxes::SCOPES);
+    }
     let cfg = base.with_scopes(auth::merge_scopes(&had, &extra)).with_login_hint(&account.email);
 
     cancel_pending_sign_in(&state);
@@ -312,6 +320,7 @@ pub async fn set_out_of_office(state: State<'_, AppState>, account_id: i64, chan
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>, account_id: i64, everywhere: Option<bool>) -> Result<()> {
     let everywhere = everywhere == Some(true);
+    crate::shared_mailboxes::put_back_snoozed(&(&app).into(), account_id).await?;
     state.db.with(|c| forget_account(c, account_id, everywhere))?;
     let gone = remove_account(&state, account_id).await;
     crate::chat::live::accounts_changed(&app);
@@ -322,23 +331,29 @@ pub async fn sign_out(app: AppHandle, state: State<'_, AppState>, account_id: i6
 fn forget_account(c: &mut rusqlite::Connection, account_id: i64, everywhere: bool) -> Result<()> {
     use crate::sync::accounts::{forget_everywhere, forget_here, SHARED};
     let syncs = db::get_setting(c, crate::sync::store::KEY_SECRET)?.is_some();
-    let going = db::list_accounts(c)?.into_iter().filter(|a| a.id == account_id || a.shared_via == Some(account_id));
-    for a in going {
-        let provider = if a.shared_via.is_some() { SHARED } else { a.provider.as_str() };
-        if everywhere {
-            forget_everywhere(c, provider, &a.email)?;
-        } else if a.id == account_id {
-            // Its shared mailboxes aren't offered without it anyway, and are again with it.
-            forget_here(c, provider, &a.email)?;
-        }
-        // Its tab would stay empty. Splits sync, so not while another PC may still use it.
-        if a.shared_via.is_some() && (everywhere || !syncs) {
-            let query = crate::shared_mailboxes::split_query(&a.email);
-            let splits = items::load_ordered::<StoredSplit>(c, SPLIT_PREFIX)?;
-            let left: Vec<_> = splits.iter().filter(|(_, s)| s.query != query).cloned().collect();
-            if left.len() < splits.len() {
-                items::save_ordered(c, SPLIT_PREFIX, &left)?;
-            }
+    let accounts = db::list_accounts(c)?;
+    let Some(a) = accounts.iter().find(|a| a.id == account_id) else { return Ok(()) };
+    let mut mailboxes: Vec<String> = accounts.iter().filter(|m| m.shared_via.is_some() && (m.id == a.id || m.shared_via == Some(a.id))).map(|m| m.email.to_lowercase()).collect();
+    // And the ones only other PCs have.
+    if a.shared_via.is_none() && everywhere {
+        let listed = items::load::<crate::shared_mailboxes::Stored>(c, crate::shared_mailboxes::PREFIX)?;
+        mailboxes.extend(listed.into_iter().filter(|(_, s)| s.via.eq_ignore_ascii_case(&a.email)).map(|(address, _)| address));
+    }
+    let provider = if a.shared_via.is_some() { SHARED } else { a.provider.as_str() };
+    if everywhere {
+        forget_everywhere(c, provider, &a.email)?;
+        mailboxes.iter().try_for_each(|m| forget_everywhere(c, SHARED, m))?;
+    } else {
+        // Its shared mailboxes aren't offered without it anyway, and are again with it.
+        forget_here(c, provider, &a.email)?;
+    }
+    // Their tabs would stay empty. Splits sync, so not while another PC may still use them.
+    if everywhere || !syncs {
+        let queries: Vec<String> = mailboxes.iter().map(|m| crate::shared_mailboxes::split_query(m)).collect();
+        let splits = items::load_ordered::<StoredSplit>(c, SPLIT_PREFIX)?;
+        let left: Vec<_> = splits.iter().filter(|(_, s)| !queries.contains(&s.query)).cloned().collect();
+        if left.len() < splits.len() {
+            items::save_ordered(c, SPLIT_PREFIX, &left)?;
         }
     }
     Ok(())
@@ -630,8 +645,8 @@ pub fn block_sender(app: AppHandle, state: State<'_, AppState>, account_id: i64,
 }
 
 #[tauri::command]
-pub fn unblock_sender(state: State<'_, AppState>, address: String) -> Result<()> {
-    state.db.with(|c| crate::screen::unblock(c, &address))
+pub fn unblock_sender(state: State<'_, AppState>, account_id: Option<i64>, address: String) -> Result<()> {
+    state.db.with(|c| crate::screen::unblock(c, account_id, &address))
 }
 
 #[tauri::command]
@@ -1274,7 +1289,7 @@ pub struct SendOutcome {
 #[tauri::command]
 pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput) -> Result<SendOutcome> {
     let reference = match input.reference_message_id {
-        Some(id) => Some(state.db.with(|c| db::answered_message(c, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
+        Some(id) => Some(state.db.with(|c| db::answered_message(c, input.account_id, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
         None => None,
     };
     if input.kind != DraftKind::New && reference.is_none() {
@@ -2119,6 +2134,22 @@ mod tests {
                 })
                 .unwrap();
         }
+        // One this PC was only offered goes with its account too, and nobody else's does.
+        db::Db::open_in_memory()
+            .unwrap()
+            .with(|c| {
+                let own = db::upsert_account(c, "microsoft", "Sam@contoso.com", None, b"t")?.id;
+                for (mailbox, via) in [("support@contoso.com", "sam@contoso.com"), ("sales@contoso.com", "ana@contoso.com")] {
+                    db::set_setting(c, &shared::key(mailbox), &format!(r#"{{"via":"{via}"}}"#))?;
+                }
+                let split = |n: &str| (n.to_string(), super::StoredSplit { name: n.into(), query: format!("account:{n}@contoso.com") });
+                items::save_ordered(c, super::SPLIT_PREFIX, &[split("support"), split("sales")])?;
+                super::forget_account(c, own, true)?;
+                assert_eq!(tabs(c)?, ["sales"]);
+                assert_eq!((shared::stored(c, "support@contoso.com")?, shared::stored(c, "sales@contoso.com")?.is_some()), (None, true));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

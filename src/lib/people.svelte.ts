@@ -151,5 +151,7 @@ export class PeopleSearch {
 export function refusal(e: unknown): string | null {
   const msg = String(e);
   if (msg.endsWith("cancelled")) return null;
-  return /AADSTS90094|AADSTS65001|admin(istrator)? (approval|consent)|access_denied/i.test(msg) ? "Your organisation needs an admin to approve this." : msg;
+  if (/AADSTS90094|AADSTS65001|admin(istrator)? (approval|consent)/i.test(msg)) return "Your organisation needs an admin to approve this.";
+  // Cancel, on Microsoft's or Google's own page.
+  return /AADSTS65004|access_denied/i.test(msg) ? "You didn't allow it in the browser." : msg;
 }

@@ -243,7 +243,13 @@ async fn sync_mail_and_calendar(app: &Core, state: &AppState, account: &Account)
         return Ok(());
     }
     let shared = account.shared_via.is_some();
-    let complete = sync_mail(app, state, account.id).await.map_err(|e| if shared { shared_mailboxes::explain(e) } else { e })?;
+    let complete = match sync_mail(app, state, account.id).await {
+        Err(e) if shared => {
+            let permitted = shared_mailboxes::allowed(state, account.id).await.unwrap_or(true);
+            return Err(shared_mailboxes::explain(e, permitted));
+        }
+        other => other?,
+    };
     state.db.with(|c| if complete { db::set_mail_checked(c, account.id, began) } else { db::set_mail_partly_checked(c, account.id, began) })?;
     if shared {
         return Ok(());
@@ -321,6 +327,8 @@ async fn sync_folders(app: &Core, state: &AppState, account_id: i64, gone: &mut 
     // Trouble listing them mustn't stop the rest; the next sync tries again.
     let found = match crate::mail_folders::refresh(state, account_id).await {
         Ok(found) => found,
+        // Its inbox opened: that's all of it you can see.
+        Err(e) if out_of_bounds(&e, "") => state.db.with(|c| db::store_custom_folders(c, account_id, &[]))?,
         Err(e) => {
             log::warn!("couldn't list the folders of account {account_id}: {e}");
             return Ok(false);

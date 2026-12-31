@@ -232,7 +232,9 @@ async fn contents(state: &AppState, account_id: i64, draft: &str) -> Result<Stri
     let msg = message_url(draft);
     let files = known(attachments(state, account_id, &msg, "id,name,size").await)?;
     // Last: the files can take a while (a busy server), and who it goes to matters most.
-    let url = format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients");
+    // Who it's from too, in a shared mailbox: there it's one of several you might send as.
+    let shared = state.db.with(|c| crate::db::shared_address(c, account_id))?.is_some();
+    let url = format!("{msg}?$select=subject,body,toRecipients,ccRecipients,bccRecipients{}", if shared { ",from" } else { "" });
     let message = known(graph_call(state, account_id, Method::GET, &url, None, &[PREFER_IMMUTABLE]).await)?;
     Ok(fingerprint(&message, &files))
 }
@@ -263,7 +265,11 @@ fn fingerprint(message: &Value, files: &[Value]) -> String {
     };
     let mut files: Vec<String> = files.iter().map(|f| json!([f["id"], f["name"], f["size"]]).to_string()).collect();
     files.sort();
-    let all = json!([message["subject"], message["body"]["content"], people("toRecipients"), people("ccRecipients"), people("bccRecipients"), files]);
+    let mut all = vec![message["subject"].clone(), message["body"]["content"].clone(), json!(people("toRecipients")), json!(people("ccRecipients")), json!(people("bccRecipients")), json!(files)];
+    if let Some(from) = message["from"]["emailAddress"]["address"].as_str() {
+        all.push(json!(from.to_lowercase()));
+    }
+    let all = Value::Array(all);
     STANDARD.encode(Sha256::digest(all.to_string().as_bytes()))
 }
 
@@ -469,6 +475,13 @@ mod tests {
         ] {
             assert_ne!(was, fingerprint(&m, &f));
         }
+        let from = |who: &str| {
+            let mut m = message("Plan", "sam@x.com");
+            m["from"] = json!({ "emailAddress": { "address": who } });
+            fingerprint(&m, &files(&[("a", 1), ("b", 2)]))
+        };
+        assert_eq!(from("support@x.com"), from("Support@x.com"));
+        assert_ne!(from("support@x.com"), from("sales@x.com"), "in a shared mailbox, someone else's name on it");
     }
 
     #[test]

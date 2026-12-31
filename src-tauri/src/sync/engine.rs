@@ -273,6 +273,9 @@ pub async fn run(app: &AppHandle) {
                 Ok(ids) => {
                     for id in ids {
                         log::info!("settings sync: signing out an account another PC signed out everywhere");
+                        if let Err(e) = crate::shared_mailboxes::put_back_snoozed(&app.into(), id).await {
+                            log::warn!("settings sync: {e}");
+                        }
                         if let Err(e) = crate::commands::remove_account(&state, id).await {
                             log::warn!("settings sync: removing an account: {e}");
                         }

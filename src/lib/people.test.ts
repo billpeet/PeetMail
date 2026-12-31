@@ -144,6 +144,8 @@ describe("PeopleSearch", () => {
     expect(p.error).toContain("admin to approve");
     expect(p.asking).toBe(true);
     expect(refusal("sign-in failed: cancelled")).toBeNull();
+    expect(refusal("sign-in failed: access_denied: AADSTS65004: User declined to consent to access the app.")).toContain("didn't allow it");
+    expect(refusal("sign-in failed: access_denied: ")).toContain("didn't allow it");
     // An address isn't an administrator.
     expect(refusal("You can't open admin@x.com.")).toBe("You can't open admin@x.com.");
   });

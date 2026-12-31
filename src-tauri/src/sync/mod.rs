@@ -34,7 +34,7 @@ const SYNCED: &[&str] = &[
 ];
 
 /// One setting per entry (see `items.rs`).
-const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:", "shared_mailbox:", "blocked_sender:", "image_sender:", "muted:", "theme:"];
+const SYNCED_PREFIXES: &[&str] = &["split:", "snippet:", "signature:", "account:", "shared_mailbox:", "blocked_sender:", "blocked_in:", "image_sender:", "muted:", "theme:"];
 
 const LOCAL: &[&str] = &[
     "cache_days",

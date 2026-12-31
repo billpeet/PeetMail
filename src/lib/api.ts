@@ -247,7 +247,8 @@ export type Preferences = {
 };
 
 /** Addresses are lowercase. */
-export type MailRules = { blocked: string[]; images: string[]; muted: ThreadRef[] };
+/** `blocked` counts in your own accounts, `blockedIn` in one shared mailbox. */
+export type MailRules = { blocked: string[]; blockedIn: { accountId: number; address: string }[]; images: string[]; muted: ThreadRef[] };
 
 export type CheckMail = "15" | "60" | "open";
 
@@ -368,10 +369,10 @@ export const api = {
     invoke<Account>("sign_in", { provider, oauthApp: oauthApp ?? null, loginHint: loginHint ?? null }),
   setGoogleClient: (clientId: string, clientSecret: string | null) => invoke<void>("set_google_client", { clientId, clientSecret }),
   cancelSignIn: () => invoke<void>("cancel_sign_in"),
-  /** `everywhere` (settings sync): sign it out on every PC that syncs, not just this one. */
   /** Adds a shared mailbox, opened with the account `ownerId` (which asks for the permission in the browser the first time). */
   addSharedMailbox: (ownerId: number, address: string, ownTab: boolean) => invoke<Account>("add_shared_mailbox", { ownerId, address, ownTab }),
   setSharedMailboxNotify: (accountId: number, on: boolean) => invoke<void>("set_shared_mailbox_notify", { accountId, on }),
+  /** `everywhere` (settings sync): sign it out on every PC that syncs, not just this one. */
   signOut: (accountId: number, everywhere = false) => invoke<void>("sign_out", { accountId, everywhere }),
   listFolders: (accountId: number) => invoke<Folder[]>("list_folders", { accountId }),
   /** Folders to open or move mail to, in every signed-in account. */
@@ -475,7 +476,7 @@ export const api = {
   muteThreads: (targets: ThreadRef[], on: boolean, folderId: number | null = null) => invoke<ActionOutcome>("mute_threads", { targets, on, folderId }),
   /** Blocks a message's sender, whose mail goes to Junk. Returns their address. */
   blockSender: (accountId: number, messageId: number) => invoke<string>("block_sender", { accountId, messageId }),
-  unblockSender: (address: string) => invoke<void>("unblock_sender", { address }),
+  unblockSender: (address: string, accountId: number | null = null) => invoke<void>("unblock_sender", { accountId, address }),
   alwaysLoadImages: (address: string, on: boolean) => invoke<void>("always_load_images", { address, on }),
   undo: () => invoke<string | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
