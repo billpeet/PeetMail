@@ -162,7 +162,7 @@ pub async fn prefetch_bodies(app: Core) {
     let state = app.state();
     let Ok(_guard) = state.prefetch_lock.try_lock() else { return };
     let ids = match state.db.with(|c| db::bodies_to_prefetch(c, PREFETCH_NEWEST, PREFETCH_MAX)) {
-        Ok(ids) => ids,
+        Ok(ids) => obtainable(state, ids),
         Err(e) => return log::error!("prefetch query: {e}"),
     };
     if ids.is_empty() {
@@ -184,6 +184,15 @@ pub async fn prefetch_bodies(app: Core) {
         }));
     }
     while tasks.join_next().await.is_some() {}
+}
+
+/// Without the messages of accounts that have to sign in again: none of theirs would come.
+fn obtainable(state: &AppState, mut ids: Vec<i64>) -> Vec<i64> {
+    ids.retain(|id| {
+        let account = state.db.with(|c| db::message_remote(c, *id)).ok().flatten().map(|(a, _)| a);
+        !account.is_some_and(|a| state.sign_in_refused(a))
+    });
+    ids
 }
 
 /// Well-known folders kept in sync, inside the mail window (custom ones: mail_folders.rs). Sent is synced so threads show your
@@ -1098,5 +1107,28 @@ mod tests {
         let u = initial_delta_url(&f, Some("2026-01-01T00:00:00Z"), false);
         assert!(u.starts_with("https://graph.microsoft.com/v1.0/me/mailFolders/INBOX=/messages/delta?"));
         assert!(u.contains("%24filter=receivedDateTime+ge+2026-01-01T00%3A00%3A00Z"));
+    }
+
+    #[test]
+    fn bodies_arent_fetched_ahead_for_an_account_that_has_to_sign_in_again() {
+        let state = AppState::new(db::Db::open_in_memory().unwrap());
+        let (over, ids) = state
+            .db
+            .with(|c| {
+                let mut ids = vec![];
+                let mut over = 0;
+                for who in ["over@x.com", "fine@x.com"] {
+                    let a = db::upsert_account(c, "microsoft", who, None, b"t")?.id;
+                    let inbox = db::insert_folder(c, a, "INBOX", "inbox", "Inbox")?.id;
+                    db::upsert_message(c, a, inbox, &db::MessageUpsert { remote_id: who.into(), received_at: Some("2026-10-01T10:00:00Z".into()), ..Default::default() })?;
+                    ids.push(c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [who], |r| r.get(0))?);
+                    over = if who == "over@x.com" { a } else { over };
+                }
+                Ok((over, ids))
+            })
+            .unwrap();
+        assert_eq!(obtainable(&state, ids.clone()), ids);
+        state.refuse(over, "r", "invalid_grant: AADSTS50078");
+        assert_eq!(obtainable(&state, ids.clone()), ids[1..]);
     }
 }

@@ -70,6 +70,8 @@ pub struct AppState {
     pub chats: crate::chat::store::Store,
     pub http: reqwest::Client,
     tokens: tokio::sync::Mutex<HashMap<i64, TokenSet>>,
+    /// Sign-ins the provider lately turned down for good: the refresh token, what it said, when.
+    refused: std::sync::Mutex<HashMap<i64, (String, String, std::time::Instant)>>,
     /// Serializes sync runs so the timer and "sync now" never overlap. One per process, not
     /// per state: on Android a background job's state can sit beside the app's (context.rs).
     pub sync_lock: &'static tokio::sync::Mutex<()>,
@@ -163,6 +165,10 @@ fn http_client(connect: std::time::Duration, read: std::time::Duration) -> reqwe
         .expect("http client")
 }
 
+/// How long a sign-in that was turned down isn't tried again: less than a sync tick, so each
+/// sync still finds out if it works again (a policy can depend on the network you're on).
+const REFUSED_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+
 impl AppState {
     pub fn new(db: Db) -> Self {
         let http = http_client(CONNECT_TIMEOUT, READ_TIMEOUT);
@@ -171,6 +177,7 @@ impl AppState {
             db,
             http,
             tokens: Default::default(),
+            refused: Default::default(),
             sync_lock: &SYNC_LOCK,
             sign_in_cancel: Default::default(),
             outbox_lock: &OUTBOX_LOCK,
@@ -319,6 +326,7 @@ impl AppState {
 
     pub async fn remember_tokens(&self, account_id: i64, tokens: TokenSet) {
         self.tokens.lock().await.insert(account_id, tokens);
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).remove(&account_id);
     }
 
     /// Marks the cached access token as expired so the next call refreshes it.
@@ -385,6 +393,38 @@ impl AppState {
         Ok((if provider == "google" { "google".into() } else { "microsoft".into() }, id_token))
     }
 
+    /// A refresh, unless the provider just said this sign-in is over: then the same answer
+    /// again. Only the user can put that right, and a sync alone would ask hundreds of times.
+    async fn refresh(&self, account_id: i64, cfg: &auth::OAuthConfig, current: &TokenSet) -> Result<TokenSet> {
+        if let Some(said) = self.refusal(account_id, &current.refresh_token) {
+            return Err(AppError::Auth(said));
+        }
+        let provider = self.db.with(|c| db::account_provider(c, account_id))?;
+        let p = if provider == "google" { "google" } else { "microsoft" };
+        let attrs = vec![crate::telemetry::attr(crate::telemetry::Key::Provider, p)];
+        let fresh = crate::telemetry::traced("auth.refresh", attrs, auth::refresh(&self.http, cfg, current)).await;
+        if let Err(AppError::Auth(said)) = &fresh
+            && (said.starts_with("invalid_grant") || said.starts_with("interaction_required")) {
+            self.refuse(account_id, &current.refresh_token, said);
+        }
+        fresh
+    }
+
+    pub(crate) fn refuse(&self, account_id: i64, refresh_token: &str, said: &str) {
+        let refusal = (refresh_token.to_string(), said.to_string(), std::time::Instant::now());
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert(account_id, refusal);
+    }
+
+    fn refusal(&self, account_id: i64, refresh_token: &str) -> Option<String> {
+        let refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.get(&account_id).filter(|(token, _, at)| token == refresh_token && at.elapsed() < REFUSED_FOR).map(|(_, said, _)| said.clone())
+    }
+
+    /// Whether an account has to sign in again, as far as its last request showed.
+    pub fn sign_in_refused(&self, account_id: i64) -> bool {
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).get(&account_id).is_some_and(|(_, _, at)| at.elapsed() < REFUSED_FOR)
+    }
+
     /// Returns a valid access token, refreshing and persisting a new token set if needed.
     pub async fn access_token(&self, account_id: i64) -> Result<String> {
         let mut cache = self.tokens.lock().await;
@@ -402,10 +442,7 @@ impl AppState {
             cache.insert(account_id, current.clone());
             return Ok(current.access_token);
         }
-        let provider = self.db.with(|c| db::account_provider(c, account_id))?;
-        let p = if provider == "google" { "google" } else { "microsoft" };
-        let attrs = vec![crate::telemetry::attr(crate::telemetry::Key::Provider, p)];
-        let fresh = crate::telemetry::traced("auth.refresh", attrs, auth::refresh(&self.http, &self.oauth_for_account(account_id)?, &current)).await?;
+        let fresh = self.refresh(account_id, &self.oauth_for_account(account_id)?, &current).await?;
         let blob = Self::store_tokens_blob(&fresh)?;
         self.db.with(|c| db::set_token_blob(c, account_id, &blob))?;
         let token = fresh.access_token.clone();
@@ -448,5 +485,39 @@ mod tests {
         p.check_mail = "5".into();
         state.set_preferences(&p).unwrap();
         assert_eq!(state.preferences().unwrap().check_mail, "15", "Android can't run it more often than every 15 minutes");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_thats_over_is_asked_about_once_until_you_sign_in_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = crate::auth::OAuthConfig::with_token_url(&format!("http://{}/token", listener.local_addr().unwrap()));
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 4096]).await;
+                count.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"error":"invalid_grant","error_description":"AADSTS50078: Presented multi-factor authentication has expired."}"#;
+                let answer = format!("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let state = AppState::new(Db::open_in_memory().unwrap());
+        let a = state.db.with(|c| Ok(db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id)).unwrap();
+        let tokens = |refresh: &str| TokenSet { access_token: "a".into(), refresh_token: refresh.into(), expires_at: 0, scopes: None };
+        assert!(!state.sign_in_refused(a));
+        for _ in 0..200 {
+            let r = state.refresh(a, &cfg, &tokens("old")).await;
+            assert!(matches!(&r, Err(AppError::Auth(m)) if m.contains("AADSTS50078")));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(state.sign_in_refused(a));
+
+        state.remember_tokens(a, tokens("new")).await;
+        assert!(!state.sign_in_refused(a));
+        assert!(state.refresh(a, &cfg, &tokens("new")).await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "a new sign-in gets its own answer");
     }
 }

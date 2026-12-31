@@ -233,6 +233,12 @@ export async function closed(page: Page, testId: "composer" | "event-editor") {
   await expect(page.getByTestId(testId)).toHaveCount(0, { timeout: 15_000 });
 }
 
+/** Turns chat notifications off in the open settings. The box is unticked before that's saved. */
+export async function muteChatNotifications(page: Page) {
+  await page.getByTestId("notify-chat").uncheck();
+  await expect.poll(() => page.evaluate(async () => (await (window as any).__TAURI_INTERNALS__.invoke("bootstrap")).preferences.notifyChat)).toBe(false);
+}
+
 /** Waits until the fake has received no requests for `quietMs`. */
 export async function waitForQuiet(fake: Fake, quietMs = 400, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;

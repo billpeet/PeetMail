@@ -6,7 +6,7 @@
 - **"Google hasn't verified this app"**: expected. Choose **Advanced → Go to PeetMail**.
 - **"Access blocked"** from Google: your Google Workspace administrator blocks unapproved apps. Ask them, or use your own Google app.
 - **The browser shows an error and never comes back to PeetMail**: press **Esc** in PeetMail to cancel and try again.
-- **An account shows "signed out"** or keeps failing: **Settings → Accounts → Sign in again** (or **Reconnect**). It keeps the account's mail and settings.
+- **An account shows "signed out"** or keeps failing: **Settings → Accounts → Sign in again** (or **Reconnect**). It keeps the account's mail and settings, and anything you did in the meantime goes out once you're signed in.
 
 ## Mail and calendar
 

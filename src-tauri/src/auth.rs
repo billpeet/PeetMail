@@ -82,6 +82,11 @@ pub struct OAuthConfig {
 pub const APP_REDIRECT_URI: &str = "com.peetsoftware.peetmail://auth";
 
 impl OAuthConfig {
+    #[cfg(test)]
+    pub fn with_token_url(url: &str) -> Self {
+        Self { token_url: url.into(), ..Self::microsoft("client") }
+    }
+
     pub fn microsoft(client_id: &str) -> Self {
         Self {
             authorize_url: format!("{}/authorize", *AUTHORITY),

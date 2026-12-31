@@ -53,6 +53,7 @@ Unreleased into that version's section when cutting a stable release.
 - Drafts you start in Outlook or Gmail keep everything when you finish them in PeetMail: their pictures, attached emails, files you add or swap in either app, and their place in the conversation. If a file is added in Outlook to a draft that's waiting to be sent, the draft comes back to Drafts for you to check.
 - A saved or scheduled reply or forward always goes out with the message you wrote it for. Before, if that message had been deleted, a newer one could take its place.
 - Outlook folders and inboxes with more than 5,000 messages in the time you keep mail for are fetched whole. Before, some of them were left out. The first sync after updating takes longer if you have one.
+- What you do offline, or while an account needs signing in again, waits until it can go out, however long that takes. Before, PeetMail gave up after about ten minutes: a message went back to Drafts, and mail you'd archived or moved stayed where it was in Outlook or Gmail.
 - Undo now always reverses an action on the server too. Before, pressing **z** soon after another change could leave the undone action in place in Outlook or Gmail and drop that other change.
 - `z` takes back the last thing you did. Before, it took back a message you'd just sent, even if you had archived something since.
 - Replying from the list answers the newest message, also when it came after you last opened the conversation.
