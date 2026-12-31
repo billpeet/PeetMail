@@ -81,7 +81,7 @@
     <button data-testid="chat-mute" title={c.muted ? "Muted. Hear from it again (M)" : "Mute (M)"} aria-label="Mute" aria-pressed={c.muted} onclick={() => chat.toggleMute(c)} class="icon-btn ml-auto">
       {#if c.muted}<BellOff size={16} />{:else}<Bell size={16} />{/if}
     </button>
-    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => ((chat.cursorKey = c.key), (chat.overlay = "snooze"))} class="icon-btn"><AlarmClock size={16} /></button>
+    <button data-testid="chat-snooze" title="Snooze (H)" aria-label="Snooze" onclick={() => chat.askSnooze(c)} class="icon-btn"><AlarmClock size={16} /></button>
     <button data-testid="chat-toggle-done" title={c.done ? "Back to the inbox (E)" : "Done (E)"} aria-label={c.done ? "Back to the inbox" : "Done"} onclick={() => chat.toggleDone(c)} class="icon-btn">
       {#if c.done}<Undo2 size={16} />{:else}<Check size={17} />{/if}
     </button>

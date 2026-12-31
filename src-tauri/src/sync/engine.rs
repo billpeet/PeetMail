@@ -276,6 +276,7 @@ pub async fn run(app: &AppHandle) {
                         if let Err(e) = crate::commands::remove_account(&state, id).await {
                             log::warn!("settings sync: removing an account: {e}");
                         }
+                        crate::chat::live::accounts_changed(app);
                     }
                 }
                 Err(e) => log::warn!("settings sync: checking for removed accounts: {e}"),

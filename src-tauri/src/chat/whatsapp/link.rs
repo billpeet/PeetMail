@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{async_trait, Client, EventDelivery, HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook, Jid, PresencePolicy};
 use whatsapp_rust::store::SqliteStore;
 
-use super::db::{acct_of, ms, muting, Called, Group, Incoming, PartKey, Read};
+use super::db::{acct_of, ms, muting, Called, Group, Incoming, PartKey, Read, Span};
 use super::keys::{Sealed, Vault};
 use super::parse::{self, bare_jid, Me};
 use super::wire::{Ack, Wire};
@@ -91,6 +91,8 @@ pub struct Session {
     renamed: AtomicU64,
     /// Counts parts of the history.
     parts: AtomicU64,
+    /// Until when the user mustn't write to people who haven't written to them.
+    strangers: AtomicI64,
     /// Those from an earlier run that never got in.
     unfinished: Mutex<Vec<(PartKey, Vec<u8>)>>,
 }
@@ -202,8 +204,9 @@ pub fn quit() {
     let _ = tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(3), all).await });
 }
 
-pub fn cancel_link() {
-    if let Some(s) = linking() {
+/// Gives up linking a phone, if it's still that attempt.
+pub fn cancel_link(id: i64) {
+    if let Some(s) = linking().filter(|s| s.id == id) {
         s.cancel();
     }
 }
@@ -224,6 +227,7 @@ fn run(app: &AppHandle, id: i64, who: Option<Who>) {
         looking: tokio::sync::Mutex::default(),
         renamed: AtomicU64::new(0),
         parts: AtomicU64::new(0),
+        strangers: AtomicI64::new(0),
         unfinished: Mutex::new(app.state::<AppState>().chats.wa_parts(id).unwrap_or_default()),
     });
     sessions().insert(id, s.clone());
@@ -300,10 +304,13 @@ impl HistorySyncDurabilityHook for Keeper {
 
 /// Through when something done on the phone counts, in milliseconds. It says which messages it
 /// was about; what came after that isn't touched. None when it doesn't say.
-fn through(range: Option<&wa::sync_action_value::SyncActionMessageRange>, done_at: Option<i64>) -> Option<i64> {
-    let last = range.and_then(|r| r.messages.iter().map(|m| m.timestamp).chain([r.last_message_timestamp, r.last_system_message_timestamp]).flatten().max());
-    // To the end of that second.
-    last.or(done_at).filter(|t| *t > 0).map(|t| ms(t) / 1000 * 1000 + 999)
+fn through(range: Option<&wa::sync_action_value::SyncActionMessageRange>, done_at: Option<i64>) -> Option<Span> {
+    let second = |t: i64| ms(t) / 1000;
+    let last = range.and_then(|r| r.messages.iter().map(|m| m.timestamp).chain([r.last_message_timestamp, r.last_system_message_timestamp]).flatten().map(second).max());
+    let last = last.or(done_at.map(second)).filter(|t| *t > 0)?;
+    // More can have come within that second: by name, then. Without names, to the end of it.
+    let with: Vec<String> = range.map(|r| r.messages.iter().filter(|m| m.timestamp.map(second) == Some(last)).filter_map(|m| m.key.as_option()?.id.clone()).collect()).unwrap_or_default();
+    Some(Span { through: last * 1000 + if with.is_empty() { 999 } else { -1 }, with })
 }
 
 /// Whichever of two ids is which: (lid, pn).
@@ -461,12 +468,26 @@ impl Session {
 
     pub fn connected(self: &Arc<Self>) {
         self.say(Phase::Live, None);
+        let Some(Wire::Real(line)) = self.wire().cloned() else { return };
         let unfinished = std::mem::take(&mut *self.unfinished.lock().unwrap_or_else(|e| e.into_inner()));
-        let Some(Wire::Real(line)) = self.wire().cloned().filter(|_| !unfinished.is_empty()) else { return };
+        let s = self.clone();
         tauri::async_runtime::spawn(async move {
-            for ((chat, sender, id), data) in unfinished {
+            line.anew().await;
+            for (key, data) in unfinished {
+                let k = key.clone();
+                match s.blocking(move |s| s.state().chats.wa_part_tried(s.id, &k)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::error!("WhatsApp: a part of the history couldn't be fetched, and is given up");
+                        continue;
+                    }
+                    Err(e) => log::warn!("WhatsApp: {e}"),
+                }
+                let (chat, sender, id) = key.clone();
                 if let Err(e) = line.client.replay_history_sync_notification(&HistorySyncKey::new(chat, sender, id), &data).await {
                     log::warn!("WhatsApp: a part of the history that was cut off: {}", crate::crash::without_numbers(&e.to_string()));
+                    // For the next time it connects.
+                    s.unfinished.lock().unwrap_or_else(|e| e.into_inner()).push((key, data));
                 }
             }
         });
@@ -659,8 +680,8 @@ impl Session {
     }
 
     /// Emptied on the phone, or with `whole` deleted there.
-    pub async fn cleared(self: &Arc<Self>, chat: String, until: i64, whole: bool) {
-        self.change(move |who, state| Ok(vec![state.chats.wa_clear(&who.acct, &chat, until, whole)?])).await;
+    pub async fn cleared(self: &Arc<Self>, chat: String, span: Span, whole: bool) {
+        self.change(move |who, state| Ok(vec![state.chats.wa_clear(&who.acct, &chat, &span, whole)?])).await;
     }
 
     pub fn limited(&self) {
@@ -783,6 +804,10 @@ impl Session {
                 if let Some(Wire::Real(line)) = self.wire() {
                     line.acks.heard(&a.id, Ack { at: a.timestamp.map(|t| t.as_secs()), error: a.error.clone() });
                 }
+                // Too much: what else is waiting to go mustn't follow.
+                if a.error.as_deref() == Some("429") {
+                    self.limited();
+                }
             }
             Event::UndecryptableMessage(u) => {
                 // Reactions, edits and the like: nobody would miss those.
@@ -818,7 +843,7 @@ impl Session {
                 let (Some(chat), done) = (bare_jid(&a.jid), a.action.archived == Some(true)) else { return };
                 self.change(move |who, state| {
                     if done {
-                        return until.map(|t| state.chats.wa_archived(&who.acct, &chat, t)).transpose().map(|c| c.into_iter().collect());
+                        return until.map(|t| state.chats.wa_archived(&who.acct, &chat, &t)).transpose().map(|c| c.into_iter().collect());
                     }
                     let chat = state.chats.wa_chat_id(&who.acct, &chat)?;
                     state.chats.set_done(&who.acct, &chat, false)?;
@@ -856,6 +881,10 @@ impl Session {
 
             Event::LoggedOut(_) => self.stop("unlinked", UNLINKED, false),
             Event::TemporaryBan(b) => self.banned(b.expire),
+            Event::ReachoutTimelockUpdate(r) => {
+                let ends = r.state.time_enforcement_ends.as_deref().and_then(|t| t.parse().ok()).map(ms);
+                self.restricted(r.state.is_active == Some(true), ends);
+            }
             // It would connect again by itself, a little later.
             Event::StreamError(e) if e.code == "429" => self.limited(),
             Event::StreamReplaced(_) => self.stop("replaced", "Another copy of PeetMail is using this WhatsApp link. Close it, then connect again.", true),
@@ -865,6 +894,18 @@ impl Session {
             }
             _ => {}
         }
+    }
+
+    /// WhatsApp doesn't let the user write to people who haven't written to them, for a while.
+    pub fn restricted(&self, on: bool, until: Option<i64>) {
+        let until = until.filter(|_| on).or_else(|| on.then_some(i64::MAX)).unwrap_or(0);
+        self.strangers.store(until, Ordering::SeqCst);
+        self.say(Phase::Live, on.then(|| "WhatsApp has stopped you from writing to people who haven't written to you, for now. Your other chats work.".into()));
+    }
+
+    /// Whether that's so now.
+    pub fn no_strangers(&self) -> bool {
+        self.strangers.load(Ordering::SeqCst) > crate::chat::now()
     }
 
     pub fn banned(&self, left: Duration) {
@@ -891,17 +932,23 @@ fn square(code: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whatsapp_rust::protobuf::MessageField;
 
     #[test]
     fn what_was_done_on_the_phone_counts_up_to_the_message_it_was_about() {
-        let range = |last: Option<i64>, messages: &[i64]| {
-            let messages = messages.iter().map(|t| built!(wa::sync_action_value::SyncActionMessage { timestamp: Some(*t) })).collect();
+        let range = |last: Option<i64>, messages: &[(i64, &str)]| {
+            let key = |id: &str| if id.is_empty() { MessageField::none() } else { MessageField::some(built!(wa::MessageKey { id: Some(id.into()) })) };
+            let messages = messages.iter().map(|(t, id)| built!(wa::sync_action_value::SyncActionMessage { key: key(id), timestamp: Some(*t) })).collect();
             built!(wa::sync_action_value::SyncActionMessageRange { last_message_timestamp: last, messages: messages })
         };
-        assert_eq!(through(Some(&range(Some(1_800_000_000), &[])), Some(1_900_000_000)), Some(1_800_000_000_999), "not when it was done");
-        assert_eq!(through(Some(&range(Some(1_800_000_000_123), &[])), None), Some(1_800_000_000_999), "in milliseconds");
-        assert_eq!(through(Some(&range(None, &[5, 1_800_000_000])), None), Some(1_800_000_000_999));
-        assert_eq!(through(Some(&range(None, &[])), Some(1_800_000_000)), Some(1_800_000_000_999));
+        let all_of = |t: i64| Some(Span { through: t * 1000 + 999, with: vec![] });
+        const T: i64 = 1_800_000_000;
+        assert_eq!(through(Some(&range(Some(T), &[])), Some(1_900_000_000)), all_of(T), "not when it was done");
+        assert_eq!(through(Some(&range(Some(T * 1000 + 123), &[])), None), all_of(T), "in milliseconds");
+        assert_eq!(through(Some(&range(None, &[(5, "a"), (T, "")])), None), all_of(T));
+        assert_eq!(through(Some(&range(None, &[])), Some(T)), all_of(T));
+        assert_eq!(through(Some(&range(Some(T), &[(T - 9, "a"), (T, "b")])), None), Some(Span { through: T * 1000 - 1, with: vec!["b".into()] }), "of the last second only what's named");
+        assert_eq!(through(Some(&range(Some(T + 5), &[(T, "b")])), None), all_of(T + 5), "names of earlier ones don't end it");
         assert_eq!((through(None, None), through(None, Some(0))), (None, None), "nothing goes on a guess");
     }
 

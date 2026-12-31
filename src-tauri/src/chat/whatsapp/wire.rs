@@ -81,6 +81,22 @@ impl Acks {
         }
     }
 
+    /// A message is about to go out under this id. What was said about it before is about an
+    /// earlier try, and doesn't count for this one.
+    fn expect(&self, id: &str) -> tokio::sync::oneshot::Receiver<Ack> {
+        let mut all = self.all();
+        all.early.retain(|(e, _)| e != id);
+        let (tell, answer) = tokio::sync::oneshot::channel();
+        all.waiting.insert(id.into(), tell);
+        answer
+    }
+
+    async fn answered(&self, id: &str, answer: tokio::sync::oneshot::Receiver<Ack>, most: Duration) -> Option<Ack> {
+        let said = tokio::time::timeout(most, answer).await.ok().and_then(std::result::Result::ok);
+        self.all().waiting.remove(id);
+        said
+    }
+
     /// The answer about this message; None when there's none in time.
     pub async fn wait(&self, id: &str, most: Duration) -> Option<Ack> {
         let answer = {
@@ -92,9 +108,7 @@ impl Acks {
             all.waiting.insert(id.into(), tell);
             answer
         };
-        let said = tokio::time::timeout(most, answer).await.ok().and_then(std::result::Result::ok);
-        self.all().waiting.remove(id);
-        said
+        self.answered(id, answer, most).await
     }
 }
 
@@ -122,8 +136,9 @@ pub(super) fn confirmed(ack: Option<Ack>) -> Result<Option<i64>> {
 pub struct Line {
     pub client: Arc<Client>,
     pub acks: Acks,
-    /// Whether the user has read receipts turned off, once WhatsApp has been asked.
-    private: tokio::sync::OnceCell<bool>,
+    /// Whether the user has read receipts turned off, once WhatsApp has been asked. Asked again
+    /// after each connection: it may have been changed on the phone in between.
+    private: tokio::sync::Mutex<Option<bool>>,
 }
 
 impl Line {
@@ -143,11 +158,20 @@ impl Line {
                 _ => Err(()),
             }
         };
-        match self.private.get_or_try_init(ask).await {
-            // Turned off on the phone since: that the library does hear of.
-            Ok(false) => ReceiptVisibility::AccountPrivacy,
-            Ok(true) | Err(()) => ReceiptVisibility::SelfOnly,
+        let mut private = self.private.lock().await;
+        if private.is_none() {
+            *private = ask().await.ok();
         }
+        match *private {
+            // Turned off on the phone while connected: that the library does hear of.
+            Some(false) => ReceiptVisibility::AccountPrivacy,
+            Some(true) | None => ReceiptVisibility::SelfOnly,
+        }
+    }
+
+    /// Connected, for the first time or again.
+    pub async fn anew(&self) {
+        *self.private.lock().await = None;
     }
 }
 
@@ -192,7 +216,7 @@ fn file(m: &wa::Message) -> Option<&dyn Downloadable> {
 
 impl Wire {
     pub fn real(client: Arc<Client>) -> Self {
-        Self::Real(Arc::new(Line { client, acks: Acks::default(), private: tokio::sync::OnceCell::new() }))
+        Self::Real(Arc::new(Line { client, acks: Acks::default(), private: tokio::sync::Mutex::default() }))
     }
 
     /// Sends a message. Returns when WhatsApp took it, in seconds.
@@ -203,15 +227,21 @@ impl Wire {
                 if vanish > 0 {
                     options = options.with_ephemeral_expiration(vanish);
                 }
-                let sent = l.client.send(SendRequest::new(&jid(chat)?, message).with_options(options)).await.map_err(|e| failed("sending", e))?;
-                l.confirmed(sent).await
+                let chat = jid(chat)?;
+                let answer = l.acks.expect(id);
+                if let Err(e) = l.client.send(SendRequest::new(&chat, message).with_options(options)).await {
+                    l.acks.all().waiting.remove(id);
+                    return Err(failed("sending", e));
+                }
+                confirmed(l.acks.answered(id, answer, ANSWER).await)
             }
             #[cfg(debug_assertions)]
             Self::Fake(p) => confirmed(p.send(chat, id, &message, vanish).await?),
         }
     }
 
-    pub async fn react(&self, t: &Target, emoji: &str) -> Result<()> {
+    /// Returns when WhatsApp took it, in seconds.
+    pub async fn react(&self, t: &Target, emoji: &str) -> Result<Option<i64>> {
         match self {
             Self::Real(l) => {
                 let (chat, author) = (jid(&t.chat)?, jid(&t.author)?);
@@ -219,10 +249,10 @@ impl Wire {
                 let author = (!t.mine).then_some(&author);
                 let target = MessageRef::new(&chat, id_of(&t.id)?, author, t.mine).map_err(|e| failed("reacting", e))?;
                 let sent = l.client.send_reaction(&target, emoji).await.map_err(|e| failed("reacting", e))?;
-                l.confirmed(sent).await.map(|_| ())
+                l.confirmed(sent).await
             }
             #[cfg(debug_assertions)]
-            Self::Fake(p) => p.sent("react", serde_json::json!({ "chat": t.chat, "id": t.id, "author": t.author, "emoji": emoji })).await,
+            Self::Fake(p) => p.sent("react", serde_json::json!({ "chat": t.chat, "id": t.id, "author": t.author, "emoji": emoji })).await.map(|()| None),
         }
     }
 
@@ -273,6 +303,23 @@ impl Wire {
             Self::Real(l) => l.client.chat_actions().mark_chat_as_read(&jid(chat)?, !unread, None).await.map_err(|e| failed("marking", e)),
             #[cfg(debug_assertions)]
             Self::Fake(p) => p.call("flag", serde_json::json!({ "chat": chat, "unread": unread })).await,
+        }
+    }
+
+    /// Whether a group goes by ids that hide people's numbers; None when that isn't known. The
+    /// library has to know before it sends anything there, so this is no extra request.
+    pub async fn hides(&self, chat: &str) -> Result<Option<bool>> {
+        match self {
+            Self::Real(l) => {
+                let chat = jid(chat)?;
+                if !chat.is_group() {
+                    return Ok(None);
+                }
+                let group = l.client.groups().routing_info(&chat).await.map_err(|e| failed("looking up a group", e))?;
+                Ok(Some(matches!(group.addressing_mode, whatsapp_rust::wacore::types::message::AddressingMode::Lid)))
+            }
+            #[cfg(debug_assertions)]
+            Self::Fake(_) => Ok(None),
         }
     }
 
@@ -398,6 +445,18 @@ mod tests {
             acks.heard(&n.to_string(), Ack::default());
         }
         assert_eq!(acks.all().early.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_to_one_try_isnt_taken_for_the_next() {
+        let acks = Acks::default();
+        let no = Ack { at: None, error: Some("503".into()) };
+        assert_eq!(acks.answered("m", acks.expect("m"), Duration::from_millis(5)).await, None);
+        acks.heard("m", no);
+        let again = acks.expect("m");
+        let took = Ack { at: Some(9), error: None };
+        acks.heard("m", took.clone());
+        assert_eq!(acks.answered("m", again, Duration::from_secs(5)).await, Some(took));
     }
 
     #[test]

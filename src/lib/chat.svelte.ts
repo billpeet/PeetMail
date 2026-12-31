@@ -54,6 +54,8 @@ const WAKE_CHECK_MS = 60_000;
 
 /** How it's going with one account. */
 type Feed = {
+  /** Whose it is, in case the number comes to stand for another. */
+  name: string;
   /** There's something to show: chats from disk, or the first answer from the service. */
   listed: boolean;
   loading: boolean;
@@ -62,7 +64,7 @@ type Feed = {
   more: string | null;
   live: LiveStatus;
 };
-const newFeed = (): Feed => ({ listed: false, loading: false, error: null, more: null, live: { state: "off", detail: null } });
+const newFeed = (name: string): Feed => ({ name, listed: false, loading: false, error: null, more: null, live: { state: "off", detail: null } });
 /** What the refresh button shows for several accounts: what needs seeing to first. */
 const WORST: LiveStatus["state"][] = ["problem", "connecting", "live", "leaving", "off"];
 
@@ -80,12 +82,16 @@ class ChatStore {
   overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "delete" | null>(null);
   /** Linking a phone: the code to scan, or what went wrong. Null until either. */
   link = $state.raw<{ state: "code"; size: number; path: string } | { state: "failed"; error: string } | null>(null);
-  /** The message whose deletion can't be undone, while the user is asked. */
-  deleting = $state.raw<ChatMessage | null>(null);
+  /** What a dialog is about, from when it opened: what's highlighted or open can change under it.
+   * The message whose deletion can't be undone, and the chat to snooze. */
+  deleting = $state.raw<{ chat: ChatKey; m: ChatMessage } | null>(null);
+  snoozing = $state<ChatKey | null>(null);
   view = $state<View>("inbox");
   /** The highlighted chat (j/k), and the open one. */
   cursorKey = $state<ChatKey | null>(null);
   openKey = $state<ChatKey | null>(null);
+  /** Goes up when another chat opens, and not when the open one gets another id. */
+  opened = $state(0);
   loaded = $state.raw<Record<ChatKey, Loaded>>({});
   outbox = $state.raw<Pending[]>([]);
   /** Where the open chat had been read to when it was opened: what's after it is new. */
@@ -101,7 +107,19 @@ class ChatStore {
   /** What z takes back: the last thing done, whether or not its message still shows. */
   undoable = $state.raw<(() => void) | null>(null);
 
+  /** The link being made: null before its number is known. */
   #linking: number | null = null;
+  /** Which attempt at linking this is, and what was heard before its number was known. */
+  #attempt = 0;
+  #linkHeard: LinkEvent[] | null = null;
+  /** Goes up each time the accounts are asked for: only the last answer counts. */
+  #asked = 0;
+  /** How often each account's chats changed by themselves: a list read before that is older. */
+  #changes = new Map<AccountId, number>();
+  /** What arrived while it's found out where chats have gone. */
+  #held = new Map<AccountId, LiveChange>();
+  /** Chats the service wouldn't mark read, as they were then: not again until something's new. */
+  #refused = new Map<ChatKey, string>();
   /** How often each account's live status was announced. */
   #liveHeard = new Map<AccountId, number>();
   #refreshing = new Map<AccountId, Promise<void>>();
@@ -168,39 +186,63 @@ class ChatStore {
 
   /** The accounts as they are now: what's gone is forgotten, and what's new shows. */
   async #reload() {
+    const turn = ++this.#asked;
+    let accounts;
     try {
-      this.accounts = await chatApi.accounts();
+      accounts = await chatApi.accounts();
     } catch (e) {
       this.accounts ??= [];
       return this.#fail(String(e));
     }
+    if (turn !== this.#asked) return;
+    this.accounts = accounts;
     const ids = this.connected.map((a) => a.id);
-    for (const id of Object.keys(this.feeds) as AccountId[]) if (!ids.includes(id)) this.#forget(id);
-    // The numbers accounts go by can be used again, and hiding was about the old one.
+    const same = (id: AccountId) => this.connected.some((a) => a.id === id && a.name === this.feeds[id].name);
+    for (const id of Object.keys(this.feeds) as AccountId[]) if (!same(id)) this.#forget(id);
     if (chatVisibility.among(ids).length < chatVisibility.hidden.length) chatVisibility.set(chatVisibility.among(ids));
     if (ids.length && !this.shown.length) chatVisibility.set([]);
-    const fresh = ids.filter((id) => !this.feeds[id]);
-    await Promise.all(fresh.map((id) => this.#begin(id)));
+    const fresh = this.connected.filter((a) => !this.feeds[a.id]);
+    await Promise.all(fresh.map((a) => this.#begin(a)));
     this.#settle();
-    await this.refresh(fresh.filter((id) => this.#shownIds.has(id)));
+    await this.refresh(fresh.map((a) => a.id).filter((id) => this.#shownIds.has(id)));
+  }
+
+  /** An account was added or signed out in the main window. */
+  accountsChanged() {
+    return this.#reload();
   }
 
   /** What's on disk. */
-  async #begin(id: AccountId) {
-    this.feeds = { ...this.feeds, [id]: newFeed() };
+  async #begin({ id, name }: ChatAccount) {
+    this.feeds = { ...this.feeds, [id]: newFeed(name) };
     const heard = this.#liveHeard.get(id);
     // A change announced while the answer was on its way is the newer of the two.
     chatApi.live(id).then((s) => { if (heard === this.#liveHeard.get(id)) this.liveStatus({ accountId: id, ...s }); }, () => {});
     try {
-      const { chats, drafts, outbox } = await chatApi.start(id);
+      const { chats, drafts, outbox } = await this.#disk(id);
       if (!this.feeds[id]) return;
       this.#setChats(id, chats);
-      this.drafts = { ...this.drafts, ...Object.fromEntries(Object.entries(drafts).map(([chatId, d]) => [keyOf(id, chatId), d])) };
-      this.outbox = [...this.outbox, ...outbox.map(({ chatId, ...p }) => ({ ...p, chat: keyOf(id, chatId) }))];
+      // What was typed in the meantime is the newer.
+      this.drafts = { ...Object.fromEntries(Object.entries(drafts).map(([chatId, d]) => [keyOf(id, chatId), d])), ...this.drafts };
+      const queued = new Set(this.outbox.map((p) => p.id));
+      this.outbox = [...outbox.filter((p) => !queued.has(p.id)).map(({ chatId, ...p }) => ({ ...p, chat: keyOf(id, chatId) })), ...this.outbox];
       this.#feed(id, { listed: chats.length > 0 });
     } catch (e) {
       this.#feed(id, { error: String(e) });
     }
+  }
+
+  /** An account's chats from disk, read again if something changed meanwhile. */
+  async #disk(id: AccountId) {
+    for (;;) {
+      const changes = this.#changes.get(id);
+      const found = await chatApi.start(id);
+      if (changes === this.#changes.get(id)) return found;
+    }
+  }
+
+  #changed(id: AccountId) {
+    this.#changes.set(id, (this.#changes.get(id) ?? 0) + 1);
   }
 
   /** Changes what's known of an account, unless it has gone. */
@@ -222,7 +264,21 @@ class ChatStore {
     this.outbox = this.outbox.filter((p) => other(p.chat));
     this.#refreshing.delete(id);
     this.#refreshedAt.delete(id);
+    this.#held.delete(id);
     this.undoable = null;
+    this.#dropDialogs(other);
+  }
+
+  /** Closes a dialog about a chat that's gone. */
+  #dropDialogs(there: (key: ChatKey) => boolean) {
+    if (this.snoozing && !there(this.snoozing)) {
+      this.snoozing = null;
+      if (this.overlay === "snooze") this.overlay = null;
+    }
+    if (this.deleting && !there(this.deleting.chat)) {
+      this.deleting = null;
+      if (this.overlay === "delete") this.overlay = null;
+    }
   }
 
   /** Gives PeetMail access to an account's chats. */
@@ -236,9 +292,10 @@ class ChatStore {
   /** Tries again after the service stopped listening to us. A phone that let go is linked anew. */
   async reconnect(id: AccountId) {
     try {
-      this.accounts = await chatApi.accounts();
-      if (this.accounts.find((a) => a.id === id)?.unlinked) this.overlay = "link";
-      else await chatApi.connect(id);
+      await this.#reload();
+      const now = this.accounts?.find((a) => a.id === id);
+      if (now?.unlinked) this.overlay = "link";
+      else if (now) await chatApi.connect(id);
     } catch (e) {
       this.#fail(String(e));
     }
@@ -247,33 +304,42 @@ class ChatStore {
   // ---------- linking a phone ----------
 
   async startLink() {
+    const attempt = ++this.#attempt;
     this.link = null;
     this.#linking = null;
+    this.#linkHeard = [];
+    let id: number | null = null;
     try {
-      const id = await chatApi.linkWhatsApp();
-      this.#linking = id;
-      // Closed before the answer came.
-      if (this.overlay !== "link") this.cancelLink();
+      id = await chatApi.linkWhatsApp();
     } catch (e) {
-      this.link = { state: "failed", error: String(e) };
+      if (attempt === this.#attempt) this.link = { state: "failed", error: String(e) };
     }
+    // Closed, or begun again, before the answer came.
+    if (attempt !== this.#attempt || this.overlay !== "link") return id === null ? undefined : void chatApi.cancelWhatsApp(id).catch(() => {});
+    this.#linking = id;
+    const heard = this.#linkHeard ?? [];
+    this.#linkHeard = null;
+    for (const e of heard) await this.linked(e);
   }
 
   /** The dialog closed. */
   cancelLink() {
-    if (this.#linking !== null) chatApi.cancelWhatsApp().catch(() => {});
-    this.#linking = this.link = null;
+    if (this.#linking !== null) chatApi.cancelWhatsApp(this.#linking).catch(() => {});
+    this.#attempt++;
+    this.#linking = this.link = this.#linkHeard = null;
   }
 
   async linked(e: LinkEvent) {
-    // The first event can beat the id here.
-    const waiting = this.overlay === "link" && (this.#linking === null || e.id === this.#linking);
+    // An event can beat the number here, and may be about an earlier attempt.
+    if (this.#linkHeard && e.state !== "done") return void this.#linkHeard.push(e);
+    const ours = this.overlay === "link" && e.id === this.#linking;
     if (e.state !== "done") {
-      if (waiting) this.link = e;
+      if (ours) this.link = e;
       return;
     }
+    if (ours) this.overlay = this.#linking = this.link = null;
     // One given up as the phone said yes is linked all the same.
-    if (waiting) this.overlay = this.#linking = this.link = null;
+    else if (this.#linkHeard) this.#linkHeard.push({ id: e.id, state: "done", accountId: e.accountId });
     this.#unhide(e.accountId);
     // The same phone linked again is a new account in place of the old one.
     await this.#reload();
@@ -352,12 +418,14 @@ class ChatStore {
 
   /** The window came to the front. */
   refocus() {
+    // Before the first look, that's what is going on.
+    if (this.accounts) void this.#reload();
     if (!this.connected.length) return;
     this.#wake();
     const stale = this.#stale();
     this.refresh(stale);
     // An account being asked marks it read once its answer is here.
-    if (!this.open || !stale.includes(this.open.accountId)) this.#readOpen();
+    if (this.open && !stale.includes(this.open.accountId)) this.#readOpen(this.open.accountId);
   }
 
   /** Reloads the list and the open chat, for the accounts on screen. Calls while one is running share it. */
@@ -377,14 +445,17 @@ class ChatStore {
   async #refresh(id: AccountId) {
     this.#feed(id, { loading: true });
     this.#refreshedAt.set(id, Date.now());
+    const changes = this.#changes.get(id);
     try {
       const open = this.openKey && fromKey(this.openKey).accountId === id ? this.openKey : null;
-      const [list] = await Promise.all([chatApi.refresh(id), open ? this.#sync(open) : null]);
+      const [{ chats, next }] = await Promise.all([chatApi.refresh(id), open ? this.#sync(open) : null]);
+      // Something arrived meanwhile: this list may be from before that.
+      const now = changes === this.#changes.get(id) ? chats : (await this.#disk(id)).chats;
       if (!this.feeds[id]) return;
-      this.#take(id, list);
+      this.#take(id, { chats: now, next });
       this.#feed(id, { error: null });
       if (!this.openKey) this.#settle();
-      this.#readOpen();
+      this.#readOpen(id);
     } catch (e) {
       this.#feed(id, { error: String(e) });
     } finally {
@@ -393,7 +464,7 @@ class ChatStore {
   }
 
   #take(id: AccountId, list: ChatListing) {
-    this.#setChats(id, list.chats);
+    this.#replace({ accountId: id, chats: list.chats, changed: [] });
     this.#feed(id, { more: list.next });
   }
 
@@ -440,15 +511,65 @@ class ChatStore {
   }
 
   /** Something arrived, and is on disk. */
-  arrived({ accountId, chats, changed }: LiveChange) {
-    if (!this.feeds[accountId]) return;
-    const now = new Set(chats.map((c) => c.id));
-    const { whole } = serviceOf(accountId);
-    this.#setChats(accountId, whole ? chats : [...chats, ...this.chats.filter((c) => c.accountId === accountId && !now.has(c.id))]);
+  arrived(e: LiveChange) {
+    if (!this.feeds[e.accountId]) return;
+    this.#changed(e.accountId);
+    this.#replace(e);
+  }
+
+  /** An account's chats are these now, or with a service that doesn't say all, these among others. */
+  #replace({ accountId, chats, changed }: LiveChange) {
+    const held = this.#held.get(accountId);
+    if (held) return void this.#held.set(accountId, { accountId, chats, changed: [...held.changed, ...changed] });
+    const now = new Set(chats.map((c) => keyOf(accountId, c.id)));
+    if (!serviceOf(accountId).whole) {
+      return this.#show({ accountId, chats: [...chats, ...this.chats.filter((c) => c.accountId === accountId && !now.has(c.key))], changed });
+    }
+    // One that matters here and isn't among them has gone, or goes by another id. Until that's
+    // known nothing changes: what's being typed stays where it is.
+    const mine = [this.openKey, this.cursorKey, this.snoozing, this.deleting?.chat, ...Object.keys(this.drafts), ...this.outbox.map((p) => p.chat)] as (ChatKey | null | undefined)[];
+    const missing = [...new Set(mine)].filter((key): key is ChatKey => !!key && fromKey(key).accountId === accountId && !now.has(key));
+    if (!missing.length) return this.#show({ accountId, chats, changed });
+    const first: LiveChange = { accountId, chats, changed };
+    this.#held.set(accountId, first);
+    void this.#moves(accountId, missing).then((moves) => {
+      const latest = this.#held.get(accountId);
+      if (!latest) return;
+      this.#held.delete(accountId);
+      const listed = new Set(latest.chats.map((c) => keyOf(accountId, c.id)));
+      const renamed: string[] = [];
+      for (const [was, is] of moves) {
+        if (was !== is && listed.has(is)) (this.#rename(was, is), renamed.push(fromKey(is).chatId));
+        else if (!listed.has(was)) this.#dropDraft(was);
+      }
+      const now = { ...latest, changed: [...latest.changed, ...renamed] };
+      // Another list came meanwhile, and may miss others.
+      if (latest !== first) this.#replace(now);
+      else this.#show(now);
+    });
+  }
+
+  /** What these chats go by now. One that couldn't be asked about isn't among them. */
+  async #moves(accountId: AccountId, keys: ChatKey[]): Promise<[ChatKey, ChatKey][]> {
+    const asked = await Promise.all(keys.map((was) => chatApi.whatsAppChat(accountId, fromKey(was).chatId).then((id): [ChatKey, ChatKey] => [was, keyOf(accountId, id)], () => null)));
+    return asked.filter((m) => m !== null);
+  }
+
+  #dropDraft(key: ChatKey) {
+    const { [key]: _, ...drafts } = this.drafts;
+    this.drafts = drafts;
+    clearTimeout(this.#draftTimers.get(key));
+    this.#draftTimers.delete(key);
+  }
+
+  #show({ accountId, chats, changed }: LiveChange) {
+    this.#setChats(accountId, chats);
     this.#feed(accountId, { listed: true });
-    const open = this.openKey && fromKey(this.openKey);
-    if (whole && open && open.accountId === accountId && !now.has(open.chatId)) void this.#follow(accountId, open.chatId);
-    if (this.cursorKey && !this.chats.some((c) => c.key === this.cursorKey)) this.cursorKey = this.openKey ?? this.visible[0]?.key ?? null;
+    const there = (key: ChatKey) => fromKey(key).accountId !== accountId || this.chats.some((c) => c.key === key);
+    if (this.openKey && !there(this.openKey)) this.closeChat();
+    if (this.cursorKey && !there(this.cursorKey)) this.cursorKey = this.openKey ?? this.visible[0]?.key ?? null;
+    this.#dropDialogs(there);
+    if (!changed.length) return;
     this.#arriving = this.#arriving.then(async () => {
       for (const id of changed) {
         const key = keyOf(accountId, id);
@@ -458,26 +579,25 @@ class ChatStore {
         if (fresh && this.feeds[accountId]) this.#setLoaded(key, fresh);
       }
       // Watching it arrive: no line to say it's new.
-      this.#readOpen(true);
+      this.#readOpen(accountId, true);
     });
   }
 
-  /** The open chat has gone from the list: goes along to its new id, with what's being written. */
-  async #follow(accountId: AccountId, chatId: string) {
-    const was = keyOf(accountId, chatId);
-    const now = keyOf(accountId, await chatApi.whatsAppChat(accountId, chatId).catch(() => chatId));
-    if (!this.feeds[accountId]) return;
-    if (now !== was) {
-      this.outbox = this.outbox.map((p) => (p.chat === was ? { ...p, chat: now } : p));
-      const { [was]: draft, ...others } = this.drafts;
-      this.drafts = others;
-      if (draft && !isEmptyDraft(draft)) this.setDraft(now, draft);
-    }
-    clearTimeout(this.#draftTimers.get(was));
-    this.#draftTimers.delete(was);
-    if (this.openKey !== was) return;
-    if (now !== was && this.chats.some((c) => c.key === now)) await this.openChat(now);
-    else this.closeChat();
+  /** A chat goes by another id now: everything kept about it here goes along. */
+  #rename(was: ChatKey, is: ChatKey) {
+    const draft = this.drafts[was];
+    const { [was]: loaded, ...others } = this.loaded;
+    this.outbox = this.outbox.map((p) => (p.chat === was ? { ...p, chat: is } : p));
+    this.#dropDraft(was);
+    // With one on either side, the one on screen is the one being written.
+    if (draft && !isEmptyDraft(draft) && (this.openKey === was || isEmptyDraft(this.draft(is)))) this.setDraft(is, draft);
+    this.loaded = loaded && !others[is] ? { ...others, [is]: loaded } : others;
+    if (this.openKey === was) this.openKey = is;
+    if (this.cursorKey === was) this.cursorKey = is;
+    if (this.#passing === was) this.#passing = is;
+    if (this.snoozing === was) this.snoozing = is;
+    if (this.deleting?.chat === was) this.deleting = { ...this.deleting, chat: is };
+    this.undoable = null;
   }
 
   #setLoaded(key: ChatKey, l: Loaded) {
@@ -500,8 +620,10 @@ class ChatStore {
     this.#passing = skim ? key : null;
     this.cursorKey = key;
     this.connecting = null;
+    this.#refused.delete(key);
     if (this.openKey !== key) {
       this.openKey = key;
+      this.opened++;
       this.messageId = this.reactingTo = null;
       this.editing = null;
       this.newFrom = null;
@@ -521,19 +643,20 @@ class ChatStore {
       if (cached?.messages.length && !this.loaded[key]) this.#setLoaded(key, cached);
       if (this.openKey !== key) return;
     }
-    if (skim) this.#dwellTimer = setTimeout(() => this.#arrive(key), DWELL_MS);
+    // By whatever id it has by then.
+    if (skim) this.#dwellTimer = setTimeout(() => this.#passing && this.#arrive(this.#passing), DWELL_MS);
     else await this.#arrive(key);
   }
 
   async #arrive(key: ChatKey) {
     const { accountId } = fromKey(key);
     this.#passing = null;
-    this.#readOpen();
+    this.#readOpen(accountId);
     try {
       await this.#sync(key);
       if (this.openKey !== key) return;
       this.#feed(accountId, { error: null });
-      this.#readOpen();
+      this.#readOpen(accountId);
     } catch (e) {
       if (this.openKey === key) this.#feed(accountId, { error: String(e) });
     }
@@ -565,10 +688,14 @@ class ChatStore {
     }
   }
 
-  /** Marks the open chat read, if you're looking at it and its messages are on screen. */
-  #readOpen(watching = false) {
+  /** Marks the open chat read, if you're looking at it, its messages are on screen, and it's the
+   * one `accountId` has news of. `watching`: that came by itself. */
+  #readOpen(accountId: AccountId, watching = false) {
     const c = this.open;
-    if (!c?.unread || c.key === this.#passing || !this.loaded[c.key] || !document.hasFocus()) return;
+    if (c?.accountId !== accountId) return;
+    // One the service refused would be tried again with everything that arrives.
+    if (watching && this.#refused.get(c.key) === c.lastAt) return;
+    if (!c.unread || c.key === this.#passing || !this.loaded[c.key] || !document.hasFocus()) return;
     if (!watching) this.#noteNew();
     this.#mark(c, false);
   }
@@ -583,6 +710,7 @@ class ChatStore {
     this.#patchChat(c.key, { unread, readAt: unread ? last - 1 : last });
     chatApi.mark(c.accountId, c.id, unread).catch((e) => {
       this.#patchChat(c.key, { unread: !unread, readAt: c.readAt });
+      if (!unread) this.#refused.set(c.key, c.lastAt);
       this.#fail(`Couldn't mark the chat ${unread ? "unread" : "read"}: ${e}`);
     });
   }
@@ -634,9 +762,15 @@ class ChatStore {
   }
 
   /** h: Done until then, or until somebody writes in it. */
+  askSnooze(c = this.current) {
+    if (!c) return;
+    this.snoozing = c.key;
+    this.overlay = "snooze";
+  }
+
   snooze(until: Date) {
-    this.overlay = null;
-    const c = this.current;
+    const c = this.chats.find((x) => x.key === this.snoozing);
+    this.overlay = this.snoozing = null;
     if (c) this.#move(c, true, until.getTime(), `Snoozed until ${formatSendAt(until.toISOString())}`);
   }
 
@@ -661,7 +795,8 @@ class ChatStore {
       if (read) this.#mark(c, true);
       if (!this.visible.some((x) => x.key === c.key)) return;
       if (wasOpen) this.openChat(c.key);
-      else this.cursorKey = c.key;
+      // With another open, the keys stay with that one.
+      else if (!this.openKey) this.cursorKey = c.key;
     });
   }
 
@@ -719,6 +854,7 @@ class ChatStore {
   /** The service took a message, or didn't. */
   sent(s: Sent) {
     if (!this.feeds[s.accountId]) return;
+    this.#changed(s.accountId);
     const p = this.outbox.find((x) => x.id === s.id);
     const key = p?.chat ?? keyOf(s.accountId, s.chatId);
     if (!s.message) {
@@ -730,7 +866,10 @@ class ChatStore {
     this.outbox = this.outbox.filter((x) => x.id !== s.id);
     const have = this.loaded[key];
     // A reload may have brought it already. A chat not looked at yet loads whole when it is.
-    if (have) this.#setLoaded(key, { ...have, messages: [...have.messages.filter((x) => x.id !== m.id), m] });
+    if (have) this.#setLoaded(key, { ...have, messages: [...have.messages.filter((x) => x.id !== m.id), m].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)) });
+    // An answer can be here before word that this got there.
+    const c = this.chats.find((x) => x.key === key);
+    if (c && Date.parse(c.lastAt) > Date.parse(m.createdAt)) return;
     this.#patchChat(key, { preview: p?.out.text.replace(/\s+/g, " ").trim() || "Picture", previewMine: true, previewEvent: false, previewFrom: null, lastAt: m.createdAt, unread: false });
     this.chats = latestFirst(this.chats);
   }
@@ -777,22 +916,22 @@ class ChatStore {
   /** #: deletes one of my messages for everyone, asking first when that's for good. */
   remove(m: ChatMessage) {
     if (!m.mine) return;
-    if (this.service.undoDelete) return void this.#remove(m);
-    this.deleting = m;
+    const chat = this.openKey;
+    if (!chat) return;
+    if (this.service.undoDelete) return void this.#remove(chat, m);
+    this.deleting = { chat, m };
     this.overlay = "delete";
   }
 
   confirmDelete() {
-    const m = this.deleting;
+    const asked = this.deleting;
     this.overlay = this.deleting = null;
-    if (m) this.#remove(m);
+    if (asked) this.#remove(asked.chat, asked.m);
   }
 
-  async #remove(m: ChatMessage) {
-    const key = this.openKey;
-    if (!key) return;
+  async #remove(key: ChatKey, m: ChatMessage) {
     const { accountId, chatId } = fromKey(key);
-    const undoable = this.service.undoDelete;
+    const undoable = serviceOf(accountId).undoDelete;
     this.#patchMessage(key, m.id, (x) => ({ ...x, deleted: true }));
     try {
       await chatApi.delete(accountId, chatId, m.id, false);
@@ -853,15 +992,18 @@ class ChatStore {
     else this.editing = m;
   }
 
-  /** Starts a chat, or opens the one there is with that person. */
-  async create(accountId: AccountId, people: Person[], topic: string | null) {
+  /** Starts a chat, or opens the one there is with that person. False when it's there but didn't
+   * open: `wanted` says whether whoever asked is still waiting for it. */
+  async create(accountId: AccountId, people: Person[], topic: string | null, wanted: () => boolean): Promise<boolean> {
     const made = await chatApi.create(accountId, people, topic);
-    if (!this.feeds[accountId]) return;
+    if (!this.feeds[accountId]) return false;
     const [c] = ofAccount(accountId, [made]);
     if (!this.chats.some((x) => x.key === c.key)) this.chats = latestFirst([c, ...this.chats]);
     // It's open now, and its messages follow. Waiting for them here would put the cursor in the
     // message box late, out of whatever is being typed in by then.
+    if (!wanted() || !this.#shownIds.has(accountId)) return false;
     void this.goTo(c.key);
+    return true;
   }
 
   /** Opens a chat wherever it is, with the list showing the half it's in. */
@@ -916,6 +1058,8 @@ class ChatStore {
   }
 
   undo() {
+    // Not under a dialog: what that's about would change.
+    if (this.overlay !== null) return;
     const run = this.undoable;
     this.undoable = null;
     if (this.toast?.undo) this.toast = null;

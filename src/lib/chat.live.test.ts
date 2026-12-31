@@ -7,7 +7,7 @@ import { PeopleSearch } from "./chatPeople.svelte.js";
 beforeEach(() => {
   vi.restoreAllMocks();
   chatVisibility.set([]);
-  Object.assign(chat, { accounts: null, chats: [], feeds: {}, loaded: {}, drafts: {}, outbox: [], overlay: null, connecting: null, undoable: null, toast: null, view: "inbox", cursorKey: null });
+  Object.assign(chat, { accounts: null, chats: [], feeds: {}, loaded: {}, drafts: {}, outbox: [], overlay: null, connecting: null, undoable: null, snoozing: null, deleting: null, toast: null, view: "inbox", cursorKey: null });
   chat.closeChat();
 });
 
@@ -104,6 +104,7 @@ it("one account failing leaves the other's chats alone, and says whose it is", a
 
 it("everything done to a chat goes to its own account, also when both have one by that id", async () => {
   await both([unread("same")], [unread("same")]);
+  vi.spyOn(chatApi, "snooze").mockResolvedValue();
   const calls = (["send", "mark", "done", "mute", "draft", "react", "discard", "edit", "file"] as const).map((name) => vi.spyOn(chatApi, name as "send").mockResolvedValue(undefined as never));
   for (const id of ["whatsapp:1", "teams:1"] as const) {
     calls.forEach((c) => c.mockClear());
@@ -256,12 +257,205 @@ it("a chat that turns out to be with a number goes on under that, with what's be
   vi.spyOn(chatApi, "draft").mockResolvedValue();
   await chat.openChat(keyOf("whatsapp:1", was.id));
   chat.setDraft(keyOf("whatsapp:1", was.id), { text: "half a sent" });
+  const { opened } = chat;
+  chat.editing = { id: "m" } as ChatMessage;
   chat.arrived({ accountId: "whatsapp:1", chats: [is], changed: [is.id] });
-  expect(chat.chats.map((c) => c.id)).toEqual([is.id]);
+  expect(chat.open?.id, "stays open until it's known where it went").toBe(was.id);
   await vi.waitFor(() => expect(chat.openKey).toBe(keyOf("whatsapp:1", is.id)));
+  expect(chat.chats.map((c) => c.id)).toEqual([is.id]);
+  expect([chat.opened, chat.editing?.id], "the same thread, so the cursor stays in it").toEqual([opened, "m"]);
   expect(chat.draft(keyOf("whatsapp:1", is.id)).text).toBe("half a sent");
   // Deleted on the phone: not open any more either.
   chat.arrived({ accountId: "whatsapp:1", chats: [], changed: [is.id] });
   await vi.waitFor(() => expect(chat.openKey).toBeNull());
   expect(chat.chats).toEqual([]);
+});
+
+const gone = { ...unread("111@lid"), unread: false };
+const known = { ...unread("222@s.whatsapp.net"), unread: false };
+const LID = keyOf("whatsapp:1", gone.id);
+const PN = keyOf("whatsapp:1", known.id);
+
+it("a draft and a message that didn't go stay with a chat that gets another id while it isn't open", async () => {
+  await both([unread("a")], [gone]);
+  vi.spyOn(chatApi, "whatsAppChat").mockResolvedValue(known.id);
+  const saved = vi.spyOn(chatApi, "draft").mockResolvedValue();
+  vi.spyOn(chatApi, "send").mockRejectedValue("offline");
+  await chat.openChat(LID);
+  chat.send({ text: "Hello", mentions: [], images: [], quote: null });
+  await vi.waitFor(() => expect(chat.outbox[0].state).toBe("failed"));
+  chat.setDraft(LID, { text: "half" });
+  await chat.openChat("teams:1/a");
+  chat.arrived({ accountId: "whatsapp:1", chats: [known], changed: [] });
+  await vi.waitFor(() => expect(chat.draft(PN).text).toBe("half"));
+  expect([chat.openKey, chat.outbox[0].chat]).toEqual(["teams:1/a", PN]);
+  chat.flushDrafts();
+  expect(saved.mock.calls.map((c) => c.slice(0, 2)), "and never under the old one").toEqual([["whatsapp:1", known.id]]);
+});
+
+it("snoozing is about the chat it was asked for, not the one highlighted by then", async () => {
+  await both([unread("a")], [gone]);
+  vi.spyOn(chatApi, "whatsAppChat").mockResolvedValue(known.id);
+  const snoozed = vi.spyOn(chatApi, "snooze").mockResolvedValue();
+  const ask = () => {
+    chat.cursorKey = chat.chats.find((c) => c.accountId === "whatsapp:1")!.key;
+    chat.askSnooze();
+  };
+  ask();
+  chat.cursorKey = "teams:1/a";
+  chat.arrived({ accountId: "whatsapp:1", chats: [known], changed: [] });
+  await vi.waitFor(() => expect(chat.snoozing).toBe(PN));
+  chat.snooze(new Date(Date.now() + 60_000));
+  expect(snoozed.mock.calls.map((c) => c.slice(0, 2))).toEqual([["whatsapp:1", known.id]]);
+  // Deleted on the phone while the user is choosing.
+  ask();
+  chat.arrived({ accountId: "whatsapp:1", chats: [], changed: [] });
+  await vi.waitFor(() => expect(chat.overlay).toBeNull());
+  snoozed.mockClear();
+  chat.snooze(new Date());
+  expect(snoozed).not.toHaveBeenCalled();
+});
+
+it("deleting is about the chat it was asked in, and nothing under the question can be undone meanwhile", async () => {
+  await both([unread("a")], [unread("b")]);
+  const deleted = vi.spyOn(chatApi, "delete").mockResolvedValue();
+  await chat.openChat("whatsapp:1/b");
+  const undone = vi.fn();
+  chat.undoable = undone;
+  chat.remove({ id: "m", mine: true } as ChatMessage);
+  chat.undo();
+  expect(undone).not.toHaveBeenCalled();
+  await chat.openChat("teams:1/a");
+  chat.confirmDelete();
+  expect(deleted.mock.calls).toEqual([["whatsapp:1", "b", "m", false]]);
+});
+
+it("undoing something from the list leaves the keys with the chat that's open", async () => {
+  await both([unread("a")], [unread("b")]);
+  vi.spyOn(chatApi, "done").mockResolvedValue();
+  vi.spyOn(chatApi, "mark").mockResolvedValue();
+  chat.cursorKey = "teams:1/a";
+  chat.toggleDone();
+  await chat.openChat("whatsapp:1/b");
+  chat.undo();
+  expect([chat.current?.key, chat.openKey]).toEqual(["whatsapp:1/b", "whatsapp:1/b"]);
+  expect(listed()).toContain("teams:1/a");
+});
+
+it("a chat that couldn't be marked read isn't tried again with whatever else arrives", async () => {
+  await both([unread("a")], [unread("b")]);
+  const marked = vi.spyOn(chatApi, "mark").mockRejectedValue("429");
+  await chat.openChat("teams:1/a");
+  await vi.waitFor(() => expect(chat.open?.unread).toBe(true));
+  const before = marked.mock.calls.length;
+  for (let i = 0; i < 3; i++) chat.arrived({ accountId: "whatsapp:1", chats: [unread("b")], changed: ["b"] });
+  chat.arrived({ accountId: "teams:1", chats: [unread("a")], changed: ["a"] });
+  await new Promise((done) => setTimeout(done, 20));
+  expect(marked.mock.calls.length).toBe(before);
+  // Something new in it is worth another go.
+  chat.arrived({ accountId: "teams:1", chats: [at("a", "2026-12-02T00:00:00Z")], changed: ["a"] });
+  await vi.waitFor(() => expect(marked.mock.calls.length).toBe(before + 1));
+});
+
+it("one account's answer doesn't mark another's chat read", async () => {
+  await both([{ ...unread("a"), unread: false }], [unread("b")]);
+  const marked = vi.spyOn(chatApi, "mark").mockResolvedValue();
+  await chat.openChat("teams:1/a");
+  chat.chats = chat.chats.map((c) => ({ ...c, unread: true }));
+  let answer = () => {};
+  vi.mocked(chatApi.refresh).mockImplementation((id) => (id === "teams:1" ? new Promise((done) => (answer = () => done({ chats: [], next: null }))) : Promise.resolve({ chats: [unread("b")], next: null })));
+  const running = chat.refresh();
+  await new Promise((done) => setTimeout(done, 20));
+  expect(marked).not.toHaveBeenCalled();
+  answer();
+  await running;
+});
+
+it("a reply that got here before word that mine did stays new, and below it", async () => {
+  await both([], [at("b", "2026-12-01T00:00:00Z")]);
+  vi.spyOn(chatApi, "mark").mockResolvedValue();
+  await chat.openChat("whatsapp:1/b");
+  const reply = { id: "r", createdAt: "2026-12-01T00:00:09Z" } as ChatMessage;
+  chat.loaded = { "whatsapp:1/b": { messages: [reply], more: false } };
+  chat.closeChat();
+  chat.arrived({ accountId: "whatsapp:1", chats: [{ ...at("b", reply.createdAt), preview: "Hurry" }], changed: [] });
+  chat.sent({ accountId: "whatsapp:1", chatId: "b", id: "local", message: { id: "mine", createdAt: "2026-12-01T00:00:05Z" } as ChatMessage });
+  expect(chat.loaded["whatsapp:1/b"].messages.map((m) => m.id)).toEqual(["mine", "r"]);
+  expect(chat.chats[0]).toMatchObject({ unread: true, preview: "Hurry", lastAt: reply.createdAt });
+});
+
+it("a new chat that was given up on doesn't open", async () => {
+  await both([], [unread("b")]);
+  vi.spyOn(chatApi, "create").mockResolvedValue(unread("new"));
+  let wanted = false;
+  await chat.openChat("whatsapp:1/b");
+  expect(await chat.create("teams:1", [], null, () => wanted)).toBe(false);
+  expect(chat.openKey).toBe("whatsapp:1/b");
+  wanted = true;
+  chat.toggleAccount("teams:1");
+  expect(await chat.create("teams:1", [], null, () => wanted), "nor in an account that's hidden by now").toBe(false);
+  chat.toggleAccount("teams:1");
+  expect(await chat.create("teams:1", [], null, () => wanted)).toBe(true);
+  expect(chat.openKey).toBe("teams:1/new");
+});
+
+it("what's read from disk doesn't undo what has happened since", async () => {
+  await both([], []);
+  let answer = (_: Awaited<ReturnType<typeof chatApi.start>>) => {};
+  const now = { chats: [at("b", "2026-12-05T00:00:00Z")], drafts: { b: { text: "old", mentions: [], images: [], quote: null } }, outbox: [] };
+  vi.mocked(chatApi.accounts).mockResolvedValue([teams, { ...phone, id: "whatsapp:2" }]);
+  vi.mocked(chatApi.start).mockImplementationOnce(() => new Promise((done) => (answer = done))).mockResolvedValue(now);
+  vi.mocked(chatApi.refresh).mockResolvedValue({ chats: now.chats, next: null });
+  const begun = chat.accountsChanged();
+  await vi.waitFor(() => expect(chat.feeds["whatsapp:2"]).toBeTruthy());
+  chat.arrived({ accountId: "whatsapp:2", chats: now.chats, changed: [] });
+  chat.setDraft("whatsapp:2/b", { text: "newer" });
+  answer({ ...now, chats: [], outbox: [{ id: "x", chatId: "b", at: 1, state: "sending", error: null, out: { text: "", mentions: [], images: [], quote: null } }] });
+  await begun;
+  expect(listed()).toEqual(["whatsapp:2/b"]);
+  expect([chat.draft("whatsapp:2/b").text, chat.outbox]).toEqual(["newer", []]);
+});
+
+it("an account that's signed out goes at once, and its number means nothing to the next", async () => {
+  await both([unread("a")], [unread("b")]);
+  await chat.openChat("teams:1/a");
+  chat.setDraft("teams:1/a", { text: "private" });
+  vi.mocked(chatApi.accounts).mockResolvedValue([phone]);
+  await chat.accountsChanged();
+  expect([listed(), chat.openKey, chat.draft("teams:1/a").text]).toEqual([["whatsapp:1/b"], null, ""]);
+  await both([unread("a")], [unread("b")]);
+  chat.setDraft("teams:1/a", { text: "private" });
+  vi.mocked(chatApi.accounts).mockResolvedValue([{ ...teams, name: "bob@peetmail.test" }, phone]);
+  await chat.accountsChanged();
+  expect(chat.draft("teams:1/a").text).toBe("");
+});
+
+it("of two looks at the accounts the last one counts", async () => {
+  await both([unread("a")], [unread("b")]);
+  let late = (_: ChatAccount[]) => {};
+  vi.mocked(chatApi.accounts).mockImplementationOnce(() => new Promise((done) => (late = done))).mockResolvedValue([phone]);
+  const first = chat.accountsChanged();
+  await chat.accountsChanged();
+  late([teams, phone]);
+  await first;
+  expect(chat.accounts?.map((a) => a.id)).toEqual(["whatsapp:1"]);
+});
+
+it("word of an earlier link that beats this one's number neither ends nor cancels it", async () => {
+  await both([], []);
+  let number = (_: number) => {};
+  vi.spyOn(chatApi, "linkWhatsApp").mockImplementation(() => new Promise((done) => (number = done)));
+  const cancelled = vi.spyOn(chatApi, "cancelWhatsApp").mockResolvedValue();
+  chat.overlay = "link";
+  const begun = chat.startLink();
+  await chat.linked({ id: 6, state: "done", accountId: "whatsapp:1" });
+  await chat.linked({ id: 7, state: "code", size: 29, path: "M7" });
+  expect(chat.overlay).toBe("link");
+  number(7);
+  await begun;
+  expect(chat.link).toMatchObject({ path: "M7" });
+  expect(cancelled).not.toHaveBeenCalled();
+  chat.overlay = null;
+  chat.cancelLink();
+  expect(cancelled.mock.calls).toEqual([[7]]);
 });

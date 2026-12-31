@@ -42,6 +42,14 @@ const EVENT_SENT: &str = "chat-sent";
 const AHEAD: usize = 12;
 const AHEAD_AT_ONCE: usize = 3;
 
+/// An account by the store's key, and a chat by the id it has there now: the window may still
+/// know it by the one before.
+fn here(state: &AppState, account_id: AccountId, chat_id: &str) -> Result<(String, String)> {
+    let acct = account_id.key(state)?;
+    let now = account_id.now(state, &acct, chat_id)?;
+    Ok((acct, now))
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -185,7 +193,8 @@ pub async fn chat_discard(state: State<'_, AppState>, account_id: AccountId, id:
 
 #[tauri::command]
 pub async fn chat_draft(state: State<'_, AppState>, account_id: AccountId, chat_id: String, draft: Option<Value>) -> Result<()> {
-    state.chats.set_draft(&account_id.key(&state)?, &chat_id, draft.as_ref())
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.set_draft(&acct, &chat_id, draft.as_ref())
 }
 
 /// Held while an account's messages are on their way out. One service being slow doesn't
@@ -253,7 +262,7 @@ pub async fn chat_react(state: State<'_, AppState>, account_id: AccountId, chat_
 /// Marks a chat read or unread, here and at the service.
 #[tauri::command]
 pub async fn chat_mark(state: State<'_, AppState>, account_id: AccountId, chat_id: String, unread: bool) -> Result<()> {
-    let acct = account_id.key(&state)?;
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
     // Here first, so a list on its way from the service doesn't undo it.
     state.chats.set_unread(&acct, &chat_id, unread)?;
     if let Err(e) = account_id.mark(&state, &chat_id, unread).await {
@@ -267,13 +276,15 @@ pub async fn chat_mark(state: State<'_, AppState>, account_id: AccountId, chat_i
 /// service has such a thing.
 #[tauri::command]
 pub async fn chat_done(state: State<'_, AppState>, account_id: AccountId, chat_id: String, done: bool) -> Result<()> {
-    state.chats.set_done(&account_id.key(&state)?, &chat_id, done)
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.set_done(&acct, &chat_id, done)
 }
 
 /// Puts a chat away until `wake_at` (milliseconds since 1970), or until somebody writes in it.
 #[tauri::command]
 pub async fn chat_snooze(state: State<'_, AppState>, account_id: AccountId, chat_id: String, wake_at: i64) -> Result<()> {
-    state.chats.snooze(&account_id.key(&state)?, &chat_id, wake_at)
+    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    state.chats.snooze(&acct, &chat_id, wake_at)
 }
 
 /// People whose name or address starts with `query`.
@@ -340,8 +351,12 @@ pub async fn chat_file(app: AppHandle, state: State<'_, AppState>, account_id: A
     let folder = crate::mail::folder_for_opening(&dir, &key);
     account_id.opened(&state, &chat_id, &message_id, &folder)?;
     let path = crate::mail::copy_for_opening(&dir, &key, &name, account_id.file(&state, &chat_id, &message_id)).await?;
-    // Again: the message can have gone while its file was coming, and then this must too.
-    account_id.opened(&state, &chat_id, &message_id, &folder)?;
+    // Again: the message can have gone while its file was coming, and then this must too. With
+    // the account gone as well there's nobody left to clear it up.
+    if let Err(e) = account_id.opened(&state, &chat_id, &message_id, &folder) {
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err(e);
+    }
     crate::commands::open_file(&app, &path, &name).await
 }
 

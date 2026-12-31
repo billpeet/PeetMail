@@ -17,13 +17,14 @@ use serde_json::Value;
 
 use super::model::{millis, Chat, Message, Outgoing, Reaction};
 use super::names;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0001_init.sql"),
     include_str!("../../migrations/chat/0002_snooze_search.sql"),
     include_str!("../../migrations/chat/0003_live.sql"),
     include_str!("../../migrations/chat/0004_whatsapp.sql"),
+    include_str!("../../migrations/chat/0005_whatsapp_gone.sql"),
 ];
 
 /// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
@@ -110,6 +111,10 @@ pub enum Known {
     UpTo(String),
 }
 
+/// SQL: the account (`?1`) is still here. Only an account that's the one place its messages
+/// are kept has to be asked: nothing may be stored for it once the user deleted them.
+const HERE: &str = "(?1 NOT LIKE '%:%' OR EXISTS (SELECT 1 FROM whatsapp WHERE acct = ?1))";
+
 fn open(path: &Path) -> Result<Option<Connection>> {
     let mut c = Connection::open(path)?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -185,6 +190,11 @@ fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Chat>> {
 
 /// The chats a query for `CHAT_COLS` finds, with the names of who's in them.
 fn chat_rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Chat>> {
+    Ok(chats_of(c, sql, p)?.into_iter().map(|c| c.1).collect())
+}
+
+/// The same, each with the account it's in.
+fn chats_of(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<(String, Chat)>> {
     let rows = c.prepare_cached(sql)?.query_map(p, |r| Ok((chat_row(r)?, r.get::<_, String>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut by_acct: HashMap<String, Names> = HashMap::new();
     let mut out = Vec::new();
@@ -197,7 +207,7 @@ fn chat_rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<
             }
             names::fill_chat(&mut chat, |id| who.name(c, id));
         }
-        out.push(chat);
+        out.push((acct, chat));
     }
     Ok(out)
 }
@@ -404,7 +414,7 @@ impl Store {
         }
         self.with(|c| {
             let tx = c.transaction()?;
-            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early"] {
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
             }
             tx.commit()?;
@@ -523,14 +533,15 @@ impl Store {
         })
     }
 
-    /// Snoozed chats whose time has come since the last call, unless somebody wrote sooner.
-    pub fn woken(&self, now: i64) -> Result<Vec<Chat>> {
+    /// Snoozed chats whose time has come since the last call, unless somebody wrote sooner, and
+    /// whose they are.
+    pub fn woken(&self, now: i64) -> Result<Vec<(String, Chat)>> {
         if self.unused() {
             return Ok(vec![]);
         }
         self.with(|c| {
             let due = "woke = 0 AND wake_at <= ?1";
-            let chats = chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE {due} AND COALESCE(theirs_at, 0) <= done_at ORDER BY wake_at"), [now])?;
+            let chats = chats_of(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE {due} AND COALESCE(theirs_at, 0) <= done_at ORDER BY wake_at"), [now])?;
             c.prepare_cached(&format!("UPDATE chats SET woke = 1 WHERE {due}"))?.execute([now])?;
             Ok(chats)
         })
@@ -758,7 +769,7 @@ impl Store {
     pub fn set_draft(&self, acct: &str, chat_id: &str, draft: Option<&Value>) -> Result<()> {
         self.with(|c| {
             match draft {
-                Some(d) => c.execute("INSERT OR REPLACE INTO drafts (acct, chat_id, json) VALUES (?1, ?2, ?3)", params![acct, chat_id, d.to_string()])?,
+                Some(d) => c.execute(&format!("INSERT OR REPLACE INTO drafts (acct, chat_id, json) SELECT ?1, ?2, ?3 WHERE {HERE}"), params![acct, chat_id, d.to_string()])?,
                 None => c.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?,
             };
             Ok(())
@@ -769,7 +780,11 @@ impl Store {
     pub fn queue(&self, acct: &str, chat_id: &str, id: &str, out: &Outgoing, now: i64) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
-            tx.execute("INSERT INTO outbox (id, acct, chat_id, at, json, state) VALUES (?1, ?2, ?3, ?4, ?5, 'queued')", params![id, acct, chat_id, now, serde_json::to_string(out)?])?;
+            // `?2` is the account.
+            let here = HERE.replace("?1", "?2");
+            if tx.execute(&format!("INSERT INTO outbox (id, acct, chat_id, at, json, state) SELECT ?1, ?2, ?3, ?4, ?5, 'queued' WHERE {here}"), params![id, acct, chat_id, now, serde_json::to_string(out)?])? == 0 {
+                return Err(AppError::Other("that account isn't here any more".into()));
+            }
             tx.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?;
             tx.commit()?;
             Ok(())
@@ -819,14 +834,9 @@ impl Store {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
             // Alone a copy would pass for the whole chat; with nothing cached the next look
-            // fetches it. One there's no other copy of is stored by the service itself, along
-            // with what only that knows about it; that stays as it is.
-            let keep: bool = tx.query_row(
-                &format!("SELECT CASE WHEN {COPIES} THEN EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)
-                    ELSE NOT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3) END FROM (SELECT ?1 AS acct)"),
-                [acct, chat_id, m.id.as_str()],
-                |r| r.get(0),
-            )?;
+            // fetches it. One there's no other copy of was stored by the service itself, or
+            // couldn't be because the account has gone: then nothing of it may come back.
+            let keep: bool = tx.query_row(&format!("SELECT {COPIES} AND EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2) FROM (SELECT ?1 AS acct)"), [acct, chat_id], |r| r.get(0))?;
             if keep {
                 save_messages(&tx, acct, chat_id, std::slice::from_ref(m))?;
             }
@@ -834,6 +844,10 @@ impl Store {
             Ok(())
         })?;
         self.edit_chat(acct, chat_id, |c| {
+            // An answer can be here before the confirmation of what it answers.
+            if millis(&c.last_at) > millis(&m.created_at) {
+                return;
+            }
             c.preview = preview.into();
             c.preview_mine = true;
             c.preview_event = false;
@@ -1037,7 +1051,7 @@ mod tests {
     #[test]
     fn a_snooze_reminds_once_unless_somebody_wrote_first() {
         let s = store();
-        let woken = |at| s.woken(at).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        let woken = |at| s.woken(at).unwrap().into_iter().map(|c| c.1.id).collect::<Vec<_>>();
         s.save_list(ME, &[chat("a", NOW, false, true), chat("b", NOW, false, true)], &[], NOW).unwrap();
         s.snooze(ME, "a", NOW + 100).unwrap();
         s.snooze(ME, "b", NOW + 100).unwrap();
@@ -1213,10 +1227,11 @@ mod tests {
         let kept = |acct| s.window(acct, "a", None).map(|w| (w.messages.len(), w.more)).unwrap();
         assert_eq!(s.prune(NOW + 6).unwrap(), 5);
         assert_eq!((kept(ME), kept(ONLY)), ((5, true), (10, false)));
-        // Nor is the first one sent in a chat, or a picture Teams' have crowded out.
+        // One that's sent is the service's to store: if it didn't, the account may be gone.
         s.save_list(ONLY, &[chat("new", NOW, false, false)], &[], NOW).unwrap();
         s.sent(ONLY, "new", "local", &msgs(1..2)[0], "hi").unwrap();
-        assert_eq!(s.window(ONLY, "new", None).unwrap().messages.len(), 1);
+        assert!(s.window(ONLY, "new", None).unwrap().messages.is_empty());
+        // Nor is a picture dropped that Teams' have crowded out.
         for (acct, used) in [(ONLY, 1), (ME, 2), (ME, 3)] {
             s.save_picture_within(acct, &used.to_string(), "image/png", &[0; 10], used, 15).unwrap();
         }

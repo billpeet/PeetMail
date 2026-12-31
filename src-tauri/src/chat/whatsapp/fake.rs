@@ -13,7 +13,7 @@ use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use super::db::{Called, Group, Incoming, Read};
+use super::db::{Called, Group, Incoming, Read, Span};
 use super::link::Session;
 use super::parse::Me;
 use super::wire::Ack;
@@ -275,7 +275,7 @@ async fn happen(s: &Arc<Session>, e: Happening) -> Result<()> {
         Happening::LoggedOut => s.stop("unlinked", super::link::UNLINKED, false),
         Happening::Banned { seconds } => s.banned(Duration::from_secs(seconds)),
         Happening::Limited => s.limited(),
-        Happening::Cleared { chat, until } => s.cleared(chat, until * 1000 + 999, false).await,
+        Happening::Cleared { chat, until } => s.cleared(chat, Span { through: until * 1000 + 999, with: vec![] }, false).await,
     }
     Ok(())
 }

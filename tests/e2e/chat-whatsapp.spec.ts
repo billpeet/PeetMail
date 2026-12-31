@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, snap, toasts, clickNotification } from "./fixtures";
-import { bubble, chatPages, chatRow, closeWindow, connected, open, openWindow, type App } from "./chatWindow";
+import { bubble, chatPages, chatRow, closeWindow, connected, hold, open, openWindow, type App } from "./chatWindow";
 import { killTree, launchApp } from "../harness/app.ts";
 import { SAM_CHAT } from "../harness/fake-chat.ts";
 import { FAMILY, HIDDEN, ME, NEWCOMER, ROSA, startFakeWhatsApp, TOM } from "../harness/fake-whatsapp.ts";
@@ -217,11 +217,15 @@ it("a chat goes on under the number once that's known, and a file goes when its 
   await phone.receive(HIDDEN, "It's May", { document: "Plan.pdf" });
   await open(w, HIDDEN);
   await w.getByTestId("chat-input").fill("Which M");
+  await w.getByTestId("chat-input").press("End");
   const may = "61400000005@s.whatsapp.net";
   await phone.happen({ type: "contact", id: may, name: "Aunt May", lid: HIDDEN });
   await expect(w.getByTestId("chat-thread")).toHaveAttribute("data-chat-id", may);
   await expect(chatRow(w, HIDDEN)).toHaveCount(0);
   await expect(w.getByTestId("chat-input")).toHaveValue("Which M");
+  // Still typing: none of it goes to the keys (a, m, e…).
+  await w.keyboard.type("ay, me or em?");
+  await expect(w.getByTestId("chat-input")).toHaveValue("Which May, me or em?");
 
   await bubble(w, "Plan.pdf").getByTestId("chat-attachment").click();
   const log = join(app.dataDir, "opened.txt");
@@ -327,6 +331,22 @@ it("Teams and WhatsApp share one list, and what's written goes where the chat is
   await expect(w.getByTestId("chat-new-result")).toContainText("Teams");
   await snap(w, testInfo, "whatsapp-combined-new");
   await w.keyboard.press("Escape");
+
+  // What Enter opens doesn't change when the slower service answers.
+  const kimberly = "61400000010@s.whatsapp.net";
+  await phone.happen({ type: "contact", id: kimberly, name: "Kimberly" });
+  const answer = hold(fake, /\/users/);
+  await w.keyboard.press("/");
+  await w.keyboard.type("kim");
+  const items = w.getByTestId("chat-jump-item");
+  await expect(items.filter({ hasText: "Kimberly" })).toHaveCount(1);
+  while ((await items.and(w.locator("[data-active=true]")).textContent())?.includes("Kimberly") === false) await w.keyboard.press("ArrowDown");
+  answer();
+  await expect(items.filter({ hasText: "Kim Lind" }).and(w.locator("[data-kind=person]"))).toHaveCount(1);
+  await expect(items.and(w.locator("[data-active=true]"))).toContainText("Kimberly");
+  await w.keyboard.press("Enter");
+  await expect(w.getByTestId("chat-thread")).toHaveAttribute("data-chat-id", kimberly);
+  await w.getByTestId("chat-messages").click();
 
   // One at a time with a, then all again.
   const seen = [];

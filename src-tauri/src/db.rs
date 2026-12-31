@@ -345,7 +345,8 @@ pub fn upsert_account(
     token_blob: &[u8],
 ) -> Result<Account> {
     let (id, oauth_app): (i64, String) = conn.query_row(
-        "INSERT INTO accounts (provider, email, display_name, token_blob) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO accounts (id, provider, email, display_name, token_blob)
+         VALUES (MAX(COALESCE((SELECT MAX(id) FROM accounts), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'account_id_floor'), 0)) + 1, ?1, ?2, ?3, ?4)
          ON CONFLICT (email) DO UPDATE SET display_name = excluded.display_name, token_blob = excluded.token_blob
          RETURNING id, oauth_app",
         params![provider, email, display_name, token_blob],
@@ -401,9 +402,16 @@ pub fn account_provider(conn: &Connection, account_id: i64) -> Result<String> {
 }
 
 pub fn delete_account(conn: &Connection, account_id: i64) -> Result<()> {
+    // Its number isn't given out again: what's still under way for it, or on screen in the chat
+    // window, mustn't become another account's.
+    conn.execute(
+        "INSERT INTO settings (key, value) SELECT 'account_id_floor', MAX(id) FROM accounts WHERE true
+         ON CONFLICT (key) DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+        [],
+    )?;
     conn.execute("DELETE FROM accounts WHERE id = ?1", [account_id])?;
-    // Account ids can be reused: a later account mustn't inherit this one's labels, folders
-    // or place in the history.
+    // It could be, before that: a later account mustn't inherit this one's labels, folders or
+    // place in the history.
     for prefix in crate::sync::LOCAL_PREFIXES {
         delete_setting(conn, &format!("{prefix}{account_id}"))?;
     }
@@ -1806,6 +1814,18 @@ mod tests {
         migrate(&mut c).unwrap();
         let response = |id: &str| c.query_row("SELECT response FROM event_view WHERE remote_id = ?1", [id], |r| r.get::<_, String>(0)).unwrap();
         assert_eq!((response("waiting").as_str(), response("old").as_str()), ("declined", "accepted"));
+    }
+
+    #[test]
+    fn a_removed_accounts_number_isnt_given_to_another() {
+        let mut c = Connection::open_in_memory().unwrap();
+        migrate(&mut c).unwrap();
+        let add = |c: &Connection, who: &str| upsert_account(c, "microsoft", who, None, b"t").unwrap().id;
+        let (a, b) = (add(&c, "a@x.com"), add(&c, "b@x.com"));
+        assert_eq!(add(&c, "a@x.com"), a, "signed in again, it's the same");
+        delete_account(&c, b).unwrap();
+        delete_account(&c, a).unwrap();
+        assert!(add(&c, "c@x.com") > b);
     }
 
     #[test]

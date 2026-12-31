@@ -117,14 +117,17 @@ fn learn(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()> {
     c.execute("UPDATE OR REPLACE reactions SET sender = ?3 WHERE acct = ?1 AND sender = ?2", [acct, &lid, &pn])?;
     let known = |id: &str| -> Result<bool> { Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM chats WHERE acct = ?1 AND id = ?2)", [acct, id], |r| r.get(0))?) };
     c.execute("UPDATE OR IGNORE early SET sender = ?3 WHERE acct = ?1 AND sender = ?2", [acct, &lid, &pn])?;
-    c.execute("UPDATE OR IGNORE set_up SET chat_id = ?3 WHERE acct = ?1 AND chat_id = ?2", [acct, &lid, &pn])?;
-    if !known(&lid)? {
-        return Ok(());
-    }
+    // What's kept about a chat that isn't here yet moves as well.
+    c.execute("INSERT INTO cleared (acct, chat_id, through) SELECT acct, ?3, through FROM cleared WHERE acct = ?1 AND chat_id = ?2 ON CONFLICT DO UPDATE SET through = MAX(through, excluded.through)", [acct, &lid, &pn])?;
+    c.execute("DELETE FROM cleared WHERE acct = ?1 AND chat_id = ?2", [acct, &lid])?;
+    let listed = known(&lid)?;
     // Both halves may have the same message; the one under the number stays.
-    for table in ["messages", "reactions", "drafts", "early", "set_up", "opened"] {
+    for table in ["early", "set_up", "removed", "messages", "reactions", "drafts", "opened"] {
         c.execute(&format!("UPDATE OR IGNORE {table} SET chat_id = ?3 WHERE acct = ?1 AND chat_id = ?2"), [acct, &lid, &pn])?;
         c.execute(&format!("DELETE FROM {table} WHERE acct = ?1 AND chat_id = ?2"), [acct, &lid])?;
+    }
+    if !listed {
+        return Ok(());
     }
     c.execute("UPDATE outbox SET chat_id = ?3 WHERE acct = ?1 AND chat_id = ?2", [acct, &lid, &pn])?;
     c.execute(
@@ -272,6 +275,13 @@ fn drop_picture(c: &Connection, acct: &str, chat: &str, id: &str) -> Result<()> 
     Ok(())
 }
 
+/// A message that was cleared or deleted on the phone, whichever got here first. `at` in
+/// milliseconds.
+fn is_gone(c: &Connection, acct: &str, chat: &str, id: &str, at: i64) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM cleared WHERE acct = ?1 AND chat_id = ?2 AND through >= ?4) OR EXISTS (SELECT 1 FROM removed WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3)";
+    Ok(c.prepare_cached(sql)?.query_row(params![acct, chat, id, at], |r| r.get(0))?)
+}
+
 /// Puts one message where it belongs. Returns its chat if that changed.
 fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<String>> {
     for (lid, pn) in &m.aliases {
@@ -285,16 +295,17 @@ fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<S
         call(c, acct, &Called { id: sender.clone(), saved: None, push: m.push_name.clone() })?;
     }
     let said = parse::read(&m.message, &format!("{chat}/{}", m.id), me);
+    let vanish = m.vanish.or_else(|| m.message.get_ephemeral_expiration()).filter(|s| *s > 0);
+    let expires_at = vanish.map(|s| (m.at + i64::from(s)) * 1000);
+    let shows = matches!(said, Said::Content(_)) && expires_at.is_none_or(|at| at > crate::chat::now());
     // Something was shown in its place, and it turns out there's nothing to show.
-    let waited = !matches!(said, Said::Content(_)) && c.prepare_cached("DELETE FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3 AND sender = ?4 AND raw IS NULL")?.execute([acct, &chat, &m.id, &sender])? > 0;
+    let waited = !shows && c.prepare_cached("DELETE FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3 AND sender = ?4 AND raw IS NULL")?.execute([acct, &chat, &m.id, &sender])? > 0;
     let gone = waited.then(|| chat.clone());
     match said {
         Said::Nothing => return Ok(gone),
         Said::Content(content) => {
-            let vanish = m.vanish.or_else(|| m.message.get_ephemeral_expiration()).filter(|s| *s > 0);
-            let expires_at = vanish.map(|s| (m.at + i64::from(s)) * 1000);
-            if expires_at.is_some_and(|at| at <= crate::chat::now()) {
-                return Ok(None);
+            if !shows || is_gone(c, acct, &chat, &m.id, m.at * 1000)? {
+                return Ok(gone);
             }
             list(c, acct, &chat, &address)?;
             let at = moment(c, acct, &chat, m.at)?;
@@ -325,8 +336,8 @@ fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<S
                 }
             }
         }
-        Said::React { id, emoji } => {
-            react(c, acct, &chat, &id, &sender, &emoji, m.at)?;
+        Said::React { id, emoji, at } => {
+            react(c, acct, &chat, &id, &sender, &emoji, at.unwrap_or(m.at * 1000))?;
             return Ok(Some(chat));
         }
         Said::Vanish(seconds) => {
@@ -415,16 +426,21 @@ fn vanishing(seconds: u32) -> String {
 }
 
 fn happened(c: &Connection, acct: &str, chat: &str, id: &str, second: i64, who: &str, text: String) -> Result<bool> {
+    if is_gone(c, acct, chat, id, second * 1000)? {
+        return Ok(false);
+    }
     let at = moment(c, acct, chat, second)?;
     let message = parse::message(parse::event(text), id.into(), who, false, at);
     insert(c, acct, &Row { chat, message: &message, at, who: None, raw: Some(&[]), expires_at: None })
 }
 
+/// `at` in milliseconds.
 fn react(c: &Connection, acct: &str, chat: &str, id: &str, who: &str, emoji: &str, at: i64) -> Result<()> {
-    // One taken back stays, empty, so an older one that comes late doesn't return.
+    // One taken back stays, empty, so an older one that comes late doesn't return. At the same
+    // moment, taking it back came last.
     c.prepare_cached(
         "INSERT INTO reactions (acct, chat_id, message_id, sender, emoji, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT DO UPDATE SET emoji = excluded.emoji, at = excluded.at WHERE excluded.at >= at",
+         ON CONFLICT DO UPDATE SET emoji = excluded.emoji, at = excluded.at WHERE excluded.at > at OR (excluded.at = at AND (excluded.emoji = '' OR emoji <> ''))",
     )?
     .execute(params![acct, chat, id, who, emoji, at])?;
     Ok(())
@@ -449,12 +465,14 @@ fn edited(raw: &[u8], new: wa::Message) -> wa::Message {
 }
 
 /// Somebody else wrote: it's unread until it isn't. I wrote, here or on the phone: I've read
-/// what came before.
-fn mark_new(c: &Connection, acct: &str, chat: &str, mine: bool) -> Result<()> {
-    if mine {
-        change_chat(c, acct, chat, |c| c.unread = false)?;
-        c.execute("UPDATE chats SET read_at = last_at WHERE acct = ?1 AND id = ?2", [acct, chat])?;
-        return Ok(());
+/// what came before, and nothing after.
+fn mark_new(c: &Connection, acct: &str, chat: &str, mine: Option<&str>) -> Result<()> {
+    if let Some(id) = mine {
+        c.execute(
+            "UPDATE chats SET read_at = MAX(COALESCE(read_at, 0), (SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3)) WHERE acct = ?1 AND id = ?2 AND EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3)",
+            [acct, chat, id],
+        )?;
+        return mark_read(c, acct, chat);
     }
     let new: bool = c.query_row("SELECT COALESCE(theirs_at > COALESCE(read_at, 0), 0) FROM chats WHERE acct = ?1 AND id = ?2", [acct, chat], |r| r.get(0))?;
     if new { change_chat(c, acct, chat, |c| c.unread = true) } else { Ok(()) }
@@ -501,6 +519,9 @@ fn past(c: &Connection, acct: &str, me: &Me, chat: &str, address: &str, w: &wa::
                 if matches!(amend(c, acct, me, chat, "", true, Said::Revoke { id: id.clone() })?, Amended::Yes) {
                     return Ok(());
                 }
+                if is_gone(c, acct, chat, &id, at * 1000)? {
+                    return Ok(());
+                }
                 let (who, at) = (canon(c, acct, &sender)?, moment(c, acct, chat, at)?);
                 let message = Message { deleted: true, ..parse::message(content, id.clone(), &who, from_me, at) };
                 insert(c, acct, &Row { chat, message: &message, at, who: Some((&who, &sender)), raw: Some(&[]), expires_at: None })?;
@@ -511,7 +532,7 @@ fn past(c: &Connection, acct: &str, me: &Me, chat: &str, address: &str, w: &wa::
         let Some(k) = r.key.as_option() else { continue };
         let who = if k.from_me == Some(true) { me.pn.clone() } else { k.participant.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| address.to_string()) };
         if let Some(emoji) = r.text.as_deref().filter(|t| !t.is_empty()) {
-            react(c, acct, chat, &id, &canon(c, acct, &who)?, &crate::chat::names::plain(emoji), r.sender_timestamp_ms.unwrap_or(0) / 1000)?;
+            react(c, acct, chat, &id, &canon(c, acct, &who)?, &crate::chat::names::plain(emoji), r.sender_timestamp_ms.unwrap_or(0))?;
         }
     }
     Ok(())
@@ -547,7 +568,8 @@ fn settle(c: &Connection, acct: &str, chat: &str, new: bool, h: &wa::Conversatio
         c.execute("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2", params![acct, chat, v])?;
     }
     if !new {
-        return Ok(());
+        // Known from before, and something came while the phone wasn't linked.
+        return if unread > 0 { mark_new(c, acct, chat, None) } else { Ok(()) };
     }
     let waiting = unread > 0 || h.marked_as_unread == Some(true);
     change_chat(c, acct, chat, |c| c.unread = waiting)?;
@@ -562,11 +584,32 @@ fn settle(c: &Connection, acct: &str, chat: &str, new: bool, h: &wa::Conversatio
     Ok(())
 }
 
+/// How far something done on the phone goes. WhatsApp's times are whole seconds, so for the
+/// last one it names the messages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Span {
+    /// Everything up to and with this, in milliseconds.
+    pub through: i64,
+    /// And these, from the second after.
+    pub with: Vec<String>,
+}
+
+impl Span {
+    /// The last of its messages that's here, or the time it goes to.
+    fn end(&self, c: &Connection, acct: &str, chat: &str) -> Result<i64> {
+        let mut end = self.through;
+        for id in &self.with {
+            let at: Option<i64> = c.query_row("SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat, id], |r| r.get(0)).optional()?;
+            end = end.max(at.unwrap_or(0));
+        }
+        Ok(end)
+    }
+}
+
 /// How far a chat was read on the phone.
 pub enum Read {
     These(Vec<String>),
-    /// Milliseconds since 1970.
-    Until(i64),
+    Until(Span),
 }
 
 /// What tells one part of the history from another: chat, sender and id of its announcement.
@@ -683,7 +726,7 @@ impl Store {
                 let Some(chat) = receive(&tx, acct, me, m)? else { continue };
                 freshen(&tx, acct, &chat)?;
                 if matches!(parse::read(&m.message, "", me), Said::Content(_)) {
-                    mark_new(&tx, acct, &chat, m.from_me)?;
+                    mark_new(&tx, acct, &chat, m.from_me.then_some(m.id.as_str()))?;
                     // What's answered here goes the way the chat does.
                     if let Some(v) = m.vanish.or_else(|| m.message.get_ephemeral_expiration()).filter(|v| *v > 0) {
                         tx.execute("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2", params![acct, chat, v])?;
@@ -768,6 +811,11 @@ impl Store {
                 }
                 let empty: bool = tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, &chat], |r| r.get(0))?;
                 if empty {
+                    // For when there is something in it.
+                    let vanish = conv.ephemeral_expiration.filter(|v| *v > 0);
+                    if muted_there(conv).0 || vanish.is_some() {
+                        set_up(&tx, acct, &chat, muted_there(conv), vanish)?;
+                    }
                     tx.execute("DELETE FROM chats WHERE acct = ?1 AND id = ?2", [acct, &chat])?;
                 } else {
                     settle(&tx, acct, &chat, new == Some(true), conv)?;
@@ -787,6 +835,9 @@ impl Store {
             let Some(address) = bare(&m.chat) else { return Ok(None) };
             let (chat, author) = (canon(&tx, acct, &address)?, if m.from_me { me.pn.clone() } else { bare(&m.sender).unwrap_or_else(|| m.sender.clone()) });
             let who = canon(&tx, acct, &author)?;
+            if is_gone(&tx, acct, &chat, &m.id, m.at * 1000)? {
+                return Ok(None);
+            }
             list(&tx, acct, &chat, &address)?;
             let at = moment(&tx, acct, &chat, m.at)?;
             let content = if once { Content::note(parse::VIEW_ONCE) } else { Content::note("Waiting for this message. It can take a while; it's on your phone.") };
@@ -795,7 +846,7 @@ impl Store {
                 return Ok(None);
             }
             freshen(&tx, acct, &chat)?;
-            mark_new(&tx, acct, &chat, m.from_me)?;
+            mark_new(&tx, acct, &chat, m.from_me.then_some(m.id.as_str()))?;
             tx.commit()?;
             Ok(Some(chat))
         })
@@ -859,17 +910,13 @@ impl Store {
     pub fn wa_read(&self, acct: &str, chat: &str, read: &Read) -> Result<Option<String>> {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
-            let mut through: Option<i64> = None;
-            match read {
-                Read::Until(t) => through = Some(*t),
-                Read::These(ids) => {
-                    for id in ids {
-                        let at: Option<i64> = c.query_row("SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, &chat, id], |r| r.get(0)).optional()?;
-                        through = through.max(at);
-                    }
-                }
+            let through = match read {
+                Read::Until(span) => span.end(c, acct, &chat)?,
+                Read::These(ids) => Span { through: 0, with: ids.clone() }.end(c, acct, &chat)?,
+            };
+            if through == 0 {
+                return Ok(None);
             }
-            let Some(through) = through else { return Ok(None) };
             c.execute("UPDATE chats SET read_at = MAX(COALESCE(read_at, 0), ?3), receipted_at = MAX(COALESCE(receipted_at, 0), ?3) WHERE acct = ?1 AND id = ?2", params![acct, chat, through])?;
             mark_read(c, acct, &chat)?;
             Ok(Some(chat))
@@ -887,6 +934,7 @@ impl Store {
             let tx = begin(c, acct)?;
             let chat = canon(&tx, acct, chat)?;
             forget_messages(&tx, "acct = ?1 AND chat_id = ?2 AND id = ?3", params![acct, chat, id])?;
+            tx.execute("INSERT OR IGNORE INTO removed (acct, chat_id, message_id) VALUES (?1, ?2, ?3)", [acct, &chat, id])?;
             freshen(&tx, acct, &chat)?;
             tx.commit()?;
             crate::chat::store::erase(c);
@@ -894,13 +942,20 @@ impl Store {
         })
     }
 
-    /// A chat emptied on the phone, or with `whole` deleted there. What came after that,
-    /// from `until` on, stays: this is the only copy.
-    pub fn wa_clear(&self, acct: &str, chat: &str, until: i64, whole: bool) -> Result<String> {
+    /// A chat emptied on the phone, or with `whole` deleted there. What came after that stays:
+    /// this is the only copy.
+    pub fn wa_clear(&self, acct: &str, chat: &str, span: &Span, whole: bool) -> Result<String> {
         self.with(|c| {
             let tx = begin(c, acct)?;
             let chat = canon(&tx, acct, chat)?;
-            forget_messages(&tx, "acct = ?1 AND chat_id = ?2 AND at <= ?3", params![acct, chat, until])?;
+            // Never into the future, by a phone whose clock is ahead: what's still to come isn't cleared.
+            let through = span.through.min(crate::chat::now());
+            forget_messages(&tx, "acct = ?1 AND chat_id = ?2 AND at <= ?3", params![acct, chat, through])?;
+            tx.execute("INSERT INTO cleared (acct, chat_id, through) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET through = MAX(through, excluded.through)", params![acct, chat, through])?;
+            for id in &span.with {
+                forget_messages(&tx, "acct = ?1 AND chat_id = ?2 AND id = ?3", params![acct, chat, id])?;
+                tx.execute("INSERT OR IGNORE INTO removed (acct, chat_id, message_id) VALUES (?1, ?2, ?3)", [acct, &chat, id])?;
+            }
             let left: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, &chat], |r| r.get(0))?;
             if whole && !left {
                 tx.execute("DELETE FROM chats WHERE acct = ?1 AND id = ?2", [acct, &chat])?;
@@ -915,9 +970,10 @@ impl Store {
     }
 
     /// Put away on the phone, as it was then.
-    pub fn wa_archived(&self, acct: &str, chat: &str, until: i64) -> Result<String> {
+    pub fn wa_archived(&self, acct: &str, chat: &str, span: &Span) -> Result<String> {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
+            let until = span.end(c, acct, &chat)?;
             c.execute("UPDATE chats SET done_at = ?3, wake_at = NULL, woke = 0 WHERE acct = ?1 AND id = ?2", params![acct, chat, until])?;
             Ok(chat)
         })
@@ -925,10 +981,12 @@ impl Store {
 
     pub fn wa_muted(&self, acct: &str, chat: &str, muting: (bool, Option<i64>)) -> Result<String> {
         self.with(|c| {
-            let chat = canon(c, acct, chat)?;
+            let c = begin(c, acct)?;
+            let chat = canon(&c, acct, chat)?;
             if c.execute("UPDATE chats SET muted = ?3, muted_until = ?4 WHERE acct = ?1 AND id = ?2", params![acct, chat, muting.0, muting.1])? == 0 {
-                set_up(c, acct, &chat, muting, None)?;
+                set_up(&c, acct, &chat, muting, None)?;
             }
+            c.commit()?;
             Ok(chat)
         })
     }
@@ -958,7 +1016,9 @@ impl Store {
     pub fn wa_part(&self, session: i64, k: &PartKey, data: &[u8]) -> Result<()> {
         self.with_care(|c| {
             c.execute("INSERT OR IGNORE INTO history_parts (session, chat, sender, id, data) SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM whatsapp WHERE id = ?1)", params![session, k.0, k.1, k.2, data])?;
-            Ok(())
+            // Saying yes means it's kept: not for a session that's gone, or another part by that name.
+            let kept: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM history_parts WHERE session = ?1 AND chat = ?2 AND sender = ?3 AND id = ?4 AND data = ?5)", params![session, k.0, k.1, k.2, data], |r| r.get(0))?;
+            if kept { Ok(()) } else { Err(crate::error::AppError::Other("that part of the history can't be kept".into())) }
         })
     }
 
@@ -969,13 +1029,22 @@ impl Store {
         })
     }
 
-    /// Those that never got in, to try again. A few times: what's wrong may be the part.
+    /// Those that never got in, to try again.
     pub fn wa_parts(&self, session: i64) -> Result<Vec<(PartKey, Vec<u8>)>> {
         self.with(|c| {
-            c.execute("DELETE FROM history_parts WHERE session = ?1 AND tries >= 3", [session])?;
-            let mut q = c.prepare("UPDATE history_parts SET tries = tries + 1 WHERE session = ?1 RETURNING chat, sender, id, data")?;
+            let mut q = c.prepare("SELECT chat, sender, id, data FROM history_parts WHERE session = ?1 ORDER BY rowid")?;
             let rows = q.query_map([session], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
             Ok(rows)
+        })
+    }
+
+    /// One is about to be tried again. False when that's been done often enough: what's wrong
+    /// is the part, and it's given up. Counted first, in case it's what brings PeetMail down.
+    pub fn wa_part_tried(&self, session: i64, k: &PartKey) -> Result<bool> {
+        self.with(|c| {
+            let key = params![session, k.0, k.1, k.2];
+            c.execute("UPDATE history_parts SET tries = tries + 1 WHERE session = ?1 AND chat = ?2 AND sender = ?3 AND id = ?4", key)?;
+            Ok(c.execute("DELETE FROM history_parts WHERE session = ?1 AND chat = ?2 AND sender = ?3 AND id = ?4 AND tries > 10", key)? == 0)
         })
     }
 
@@ -1065,31 +1134,47 @@ impl Store {
         })
     }
 
-    /// The id a group knows somebody by: some use numbers, newer ones hide them.
-    pub fn wa_author(&self, acct: &str, chat: &str, who: &str) -> Result<String> {
+    /// The id a group knows somebody by: some use numbers, newer ones hide them. `hides`: which
+    /// this one is, if that's known. None when it hides them and there's only a number to go by.
+    pub fn wa_author(&self, acct: &str, chat: &str, who: &str, hides: Option<bool>) -> Result<Option<String>> {
         self.with(|c| {
+            if let Some(hides) = hides {
+                if who.ends_with("@lid") || !hides {
+                    return Ok(Some(who.to_string()));
+                }
+                return Ok(c.query_row("SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2", [acct, who], |r| r.get(0)).optional()?);
+            }
             let own: Option<String> =
                 c.query_row("SELECT author FROM messages WHERE acct = ?1 AND chat_id = ?2 AND sender = ?3 AND author IS NOT NULL ORDER BY at DESC LIMIT 1", [acct, chat, who], |r| r.get(0)).optional()?;
-            if let Some(own) = own {
+            if own.is_some() {
                 return Ok(own);
             }
             let hides: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND author LIKE '%@lid')", [acct, chat], |r| r.get(0))?;
             let lid = c.query_row("SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2", [acct, who], |r| r.get(0)).optional()?;
-            Ok(lid.filter(|_| hides).unwrap_or_else(|| who.to_string()))
+            Ok(Some(lid.filter(|_| hides).unwrap_or_else(|| who.to_string())))
         })
     }
 
     /// The id a chat knows me by. In a group that hides numbers, using mine would give it away:
-    /// it goes by how the others are addressed, and hides it when there's nothing to go by.
-    pub fn wa_self_in(&self, acct: &str, me: &Me, chat: &str, address: &str) -> Result<String> {
-        let Some(lid) = &me.lid else { return Ok(me.pn.clone()) };
+    /// without `hides` it goes by how the others are addressed, and hides it when there's
+    /// nothing to go by. None when it should be hidden and isn't known.
+    pub fn wa_self_in(&self, acct: &str, me: &Me, chat: &str, address: &str, hides: Option<bool>) -> Result<Option<String>> {
+        let hidden = |hides: bool| if hides { me.lid.clone() } else { Some(me.pn.clone()) };
         if !address.ends_with("@g.us") {
-            return Ok(if address.ends_with("@lid") { lid.clone() } else { me.pn.clone() });
+            return Ok(hidden(address.ends_with("@lid")));
+        }
+        if let Some(hides) = hides {
+            return Ok(hidden(hides));
         }
         self.with(|c| {
             let other: Option<String> = c.query_row("SELECT author FROM messages WHERE acct = ?1 AND chat_id = ?2 AND sender <> ?3 AND author IS NOT NULL ORDER BY at DESC LIMIT 1", [acct, chat, &me.pn], |r| r.get(0)).optional()?;
-            Ok(if other.is_some_and(|o| !o.ends_with("@lid")) { me.pn.clone() } else { lid.clone() })
+            Ok(hidden(other.is_none_or(|o| o.ends_with("@lid"))))
         })
+    }
+
+    /// Whether nobody but me has written in a chat.
+    pub fn wa_unanswered(&self, acct: &str, chat: &str) -> Result<bool> {
+        self.with(|c| Ok(c.query_row("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND sender <> COALESCE((SELECT id FROM me WHERE acct = ?1), ''))", [acct, chat], |r| r.get(0))?))
     }
 
     /// Messages the others should hear I've read, by who wrote them, and through when.
@@ -1120,10 +1205,16 @@ impl Store {
         })
     }
 
-    pub fn wa_react(&self, acct: &str, chat: &str, id: &str, emoji: &str) -> Result<()> {
+    /// My reaction, given here: it replaces the one there was, whatever the clocks say. `at`:
+    /// when WhatsApp took it, in seconds.
+    pub fn wa_react(&self, acct: &str, chat: &str, id: &str, emoji: &str, at: Option<i64>) -> Result<()> {
         self.with(|c| {
+            let c = begin(c, acct)?;
             let me: String = c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0))?;
-            react(c, acct, chat, id, &me, emoji, crate::chat::now() / 1000)
+            c.execute("DELETE FROM reactions WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3 AND sender = ?4", [acct, chat, id, &me])?;
+            react(&c, acct, chat, id, &me, emoji, at.map_or_else(crate::chat::now, |t| t * 1000))?;
+            c.commit()?;
+            Ok(())
         })
     }
 
@@ -1150,7 +1241,7 @@ impl Store {
     /// Lists a chat with somebody, at the top of the inbox.
     pub fn wa_open(&self, acct: &str, person: &str) -> Result<String> {
         self.with(|c| {
-            let tx = c.transaction()?;
+            let tx = begin(c, acct)?;
             let id = canon(&tx, acct, person)?;
             if list(&tx, acct, &id, person)? {
                 let now = crate::chat::now();
@@ -1502,16 +1593,16 @@ mod tests {
         let t = now();
         get(&s, &[msg(SAM, SAM, "1", t - 100, text("old")), msg(SAM, SAM, "2", t, text("new"))]);
         let until = (t - 100) * 1000 + 999;
-        s.wa_read(ACCT, SAM, &Read::Until(until)).unwrap();
-        s.wa_archived(ACCT, SAM, until).unwrap();
+        s.wa_read(ACCT, SAM, &Read::Until(Span { through: until, with: vec![] })).unwrap();
+        s.wa_archived(ACCT, SAM, &Span { through: until, with: vec![] }).unwrap();
         assert!(chat(&s, SAM).unread && !chat(&s, SAM).done);
-        s.wa_clear(ACCT, SAM, until, true).unwrap();
+        s.wa_clear(ACCT, SAM, &Span { through: until, with: vec![] }, true).unwrap();
         assert_eq!((shown(&s, SAM), chat(&s, SAM).preview), (vec!["new".into()], "new".into()));
-        s.wa_archived(ACCT, SAM, t * 1000 + 999).unwrap();
+        s.wa_archived(ACCT, SAM, &Span { through: t * 1000 + 999, with: vec![] }).unwrap();
         assert!(chat(&s, SAM).done);
-        s.wa_clear(ACCT, SAM, t * 1000 + 999, false).unwrap();
+        s.wa_clear(ACCT, SAM, &Span { through: t * 1000 + 999, with: vec![] }, false).unwrap();
         assert_eq!((shown(&s, SAM).len(), chat(&s, SAM).preview), (0, String::new()), "emptied, and still listed");
-        s.wa_clear(ACCT, SAM, t * 1000 + 999, true).unwrap();
+        s.wa_clear(ACCT, SAM, &Span { through: t * 1000 + 999, with: vec![] }, true).unwrap();
         assert!(s.chats(ACCT).unwrap().is_empty());
     }
 
@@ -1573,6 +1664,14 @@ mod tests {
         get(&s, &[msg(CREW, SAM, "1", now(), text("hi")), msg(KIM, KIM, "2", now(), text("hi"))]);
         assert!(chat(&s, CREW).muted && chat(&s, KIM).muted && s.tell(ACCT, 0).unwrap().is_empty());
         assert_eq!(s.wa_address(ACCT, CREW).unwrap().1, 86_400);
+        // One whose messages have all disappeared by now is as good as empty.
+        let mut over = conversation("777@g.us", 0, vec![past("1", Some(SAM), now() - 900_000, text("gone"))]);
+        let m = over.messages[0].message.as_option_mut().unwrap();
+        (m.ephemeral_start_timestamp, m.ephemeral_duration) = (m.message_timestamp, Some(60));
+        over.ephemeral_expiration = Some(3600);
+        s.wa_history(ACCT, &me(), &built!(wa::HistorySync { conversations: vec![over] })).unwrap();
+        assert_eq!(s.wa_open(ACCT, "777@g.us").unwrap(), "777@g.us");
+        assert_eq!(s.wa_address(ACCT, "777@g.us").unwrap().1, 3600);
         // A chat's timer is learned from what's written in it as well.
         get(&s, &[Incoming { vanish: Some(604_800), ..msg(SAM, SAM, "3", now(), text("hi")) }]);
         assert_eq!(s.wa_address(ACCT, SAM).unwrap().1, 604_800);
@@ -1582,7 +1681,7 @@ mod tests {
     fn my_number_stays_out_of_groups_that_hide_them() {
         let s = store();
         let t = now();
-        let own = |chat: &str| s.wa_self_in(ACCT, &me(), chat, chat).unwrap();
+        let own = |chat: &str| s.wa_self_in(ACCT, &me(), chat, chat, None).unwrap().unwrap();
         assert_eq!((own(CREW).as_str(), own(SAM).as_str(), own(SAM_LID).as_str()), ("111@lid", ME, "111@lid"));
         get(&s, &[msg(CREW, SAM, "1", t, text("hi"))]);
         assert_eq!(own(CREW), ME, "everybody goes by their number here");
@@ -1590,6 +1689,14 @@ mod tests {
         assert_eq!(own(CREW), "111@lid");
         let mine = s.wa_original(ACCT, CREW, "3").unwrap().unwrap();
         assert!(mine.mine && mine.author == "111@lid", "as it was sent");
+        // What the group says of itself goes before what was written in it.
+        assert_eq!(s.wa_self_in(ACCT, &me(), CREW, CREW, Some(false)).unwrap().unwrap(), ME);
+        let nobody = Me { lid: None, ..me() };
+        assert_eq!(s.wa_self_in(ACCT, &nobody, CREW, CREW, Some(true)).unwrap(), None, "rather not at all");
+        assert_eq!(s.wa_author(ACCT, CREW, KIM, Some(true)).unwrap(), None);
+        s.wa_call(ACCT, &[], &[("333@lid".into(), KIM.into())]).unwrap();
+        assert_eq!(s.wa_author(ACCT, CREW, KIM, Some(true)).unwrap().unwrap(), "333@lid");
+        assert_eq!(s.wa_author(ACCT, CREW, KIM, Some(false)).unwrap().unwrap(), KIM);
     }
 
     #[test]
@@ -1629,7 +1736,7 @@ mod tests {
         s.forget(ACCT).unwrap();
         assert!(s.wa_history(ACCT, &me(), &h).is_err());
         assert!(s.wa_receive(ACCT, &me(), &[msg(SAM, SAM, "2", now(), text("late"))]).is_err());
-        s.wa_part(id, &("c".into(), "s".into(), "j".into()), b"x").unwrap();
+        assert!(s.wa_part(id, &("c".into(), "s".into(), "j".into()), b"x").is_err());
         for table in ["chats", "messages", "people", "aliases", "early", "history_parts"] {
             let n: i64 = s.with(|c| Ok(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)).unwrap();
             assert_eq!(n, 0, "{table}");
@@ -1655,10 +1762,155 @@ mod tests {
             s.wa_part(id, &key(n), n.as_bytes()).unwrap();
         }
         s.wa_part_done(id, &key("1")).unwrap();
-        for _ in 0..3 {
+        // Starting up doesn't count, however often: only trying does.
+        for _ in 0..20 {
             assert_eq!(s.wa_parts(id).unwrap(), [(key("2"), b"2".to_vec())]);
         }
-        assert!(s.wa_parts(id).unwrap().is_empty(), "not for ever");
+        for _ in 0..10 {
+            assert!(s.wa_part_tried(id, &key("2")).unwrap());
+        }
+        assert!(!s.wa_part_tried(id, &key("2")).unwrap() && s.wa_parts(id).unwrap().is_empty(), "not for ever");
+    }
+
+    #[test]
+    fn a_part_of_the_history_isnt_accepted_unless_its_kept() {
+        let s = store();
+        let id = s.wa_accounts().unwrap()[0].id;
+        let key = ("c".to_string(), "s".to_string(), "1".to_string());
+        s.wa_part(id, &key, b"one").unwrap();
+        s.wa_part(id, &key, b"one").unwrap();
+        assert!(s.wa_part(id, &key, b"another").is_err());
+        assert!(s.wa_part(id + 1, &key, b"one").is_err(), "a session that's gone");
+    }
+
+    #[test]
+    fn what_was_cleared_or_deleted_stays_gone_when_its_history_comes_after() {
+        let s = store();
+        let t = now();
+        let all = |s: &Store| {
+            let h = built!(wa::HistorySync { conversations: vec![conversation(SAM, 0, vec![past("1", None, t - 100, text("cleared")), past("2", None, t - 50, text("deleted")), past("3", None, t, text("stays"))])] });
+            s.wa_history(ACCT, &me(), &h).unwrap();
+        };
+        // By the id it had then, too: the number comes later.
+        s.wa_clear(ACCT, SAM_LID, &Span { through: (t - 100) * 1000 + 999, with: vec![] }, false).unwrap();
+        s.wa_delete(ACCT, SAM_LID, "2").unwrap();
+        s.wa_call(ACCT, &[], &[(SAM_LID.into(), SAM.into())]).unwrap();
+        all(&s);
+        assert_eq!(shown(&s, SAM), ["stays"]);
+        get(&s, &[msg(SAM, SAM, "1", t - 100, text("cleared")), msg(SAM, SAM, "4", t + 1, text("new"))]);
+        assert_eq!(shown(&s, SAM), ["stays", "new"]);
+        // Gone from here with the account, that as well.
+        s.forget(ACCT).unwrap();
+        all(&s);
+        assert_eq!(shown(&s, SAM).len(), 3);
+    }
+
+    #[test]
+    fn of_two_in_the_second_a_chat_was_cleared_only_the_one_meant_goes() {
+        let s = store();
+        let t = now();
+        let meant = Span { through: t * 1000 - 1, with: vec!["1".into()] };
+        get(&s, &[msg(SAM, SAM, "0", t - 5, text("before")), msg(SAM, SAM, "1", t, text("last seen")), msg(SAM, SAM, "2", t, text("a moment later"))]);
+        s.wa_read(ACCT, SAM, &Read::Until(meant.clone())).unwrap();
+        s.wa_archived(ACCT, SAM, &meant).unwrap();
+        assert!(chat(&s, SAM).unread && !chat(&s, SAM).done);
+        s.wa_clear(ACCT, SAM, &meant, true).unwrap();
+        assert_eq!(shown(&s, SAM), ["a moment later"]);
+        // The phone's clock is ten minutes fast.
+        s.wa_clear(ACCT, SAM, &Span { through: (t + 600) * 1000, with: vec![] }, false).unwrap();
+        get(&s, &[msg(SAM, SAM, "3", t + 5, text("just now"))]);
+        assert_eq!(shown(&s, SAM), ["just now"]);
+    }
+
+    #[test]
+    fn a_change_that_came_under_a_hidden_id_finds_its_message_under_the_number() {
+        let s = store();
+        let t = now();
+        get(&s, &[msg(SAM_LID, SAM_LID, "r", t, revoke("1"))]);
+        s.wa_call(ACCT, &[], &[(SAM_LID.into(), SAM.into())]).unwrap();
+        get(&s, &[msg(SAM, SAM, "1", t - 5, text("regretted"))]);
+        assert_eq!(shown(&s, SAM), ["(deleted)"]);
+    }
+
+    #[test]
+    fn my_message_reads_what_came_before_it_and_not_after() {
+        let s = store();
+        let t = now();
+        get(&s, &[msg(SAM, SAM, "1", t - 9, text("coming?")), msg(SAM, SAM, "3", t, text("hurry up"))]);
+        // Confirmed late, or recovered from the phone.
+        get(&s, &[msg(SAM, ME, "2", t - 5, text("yes"))]);
+        assert_eq!((chat(&s, SAM).unread, chat(&s, SAM).preview.as_str()), (true, "hurry up"));
+        let mine = s.message(ACCT, SAM, "2").unwrap().unwrap();
+        s.sent(ACCT, SAM, "local", &mine, "yes").unwrap();
+        assert_eq!((chat(&s, SAM).unread, chat(&s, SAM).preview.as_str()), (true, "hurry up"));
+        get(&s, &[msg(SAM, ME, "4", t + 1, text("on my way"))]);
+        assert!(!chat(&s, SAM).unread);
+    }
+
+    #[test]
+    fn nothing_is_stored_for_an_account_thats_gone() {
+        let s = store();
+        let t = now();
+        get(&s, &[msg(SAM, SAM, "1", t, text("hi"))]);
+        let mine = s.message(ACCT, SAM, "1").unwrap().unwrap();
+        let id = s.wa_accounts().unwrap()[0].id;
+        s.wa_gone(id).unwrap();
+        s.forget(ACCT).unwrap();
+        // All of it was on its way when the user deleted everything.
+        s.sent(ACCT, SAM, "local", &mine, "hi").unwrap();
+        s.set_draft(ACCT, SAM, Some(&serde_json::json!({ "text": "hm" }))).unwrap();
+        let out = serde_json::from_value(serde_json::json!({ "text": "x", "mentions": [], "images": [], "quote": null })).unwrap();
+        assert!(s.queue(ACCT, SAM, "l", &out, 1).is_err());
+        assert!(s.wa_open(ACCT, SAM).is_err() && s.wa_muted(ACCT, SAM, (true, None)).is_err() && s.wa_react(ACCT, SAM, "1", "x", None).is_err());
+        s.with(|c| {
+            for table in ["messages", "chats", "drafts", "outbox", "set_up", "reactions"] {
+                assert_eq!(c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn whats_new_after_being_unlinked_a_while_is_unread() {
+        let s = store();
+        let t = now();
+        get(&s, &[msg(SAM, SAM, "1", t - 100, text("old"))]);
+        s.set_unread(ACCT, SAM, false).unwrap();
+        s.wa_history(ACCT, &me(), &built!(wa::HistorySync { conversations: vec![conversation(SAM, 1, vec![past("1", Some(SAM), t - 100, text("old")), past("2", Some(SAM), t, text("missed"))])] })).unwrap();
+        assert!(chat(&s, SAM).unread);
+        // The same again, after it was read here.
+        s.set_unread(ACCT, SAM, false).unwrap();
+        s.wa_history(ACCT, &me(), &built!(wa::HistorySync { conversations: vec![conversation(SAM, 1, vec![past("2", Some(SAM), t, text("missed"))])] })).unwrap();
+        assert!(!chat(&s, SAM).unread);
+    }
+
+    #[test]
+    fn a_reaction_taken_back_within_the_second_stays_off() {
+        let s = store();
+        let t = now();
+        let at = |emoji: &str, ms: i64| {
+            let mut m = react("1", emoji);
+            m.reaction_message.as_option_mut().unwrap().sender_timestamp_ms = Some(ms);
+            msg(SAM, KIM, &format!("r{ms}"), ms / 1000, m)
+        };
+        let seen = |s: &Store| s.message(ACCT, SAM, "1").unwrap().unwrap().reactions.into_iter().map(|r| r.emoji).collect::<Vec<_>>();
+        get(&s, &[msg(SAM, SAM, "1", t, text("hi")), at("👍", t * 1000 + 100), at("", t * 1000 + 700)]);
+        get(&s, &[at("👍", t * 1000 + 100)]);
+        assert!(seen(&s).is_empty());
+        // Mine count as given, though this PC's clock runs behind.
+        s.wa_react(ACCT, SAM, "1", "❤️", Some(t + 50)).unwrap();
+        s.wa_react(ACCT, SAM, "1", "😆", Some(t)).unwrap();
+        assert_eq!(seen(&s), ["😆"]);
+    }
+
+    #[test]
+    fn waiting_for_a_message_ends_when_its_time_was_up_before_it_came() {
+        let s = store();
+        let t = now();
+        s.wa_unreadable(ACCT, &me(), &msg(SAM, SAM, "1", t - 100, wa::Message::default()), false).unwrap();
+        assert_eq!(get(&s, &[Incoming { vanish: Some(60), ..msg(SAM, SAM, "1", t - 100, text("gone")) }]), [SAM]);
+        assert!(shown(&s, SAM).is_empty());
     }
 
     #[test]

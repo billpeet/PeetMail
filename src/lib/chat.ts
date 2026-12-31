@@ -171,7 +171,7 @@ export const chatApi = {
   wanted: () => invoke<AccountId | null>("chat_wanted"),
   /** Links a phone; `chat-link` events with the returned id say how it goes. */
   linkWhatsApp: () => invoke<number>("chat_whatsapp_link"),
-  cancelWhatsApp: () => invoke<void>("chat_whatsapp_cancel"),
+  cancelWhatsApp: (id: number) => invoke<void>("chat_whatsapp_cancel", { id }),
   /** The id a WhatsApp chat goes by now: a hidden one can turn out to be a number. */
   whatsAppChat: (accountId: AccountId, chatId: string) => invoke<string>("chat_whatsapp_now", { accountId, chatId }),
   /** `forget`: and deletes its messages from this PC. Returns what's left for the user to do, if anything. */

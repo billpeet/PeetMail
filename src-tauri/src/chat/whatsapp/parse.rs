@@ -57,7 +57,8 @@ pub enum Said {
     /// The message with this id is gone, for everyone.
     Revoke { id: String },
     /// An empty emoji takes the reaction off.
-    React { id: String, emoji: String },
+    /// `at`: when, in milliseconds, by the clock of whoever did.
+    React { id: String, emoji: String, at: Option<i64> },
     /// New messages in this chat disappear after so many seconds; 0 is never.
     Vanish(u32),
     /// Between devices, or of no use here.
@@ -102,7 +103,7 @@ pub fn read(m: &wa::Message, at: &str, me: &Me) -> Said {
     }
     if let Some(r) = base.reaction_message.as_option() {
         return match r.key.as_option().and_then(|k| k.id.clone()) {
-            Some(id) => Said::React { id, emoji: plain(r.text.as_deref().unwrap_or_default()) },
+            Some(id) => Said::React { id, emoji: plain(r.text.as_deref().unwrap_or_default()), at: r.sender_timestamp_ms.filter(|t| *t > 0) },
             None => Said::Nothing,
         };
     }

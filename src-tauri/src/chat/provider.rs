@@ -116,6 +116,15 @@ impl AccountId {
         }
     }
 
+    /// The account the store knows by this key, if it's still here.
+    pub fn by_key(state: &AppState, key: &str) -> Option<Self> {
+        #[cfg(desktop)]
+        if let Some(a) = state.chats.wa_accounts().ok()?.into_iter().find(|a| a.acct == key) {
+            return Some(Self { provider: Provider::WhatsApp, id: a.id });
+        }
+        teams::by_key(state, key).map(Self::teams)
+    }
+
     /// Asks the user for access.
     pub async fn connect(self, app: AppHandle, state: State<'_, AppState>) -> Result<()> {
         match self.provider {

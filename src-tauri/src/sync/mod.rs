@@ -66,6 +66,7 @@ const LOCAL: &[&str] = &[
     "window_background",
     // Row ids are this database's own (migration 0022).
     "message_id_floor",
+    "account_id_floor",
     "folder_id_floor",
     // How often this database's mail was fetched afresh (db::save_delta_link).
     "resyncs",

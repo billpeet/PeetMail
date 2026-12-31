@@ -77,6 +77,12 @@ pub fn key_of(state: &AppState, account_id: i64) -> Result<String> {
     Ok(acct(&account(state, account_id)?.email))
 }
 
+/// The other way round.
+pub fn by_key(state: &AppState, key: &str) -> Option<i64> {
+    let accounts = state.db.with(|c| db::list_accounts(c)).ok()?;
+    accounts.into_iter().find(|a| a.provider == "microsoft" && acct(&a.email) == key).map(|a| a.id)
+}
+
 /// Whose chats: the store's key, and my object id in the account's directory.
 #[derive(Clone)]
 struct Me {

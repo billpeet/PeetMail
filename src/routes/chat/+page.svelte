@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { REACTIONS, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
+  import { fromKey, REACTIONS, serviceOf, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -25,6 +25,7 @@
     if (chat.overlay !== "unlink") forget = false;
   });
 
+  const snoozing = $derived(chat.chats.find((c) => c.key === chat.snoozing) ?? null);
   const unlinking = $derived(chat.accounts?.find((a) => a.id === chat.unlinking) ?? null);
 
   const base = () => chat.connected.length > 0 && chat.overlay === null;
@@ -44,7 +45,8 @@
   /** As in mail, an opened chat leaves the keys working (e, j, q…); Enter again starts writing. */
   function enter() {
     if (chat.open && chat.openKey === chat.cursorKey) input?.focus();
-    else if (chat.cursorKey) chat.openChat(chat.cursorKey);
+    // Not one that has left the list since it was highlighted.
+    else if (chat.current) chat.openChat(chat.current.key);
   }
 
   onMount(() => {
@@ -56,6 +58,7 @@
       listen<LiveStatus & { accountId: AccountId }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
       listen<LinkEvent>("chat-link", (e) => chat.linked(e.payload)),
       listen("chat-wanted", () => chat.showWanted()),
+      listen("chat-accounts", () => chat.accountsChanged()),
     ]);
     listening.finally(() => chat.init());
     const unregister = keymap.register([
@@ -65,7 +68,7 @@
       { id: "chat.up.arrow", keys: "ArrowUp", label: "Previous chat", group: "Chats", when: base, run: () => chat.moveCursor(-1) },
       { id: "chat.open", keys: "Enter", label: "Open chat; again to write", group: "Chats", when: base, run: enter },
       { id: "chat.done", keys: "e", label: "Done (in Done: back to Inbox)", group: "Chats", when: onChat, run: () => chat.toggleDone() },
-      { id: "chat.snooze", keys: "h", label: "Snooze", group: "Chats", when: onChat, run: () => (chat.overlay = "snooze") },
+      { id: "chat.snooze", keys: "h", label: "Snooze", group: "Chats", when: onChat, run: () => chat.askSnooze() },
       { id: "chat.unread", keys: "u", label: "Toggle read", group: "Chats", when: onChat, run: () => chat.toggleUnread() },
       { id: "chat.mute", keys: "m", label: "Mute, or hear from it again", group: "Chats", when: onChat, run: () => chat.toggleMute() },
       { id: "chat.undo", keys: "z", label: "Undo", group: "Chats", when: () => base() && !!chat.undoable, run: () => chat.undo() },
@@ -138,7 +141,7 @@
       {#if chat.connecting}
         <div class="min-h-0 flex-1 overflow-y-auto"><ConnectChat /></div>
       {:else if chat.open}
-        {#key chat.open.key}<ChatThread c={chat.open} bind:input bind:this={thread} />{/key}
+        {#key chat.opened}<ChatThread c={chat.open} bind:input bind:this={thread} />{/key}
       {:else}
         <div class="grid flex-1 place-items-center text-sm text-ink-500"><p><kbd>Enter</kbd> open · <kbd>e</kbd> done · <kbd>h</kbd> snooze · <kbd>/</kbd> search · <kbd>?</kbd> all keys</p></div>
       {/if}
@@ -147,12 +150,12 @@
 </div>
 
 {#if chat.overlay === "jump"}<Jump active={runnable} onopen={write} />{/if}
-{#if chat.overlay === "snooze" && chat.current}<SnoozePicker target={chat.current.title} onchoose={(at) => chat.snooze(at)} onclose={() => (chat.overlay = null)} />{/if}
+{#if chat.overlay === "snooze" && snoozing}<SnoozePicker target={snoozing.title} onchoose={(at) => chat.snooze(at)} onclose={() => (chat.overlay = null)} />{/if}
 {#if chat.overlay === "new"}<NewChat onopen={write} />{/if}
 {#if chat.overlay === "link"}<LinkWhatsApp />{/if}
 {#if chat.overlay === "delete" && chat.deleting}
   <Ask testid="chat-ask-delete" title="Delete this message for everyone?" action="Delete" onyes={() => chat.confirmDelete()}>
-    <p>{chat.service.name} can't bring it back.</p>
+    <p>{serviceOf(fromKey(chat.deleting.chat).accountId).name} can't bring it back.</p>
   </Ask>
 {/if}
 {#if chat.overlay === "unlink" && unlinking}
@@ -176,6 +179,6 @@
     class={["fixed bottom-24 left-1/2 z-40 -translate-x-1/2 rounded-md border px-4 py-2 text-sm shadow-xl select-text", chat.toast.error ? "border-danger/40 bg-danger-surface text-danger" : "border-ink-700 bg-ink-800 text-ink-100"]}
   >
     {chat.toast.text}
-    {#if chat.toast.undo}<button data-testid="chat-undo" onclick={() => chat.undo()} class="ml-3 text-ink-500 hover:text-ink-100"><kbd>z</kbd> undo</button>{/if}
+    {#if chat.toast.undo && chat.overlay === null}<button data-testid="chat-undo" onclick={() => chat.undo()} class="ml-3 text-ink-500 hover:text-ink-100"><kbd>z</kbd> undo</button>{/if}
   </div>
 {/if}

@@ -17,7 +17,8 @@
   let { active: runnable, onopen }: { active: Binding[]; onopen: () => void } = $props();
 
   let query = $state("");
-  let active = $state(0);
+  /** The highlighted item, by what it is: others can come above it while Enter is on its way. */
+  let activeKey = $state<string | null>(null);
   const people = new PeopleSearch();
   type HitIn = Hit & { chat: ChatKey };
   let hits = $state.raw<HitIn[]>([]);
@@ -25,6 +26,8 @@
   let busy = $state(false);
   let input: HTMLInputElement | undefined = $state();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Given up on: a chat that's still being made mustn't take over the window. */
+  let closed = false;
 
   // An action with two keys shows once.
   const commands = $derived(runnable.filter((b, i) => b.id !== "chat.jump" && runnable.findIndex((o) => o.label === b.label) === i));
@@ -38,7 +41,9 @@
     const direct = new Set(chat.shownChats.filter((c) => c.kind === "oneOnOne").map((c) => at(c.accountId, c.members[0]?.id)));
     // Room for each account's.
     const most = chat.shown.length > 1 ? 3 : 5;
-    const strangers = chat.shown.flatMap((a) => people.found.filter((p) => p.accountId === a.id && !direct.has(at(a.id, p.id))).slice(0, most));
+    // In the order they were found (chatPeople.svelte.ts).
+    const n: Record<string, number> = {};
+    const strangers = people.found.filter((p) => !direct.has(at(p.accountId, p.id)) && (n[p.accountId] = (n[p.accountId] ?? 0) + 1) <= most);
     // A chat with just that person before groups they're in.
     const chats = filterChats(chat.shownChats, q).toSorted((a, b) => (q ? Number(b.kind === "oneOnOne") - Number(a.kind === "oneOnOne") : 0));
     return [
@@ -57,9 +62,15 @@
     ];
   });
 
+  const active = $derived(Math.max(0, items.findIndex((i) => i.key === activeKey)));
+  // The first one is highlighted from when it shows, and stays so.
+  $effect(() => {
+    if (!items.some((i) => i.key === activeKey)) activeKey = items[0]?.key ?? null;
+  });
+
   const find = latestOnly((words: string) => chat.search(words));
   function oninput() {
-    active = 0;
+    activeKey = null;
     error = null;
     people.clear();
     clearTimeout(timer);
@@ -83,8 +94,7 @@
     } else {
       busy = true;
       try {
-        await chat.create(item.p.accountId, [item.p], null);
-        onopen();
+        if (await chat.create(item.p.accountId, [item.p], null, () => !closed)) onopen();
       } catch (e) {
         error = String(e);
       }
@@ -94,8 +104,8 @@
 
   function onkeydown(e: KeyboardEvent) {
     if (e.isComposing) return;
-    if (e.key === "ArrowDown") active = Math.min(active + 1, items.length - 1);
-    else if (e.key === "ArrowUp") active = Math.max(active - 1, 0);
+    if (e.key === "ArrowDown") activeKey = items[Math.min(active + 1, items.length - 1)]?.key ?? null;
+    else if (e.key === "ArrowUp") activeKey = items[Math.max(active - 1, 0)]?.key ?? null;
     else if (e.key === "Enter") run(items[active]);
     else return;
     e.preventDefault();
@@ -103,7 +113,7 @@
 
   onMount(() => {
     input?.focus();
-    return () => (clearTimeout(timer), people.clear());
+    return () => ((closed = true), clearTimeout(timer), people.clear());
   });
 
   let list: HTMLElement | undefined = $state();
@@ -136,7 +146,7 @@
             data-kind={item.kind}
             data-active={i === active}
             onclick={() => run(item)}
-            onmousemove={() => (active = i)}
+            onmousemove={() => (activeKey = item.key)}
             class={["flex w-full items-center gap-3 px-4 py-2 text-left text-sm", i === active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
           >
             {#if item.kind === "chat"}

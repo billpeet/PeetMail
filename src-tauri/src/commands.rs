@@ -255,7 +255,7 @@ pub async fn set_out_of_office(state: State<'_, AppState>, account_id: i64, chan
 /// also takes it off the synced list of accounts, so the other PCs sign it out too; otherwise
 /// this PC just stops offering it.
 #[tauri::command]
-pub async fn sign_out(state: State<'_, AppState>, account_id: i64, everywhere: Option<bool>) -> Result<()> {
+pub async fn sign_out(app: AppHandle, state: State<'_, AppState>, account_id: i64, everywhere: Option<bool>) -> Result<()> {
     let account = state.db.with(|c| db::list_accounts(c))?.into_iter().find(|a| a.id == account_id);
     if let Some(a) = &account {
         state.db.with(|c| {
@@ -266,7 +266,9 @@ pub async fn sign_out(state: State<'_, AppState>, account_id: i64, everywhere: O
             }
         })?;
     }
-    remove_account(&state, account_id).await
+    let gone = remove_account(&state, account_id).await;
+    crate::chat::live::accounts_changed(&app);
+    gone
 }
 
 /// Removes an account and everything kept for it on this PC.

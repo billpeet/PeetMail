@@ -17,6 +17,9 @@ use crate::state::AppState;
 /// Chats changed: `{accountId, chats, changed}`, the second being the chats whose messages did.
 const EVENT_LIVE: &str = "chat-live";
 
+/// Which accounts there are has changed.
+const EVENT_ACCOUNTS: &str = "chat-accounts";
+
 /// `{accountId, state, detail}`.
 const EVENT_STATUS: &str = "chat-live-status";
 
@@ -72,6 +75,11 @@ pub fn followed(state: &AppState, provider: Provider) -> Vec<AccountId> {
 /// Shows the window chats as they are now, and says which had their messages change.
 pub fn tell_window(app: &AppHandle, account_id: AccountId, chats: Vec<Chat>, changed: &[String]) {
     let _ = app.emit(EVENT_LIVE, json!({ "accountId": account_id, "chats": chats, "changed": changed }));
+}
+
+/// An account was added or signed out: the window looks at which there are.
+pub fn accounts_changed(app: &AppHandle) {
+    let _ = app.emit(EVENT_ACCOUNTS, ());
 }
 
 /// Whether an account's messages arrive by themselves. Local: no network.
@@ -131,8 +139,8 @@ fn toasts_for(chats: &[Chat], account_id: AccountId) -> Vec<Toast> {
     chats.iter().map(one).collect()
 }
 
-fn reminders_for(chats: &[Chat]) -> Vec<Toast> {
-    chats.iter().map(|c| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into(), None)).collect()
+fn reminders_for(chats: &[(Option<AccountId>, Chat)]) -> Vec<Toast> {
+    chats.iter().map(|(account, c)| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into(), *account)).collect()
 }
 
 /// Reminds about the snoozed chats whose time has come. Local, and cheap: run every second
@@ -140,7 +148,11 @@ fn reminders_for(chats: &[Chat]) -> Vec<Toast> {
 pub fn wake_snoozes(app: &AppHandle) {
     match app.state::<AppState>().chats.woken(now()) {
         Ok(chats) if chats.is_empty() => {}
-        Ok(chats) => toast(app, reminders_for(&chats)),
+        Ok(chats) => {
+            let state = app.state::<AppState>();
+            let whose: Vec<_> = chats.into_iter().map(|(acct, c)| (AccountId::by_key(&state, &acct), c)).collect();
+            toast(app, reminders_for(&whose));
+        }
         Err(e) => log::error!("waking snoozed chats: {e}"),
     }
 }
@@ -148,7 +160,8 @@ pub fn wake_snoozes(app: &AppHandle) {
 /// Turns notifications for one chat off or on. Only here: Teams, for one, doesn't let apps see its own.
 #[tauri::command]
 pub async fn chat_mute(state: State<'_, AppState>, account_id: AccountId, chat_id: String, muted: bool) -> Result<()> {
-    state.chats.set_muted(&account_id.key(&state)?, &chat_id, muted)
+    let (acct, chat_id) = super::here(&state, account_id, &chat_id)?;
+    state.chats.set_muted(&acct, &chat_id, muted)
 }
 
 #[cfg(test)]
@@ -181,7 +194,7 @@ mod tests {
         let opens = |title: &str, body: &str| (title.to_string(), body.to_string(), Some(notify::Target::Chat(Some(teams))));
         let two = [chat("oneOnOne", "Sam Carter"), chat("group", "Launch crew")];
         assert_eq!(all(toasts_for(&two, teams)), [opens("Sam Carter", "Lunch?"), opens("Sam Carter in Launch crew", "Lunch?")]);
-        assert_eq!(all(reminders_for(&two[..1])), [("Reminder: Sam Carter".into(), "Back in your chat inbox".into(), Some(notify::Target::Chat(None)))]);
+        assert_eq!(all(reminders_for(&[(Some(teams), two[0].clone())])), [opens("Reminder: Sam Carter", "Back in your chat inbox")]);
         let many = toasts_for(&["A", "B", "C", "D", "E"].map(|n| chat("group", n)), teams);
         assert_eq!(all(many), [opens("New messages in 5 chats", "A, B, C and 2 more")]);
     }

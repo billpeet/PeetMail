@@ -84,8 +84,8 @@ pub async fn chat_whatsapp_link(app: AppHandle) -> Result<i64> {
 }
 
 #[tauri::command]
-pub async fn chat_whatsapp_cancel() -> Result<()> {
-    link::cancel_link();
+pub async fn chat_whatsapp_cancel(id: i64) -> Result<()> {
+    link::cancel_link(id);
     Ok(())
 }
 
@@ -314,7 +314,7 @@ async fn picture_message(wire: &Wire, image: &Image, words: Option<(&str, &Aroun
 
 pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &Outgoing) -> Result<Message> {
     let (session, wire) = online(state, id)?;
-    let done = deliver(state, id, &wire, chat_id, outbox, out).await;
+    let done = deliver(state, id, &session, &wire, chat_id, outbox, out).await;
     // Each picture is a message of its own, and the window is only told of the first. When one
     // didn't go, those before it have.
     if out.images.len() > 1 {
@@ -323,23 +323,33 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
     done
 }
 
-async fn deliver(state: &AppState, id: i64, wire: &Wire, chat_id: &str, outbox: &str, out: &Outgoing) -> Result<Message> {
+async fn deliver(state: &AppState, id: i64, session: &Session, wire: &Wire, chat_id: &str, outbox: &str, out: &Outgoing) -> Result<Message> {
     let acct = key_of(state, id)?;
     let me = state.chats.wa_me(&acct)?;
     let chat_id = &state.chats.wa_chat_id(&acct, chat_id)?;
     let (address, vanish) = state.chats.wa_address(&acct, chat_id)?;
+    if session.no_strangers() && !address.ends_with("@g.us") && state.chats.wa_unanswered(&acct, chat_id)? {
+        return Err(other("WhatsApp doesn't let you write to people who haven't written to you at the moment. Trying anyway could make it worse, so PeetMail didn't send it."));
+    }
+    // A group that hides numbers mustn't hear one from here, mine or anybody's.
+    let hides = if out.quote.is_some() || !out.mentions.is_empty() { wire.hides(&address).await? } else { None };
     let quote = match &out.quote {
         // Quoting one that's gone would only be possible with words nobody can check.
         Some(q) => {
             let o = state.chats.wa_original(&acct, chat_id, &q.message_id)?.ok_or_else(|| other("The message you're answering isn't there any more. Take the quote off and send again."))?;
-            let author = if o.mine { state.chats.wa_self_in(&acct, &me, chat_id, &address)? } else { o.author };
+            let author = if o.mine {
+                state.chats.wa_self_in(&acct, &me, chat_id, &address, hides)?.ok_or_else(|| other("This chat hides phone numbers, and quoting yourself here would show yours. Take the quote off and send again."))?
+            } else {
+                o.author
+            };
             Some((q.message_id.clone(), author, o.message))
         }
         None => None,
     };
     let mut mentions = Vec::new();
     for m in out.mentions.iter().filter(|m| out.text.contains(&format!("@{}", m.name))) {
-        mentions.push((m.name.clone(), state.chats.wa_author(&acct, chat_id, &m.id)?));
+        let known_as = state.chats.wa_author(&acct, chat_id, &m.id, hides)?;
+        mentions.push((m.name.clone(), known_as.ok_or_else(|| other(&format!("This group hides phone numbers, and naming {} would show theirs. Take the @ off and send again.", m.name)))?));
     }
     let around = Around { quote, mentions };
     let text = around.text(&out.text);
@@ -432,8 +442,8 @@ pub async fn react(state: &AppState, id: i64, chat_id: &str, message_id: &str, e
     let o = state.chats.wa_original(&acct, chat_id, message_id)?.ok_or_else(|| other("That message can't be reacted to."))?;
     let (chat, _) = state.chats.wa_address(&acct, chat_id)?;
     let emoji = if on { emoji } else { "" };
-    wire.react(&Target { chat, id: message_id.into(), author: o.author, mine: o.mine }, emoji).await?;
-    state.chats.wa_react(&acct, chat_id, message_id, emoji)
+    let at = wire.react(&Target { chat, id: message_id.into(), author: o.author, mine: o.mine }, emoji).await?;
+    state.chats.wa_react(&acct, chat_id, message_id, emoji, at)
 }
 
 /// Read: the people who wrote hear it, as they would from the phone. Unread: only the user's

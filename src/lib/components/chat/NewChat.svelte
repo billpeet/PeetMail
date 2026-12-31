@@ -19,10 +19,12 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** Given up on: a chat that's still being made mustn't take over the window. */
+  let closed = false;
 
   onMount(() => {
     input?.focus();
-    return () => (clearTimeout(timer), search.clear());
+    return () => ((closed = true), clearTimeout(timer), search.clear());
   });
 
   /** Where the chat will be: the account of whoever was picked first. Until then, any on screen. */
@@ -69,8 +71,7 @@
     busy = true;
     error = null;
     try {
-      await chat.create(people[0].accountId, people, topic);
-      onopen();
+      if (await chat.create(people[0].accountId, people, topic, () => !closed)) onopen();
     } catch (e) {
       error = String(e);
       // There's nobody to add to them: the next one typed takes their place.
@@ -79,6 +80,12 @@
       busy = false;
     }
   }
+
+  let list: HTMLElement | undefined = $state();
+  $effect(() => {
+    void choice;
+    list?.querySelector("[data-active=true]")?.scrollIntoView({ block: "nearest" });
+  });
 
   function keys(e: KeyboardEvent) {
     if (e.isComposing) return;
@@ -97,7 +104,7 @@
 </script>
 
 <div data-testid="chat-new-dialog" role="presentation" onclick={(e) => e.target === e.currentTarget && (chat.overlay = null)} class="fixed inset-x-0 top-(--chrome-top) bottom-0 z-30 flex justify-center bg-black/50 pt-[12vh]">
-  <div role="dialog" aria-label="New chat" class="h-fit w-[480px] overflow-hidden rounded-xl border border-ink-700 bg-ink-900 shadow-2xl">
+  <div role="dialog" aria-label="New chat" class="flex h-fit max-h-[76vh] w-[480px] flex-col overflow-hidden rounded-xl border border-ink-700 bg-ink-900 shadow-2xl">
     <div class="flex flex-wrap items-center gap-1.5 border-b border-ink-800 px-4 py-2.5">
       {#each people as p (idOf(p))}
         <span data-testid="chat-new-person" class="flex items-center gap-1 rounded bg-ink-800 px-2 py-0.5 text-sm text-ink-100">
@@ -127,10 +134,10 @@
         class="w-full border-b border-ink-800 bg-transparent px-4 py-2.5 text-sm text-ink-100 outline-none select-text"
       />
     {/if}
-    <ul>
+    <ul bind:this={list} class="min-h-0 overflow-y-auto">
       {#each found as p, i (idOf(p))}
         <li>
-          <button data-testid="chat-new-result" onclick={() => add(p)} class={["flex w-full items-baseline gap-2 px-4 py-2 text-left text-sm", i === choice ? "bg-ink-800 text-ink-100" : "text-ink-300"]}>
+          <button data-testid="chat-new-result" data-active={i === choice} onclick={() => add(p)} class={["flex w-full items-baseline gap-2 px-4 py-2 text-left text-sm", i === choice ? "bg-ink-800 text-ink-100" : "text-ink-300"]}>
             {p.name}<span class="min-w-0 flex-1 truncate text-xs text-ink-500">{p.email ?? ""}{p.guest ? " · guest" : ""}</span>
             {#if several}<span class="flex shrink-0 items-center gap-1.5 text-xs text-ink-500"><AccountDot id={p.accountId} /><span aria-hidden="true">{chat.labelOf(p.accountId)}</span></span>{/if}
           </button>
