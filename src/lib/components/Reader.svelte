@@ -207,7 +207,10 @@
         </div>
       {/if}
     </span>
-    <span class="ml-auto text-xs text-ink-500 tabular-nums">{mail.pinned ? "From Recent Opens" : `${mail.selected + 1} of ${mail.threads.length}`}</span>
+    <!-- Gives way to the buttons in a narrow pane. -->
+    <span class="@container min-w-0 flex-1 text-right text-xs text-ink-500 tabular-nums">
+      <span data-testid="reader-position" class="hidden truncate @min-[4rem]:block">{mail.pinned ? "From Recent Opens" : `${mail.selected + 1} of ${mail.threads.length}`}</span>
+    </span>
     {@render action("reader-prev", "Previous conversation (K)", () => mail.move(-1), ChevronUp)}
     {@render action("reader-next", "Next conversation (J)", () => mail.move(1), ChevronDown)}
   </div>

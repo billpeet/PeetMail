@@ -208,6 +208,22 @@ fn window_builder<'a, M: Manager<tauri::Wry>>(app: &'a M, label: &str, url: taur
     builder
 }
 
+/// The smallest a window may be. A tiling desktop picks the size itself and squashes the
+/// picture of a window that won't go that small, so there the page adapts instead.
+#[cfg(desktop)]
+fn min_size(width: f64, height: f64) -> (f64, f64) {
+    #[cfg(target_os = "linux")]
+    if tiling_session(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()) {
+        return (320.0, 240.0);
+    }
+    (width, height)
+}
+
+#[cfg(target_os = "linux")]
+fn tiling_session(desktop: &str) -> bool {
+    desktop.split(':').any(|d| ["hyprland", "sway", "niri", "river", "i3"].iter().any(|t| d.eq_ignore_ascii_case(t)))
+}
+
 /// The chat window (chat/mod.rs): opens it, or brings it to the front.
 #[cfg(desktop)]
 fn show_chat_window(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -217,7 +233,8 @@ fn show_chat_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         return w.set_focus();
     }
     // Wider than the phone layout's limit (layout.svelte.ts), which has no title bar.
-    window_builder(app, "chat", tauri::WebviewUrl::App("chat".into())).title("PeetMail Chat").inner_size(1000.0, 720.0).min_inner_size(700.0, 480.0).build()?;
+    let chat_min = min_size(700.0, 480.0);
+    window_builder(app, "chat", tauri::WebviewUrl::App("chat".into())).title("PeetMail Chat").inner_size(1000.0, 720.0).min_inner_size(chat_min.0, chat_min.1).build()?;
     Ok(())
 }
 
@@ -291,6 +308,16 @@ fn detects_plasma_in_desktop_lists() {
     assert!(!kde_session("notKDE"));
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn detects_tiling_desktops() {
+    assert!(tiling_session("Hyprland"));
+    assert!(tiling_session("sway:wlroots"));
+    assert!(!tiling_session("KDE"));
+    assert!(!tiling_session("ubuntu:GNOME"));
+    assert!(!tiling_session(""));
+}
+
 #[cfg(desktop)]
 fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     let headless = testenv::flag("PEETMAIL_HEADLESS");
@@ -299,7 +326,8 @@ fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
     // so the window shows.
     let after_update = update::after_update(app.handle());
     let minimized = std::env::args().any(|a| a == "--minimized") && !after_update;
-    let mut builder = window_builder(app, "main", tauri::WebviewUrl::default()).title("PeetMail").inner_size(1280.0, 820.0).min_inner_size(900.0, 560.0);
+    let min = min_size(900.0, 560.0);
+    let mut builder = window_builder(app, "main", tauri::WebviewUrl::default()).title("PeetMail").inner_size(1280.0, 820.0).min_inner_size(min.0, min.1);
     // Tests and the drive CLI: a phone-sized window, so the page lays out compact for good
     // (a viewport override lasts only as long as one DevTools connection).
     if let Some((w, h)) = testenv::window_size() {
