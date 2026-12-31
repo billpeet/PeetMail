@@ -76,12 +76,14 @@ describe("list refresh", () => {
     for (const [now, at] of [[[inbox, tab("support"), tab("other")], 2], [[inbox, tab("other")], 1], [[inbox, tab("support")], 0]] as const) {
       splits = [...now];
       listed.length = 0;
+      mail.view = "reader";
       const done = mail.refresh();
       resolveRows([row("another tab's")]);
       await vi.waitFor(() => expect(listed).toHaveLength(2));
       resolveRows([row("its own")]);
       await done;
       expect([mail.splitIndex, listed.at(-1), mail.current?.conversationId]).toEqual([at, at, "its own"]);
+      expect(mail.view, "what was open went with its tab").toBe(at ? "reader" : "list");
     }
     splits = [];
     mail.splits = [];

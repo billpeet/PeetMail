@@ -776,7 +776,13 @@ class MailStore {
     if (tab && splitKey(splits[this.splitIndex]) !== splitKey(tab)) {
       // A shared mailbox's tab came or went before it, or it's the one that went: the list just
       // loaded is another tab's.
-      this.splitIndex = Math.max(0, splits.findIndex((s) => splitKey(s) === splitKey(tab)));
+      const at = splits.findIndex((s) => splitKey(s) === splitKey(tab));
+      if (at < 0) {
+        this.selected = 0;
+        // What was open went with it: not on to a conversation nobody chose.
+        if (this.view === "reader" && !this.pinned) this.view = "list";
+      }
+      this.splitIndex = Math.max(0, at);
       return this.#reload();
     }
     if (this.splitIndex >= splits.length) this.splitIndex = 0;

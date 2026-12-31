@@ -1,7 +1,7 @@
 <script lang="ts">
   // Adds a shared mailbox (support@, sales@...) under Settings > Accounts. Microsoft can't say
   // which ones you've been given, so you type its address.
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { api, type Account } from "#lib/api.js";
   import { mail } from "#lib/mail.svelte.js";
   import { refusal } from "#lib/people.svelte.js";
@@ -13,6 +13,7 @@
   let ownTab = $state(true);
   let adding = $state(false);
   let error = $state<string | null>(null);
+  let input = $state<HTMLInputElement>();
 
   async function add(e: SubmitEvent) {
     e.preventDefault();
@@ -27,6 +28,11 @@
       error = refusal(err);
     } finally {
       adding = false;
+    }
+    // It was disabled meanwhile, which takes the cursor out of it.
+    if (error) {
+      await tick();
+      input?.focus();
     }
   }
 
@@ -43,7 +49,7 @@
   <label class="block space-y-1">
     <span class="text-xs text-ink-500">Address of the shared mailbox</span>
     <!-- svelte-ignore a11y_autofocus -->
-    <input data-testid="shared-address" bind:value={address} disabled={adding} autofocus type="text" inputmode="email" placeholder="support@example.com" spellcheck="false" autocomplete="off" class={["w-full", field]} />
+    <input bind:this={input} data-testid="shared-address" bind:value={address} disabled={adding} autofocus type="text" inputmode="email" placeholder="support@example.com" spellcheck="false" autocomplete="off" class={["w-full", field]} />
   </label>
   {#if owners.length > 1}
     <label class="block space-y-1">

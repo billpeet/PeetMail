@@ -137,7 +137,9 @@ test("without permission to send as it, the message is handed back rather than s
   const box = await share(fake, { sendAs: false });
   await addSupport(page);
   await row(page, "support-conv-invoice").click();
+  await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", "support-conv-invoice");
   await page.keyboard.press("r");
+  await expect(page.getByTestId("compose-body")).toBeFocused();
   await page.keyboard.type("On its way.");
   await page.keyboard.press("Control+Enter");
   await expect(page.getByTestId("outbox-failed")).toHaveText("1 failed", { timeout: 15_000 });
