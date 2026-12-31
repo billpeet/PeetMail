@@ -197,7 +197,7 @@ pub async fn put_back_snoozed(app: &Core, account_id: i64) -> Result<()> {
     let state = app.state();
     for id in state.db.with(|c| wake_all(c, account_id))? {
         let asked = Instant::now();
-        while state.db.with(|c| outbox::moves_waiting(c, id))? {
+        while state.db.with(|c| outbox::triage_waiting(c, id))? {
             if state.sign_in_refused(id) {
                 log::warn!("removing shared mailbox {id} with mail still to be moved: its account has to sign in again");
                 break;
@@ -381,9 +381,13 @@ mod tests {
                 assert_eq!(wake_all(c, own)?, [shared], "with the account it's opened with");
                 let left: Vec<i64> = c.prepare("SELECT account_id FROM snoozes")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
                 assert_eq!(left, [own], "your own are yours");
-                assert!(outbox::moves_waiting(c, shared)? && !outbox::moves_waiting(c, own)?);
+                assert!(outbox::triage_waiting(c, shared)? && !outbox::triage_waiting(c, own)?);
                 let to: String = c.query_row("SELECT json_extract(op, '$.destination') FROM outbox WHERE remote_id = ?1 AND json_extract(op, '$.type') = 'move'", [format!("m{shared}")], |r| r.get(0))?;
                 assert_eq!(to, "inbox");
+                // Marked as unread too, or the others may not notice it.
+                c.execute("DELETE FROM outbox", [])?;
+                outbox::enqueue(c, shared, Some("m"), &outbox::Op::SetRead { value: false }, Duration::ZERO)?;
+                assert!(outbox::triage_waiting(c, shared)?);
                 Ok(())
             })
             .unwrap();

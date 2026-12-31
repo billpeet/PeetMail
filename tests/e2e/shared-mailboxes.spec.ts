@@ -221,5 +221,8 @@ test("it has no calendar or out-of-office replies, and removing it takes its mai
   await page.keyboard.press("/");
   await page.keyboard.type("invoice subject:where");
   await expect(row(page, "support-conv-invoice")).toHaveCount(0);
-  expect([fake.state.sent.length, box.fake.state.sent.length]).toEqual([mine, theirs]);
+  // Only the snoozed message was touched: moved back, and unread so somebody sees it.
+  expect(fake.state.sent.slice(mine)).toEqual([]);
+  expect(box.fake.state.sent.slice(theirs)).toEqual([expect.objectContaining({ kind: "move", messageId: "support-2" }), expect.objectContaining({ kind: "patch", messageId: "support-2" })]);
+  expect((await box.fake.control("message?id=support-2")).isRead).toBe(false);
 });
