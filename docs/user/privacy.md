@@ -10,10 +10,12 @@ On Windows, uninstalling keeps your data unless you tick **Delete the applicatio
 
 ## What it asks Microsoft and Google for
 
-- **Microsoft**: read and change your mail, send mail as you, read and change your calendar, and your name and address. Room suggestions may ask to see your organisation's directory; your administrator can allow the room list. If you connect [Teams chat](chat.md), read and send your chats, and look up people in your organisation; the ones you load are kept on your PC like mail, and removed when you sign the account out. If you allow [address suggestions](getting-started.md) from them, read your saved contacts, which are copied to your PC and removed when you sign the account out, and search your organisation's directory for the names you type. With [settings sync](sync.md) on, Microsoft tells your sync server which chats have something new, never what it says.
+- **Microsoft**: read and change your mail, send mail as you, read and change your calendar, and your name and address. Room suggestions may ask to see your organisation's directory; your administrator can allow the room list. If you connect [Teams](chat.md), read and send your chats, and look up people in your organisation; the ones you load are kept on your PC like mail, and removed when you sign the account out. If you allow [address suggestions](getting-started.md) from them, read your saved contacts, which are copied to your PC and removed when you sign the account out, and search your organisation's directory for the names you type. With [settings sync](sync.md) on, Microsoft tells your sync server which chats have something new, never what it says.
 - **Google**: read, label and send Gmail (it can't delete mail permanently), read and change calendar events, and your name and address. If you allow address suggestions from them, read your saved contacts and the people Gmail has noted down as ones you write to, both copied to your PC, and search your organisation's directory if you have one.
 
-PeetMail talks to Microsoft and Google directly. Your mail never passes through anyone else's servers. The exceptions are things you ask for: loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
+If you link [WhatsApp](chat.md), PeetMail also connects to WhatsApp as one of your linked devices. It receives the messages your phone sends it and new ones as they arrive, and keeps them on this PC until you delete them. They aren't encrypted there; the keys that identify the link are. WhatsApp sees PeetMail on your list of linked devices.
+
+PeetMail talks to Microsoft, Google and WhatsApp directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
 
 ## What it sends to help fix problems
 
@@ -22,7 +24,7 @@ Both are on unless you turn them off under **Settings → Privacy**.
 - **Crash reports** go to the developers when PeetMail crashes or hits an error: what went wrong, where in PeetMail's code, the version, and the last few lines of PeetMail's own log.
 - **Usage and performance data**: how long things take and how often they fail. For example how long a sync, a search or a keyboard shortcut took, whether a request to Microsoft failed, and how much memory PeetMail uses.
 
-What's **never** included: your mail, its subjects, the people you write to or hear from, your name and address, what you search for, and your passwords or sign-in tokens. PeetMail removes anything like an address, name or token from error messages before sending, and searches are reported only as "two words and one filter".
+What's **never** included: your mail, its subjects, your chats, the people you write to or hear from, your name and address, what you search for, and your passwords or sign-in tokens. PeetMail removes anything like an address, name or token from error messages before sending, and searches are reported only as "two words and one filter".
 
 Reports carry an **install ID**: a random number made when PeetMail was installed, which says which install a report came from but not who you are. It's under **Settings → Privacy**; quote it if you report a problem, so the developers can find your reports.
 

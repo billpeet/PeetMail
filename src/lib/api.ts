@@ -238,7 +238,7 @@ export type Preferences = {
   closeToTray: boolean;
   /** Phones: how often to check for mail with PeetMail closed (minutes), or only while open. */
   checkMail: CheckMail;
-  /** Notifications for Teams chats. */
+  /** Notifications for chats. */
   notifyChat: boolean;
 };
 

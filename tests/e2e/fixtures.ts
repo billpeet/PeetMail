@@ -225,6 +225,10 @@ export async function toasts(app: Pick<App, "dataDir">): Promise<{ title: string
   return raw.split("\n").slice(0, -1).map((l) => JSON.parse(l));
 }
 
+/** A click on a notification, as the plugin reports it (main window). */
+export const clickNotification = (page: Page, extra: Record<string, unknown>) =>
+  page.evaluate((extra) => (window as any).__TAURI_INTERNALS__.invoke("debug_notification_action", { action: { actionId: "tap", inputValue: null, notification: { id: 1, title: "Priya Nair", extra } } }), extra);
+
 /**
  * Waits for a window in the page to have closed after sending or saving. The fake server has
  * the request a moment before the app closes it, and a key pressed in between goes into it.

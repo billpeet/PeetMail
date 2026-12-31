@@ -22,7 +22,7 @@ use super::{download, get, keep, list_pages, me, url, Me, CHATS_QUERY};
 use crate::chat::live::{announce, followed, set_status, status, tell_window, Phase, Status};
 use crate::chat::model::millis;
 use crate::chat::provider::{AccountId, Provider};
-use crate::chat::{now, AHEAD, SENDING};
+use crate::chat::{now, sending, AHEAD};
 use crate::error::{AppError, Result};
 use crate::graph;
 use crate::mail::graph_call;
@@ -319,7 +319,7 @@ async fn work(app: &AppHandle, api: &Client<'_>, j: &Joined, mut watched: Vec<Wa
                     w.behind = false;
                 }
             }
-            announce(app, &w.me.acct, since);
+            announce(app, w.id(), &w.me.acct, since);
         }
         place.id = heard.take().or(place.id.take());
         place.live = true;
@@ -465,7 +465,8 @@ async fn take(app: &AppHandle, w: &Watched, mut chats: BTreeMap<String, Changes>
     let state = app.state::<AppState>();
     // One I'm sending from here is announced too. Teams' answer to the send brings it in.
     if !chats.is_empty() {
-        let _ = tokio::time::timeout(Duration::from_secs(5), SENDING.lock()).await;
+        let turn = sending(w.id());
+        let _ = tokio::time::timeout(Duration::from_secs(5), turn.lock()).await;
     }
     let mut known = Vec::new();
     for (chat, c) in &chats {

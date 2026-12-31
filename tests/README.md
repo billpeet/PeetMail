@@ -96,4 +96,6 @@ pnpm drive stop
 
 Teams chats are in `fake-chat.ts`: `POST /_test/chat` with `{ "text": "<p>Hi</p>" }` is someone writing (`fake.chats` in tests, which can also edit and react as someone else). Setting `fake.state.config.hold` to a promise stops Graph answering until it settles. `lateAnswers: { only, until }` carries matching requests out at once but holds their answers back until `until` settles, for an answer that's out of date when it arrives. The chat window is a second page; `tests/e2e/chat.spec.ts` shows how to reach it. Its people are also the organisation's directory for address suggestions (`tests/e2e/people.spec.ts`), beside `CONTACTS` in `fake-graph.ts` and `GOOGLE_PEOPLE` in `fake-gmail.ts`.
 
+WhatsApp is `fake-whatsapp.ts`: a phone to link, then `phone.receive(chat, text)` is someone writing, `phone.happen({ type: … })` anything else, and `phone.of("send")` what the app sent. The app talks to it instead of WhatsApp when `PEETMAIL_WHATSAPP_URL` is set, so no test or drive session can reach the real one. `tests/e2e/chat-whatsapp.spec.ts` shows how to use it.
+
 When the app starts calling a new Graph endpoint, add it to `fake-graph.ts` with the real API's semantics, including its error cases, then test it through the app.

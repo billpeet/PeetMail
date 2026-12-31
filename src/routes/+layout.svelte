@@ -33,6 +33,6 @@
 
 <div class="flex h-full flex-col">
   <!-- A phone has no window to drag, minimise or close. -->
-  {#if !layout.compact}<TitleBar name={page.route.id === "/chat" ? "Teams chat" : null} />{/if}
+  {#if !layout.compact}<TitleBar name={page.route.id === "/chat" ? "Chat" : null} />{/if}
   <div class="min-h-0 flex-1">{@render children()}</div>
 </div>

@@ -204,8 +204,8 @@ mod jni_entry {
                         out["accountId"] = json!(account_id);
                         out["eventId"] = json!(id);
                     }
-                    // No Teams chat on phones.
-                    Some(Target::Chat) | None => {}
+                    // No chat on phones.
+                    Some(Target::Chat(_)) | None => {}
                 }
                 out
             })

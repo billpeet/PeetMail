@@ -1,0 +1,51 @@
+<script lang="ts">
+  // Links a phone: what that means first, then the code to scan with it.
+  import { onMount } from "svelte";
+  import { chat } from "#lib/chat.svelte.js";
+
+  let asked = $state(false);
+  let go: HTMLButtonElement | undefined = $state();
+
+  onMount(() => {
+    go?.focus();
+    return () => chat.cancelLink();
+  });
+
+  function start() {
+    asked = true;
+    chat.startLink();
+  }
+</script>
+
+<div data-testid="chat-link" role="presentation" class="fixed inset-x-0 top-(--chrome-top) bottom-0 z-30 grid place-items-center overflow-y-auto bg-black/60 p-6">
+  <div role="dialog" aria-label="Link WhatsApp" class="w-[440px] space-y-4 rounded-xl border border-ink-700 bg-ink-900 p-6 text-sm text-ink-300 shadow-2xl">
+    <h2 class="text-lg font-semibold text-ink-100">Link WhatsApp</h2>
+    {#if chat.link?.state === "failed"}
+      <p data-testid="chat-link-error" class="text-danger select-text">{chat.link.error}</p>
+    {:else if !asked}
+      <p>PeetMail becomes a linked device of your phone, like WhatsApp Web. Your recent messages are copied to this PC, and new ones arrive as they're sent.</p>
+      <p class="rounded-md border border-ink-700 bg-ink-950 p-3">WhatsApp has no official way for other apps to do this, and its terms don't allow it. It could restrict or ban your number. That's rare with ordinary use, but it's a risk you take.</p>
+    {:else}
+      <ol class="list-decimal space-y-1 pl-5">
+        <li>Open WhatsApp on your phone.</li>
+        <li>Go to <strong>Settings → Linked devices</strong> (on Android, it's in the ⋮ menu).</li>
+        <li>Choose <strong>Link a device</strong> and point your phone at this code.</li>
+      </ol>
+      <!-- White in every theme: a phone reads dark on light. -->
+      <div class={["mx-auto grid size-64 place-items-center rounded-lg", chat.link?.path ? "bg-white" : "bg-ink-900"]}>
+        {#if chat.link}
+          <svg data-testid="chat-link-code" viewBox="0 0 {chat.link.size} {chat.link.size}" role="img" aria-label="Code to scan with your phone" shape-rendering="crispEdges" class="size-full"><path d={chat.link.path} fill="#000" /></svg>
+        {:else}
+          <span class="text-ink-400">Getting a code…</span>
+        {/if}
+      </div>
+      <p class="text-ink-500">Your phone may take a minute after you scan it.</p>
+    {/if}
+    <div class="flex justify-end gap-2">
+      <button data-testid="chat-link-cancel" onclick={() => (chat.overlay = null)} class="rounded-md px-3 py-1.5 text-ink-300 hover:text-ink-100">Cancel</button>
+      {#if !asked || chat.link?.state === "failed"}
+        <button data-testid="chat-link-start" bind:this={go} onclick={start} class="rounded-md bg-accent px-4 py-1.5 font-medium text-ink-950">{asked ? "Try again" : "Show the code"}</button>
+      {/if}
+    </div>
+  </div>
+</div>

@@ -66,7 +66,7 @@ static SETTLED: crate::outbox::Settled = crate::outbox::Settled::new();
 
 pub struct AppState {
     pub db: Db,
-    /// Teams chat's own database, opened when the chat window first asks for something.
+    /// Chat's own database, opened when the chat window first asks for something.
     pub chats: crate::chat::store::Store,
     pub http: reqwest::Client,
     tokens: tokio::sync::Mutex<HashMap<i64, TokenSet>>,
@@ -134,7 +134,7 @@ pub struct Preferences {
     /// Phones: how often to check for mail with PeetMail closed: "15" (minutes, the
     /// default), "60", or "open" (only while it's open). See background.rs.
     pub check_mail: String,
-    /// Notifications for Teams chats (default on).
+    /// Notifications for chats (default on).
     pub notify_chat: bool,
 }
 

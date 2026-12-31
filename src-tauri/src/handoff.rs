@@ -71,7 +71,8 @@ pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
         }
         _ => return,
     }
-    if target == Some(Target::Chat) {
+    if let Some(Target::Chat(account)) = target {
+        crate::chat::live::want(app, account);
         let app = app.clone();
         // Off the event loop, like the tray menu's (lib.rs).
         tauri::async_runtime::spawn(async move {
@@ -91,7 +92,7 @@ pub fn notification_action(app: &AppHandle, action: &ActionPerformed) {
 fn target(action: &ActionPerformed) -> Option<Target> {
     let extra = action.notification()?.extra();
     if extra.get("chat").and_then(|v| v.as_bool()) == Some(true) {
-        return Some(Target::Chat);
+        return Some(Target::Chat(extra.get("chatAccount").and_then(|v| v.as_str()).and_then(|a| a.parse().ok())));
     }
     let account_id = extra.get("accountId")?.as_i64()?;
     let id = |key: &str| extra.get(key).and_then(|v| v.as_str()).map(String::from);
@@ -144,10 +145,10 @@ mod tests {
         })).unwrap();
         assert_eq!(target(&tap(json!({ "accountId": 2, "conversationId": "c1" }))), Some(Target::Conversation(2, "c1".into())));
         assert_eq!(target(&tap(json!({ "accountId": 2, "eventId": "e1" }))), Some(Target::Event(2, "e1".into())));
-        assert_eq!(target(&tap(json!({ "chat": true }))), Some(Target::Chat));
+        assert_eq!(target(&tap(json!({ "chat": true }))), Some(Target::Chat(None)));
         assert_eq!(target(&tap(json!({}))), None, "a summary is about several");
         // And what notify.rs puts in one comes back as it was.
-        for t in [Target::Conversation(2, "c1".into()), Target::Event(3, "e1".into()), Target::Chat] {
+        for t in [Target::Conversation(2, "c1".into()), Target::Event(3, "e1".into()), Target::Chat(None), Target::Chat(Some(crate::chat::AccountId::teams(3)))] {
             let extra: serde_json::Map<_, _> = t.extra().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
             assert_eq!(target(&tap(extra.into())), Some(t));
         }

@@ -595,8 +595,8 @@ class MailStore {
     return action;
   }
 
-  /** Teams chat needs a Microsoft account, and a desktop to give it a window. */
-  hasChat = $derived(isDesktop() && this.accounts.some((a) => a.provider === "microsoft"));
+  /** Chat has a window of its own, which takes a desktop. */
+  hasChat = isDesktop();
   openChat() {
     chatApi.open().catch((e) => this.showToast({ text: String(e), error: true }));
   }

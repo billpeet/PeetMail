@@ -20,6 +20,10 @@ const EVENT_LIVE: &str = "chat-live";
 /// `{accountId, state, detail}`.
 const EVENT_STATUS: &str = "chat-live-status";
 
+/// A notification was clicked: `chat_wanted` says which account it was about.
+#[cfg(desktop)]
+const EVENT_WANTED: &str = "chat-wanted";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Phase {
@@ -76,6 +80,22 @@ pub async fn chat_live(state: State<'_, AppState>, account_id: AccountId) -> Res
     Ok(status(&state, account_id))
 }
 
+/// The account a clicked notification was about, until the window has taken it.
+static WANTED: std::sync::Mutex<Option<AccountId>> = std::sync::Mutex::new(None);
+
+/// The window is about to come up over a notification: at this account.
+#[cfg(desktop)]
+pub fn want(app: &AppHandle, account_id: Option<AccountId>) {
+    *WANTED.lock().unwrap_or_else(|e| e.into_inner()) = account_id;
+    let _ = app.emit(EVENT_WANTED, ());
+}
+
+/// The account a notification was clicked for since the last call, if there was one.
+#[tauri::command]
+pub async fn chat_wanted() -> Result<Option<AccountId>> {
+    Ok(WANTED.lock().unwrap_or_else(|e| e.into_inner()).take())
+}
+
 /// True when the user is looking at the chat window: its list says it all.
 fn in_front(app: &AppHandle) -> bool {
     app.get_webview_window("chat").is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
@@ -90,29 +110,29 @@ fn toast(app: &AppHandle, toasts: Vec<Toast>) {
 }
 
 /// Notifies about what somebody wrote since the last time, and since `since`.
-pub fn announce(app: &AppHandle, acct: &str, since: i64) {
+pub fn announce(app: &AppHandle, account_id: AccountId, acct: &str, since: i64) {
     match app.state::<AppState>().chats.tell(acct, since) {
-        Ok(chats) => toast(app, toasts_for(&chats)),
+        Ok(chats) => toast(app, toasts_for(&chats, account_id)),
         Err(e) => log::error!("chat notifications: {e}"),
     }
 }
 
 /// Up to three chats get a toast each; more become one summary.
-fn toasts_for(chats: &[Chat]) -> Vec<Toast> {
+fn toasts_for(chats: &[Chat], account_id: AccountId) -> Vec<Toast> {
     let who = |c: &Chat| c.preview_from.clone().unwrap_or_else(|| "Someone".into());
     if chats.len() > 3 {
         let names: Vec<&str> = chats.iter().take(3).map(|c| c.title.as_str()).collect();
-        return vec![Toast::chat(format!("New messages in {} chats", chats.len()), format!("{} and {} more", names.join(", "), chats.len() - 3))];
+        return vec![Toast::chat(format!("New messages in {} chats", chats.len()), format!("{} and {} more", names.join(", "), chats.len() - 3), Some(account_id))];
     }
     let one = |c: &Chat| {
         let title = if c.kind == "oneOnOne" { c.title.clone() } else { format!("{} in {}", who(c), c.title) };
-        Toast::chat(title, c.preview.chars().take(120).collect())
+        Toast::chat(title, c.preview.chars().take(120).collect(), Some(account_id))
     };
     chats.iter().map(one).collect()
 }
 
 fn reminders_for(chats: &[Chat]) -> Vec<Toast> {
-    chats.iter().map(|c| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into())).collect()
+    chats.iter().map(|c| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into(), None)).collect()
 }
 
 /// Reminds about the snoozed chats whose time has come. Local, and cheap: run every second
@@ -157,11 +177,12 @@ mod tests {
         };
         // Each opens the chat window when it's clicked.
         let all = |t: Vec<Toast>| t.into_iter().map(|t| (t.title, t.body, t.open)).collect::<Vec<_>>();
-        let opens = |title: &str, body: &str| (title.to_string(), body.to_string(), Some(notify::Target::Chat));
+        let teams = AccountId::teams(3);
+        let opens = |title: &str, body: &str| (title.to_string(), body.to_string(), Some(notify::Target::Chat(Some(teams))));
         let two = [chat("oneOnOne", "Sam Carter"), chat("group", "Launch crew")];
-        assert_eq!(all(toasts_for(&two)), [opens("Sam Carter", "Lunch?"), opens("Sam Carter in Launch crew", "Lunch?")]);
-        assert_eq!(all(reminders_for(&two[..1])), [opens("Reminder: Sam Carter", "Back in your chat inbox")]);
-        let many = toasts_for(&["A", "B", "C", "D", "E"].map(|n| chat("group", n)));
+        assert_eq!(all(toasts_for(&two, teams)), [opens("Sam Carter", "Lunch?"), opens("Sam Carter in Launch crew", "Lunch?")]);
+        assert_eq!(all(reminders_for(&two[..1])), [("Reminder: Sam Carter".into(), "Back in your chat inbox".into(), Some(notify::Target::Chat(None)))]);
+        let many = toasts_for(&["A", "B", "C", "D", "E"].map(|n| chat("group", n)), teams);
         assert_eq!(all(many), [opens("New messages in 5 chats", "A, B, C and 2 more")]);
     }
 }

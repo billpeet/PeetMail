@@ -1,36 +1,42 @@
-# Teams chat
+# Chat
 
-An experiment: a Teams chat client over Microsoft Graph, in its own window (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
+An experiment: Teams (over Microsoft Graph) and WhatsApp (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
 
 ## Shape
 
 - `src-tauri/src/chat/` is the same for every service: the commands (`mod.rs`), our types (`model.rs`), what's kept on disk (`store.rs`), and telling the window and the user what arrived (`live.rs`).
 - `src-tauri/src/chat/teams/` is what's particular to Teams: Graph calls (`mod.rs`), Graph JSON to our types (`parse.rs`), message HTML in and out (`html.rs`), listening for new messages (`live.rs`).
-- `provider.rs` is where the two meet (below).
+- `src-tauri/src/chat/whatsapp/` is the same for WhatsApp (below).
+- `provider.rs` is where they meet the rest.
 - `src/lib/chat.ts` (types, commands, pure list logic), `src/lib/chat.svelte.ts` (the window's state), `src/lib/components/chat/`, `src/routes/chat/`.
-- It shares accounts and tokens with mail and nothing else. Moving it into the main window means mounting the same components; splitting it out means taking `auth` along.
+- Teams shares accounts and tokens with mail, and nothing else does. Moving it into the main window means mounting the same components; splitting it out means taking `auth` along.
 
-Permissions are asked for when the user connects, through the same incremental consent as room suggestions: `Chat.ReadWrite` and `User.ReadBasic.All`. Neither needs an administrator by default, but many tenants turn user consent off. Personal Microsoft accounts have no chat API.
+Teams' permissions are asked for when the user connects, through the same incremental consent as room suggestions: `Chat.ReadWrite` and `User.ReadBasic.All`. Neither needs an administrator by default, but many tenants turn user consent off. Personal Microsoft accounts have no chat API.
+
+### One list for every account
+
+The window holds the chats of every connected account at once and shows those of the accounts that aren't hidden (`chatVisibility`, the same class mail's legend uses). Rust knows nothing of this: commands and events are each about one account.
+
+- In the window a chat goes by its `ChatKey`, account and id together. An id alone isn't enough, since two Teams accounts can be in the same chat. Drafts, loaded messages and the outbox go by it too, so whatever's done to a chat goes to the account it came from, whichever others are on screen.
+- What can go wrong is kept per account (`feeds`): one service being down says so and leaves the others alone.
+- A hidden account is read from disk and still hears what arrives, for the number beside it. It isn't asked for anything until it's shown, and then at most every 15 seconds, as when the window comes back to the front.
+- People are looked up at every account on screen. Results go in the order they come, so a slow answer can't change what Enter is about to choose.
 
 ### Adding a service
 
-Teams is the only one so far. Another is a variant of `Provider` in `provider.rs` and a module beside `teams/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs a name in `SERVICE` (`src/lib/chat.ts`).
+A variant of `Provider` in `provider.rs` and a module beside `teams/` and `whatsapp/`; the compiler then lists everything it has to answer, except that `accounts` and `AccountId::from_str` there have to be told about it by hand. In the window it needs an entry in `SERVICES` (`src/lib/chat.ts`), which says what it's called and what it can't do.
 
 - The window knows an account as `teams:3`: the service, and a number that's the service's own business (for Teams, the mail account's).
 - The store knows it by a key that survives signing out and in again. Teams' is the bare email address. Any other service's starts with its name and a colon, as in `whatsapp:…`.
 - That colon matters. Teams' messages on disk are copies, dropped when they're old and fetched again when `PARSER` goes up. A service that hands a message over once has no second copy, so messages and pictures under a key with a colon are never dropped to make room or to be fetched again (`COPIES` in `store.rs`). A change to how those are stored has to be a migration.
 - A service that delivers messages itself saves them to the store, then calls `live::tell_window` and `live::announce`, as `teams/live.rs` does. The chat has to be listed first (`save_list`), and the messages go in with `save_older`: `save_changes` leaves out any older than what's there.
 
-Before the first service that hands messages over once:
-
-- Raise the schema version, so older builds, which don't know about `COPIES`, leave `chat.db` alone.
-- When `chat.db` can't be opened, chat runs in memory. Such a service mustn't accept messages then, and the store has no way yet to say so.
-
-Connecting (`ConnectChat.svelte`), the window's title and the "Teams chat" labels in the main window are still written for Teams alone. So are the composer's limits on pictures and the error for a message PeetMail closed on (`store.rs`).
+- When `chat.db` can't be opened, chat runs in memory. A service that hands messages over once mustn't accept any then: ask `Store::durable` first.
+- A message can name people whose names aren't known yet. Stored text holds a token there (`names.rs`), and the store fills in the name when it's read.
 
 ## What's on disk
 
-The window shows `chat.db`, and Teams only brings that up to date. It's a file of its own beside the mail database, because a new schema version there stops older PeetMail builds opening it. If it's damaged or from a newer PeetMail, chat runs in memory instead.
+The window shows `chat.db`, and the services only bring that up to date. What follows is about Teams; WhatsApp's differences are under WhatsApp. It's a file of its own beside the mail database, because a new schema version there stops older PeetMail builds opening it. If it's damaged or from a newer PeetMail, chat runs in memory instead.
 
 - **Chats and messages.** A chat's cached messages are always an unbroken run up to the newest, with the latest `lastModifiedDateTime` seen. The next fetch asks only for what changed after that, which covers new messages, edits, deletes and reactions. If a full page (50) comes back there may be more, so the run starts over from the newest page. Older messages load from disk, then from Teams.
 - **Ahead of time.** After a refresh, new messages for up to 12 inbox chats are fetched, three at a time, so opening one is instant. A refresh only ever follows something the user did.
@@ -84,6 +90,38 @@ The tests cover all of this against a fake Graph that follows Microsoft's docume
 - Whether reactions, and my own messages, are announced.
 - Whether Microsoft charges for these, or needs particular licences. The current pages don't mention either.
 
-## Left out
+## WhatsApp
+
+PeetMail links to the user's phone as WhatsApp Web does, with [whatsapp-rust](https://github.com/jlucaso1/whatsapp-rust), pinned to an exact version. Desktop only.
+
+**It isn't allowed.** There's no official way in for a personal account, and WhatsApp's terms forbid unofficial clients. It could restrict or ban the number. The user is told so before the code shows. So PeetMail does only what a person at a keyboard would:
+
+- Nothing goes out unless the user did something: sent, reacted, opened a chat. The exceptions are asking what a group is called, once, one group a second at most whoever wants to know (`look_at_group`), and asking once per run whether read receipts are off, before the first one goes out. Who joins or leaves a group comes from the notice itself.
+- No typing indicators and no presence, so nobody sees PeetMail online and the phone keeps notifying.
+- A number is looked up only when a chat with it is started, never while it's typed.
+- The device calls itself PeetMail on the phone's list.
+- Logged out, restricted, replaced, refused or told to slow down (429, after which the library would connect again by itself), it stops, says why, and stays stopped over restarts until the user presses **Connect again** (`Session::stop` in `link.rs`). Never add a retry there. A lost network is different, and reconnects by itself.
+
+**Everything comes once.** The phone sends its history when it's linked, and WhatsApp drops a message once a device says it has it. So PeetMail says so only after the message is committed to `chat.db` (`Keeper` in `link.rs`), and accepts none while `chat.db` is in memory. The raw message is kept with it, for quoting, downloading its picture and showing later what we can't today. Only linking again brings history back, and then only as far as the phone sends. Each part of that history is announced once too: the announcement stays in `history_parts` until its part is in, and is tried again at the next start.
+
+**Things come out of order.** An edit or deletion can overtake the history its message is in; it waits in `early`. Clearing, deleting, archiving or reading a chat on the phone arrives with the last message it was about, and never touches what came after (`through`): this is the only copy. Starred messages go with the rest when a chat is cleared, also when the phone kept them.
+
+**Sent means the server said so.** The library reports a send as done once it's on its way, and a refusal only as an event. `Acks` in `wire.rs` matches the two. Without an answer in 30 seconds it counts as not sent; trying again uses the same id, so nobody gets it twice.
+
+**Gone means gone.** Every write checks that the account is still there, so history still coming in can't bring back what the user deleted. The library holds on to its hooks for good, so those hold the session weakly: otherwise its file stays open, and Windows doesn't delete an open file. Files left behind go at the next start. Copies made to open an attachment are listed in `opened` and go with their message.
+
+**Who's who.** WhatsApp names people by number (`…@s.whatsapp.net`) or by an id that hides it (`…@lid`), sometimes both for one person. `aliases` pairs them up as WhatsApp gives them away; a chat that began under a hidden id moves to the number when that's known, and merges if both exist (`db.rs`). Messages go to whichever id WhatsApp used last (`chats.address`), and in a group that hides numbers a quote of my own message uses my hidden id (`wa_self_in`). A saved contact's name comes before the one they gave themselves, then the number.
+
+**Trust.** Only the sender's own edits and deletions count, or a group administrator's deletion. Everything in a message is text until `parse.rs` makes markup of it.
+
+**Keys.** The library keeps its session in `whatsapp-<n>.db`. The private keys in it are taken out on the way (`keys.rs`), sealed as sign-ins are, and kept in `chat.db`. The library's other secrets, for conversations under way, are in that file as they are.
+
+**Logs.** The library's own lines go to the local log only, warnings and up, with long numbers removed (`crash.rs`).
+
+**Tests** use a fake phone (`tests/harness/fake-whatsapp.ts`, `PEETMAIL_WHATSAPP_URL`), which replaces the library and nothing else. What it can't show is how the real one behaves. Never seen with the real one so far: a message from somebody else arriving, a refused message, history that was cut off, two people in one group using the same message id (only the first is kept), a mention or quote in a group that hides numbers, a ban.
+
+Left out: status updates, calls, channels, making or managing groups, sending anything but text and pictures, voting in polls, and view-once messages (they say to look on the phone). Mute goes from the phone to PeetMail and not back, and archiving on the phone moves a chat to Done, but not the other way.
+
+## Left out of Teams
 
 Channels, calls, presence, profile photos, file upload (needs `Files.ReadWrite`), typing indicators (Graph has none), chats with people outside the organisation by address, and Android.

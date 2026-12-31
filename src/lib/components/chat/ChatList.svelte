@@ -1,9 +1,11 @@
 <script lang="ts">
   import { AlarmClock, BellOff, CheckCheck, MessageSquarePlus, RefreshCw, Search } from "@lucide/svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { isEmptyDraft, type AccountId, type Chat, type View } from "#lib/chat.js";
+  import { isEmptyDraft, SERVICES, type Chat, type View } from "#lib/chat.js";
   import { formatSendAt, listDate } from "#lib/format.js";
+  import AccountDot from "./AccountDot.svelte";
   import Avatar from "./Avatar.svelte";
+  import ChatAccounts from "./ChatAccounts.svelte";
 
   let { onsearch }: { onsearch: () => void } = $props();
 
@@ -11,27 +13,32 @@
     { view: "inbox", label: "Inbox", hint: "Inbox (G I)" },
     { view: "done", label: "Done", hint: "Done (G E)" },
   ];
-  /** Whether messages arrive by themselves; nothing to say without a sync server. */
-  const live = $derived(
-    {
-      off: null,
-      leaving: null,
-      connecting: { dot: "bg-ink-500", text: "Connecting to your sync server…" },
-      live: { dot: "bg-tone-5", text: "New messages show as they arrive" },
-      problem: { dot: "bg-tone-3", text: `New messages don't show by themselves right now. ${chat.live.detail ?? ""}` },
-    }[chat.live.state],
+  const several = $derived(chat.shown.length > 1);
+  /** Whether messages arrive by themselves; nothing to say for Teams without a sync server. */
+  const lives = $derived(
+    chat.live.flatMap(({ account, state, detail }) => {
+      const text = {
+        off: null,
+        leaving: null,
+        connecting: detail ?? SERVICES[account.provider].connecting,
+        live: detail ?? "New messages show as they arrive",
+        problem: account.provider === "teams" ? `New messages don't show by themselves right now. ${detail ?? ""}` : (detail ?? ""),
+      }[state];
+      return text === null ? [] : [{ account, state, detail, text: several ? `${chat.labelOf(account.id)}: ${text}` : text }];
+    }),
   );
+  const dot = $derived({ off: null, leaving: null, connecting: "bg-ink-500", live: "bg-tone-5", problem: "bg-tone-3" }[chat.liveState]);
   const unread = $derived(chat.inbox.filter((c) => c.unread).length);
   /** What's waiting in a chat from this side: something unsent, or unfinished. */
   function mine(c: Chat): { text: string; color: string } | null {
-    if (chat.outbox.some((p) => p.chatId === c.id && p.state === "failed")) return { text: "Not sent", color: "text-danger" };
-    const d = chat.drafts[c.id];
-    return d && !isEmptyDraft(d) && c.id !== chat.openId ? { text: "Draft", color: "text-tone-3" } : null;
+    if (chat.outbox.some((p) => p.chat === c.key && p.state === "failed")) return { text: "Not sent", color: "text-danger" };
+    const d = chat.drafts[c.key];
+    return d && !isEmptyDraft(d) && c.key !== chat.openKey ? { text: "Draft", color: "text-tone-3" } : null;
   }
 
   let list: HTMLElement | undefined = $state();
   $effect(() => {
-    if (chat.cursorId) list?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+    if (chat.cursorKey) list?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
   });
 </script>
 
@@ -42,12 +49,12 @@
     </button>
     <button
       data-testid="chat-refresh"
-      data-live={chat.live.state}
-      title={[live?.text, "Check for new messages (Ctrl+R)"].filter(Boolean).join("\n")}
+      data-live={chat.liveState}
+      title={[...lives.map((l) => l.text), "Check for new messages (Ctrl+R)"].filter(Boolean).join("\n")}
       aria-label="Check for new messages"
       onclick={() => chat.refresh()}
       class="icon-btn relative"
-      ><RefreshCw size={15} class={chat.loading ? "animate-spin" : ""} />{#if live}<span class={["absolute right-0.5 bottom-0.5 size-2 rounded-full border border-ink-950", live.dot]}></span>{/if}</button
+      ><RefreshCw size={15} class={chat.loading ? "animate-spin" : ""} />{#if dot}<span class={["absolute right-0.5 bottom-0.5 size-2 rounded-full border border-ink-950", dot]}></span>{/if}</button
     >
     <button data-testid="chat-new" title="New chat (C)" aria-label="New chat" onclick={() => (chat.overlay = "new")} class="icon-btn"><MessageSquarePlus size={17} /></button>
   </div>
@@ -70,26 +77,28 @@
   </div>
 
   <div data-testid="chat-list" data-loaded={chat.listed} bind:this={list} role="listbox" aria-label="Chats" class="min-h-0 flex-1 overflow-y-auto">
-    {#each chat.visible as c (c.id)}
+    {#each chat.visible as c (c.key)}
       {@const waiting = mine(c)}
       <button
         data-testid="chat-row"
         data-chat-id={c.id}
+        data-account-id={c.accountId}
         data-unread={c.unread}
-        data-open={c.id === chat.openId}
+        data-open={c.key === chat.openKey}
         data-done={c.done}
         role="option"
-        aria-selected={c.id === chat.cursorId}
-        onclick={() => chat.openChat(c.id)}
+        aria-selected={c.key === chat.cursorKey}
+        onclick={() => chat.openChat(c.key)}
         class={[
           "flex w-full items-center gap-3 border-l-2 px-3 py-2.5 text-left",
-          c.id === chat.cursorId ? "border-accent" : "border-transparent",
-          c.id === chat.openId ? "bg-ink-800" : "hover:bg-ink-900",
+          c.key === chat.cursorKey ? "border-accent" : "border-transparent",
+          c.key === chat.openKey ? "bg-ink-800" : "hover:bg-ink-900",
         ]}
       >
         <Avatar chat={c} />
         <span class="min-w-0 flex-1">
           <span class="flex items-baseline gap-2">
+            {#if chat.connected.length > 1}<AccountDot id={c.accountId} />{/if}
             <span class={["min-w-0 flex-1 truncate text-sm", c.unread ? "font-semibold text-ink-100" : "text-ink-300"]}>{c.title}</span>
             {#if c.wakeAt !== null}
               {@const when = formatSendAt(new Date(c.wakeAt).toISOString())}
@@ -108,10 +117,10 @@
         </span>
       </button>
     {:else}
-      {#if chat.listed && !chat.error}
+      {#if chat.listed && !chat.errors.length}
         <div data-testid="chat-list-empty" class="px-4 py-10 text-center text-sm text-ink-500">
           {#if chat.view === "done"}Nothing in Done. Press <kbd>e</kbd> on a chat to put it here.
-          {:else if chat.chats.length}<CheckCheck size={28} class="mx-auto mb-3 text-tone-5" /><p class="text-ink-300">All caught up</p>
+          {:else if chat.shownChats.length}<CheckCheck size={28} class="mx-auto mb-3 text-tone-5" /><p class="text-ink-300">All caught up</p>
           {:else}No chats yet. Press <kbd>c</kbd> to start one.{/if}
         </div>
       {:else if !chat.listed}
@@ -123,18 +132,13 @@
     {/if}
   </div>
 
-  {#if chat.live.state === "problem" && live}
-    <p data-testid="chat-live-problem" class="border-t border-ink-800 px-3 py-2 text-xs text-ink-500 select-text">{live.text}</p>
-  {/if}
-  {#if (chat.accounts?.length ?? 0) > 1}
-    <select
-      data-testid="chat-account"
-      aria-label="Account"
-      value={chat.accountId}
-      onchange={(e) => chat.switchAccount(e.currentTarget.value as AccountId)}
-      class="m-2 rounded-md border border-ink-700 bg-ink-900 px-2 py-1.5 text-xs text-ink-300"
-    >
-      {#each chat.accounts ?? [] as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
-    </select>
-  {/if}
+  {#each lives.filter((l) => l.state === "problem" || l.detail) as l (l.account.id)}
+    <div data-testid="chat-live-{l.state === 'problem' ? 'problem' : 'detail'}" class="border-t border-ink-800 px-3 py-2 text-xs text-ink-500 select-text">
+      <p>{l.text}</p>
+      {#if l.state === "problem" && l.account.provider === "whatsapp"}
+        <button data-testid="chat-reconnect" onclick={() => chat.reconnect(l.account.id)} class="mt-1.5 font-medium text-accent hover:text-ink-100">Connect again</button>
+      {/if}
+    </div>
+  {/each}
+  <ChatAccounts />
 </aside>

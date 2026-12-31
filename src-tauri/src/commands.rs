@@ -839,7 +839,7 @@ fn opened(state: &AppState, target: Option<crate::notify::Target>) -> Result<(Op
             Some(Target::Conversation(account_id, id)) => (db::conversation_row(c, account_id, &id)?, None),
             Some(Target::Event(account_id, id)) => (None, crate::calendar::event_by_remote(c, account_id, &id)?),
             // handoff.rs opens the chat window itself.
-            Some(Target::Chat) | None => (None, None),
+            Some(Target::Chat(_)) | None => (None, None),
         })
     })
 }
@@ -1899,7 +1899,7 @@ pub async fn download_attachment(
 
 /// Where attachments are copied to be opened. Windows: the user's own temp folder. Linux:
 /// PeetMail's cache folder, kept private, since `/tmp` is shared by every user.
-fn attachments_dir(app: &AppHandle) -> Result<std::path::PathBuf> {
+pub fn attachments_dir(app: &AppHandle) -> Result<std::path::PathBuf> {
     let paths = tauri::Manager::path(app);
     if cfg!(windows) {
         return Ok(paths.temp_dir().map_err(|e| AppError::Other(e.to_string()))?.join("PeetMail").join("attachments"));
@@ -1926,6 +1926,11 @@ pub async fn open_attachment(
 ) -> Result<()> {
     let dir = attachments_dir(&app)?;
     let path = mail::attachment_for_opening(&state, message_id, &attachment_id, &name, &dir).await?;
+    open_file(&app, &path, &name).await
+}
+
+/// Opens a copy of a file in its default app.
+pub async fn open_file(app: &AppHandle, path: &std::path::Path, name: &str) -> Result<()> {
     if let Some(log) = crate::testenv::get("PEETMAIL_OPEN_LOG") {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(log)?;
@@ -1933,7 +1938,10 @@ pub async fn open_attachment(
         return Ok(());
     }
     #[cfg(target_os = "android")]
-    return crate::android::open_file(&path, &name).await;
+    {
+        let _ = app;
+        crate::android::open_file(path, name).await
+    }
     #[cfg(not(target_os = "android"))]
     app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|e| AppError::Other(format!("couldn't open {name}: {e}")))
 }

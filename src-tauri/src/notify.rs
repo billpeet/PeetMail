@@ -82,12 +82,12 @@ pub fn take_new_mail(conn: &Connection, account_id: i64, my_address: &str, mode:
 }
 
 /// What a click on a notification opens: an account's conversation, or its event (by the
-/// server's id), or the chat window.
+/// server's id), or the chat window, at an account if it's about one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
     Conversation(i64, String),
     Event(i64, String),
-    Chat,
+    Chat(Option<crate::chat::AccountId>),
 }
 
 impl Target {
@@ -97,7 +97,7 @@ impl Target {
         match self {
             Target::Conversation(account_id, id) => vec![("accountId", (*account_id).into()), ("conversationId", id.as_str().into())],
             Target::Event(account_id, id) => vec![("accountId", (*account_id).into()), ("eventId", id.as_str().into())],
-            Target::Chat => vec![("chat", true.into())],
+            Target::Chat(account) => std::iter::once(("chat", true.into())).chain(account.map(|a| ("chatAccount", a.to_string().into()))).collect(),
         }
     }
 }
@@ -134,9 +134,9 @@ impl Toast {
         Self { title, body, open: open.map(|(a, c)| Target::Conversation(a, c)), join: false, always: false }
     }
 
-    /// About Teams chats.
-    pub fn chat(title: String, body: String) -> Self {
-        Self { title, body, open: Some(Target::Chat), join: false, always: false }
+    /// About chats, of this account if it's one's.
+    pub fn chat(title: String, body: String, account: Option<crate::chat::AccountId>) -> Self {
+        Self { title, body, open: Some(Target::Chat(account)), join: false, always: false }
     }
 }
 

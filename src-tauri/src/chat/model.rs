@@ -83,6 +83,9 @@ pub struct Attachment {
     pub name: String,
     /// Opens in the browser (SharePoint, OneDrive); None for cards.
     pub url: Option<String>,
+    /// The service keeps it with the message: PeetMail fetches it and opens it (`chat_file`).
+    #[serde(default)]
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

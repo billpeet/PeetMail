@@ -11,6 +11,7 @@
 //! | PEETMAIL_GCAL_URL             | Google Calendar API base (…/calendar/v3)                 |
 //! | PEETMAIL_PEOPLE_URL           | Google People API base (…/people/v1)                     |
 //! | PEETMAIL_GOOGLE_AUTH_URL      | Google OAuth base (serves /authorize and /token)         |
+//! | PEETMAIL_WHATSAPP_URL         | A stand-in for WhatsApp (tests/harness/fake-whatsapp.ts), so nothing reaches the real one |
 //! | PEETMAIL_AUTH_AUTOFOLLOW=1    | Follow the authorize URL with reqwest, not a browser     |
 //! | PEETMAIL_SYNC_INTERVAL_SECS   | Background sync interval (default 60)                    |
 //! | PEETMAIL_DELTA_LIMIT          | Messages a fresh folder listing may be cut off at (default 4500) |

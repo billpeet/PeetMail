@@ -1,14 +1,16 @@
 <script lang="ts">
-  // / or Ctrl+K: any chat, anyone in the organisation, anything said, or any command, from one
+  // / or Ctrl+K: any chat, anyone the service can find, anything said, or any command, from one
   // box. Chats and messages come from disk as you type; people without a chat are looked up
   // a moment later.
   import { onMount } from "svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { chatApi, filterChats, hitParts, type Chat, type Hit, type Person } from "#lib/chat.js";
+  import { filterChats, hitParts, type Chat, type ChatKey, type Hit } from "#lib/chat.js";
+  import { PeopleSearch, type Found } from "#lib/chatPeople.svelte.js";
   import { listDate } from "#lib/format.js";
   import { score } from "#lib/fuzzy.js";
   import { displayKeys, type Binding } from "#lib/keys.svelte.js";
   import { latestOnly, STALE } from "#lib/latest.js";
+  import AccountDot from "./AccountDot.svelte";
   import Avatar from "./Avatar.svelte";
 
   /** `active`: the bindings that could run on the screen this opened over. */
@@ -16,8 +18,9 @@
 
   let query = $state("");
   let active = $state(0);
-  let people = $state.raw<Person[]>([]);
-  let hits = $state.raw<Hit[]>([]);
+  const people = new PeopleSearch();
+  type HitIn = Hit & { chat: ChatKey };
+  let hits = $state.raw<HitIn[]>([]);
   let error = $state<string | null>(null);
   let busy = $state(false);
   let input: HTMLInputElement | undefined = $state();
@@ -26,19 +29,24 @@
   // An action with two keys shows once.
   const commands = $derived(runnable.filter((b, i) => b.id !== "chat.jump" && runnable.findIndex((o) => o.label === b.label) === i));
 
-  type Item = { key: string; kind: "chat"; c: Chat } | { key: string; kind: "person"; p: Person } | { key: string; kind: "message"; h: Hit; c: Chat } | { key: string; kind: "command"; b: Binding };
+  type Item = { key: string; kind: "chat"; c: Chat } | { key: string; kind: "person"; p: Found } | { key: string; kind: "message"; h: HitIn; c: Chat } | { key: string; kind: "command"; b: Binding };
 
   const q = $derived(query.trim());
+  const several = $derived(chat.connected.length > 1);
   const items = $derived.by<Item[]>(() => {
-    const direct = new Set(chat.chats.filter((c) => c.kind === "oneOnOne").map((c) => c.members[0]?.id));
+    const at = (accountId: string, id: string | null | undefined) => `${accountId}/${id}`;
+    const direct = new Set(chat.shownChats.filter((c) => c.kind === "oneOnOne").map((c) => at(c.accountId, c.members[0]?.id)));
+    // Room for each account's.
+    const most = chat.shown.length > 1 ? 3 : 5;
+    const strangers = chat.shown.flatMap((a) => people.found.filter((p) => p.accountId === a.id && !direct.has(at(a.id, p.id))).slice(0, most));
     // A chat with just that person before groups they're in.
-    const chats = filterChats(chat.chats, q).toSorted((a, b) => (q ? Number(b.kind === "oneOnOne") - Number(a.kind === "oneOnOne") : 0));
+    const chats = filterChats(chat.shownChats, q).toSorted((a, b) => (q ? Number(b.kind === "oneOnOne") - Number(a.kind === "oneOnOne") : 0));
     return [
-      ...chats.slice(0, 6).map((c) => ({ key: c.id, kind: "chat" as const, c })),
-      ...people.filter((p) => !direct.has(p.id)).slice(0, 5).map((p) => ({ key: `p-${p.id}`, kind: "person" as const, p })),
+      ...chats.slice(0, 6).map((c) => ({ key: c.key, kind: "chat" as const, c })),
+      ...strangers.map((p) => ({ key: `p-${at(p.accountId, p.id)}`, kind: "person" as const, p })),
       ...hits.flatMap((h) => {
-        const c = chat.chats.find((x) => x.id === h.chatId);
-        return c ? [{ key: `m-${h.chatId}-${h.id}`, kind: "message" as const, h, c }] : [];
+        const c = chat.shownChats.find((x) => x.key === h.chat);
+        return c ? [{ key: `m-${h.chat}-${h.id}`, kind: "message" as const, h, c }] : [];
       }),
       ...commands
         .map((b) => ({ b, s: score(b.label, q) }))
@@ -49,25 +57,16 @@
     ];
   });
 
-  const search = latestOnly(chatApi.people);
   const find = latestOnly((words: string) => chat.search(words));
   function oninput() {
     active = 0;
     error = null;
-    people = [];
+    people.clear();
     clearTimeout(timer);
-    search.cancel();
     // The last hits stay until the new ones are here: a moment, and the list doesn't blink.
     find(q).then((r) => r !== STALE && (hits = r), (e) => (error = String(e)));
-    if (q.length > 1) timer = setTimeout(look, 250);
-  }
-  async function look() {
-    try {
-      const r = await search(chat.accountId!, q);
-      if (r !== STALE) people = r;
-    } catch {
-      // Chats and commands still work; New chat says what's wrong with the lookup.
-    }
+    // Chats and commands still work without them; New chat says what's wrong with the lookup.
+    if (q.length > 1) timer = setTimeout(() => people.look(chat.shown.map((a) => a.id), q), 250);
   }
 
   async function run(item: Item | undefined) {
@@ -76,15 +75,15 @@
       chat.overlay = null;
       item.b.run(new KeyboardEvent("keydown"));
     } else if (item.kind === "chat") {
-      chat.goTo(item.c.id);
+      chat.goTo(item.c.key);
       onopen();
     } else if (item.kind === "message") {
       // Not into the message box: q, + and Shift+K act on the message found.
-      chat.goTo(item.c.id, item.h.id);
+      chat.goTo(item.c.key, item.h.id);
     } else {
       busy = true;
       try {
-        await chat.create([item.p], null);
+        await chat.create(item.p.accountId, [item.p], null);
         onopen();
       } catch (e) {
         error = String(e);
@@ -104,7 +103,7 @@
 
   onMount(() => {
     input?.focus();
-    return () => clearTimeout(timer);
+    return () => (clearTimeout(timer), people.clear());
   });
 
   let list: HTMLElement | undefined = $state();
@@ -142,15 +141,17 @@
           >
             {#if item.kind === "chat"}
               <Avatar chat={item.c} size={26} /><span class="min-w-0 flex-1 truncate">{item.c.title}</span>
+              {#if several}<AccountDot id={item.c.accountId} />{/if}
               {#if item.c.done}<span class="text-xs text-ink-500">Done</span>{/if}
             {:else if item.kind === "person"}
               <Avatar id={item.p.id} name={item.p.name} size={26} /><span class="min-w-0 flex-1 truncate">{item.p.name} <span class="ml-1 text-xs text-ink-500">{item.p.email ?? ""}</span></span>
-              <span class="text-xs text-ink-500">New chat</span>
+              {#if several}<AccountDot id={item.p.accountId} />{/if}<span class="text-xs text-ink-500">New chat{several ? ` in ${chat.labelOf(item.p.accountId)}` : ""}</span>
             {:else if item.kind === "message"}
               <span class="self-start pt-0.5"><Avatar chat={item.c} size={26} /></span>
               <span class="min-w-0 flex-1">
                 <span class="flex items-baseline gap-2 text-xs text-ink-500">
                   <span class="min-w-0 flex-1 truncate">{item.h.mine ? "You" : item.h.fromName}{item.c.kind === "oneOnOne" && !item.h.mine ? "" : ` in ${item.c.title}`}</span>
+                  {#if several}<AccountDot id={item.c.accountId} />{/if}
                   <span class="shrink-0">{listDate(item.h.at)}</span>
                 </span>
                 <span class="line-clamp-2">{#each hitParts(item.h.text) as p}{#if p.hit}<mark class="bg-transparent font-semibold text-tone-3">{p.text}</mark>{:else}{p.text}{/if}{/each}</span>

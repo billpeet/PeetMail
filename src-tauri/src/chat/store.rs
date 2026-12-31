@@ -8,19 +8,22 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::model::{millis, search_text, Chat, Message, Outgoing};
+use super::model::{millis, Chat, Message, Outgoing, Reaction};
+use super::names;
 use crate::error::Result;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0001_init.sql"),
     include_str!("../../migrations/chat/0002_snooze_search.sql"),
     include_str!("../../migrations/chat/0003_live.sql"),
+    include_str!("../../migrations/chat/0004_whatsapp.sql"),
 ];
 
 /// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
@@ -40,10 +43,15 @@ const PICTURE_BYTES: i64 = 200 * 1024 * 1024;
 /// A chat seen for the first time starts out done when it's read and this old.
 const SETTLED_MS: i64 = 7 * 86_400_000;
 
+/// How long after sending it a message can be changed. Only WhatsApp has a limit.
+const EDITABLE_MS: i64 = 15 * 60_000;
+
 pub struct Store {
     path: Option<PathBuf>,
     /// Opened on first use: most runs never open the chat window.
     conn: OnceLock<Mutex<Connection>>,
+    /// The file couldn't be used, so nothing here outlives this run.
+    lost: AtomicBool,
 }
 
 /// A message on its way out, or one that didn't get there.
@@ -135,7 +143,7 @@ fn prepare(c: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     // Whether these got there isn't known, and sending twice is worse than asking.
-    c.execute("UPDATE outbox SET state = 'failed', error = 'PeetMail closed before Teams confirmed it. Check it isn''t in the chat before sending it again.' WHERE state = 'sending'", [])?;
+    c.execute("UPDATE outbox SET state = 'failed', error = 'PeetMail closed before it was confirmed. Check it isn''t in the chat before sending it again.' WHERE state = 'sending'", [])?;
     c.execute("UPDATE outbox SET state = 'failed', error = 'PeetMail closed before it was sent.' WHERE state = 'queued'", [])?;
     Ok(())
 }
@@ -157,7 +165,7 @@ fn in_memory() -> Connection {
     c
 }
 
-const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at, wake_at, muted";
+const CHAT_COLS: &str = "json, done_at, theirs_at, read_at, last_at, wake_at, muted AND COALESCE(muted_until > unixepoch() * 1000, 1), acct";
 
 /// Done holds until somebody else writes, or a snooze is over. What I write, here or
 /// elsewhere, doesn't undo it.
@@ -173,6 +181,97 @@ fn chat_row(r: &rusqlite::Row) -> rusqlite::Result<Option<Chat>> {
         c.muted = r.get(6).unwrap_or_default();
         c
     }))
+}
+
+/// The chats a query for `CHAT_COLS` finds, with the names of who's in them.
+fn chat_rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Chat>> {
+    let rows = c.prepare_cached(sql)?.query_map(p, |r| Ok((chat_row(r)?, r.get::<_, String>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut by_acct: HashMap<String, Names> = HashMap::new();
+    let mut out = Vec::new();
+    for (chat, acct) in rows {
+        let Some(mut chat) = chat else { continue };
+        if named_later(&acct) {
+            let who = by_acct.entry(acct.clone()).or_insert_with(|| Names::new(&acct));
+            if who.me(c) == Some(chat.id.as_str()) {
+                chat.title = "Message yourself".into();
+            }
+            names::fill_chat(&mut chat, |id| who.name(c, id));
+        }
+        out.push(chat);
+    }
+    Ok(out)
+}
+
+/// Whether an account's messages name people by id (names.rs). Teams' come with the names.
+fn named_later(acct: &str) -> bool {
+    acct.contains(':')
+}
+
+/// What the people of an account are called, looked up once each.
+struct Names {
+    acct: String,
+    me: Option<Option<String>>,
+    known: HashMap<String, String>,
+}
+
+impl Names {
+    fn new(acct: &str) -> Self {
+        Self { acct: acct.into(), me: None, known: HashMap::new() }
+    }
+
+    fn me(&mut self, c: &Connection) -> Option<&str> {
+        let acct = &self.acct;
+        self.me.get_or_insert_with(|| c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional().ok().flatten()).as_deref()
+    }
+
+    fn name(&mut self, c: &Connection, id: &str) -> String {
+        if let Some(name) = self.known.get(id) {
+            return name.clone();
+        }
+        let name = self.look_up(c, id);
+        self.known.insert(id.into(), name.clone());
+        name
+    }
+
+    /// As saved in the contacts, else as they call themselves, else their number.
+    fn look_up(&mut self, c: &Connection, id: &str) -> String {
+        let number = c.query_row("SELECT pn FROM aliases WHERE acct = ?1 AND lid = ?2", [&self.acct, id], |r| r.get::<_, String>(0)).optional().ok().flatten();
+        let id = number.unwrap_or_else(|| id.into());
+        if self.me(c) == Some(id.as_str()) {
+            return "You".into();
+        }
+        let sql = "SELECT COALESCE(MAX(name), MAX(push_name)) FROM people WHERE acct = ?1 AND (id = ?2 OR id IN (SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2))";
+        let found = c.prepare_cached(sql).and_then(|mut q| q.query_row([&self.acct, &id], |r| r.get::<_, Option<String>>(0)));
+        found.ok().flatten().unwrap_or_else(|| names::unknown(&id))
+    }
+
+    /// Fills in what a stored message leaves open: names, reactions, whether it can still be edited.
+    fn complete(&mut self, c: &Connection, chat_id: &str, m: &mut Message) -> Result<()> {
+        names::fill_message(m, |id| self.name(c, id));
+        if millis(&m.created_at).is_none_or(|at| at < super::now() - EDITABLE_MS) {
+            m.edit_text = None;
+        }
+        m.reactions.clear();
+        let mut q = c.prepare_cached("SELECT sender, emoji FROM reactions WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3 AND emoji <> '' ORDER BY at, sender")?;
+        for row in q.query_map([&self.acct, chat_id, &m.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (who, emoji) = row?;
+            let (name, mine) = (self.name(c, &who), self.me(c) == Some(who.as_str()));
+            match m.reactions.iter_mut().find(|r| r.emoji == emoji) {
+                Some(r) => {
+                    r.count += 1;
+                    r.mine |= mine;
+                    r.names.push(name);
+                }
+                None => m.reactions.push(Reaction { emoji, names: vec![name], count: 1, mine }),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What searching finds a message by.
+pub(super) fn search_text(m: &Message) -> String {
+    names::without(&super::model::search_text(m))
 }
 
 fn save_chat(c: &Connection, acct: &str, chat: &Chat, now: i64) -> Result<()> {
@@ -222,15 +321,53 @@ fn message_rows(c: &Connection, sql: &str, p: impl rusqlite::Params) -> Result<V
     Ok(out)
 }
 
+/// What was just deleted is still in the write-ahead log beside the database: empties that.
+/// When something is in the way, SQLite's own next checkpoint overwrites it in time.
+pub(super) fn erase(c: &Connection) {
+    if let Err(e) = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+        log::warn!("chat.db: emptying the log: {e}");
+    }
+}
+
 impl Store {
     /// `chat.db` beside the mail database; in memory when that is (tests).
     pub fn beside(mail_db: Option<&Path>) -> Self {
-        Self { path: mail_db.map(|p| p.with_file_name("chat.db")), conn: OnceLock::new() }
+        Self { path: mail_db.map(|p| p.with_file_name("chat.db")), conn: OnceLock::new(), lost: AtomicBool::new(false) }
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    /// The folder it's in, for a service's own files.
+    #[cfg(desktop)]
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+    }
+
+    /// Whether what's stored now is still there next time. Messages of which this is the only
+    /// copy mustn't be accepted when it isn't.
+    pub fn durable(&self) -> bool {
+        self.with(|_| Ok(())).is_ok() && self.path.is_some() && !self.lost.load(Ordering::Relaxed)
+    }
+
+    /// It's the real file, or there is none yet: what isn't in it isn't anywhere.
+    #[cfg(desktop)]
+    pub fn durable_if_used(&self) -> bool {
+        self.unused() || self.durable()
+    }
+
+    /// Like `with`, and what it commits survives the power going too.
+    #[cfg(desktop)]
+    pub(super) fn with_care<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        self.with(|c| {
+            c.execute_batch("PRAGMA synchronous = FULL")?;
+            let done = f(c);
+            c.execute_batch("PRAGMA synchronous = NORMAL")?;
+            done
+        })
+    }
+
+    pub(super) fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let conn = self.conn.get_or_init(|| {
             let opened = self.path.as_deref().map(open);
+            self.lost.store(!matches!(opened, Some(Ok(Some(_)))), Ordering::Relaxed);
             Mutex::new(match opened {
                 Some(Ok(Some(c))) => c,
                 Some(Err(e)) => {
@@ -245,7 +382,7 @@ impl Store {
     }
 
     /// Nobody has opened chat here: there's no file, and no need to make one to find it empty.
-    fn unused(&self) -> bool {
+    pub(super) fn unused(&self) -> bool {
         self.conn.get().is_none() && self.path.as_deref().is_some_and(|p| !p.exists())
     }
 
@@ -267,10 +404,11 @@ impl Store {
         }
         self.with(|c| {
             let tx = c.transaction()?;
-            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures"] {
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
             }
             tx.commit()?;
+            erase(c);
             Ok(())
         })
     }
@@ -279,15 +417,17 @@ impl Store {
 
     /// Latest message first.
     pub fn chats(&self, acct: &str) -> Result<Vec<Chat>> {
-        self.with(|c| {
-            let mut q = c.prepare_cached(&format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 ORDER BY last_at DESC, id"))?;
-            let rows = q.query_map([acct], chat_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows.into_iter().flatten().collect())
-        })
+        self.with(|c| chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 ORDER BY last_at DESC, id"), [acct]))
+    }
+
+    /// How many chats in the inbox have something new.
+    pub fn unread(&self, acct: &str) -> Result<u32> {
+        let n = self.chats(acct)?.iter().filter(|c| c.unread && !c.done).count();
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
     }
 
     pub fn chat(&self, acct: &str, id: &str) -> Result<Option<Chat>> {
-        self.with(|c| Ok(c.query_row(&format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 AND id = ?2"), [acct, id], chat_row).optional()?.flatten()))
+        self.with(|c| Ok(chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 AND id = ?2"), [acct, id])?.pop()))
     }
 
     pub fn start(&self, acct: &str) -> Result<Start> {
@@ -357,7 +497,7 @@ impl Store {
 
     pub fn set_muted(&self, acct: &str, id: &str, muted: bool) -> Result<()> {
         self.with(|c| {
-            c.execute("UPDATE chats SET muted = ?3 WHERE acct = ?1 AND id = ?2", params![acct, id, muted])?;
+            c.execute("UPDATE chats SET muted = ?3, muted_until = NULL WHERE acct = ?1 AND id = ?2", params![acct, id, muted])?;
             Ok(())
         })
     }
@@ -368,17 +508,18 @@ impl Store {
         self.with(|c| {
             let tx = c.transaction()?;
             let new = "acct = ?1 AND theirs_at > MAX(?2, COALESCE(told_at, 0))";
-            let chats = tx
-                .prepare_cached(&format!(
-                    "SELECT {CHAT_COLS} FROM chats WHERE {new} AND (NOT muted OR EXISTS (SELECT 1 FROM messages m
+            let chats = chat_rows(
+                &tx,
+                &format!(
+                    "SELECT {CHAT_COLS} FROM chats WHERE {new} AND (NOT muted OR muted_until <= unixepoch() * 1000 OR EXISTS (SELECT 1 FROM messages m
                        WHERE m.acct = ?1 AND m.chat_id = chats.id AND m.at > MAX(?2, COALESCE(told_at, 0)) AND m.json LIKE '%<at data-me%'))
                      ORDER BY theirs_at"
-                ))?
-                .query_map(params![acct, since], chat_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+                ),
+                params![acct, since],
+            )?;
             tx.execute(&format!("UPDATE chats SET told_at = theirs_at WHERE {new}"), params![acct, since])?;
             tx.commit()?;
-            Ok(chats.into_iter().flatten().filter(|c| c.unread).collect())
+            Ok(chats.into_iter().filter(|c| c.unread).collect())
         })
     }
 
@@ -389,12 +530,9 @@ impl Store {
         }
         self.with(|c| {
             let due = "woke = 0 AND wake_at <= ?1";
-            let chats = c
-                .prepare_cached(&format!("SELECT {CHAT_COLS} FROM chats WHERE {due} AND COALESCE(theirs_at, 0) <= done_at ORDER BY wake_at"))?
-                .query_map([now], chat_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let chats = chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE {due} AND COALESCE(theirs_at, 0) <= done_at ORDER BY wake_at"), [now])?;
             c.prepare_cached(&format!("UPDATE chats SET woke = 1 WHERE {due}"))?.execute([now])?;
-            Ok(chats.into_iter().flatten().collect())
+            Ok(chats)
         })
     }
 
@@ -434,6 +572,16 @@ impl Store {
         self.finish(acct, chat_id, messages)
     }
 
+    pub fn message(&self, acct: &str, chat_id: &str, id: &str) -> Result<Option<Message>> {
+        self.with(|c| {
+            let mut found = message_rows(c, "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat_id, id])?.pop();
+            if let Some(m) = found.as_mut().filter(|_| named_later(acct)) {
+                Names::new(acct).complete(c, chat_id, m)?;
+            }
+            Ok(found)
+        })
+    }
+
     /// From a little before a message to the newest.
     pub fn around(&self, acct: &str, chat_id: &str, id: &str) -> Result<Window> {
         let from: Option<i64> = self.with(|c| {
@@ -460,11 +608,13 @@ impl Store {
                  WHERE messages_fts MATCH ?1 AND m.acct = ?2 ORDER BY m.at DESC LIMIT ?3",
             )?;
             let rows = q.query_map(params![query, acct, limit as i64, HIT.0, HIT.1], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            let hit = |(json, chat_id, text): (String, String, String)| {
-                let m: Message = serde_json::from_str(&json).ok()?;
+            let mut who = Names::new(acct);
+            let mut hit = |(json, chat_id, text): (String, String, String)| {
+                let mut m: Message = serde_json::from_str(&json).ok()?;
+                names::fill_message(&mut m, |id| who.name(c, id));
                 Some(Hit { chat_id, id: m.id, at: m.created_at, from_name: m.from_name, mine: m.mine, text })
             };
-            Ok(rows.into_iter().filter_map(hit).collect())
+            Ok(rows.into_iter().filter_map(&mut hit).collect())
         })
     }
 
@@ -493,6 +643,10 @@ impl Store {
             )?;
             Ok(earlier || !complete)
         })?;
+        if named_later(acct) {
+            let mut who = Names::new(acct);
+            self.with(|c| messages.iter_mut().try_for_each(|m| who.complete(c, chat_id, m)))?;
+        }
         Ok(Window { messages, more })
     }
 
@@ -665,8 +819,14 @@ impl Store {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
             // Alone a copy would pass for the whole chat; with nothing cached the next look
-            // fetches it. One there's no other copy of has to be kept now.
-            let keep: bool = tx.query_row(&format!("SELECT NOT ({COPIES}) OR EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2) FROM (SELECT ?1 AS acct)"), [acct, chat_id], |r| r.get(0))?;
+            // fetches it. One there's no other copy of is stored by the service itself, along
+            // with what only that knows about it; that stays as it is.
+            let keep: bool = tx.query_row(
+                &format!("SELECT CASE WHEN {COPIES} THEN EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)
+                    ELSE NOT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3) END FROM (SELECT ?1 AS acct)"),
+                [acct, chat_id, m.id.as_str()],
+                |r| r.get(0),
+            )?;
             if keep {
                 save_messages(&tx, acct, chat_id, std::slice::from_ref(m))?;
             }
@@ -927,7 +1087,7 @@ mod tests {
         for acct in [ME, "other@contoso.com"] {
             s.save_list(acct, &[chat("a", NOW, false, false)], &[], NOW).unwrap();
         }
-        let file = Message { attachments: vec![super::super::model::Attachment { name: "Floor plan.pdf".into(), url: None }], ..says(3, "") };
+        let file = Message { attachments: vec![super::super::model::Attachment { name: "Floor plan.pdf".into(), url: None, kept: false }], ..says(3, "") };
         s.replace(ME, "a", &[says(1, "<p>The <b>café</b> quote &amp; plan</p>"), says(2, "<p>Quoted again</p>"), file], Some("w"), true).unwrap();
         let find = |q: &str| s.search(ME, q, 10).unwrap().iter().map(|h| h.id.clone()).collect::<Vec<_>>();
         assert_eq!(find("quot"), ["2", "1"]);
@@ -965,7 +1125,7 @@ mod tests {
         c.execute_batch(&format!("PRAGMA user_version = 1; PRAGMA application_id = {PARSER};")).unwrap();
         c.execute("INSERT INTO messages (acct, chat_id, id, at, json) VALUES (?1, 'a', '1', 1, ?2)", [ME, &serde_json::to_string(&says(1, "<p>Old words</p>")).unwrap()]).unwrap();
         prepare(&mut c).unwrap();
-        let s = Store { path: None, conn: OnceLock::from(Mutex::new(c)) };
+        let s = Store { path: None, conn: OnceLock::from(Mutex::new(c)), ..Store::beside(None) };
         assert_eq!(s.search(ME, "words", 10).unwrap().len(), 1);
         s.forget(ME).unwrap();
         assert!(s.search(ME, "words", 10).unwrap().is_empty());

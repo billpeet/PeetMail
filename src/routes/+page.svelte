@@ -224,7 +224,7 @@
       { id: "go.calendar", keys: "g c", label: "Go to calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
-      { id: "section.chat", keys: "3", label: "Teams chat (its own window)", group: "Go to", when: () => base() && mail.hasChat, run: () => mail.openChat() },
+      { id: "section.chat", keys: "3", label: "Chat (its own window)", group: "Go to", when: () => base() && mail.hasChat, run: () => mail.openChat() },
       { id: "search", keys: "/", label: "Search", group: "Go to", when: base, run: focusSearch },
       { id: "search.server", keys: "ctrl+Enter", label: "Search the server", group: "Go to", when: () => inThreads() && mail.canSearchServer, run: () => mail.searchServer() },
       { id: "calendar.new", keys: "C", label: "New event", group: "Calendar", when: base, run: () => (mail.overlay = "quickadd") },

@@ -277,7 +277,7 @@
           }} class="size-4 accent-accent" />
         </SettingRow>
         {#if isDesktop()}
-          <SettingRow label="Teams chat notifications" hint="For new messages, if you use a sync server, and for snoozed chats that come back. Only while the chat window isn't the one you're using.">
+          <SettingRow label="Chat notifications" hint="For new messages (from Teams, if you use a sync server) and for snoozed chats that come back. Only while the chat window isn't the one you're using.">
             <input type="checkbox" data-testid="notify-chat" checked={mail.boot?.preferences.notifyChat ?? true} onchange={(e) => mail.setPreference("notifyChat", e.currentTarget.checked)} class="size-4 accent-accent" />
           </SettingRow>
         {/if}

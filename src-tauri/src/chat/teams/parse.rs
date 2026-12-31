@@ -143,6 +143,7 @@ pub fn message(v: &Value, me: &str) -> Option<Message> {
                 attachments.push(Attachment {
                     name: string(&a["name"]).unwrap_or_else(|| if card { "Card (open in Teams to see it)".into() } else { "Attachment".into() }),
                     url: string(&a["contentUrl"]).filter(|_| !card),
+                    kept: false,
                 });
             }
         }
