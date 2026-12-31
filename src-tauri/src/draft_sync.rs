@@ -86,22 +86,25 @@ fn recipients(list: &str) -> Value {
 }
 
 /// The Graph id of the message a reply or forward answers.
-fn reference_remote(state: &AppState, doc: &DraftDoc) -> Result<Option<String>> {
+fn reference_remote(state: &AppState, account_id: i64, doc: &DraftDoc) -> Result<Option<String>> {
     let Some(id) = doc.reference_message_id.filter(|_| doc.kind != DraftKind::New && !doc.imported) else { return Ok(None) };
-    state.db.with(|c| db::answered_message(c, id, doc.conversation_id.as_deref()))
+    state.db.with(|c| db::answered_message(c, account_id, id, doc.conversation_id.as_deref()))
 }
 
 async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<(String, Option<String>)> {
     let base = graph::base();
     let a = row.account_id;
     let content = content_of(doc);
-    let fields = json!({
+    let mut fields = json!({
         "subject": doc.subject,
         "body": { "contentType": "HTML", "content": content.html },
         "toRecipients": recipients(&doc.to),
         "ccRecipients": recipients(&doc.cc),
         "bccRecipients": recipients(&doc.bcc),
     });
+    if let Some(from) = crate::shared_mailboxes::from(state, a)? {
+        fields["from"] = from;
+    }
     let mut rid = row.remote_id.clone();
     if let Some(r) = &rid {
         match graph_call(state, a, Method::PATCH, &format!("{base}/me/messages/{r}"), Some(&fields), &[PREFER_IMMUTABLE]).await {
@@ -122,7 +125,7 @@ async fn graph_push(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Result<
                 state.db.with(|conn| drafts::note_remote(conn, row.id, a, id, &meta))?;
                 Ok(id.to_string())
             };
-            match reference_remote(state, doc)? {
+            match reference_remote(state, a, doc)? {
                 // A reply or forward starts as Graph's own reply draft, so Outlook threads it.
                 Some(orig) => {
                     let action = match doc.kind {
@@ -307,7 +310,7 @@ async fn gmail_threading(state: &AppState, row: &DraftRow, doc: &DraftDoc) -> Re
     if doc.imported {
         return Ok(row.meta.clone());
     }
-    let Some(orig) = reference_remote(state, doc)?.filter(|_| doc.kind != DraftKind::Forward) else { return Ok(RemoteMeta::default()) };
+    let Some(orig) = reference_remote(state, row.account_id, doc)?.filter(|_| doc.kind != DraftKind::Forward) else { return Ok(RemoteMeta::default()) };
     let v = gmail::get_message(state, row.account_id, &orig, "full").await?;
     let payload = &v["payload"];
     let message_id = gmail_send::header_of(payload, "Message-ID").or_else(|| gmail_send::header_of(payload, "Message-Id")).map(String::from);

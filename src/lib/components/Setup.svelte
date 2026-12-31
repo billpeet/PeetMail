@@ -22,7 +22,7 @@
   const googleClientId = $derived(mail.boot?.googleClientId ?? null);
   const showForm = $derived(editing || (!builtin.microsoft && !clientId));
   /** Mailbox whose cache is waiting for a fresh sign-in (e.g. after a client ID change). */
-  const returning = $derived(mail.boot?.accounts.find((a) => !a.signedIn) ?? null);
+  const returning = $derived(mail.boot?.accounts.find((a) => !a.signedIn && !a.sharedVia) ?? null);
 
   async function signIn(provider: Provider = "microsoft", app?: OAuthApp) {
     busy = true;

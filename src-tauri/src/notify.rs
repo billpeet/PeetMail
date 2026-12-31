@@ -266,7 +266,9 @@ pub fn after_sync(app: &crate::context::Core) {
     let found = state.db.with(|c| {
         let mut all = Vec::new();
         for a in db::list_accounts(c)?.into_iter().filter(|a| a.signed_in) {
-            all.extend(take_new_mail(c, a.id, &a.email, &mode, filed, &not_before)?);
+            // Off still notes what has arrived, so turning it on doesn't announce it all.
+            let mode = if a.notify { mode.as_str() } else { "off" };
+            all.extend(take_new_mail(c, a.id, &a.email, mode, filed, &not_before)?);
         }
         Ok(all)
     });

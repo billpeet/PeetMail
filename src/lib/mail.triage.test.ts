@@ -29,7 +29,7 @@ vi.mock("./api", () => ({
     clearServerSearch: () => Promise.resolve(),
     getThread: (_a: number, id: string) => Promise.resolve([...(threads[id] ?? [])]),
     unsubscribeWay: () => Promise.resolve(null),
-    mailRules: () => Promise.resolve({ blocked: [], images: ["news@x.com"], muted: [] }),
+    mailRules: () => Promise.resolve({ blocked: [], blockedIn: [], images: ["news@x.com"], muted: [] }),
     threadAction: (_a: number, id: string, action: string) => act(action, [id]),
     threadsAction: (targets: { conversationId: string }[], action: string) => act(action, targets.map((t) => t.conversationId)),
     blockSender: (_a: number, id: number) => (calls.push(["block", id]), Promise.resolve("someone")),

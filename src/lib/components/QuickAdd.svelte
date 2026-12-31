@@ -14,11 +14,11 @@
   // Which account's calendar it goes on: the last one used (remembered), else the first.
   const REMEMBER = "peetmail.quickAddAccount";
   const remembered = Number(localStorage.getItem(REMEMBER));
-  let accountId = $state(mail.accounts.some((a) => a.id === remembered) ? remembered : (mail.account?.id ?? 0));
+  let accountId = $state(mail.ownAccounts.some((a) => a.id === remembered) ? remembered : (mail.account?.id ?? 0));
   const target = $derived(mail.accountOf(accountId));
 
   function cycleAccount(step: number) {
-    const list = mail.accounts;
+    const list = mail.ownAccounts;
     if (list.length < 2) return;
     const i = list.findIndex((a) => a.id === accountId);
     accountId = list[(i + step + list.length) % list.length].id;
@@ -112,8 +112,8 @@
     return keymap.register([
       { id: "quickadd.create", keys: "Enter", label: "Create the event", group: "Quick add", when: open, run: create },
       { id: "quickadd.more", keys: "Tab", label: "More options (the full editor)", group: "Quick add", when: open, run: moreOptions },
-      { id: "quickadd.calendar", keys: "ctrl+Tab", label: "Next calendar", group: "Quick add", when: () => open() && mail.accounts.length > 1, run: () => cycleAccount(1) },
-      { id: "quickadd.calendarPrev", keys: "ctrl+shift+Tab", label: "Previous calendar", group: "Quick add", when: () => open() && mail.accounts.length > 1, run: () => cycleAccount(-1) },
+      { id: "quickadd.calendar", keys: "ctrl+Tab", label: "Next calendar", group: "Quick add", when: () => open() && mail.ownAccounts.length > 1, run: () => cycleAccount(1) },
+      { id: "quickadd.calendarPrev", keys: "ctrl+shift+Tab", label: "Previous calendar", group: "Quick add", when: () => open() && mail.ownAccounts.length > 1, run: () => cycleAccount(-1) },
     ]);
   });
 </script>
@@ -148,7 +148,7 @@
         <p class="text-ink-500">Try “standup tomorrow 9:30 15m”, “dentist 3 nov 2pm”, “offsite fri all day”.</p>
       {/if}
     </div>
-    {#if mail.accounts.length > 1 && target}
+    {#if mail.ownAccounts.length > 1 && target}
       <button
         data-testid="quick-add-account"
         data-account-id={target.id}

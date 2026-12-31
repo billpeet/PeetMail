@@ -282,7 +282,7 @@
             {#if mail.isBlocked(m.fromAddress)}
               <p data-testid="message-blocked" class="px-4 pb-1.5 text-xs text-ink-500">
                 You've blocked {m.fromAddress}: their mail goes to Junk.
-                <button data-testid="message-unblock" onclick={() => mail.unblock(m.fromAddress!)} class="text-accent hover:underline">Unblock</button>
+                <button data-testid="message-unblock" onclick={() => mail.unblock(m.fromAddress!, mail.current?.accountId)} class="text-accent hover:underline">Unblock</button>
               </p>
             {/if}
             <div class={layout.compact ? "px-1 pb-1" : "px-2 pb-2"}><!-- The oldest message here repeats ones that aren't, and a forward brings others in: they show whole. --><MessageBody messageId={m.id} images={mail.loadsImages(m)} sender={mail.canTrustImages(m) ? m.fromAddress : null} {quotes} foldable={i > 0 && !isForward(m.subject)} /></div>

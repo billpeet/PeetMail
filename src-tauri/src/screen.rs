@@ -16,8 +16,11 @@ use crate::db::{self, MessageUpsert, JUNK_ROLE};
 use crate::error::{AppError, Result};
 use crate::outbox::{self, Op};
 
-/// `blocked_sender:<address, lowercase>` → `Since`.
+/// `blocked_sender:<address, lowercase>` → `Since`. In all your own accounts.
 const BLOCKED: &str = "blocked_sender:";
+/// `blocked_in:<shared mailbox>:<address, lowercase>` → `Since`. Only there: who you don't want
+/// to hear from yourself may well write to the others, who'd never know.
+const BLOCKED_IN: &str = "blocked_in:";
 /// `image_sender:<address, lowercase>` → `1`.
 const IMAGES: &str = "image_sender:";
 /// `muted:<your address>:<conversation id>` → `Since`. Account ids are each device's own.
@@ -44,6 +47,8 @@ pub struct Change {
 #[serde(rename_all = "camelCase")]
 pub struct Rules {
     pub blocked: Vec<String>,
+    /// In a shared mailbox.
+    pub blocked_in: Vec<BlockedIn>,
     pub images: Vec<String>,
     pub muted: Vec<Conversation>,
 }
@@ -55,9 +60,24 @@ pub struct Conversation {
     pub conversation_id: String,
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedIn {
+    pub account_id: i64,
+    pub address: String,
+}
+
 /// Addresses are compared without case.
 fn clean(address: &str) -> String {
     address.trim().to_lowercase()
+}
+
+/// The rule that blocks an address in an account's mail.
+fn blocked_key(conn: &Connection, account_id: i64, address: &str) -> Result<String> {
+    Ok(match db::shared_address(conn, account_id)? {
+        Some(mailbox) => format!("{BLOCKED_IN}{}:{}", clean(&mailbox), clean(address)),
+        None => format!("{BLOCKED}{}", clean(address)),
+    })
 }
 
 fn muted_key(email: &str, conversation_id: &str) -> String {
@@ -85,6 +105,14 @@ pub fn undo(conn: &Connection, c: &Change) -> Result<()> {
 pub fn rules(conn: &Connection) -> Result<Rules> {
     let addresses = |prefix: &str| -> Result<Vec<String>> { Ok(db::settings_with_prefix(conn, prefix)?.into_iter().map(|(a, _)| a).collect()) };
     let accounts: Vec<(i64, String)> = db::list_accounts(conn)?.into_iter().map(|a| (a.id, format!("{}:", clean(&a.email)))).collect();
+    let mut blocked_in = Vec::new();
+    for (key, _) in db::settings_with_prefix(conn, BLOCKED_IN)? {
+        for (id, prefix) in &accounts {
+            if let Some(address) = key.strip_prefix(prefix) {
+                blocked_in.push(BlockedIn { account_id: *id, address: address.into() });
+            }
+        }
+    }
     let mut muted = Vec::new();
     for (key, _) in db::settings_with_prefix(conn, MUTED)? {
         // Of an account on another device only: nothing to show here. The same address can be
@@ -95,7 +123,7 @@ pub fn rules(conn: &Connection) -> Result<Rules> {
             }
         }
     }
-    Ok(Rules { blocked: addresses(BLOCKED)?, images: addresses(IMAGES)?, muted })
+    Ok(Rules { blocked: addresses(BLOCKED)?, blocked_in, images: addresses(IMAGES)?, muted })
 }
 
 fn email_of(conn: &Connection, account_id: i64) -> Result<String> {
@@ -128,12 +156,12 @@ pub fn is_muted(conn: &Connection, email: &str, conversation_id: &str) -> Result
 /// You've moved a message back to the inbox: rules start after it from now on. They sync, so
 /// your other devices, which may not have seen it yet, leave it there too.
 pub fn let_back(conn: &Connection, message_id: i64) -> Result<()> {
-    let (from, conversation_id, received_at, email): (Option<String>, String, String, String) = conn.query_row(
-        "SELECT m.from_address, m.conversation_id, m.received_at, a.email FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
+    let (from, conversation_id, received_at, email, account_id): (Option<String>, String, String, String, i64) = conn.query_row(
+        "SELECT m.from_address, m.conversation_id, m.received_at, a.email, a.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
         [message_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    for key in [format!("{BLOCKED}{}", clean(from.as_deref().unwrap_or_default())), muted_key(&email, &conversation_id)] {
+    for key in [blocked_key(conn, account_id, from.as_deref().unwrap_or_default())?, muted_key(&email, &conversation_id)] {
         if applies(conn, &key, &received_at)? {
             db::set_setting(conn, &key, &serde_json::to_string(&Since { since: received_at.clone() })?)?;
         }
@@ -179,7 +207,7 @@ pub fn store(conn: &Connection, account_id: i64, folder_id: i64, m: &MessageUpse
     let inbox = role.as_deref() == Some("inbox");
     // A custom folder (no role): one of your rules on the server filed it. In the archive, a
     // Gmail filter kept it out of the inbox.
-    let (to, name) = if (inbox || matches!(role.as_deref(), None | Some("archive"))) && applies(conn, &format!("{BLOCKED}{}", clean(&from)), &received_at)? {
+    let (to, name) = if (inbox || matches!(role.as_deref(), None | Some("archive"))) && applies(conn, &blocked_key(conn, account_id, &from)?, &received_at)? {
         (JUNK_ROLE, "Junk Email")
     } else if inbox && applies(conn, &muted_key(&email, &conversation_id), &received_at)? {
         ("archive", "Archive")
@@ -232,14 +260,16 @@ pub fn block(conn: &mut Connection, account_id: i64, message_id: i64) -> Result<
         return Err(AppError::Other("that's your own address".into()));
     }
     let since = from_now(&tx)?;
-    let rule = change(&tx, format!("{BLOCKED}{from}"), Some(since))?;
+    let rule = change(&tx, blocked_key(&tx, account_id, &from)?, Some(since))?;
     let entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
     tx.commit()?;
     Ok((from, entry, rule))
 }
 
-pub fn unblock(conn: &Connection, address: &str) -> Result<()> {
-    db::delete_setting(conn, &format!("{BLOCKED}{}", clean(address)))
+/// Lets a sender's mail in again: in a shared mailbox (`account_id`), or else in your own.
+pub fn unblock(conn: &Connection, account_id: Option<i64>, address: &str) -> Result<()> {
+    let key = account_id.map(|a| blocked_key(conn, a, address)).transpose()?.unwrap_or_else(|| format!("{BLOCKED}{}", clean(address)));
+    db::delete_setting(conn, &key)
 }
 
 /// Always loads the pictures in mail from this address, or stops doing that.
@@ -317,6 +347,35 @@ mod tests {
     }
 
     #[test]
+    fn blocking_someone_yourself_leaves_a_shared_mailboxs_mail_alone_and_the_other_way_round() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let (a, inbox) = setup(c)?;
+            let shared = db::insert_shared_account(c, a, "Support@x.com", None)?;
+            let theirs = db::insert_folder(c, shared, "INBOX2", "inbox", "Inbox")?.id;
+            let id = |c: &Connection, m: &str| -> Result<i64> { Ok(c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [m], |r| r.get(0))?) };
+            let m2 = id(c, "m2")?;
+            block(c, a, m2)?;
+            c.execute("DELETE FROM outbox", [])?;
+            store(c, shared, theirs, &message("s1", "c1", "priya@x.com", "2026-11-02T10:00:00Z"))?;
+            store(c, shared, theirs, &message("s2", "c2", "sam@x.com", "2026-11-02T10:00:00Z"))?;
+            assert_eq!((place(c, "s1").as_deref(), moves(c).len()), (Some("inbox"), 0), "your colleagues still get it");
+
+            let s2 = id(c, "s2")?;
+            block(c, shared, s2)?;
+            assert_eq!(rules(c)?.blocked, ["priya@x.com"]);
+            assert_eq!(rules(c)?.blocked_in, [BlockedIn { account_id: shared, address: "sam@x.com".into() }]);
+            store(c, shared, theirs, &message("s3", "c3", "Sam@x.com", "2026-11-03T10:00:00Z"))?;
+            store(c, a, inbox, &message("m3", "c3", "sam@x.com", "2026-11-03T10:00:00Z"))?;
+            assert_eq!((place(c, "s3").as_deref(), place(c, "m3").as_deref()), (Some("junkemail"), Some("inbox")));
+            unblock(c, Some(shared), "sam@x.com")?;
+            assert_eq!((rules(c)?.blocked_in.len(), rules(c)?.blocked.len()), (0, 1));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn undoing_a_mute_brings_the_conversation_back_and_lifts_it() {
         let db = Db::open_in_memory().unwrap();
         db.with(|c| {
@@ -350,7 +409,7 @@ mod tests {
             store(c, a, inbox, &message("s1", "c5", "sam@x.com", "2026-11-02T10:00:00Z"))?;
             assert_eq!(["p1", "p2", "s1"].map(|id| place(c, id)), [Some("junkemail".into()), Some("junkemail".into()), Some("inbox".into())]);
 
-            unblock(c, "Priya@x.com")?;
+            unblock(c, Some(a), "Priya@x.com")?;
             store(c, a, inbox, &message("p3", "c6", "priya@x.com", "2026-11-03T10:00:00Z"))?;
             assert_eq!(place(c, "p3").as_deref(), Some("inbox"));
             // Undone after that, the rule stays off, and her message comes back.

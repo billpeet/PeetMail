@@ -492,6 +492,15 @@ fn next_due_in(conn: &Connection) -> Result<Option<Duration>> {
 
 // ---------- worker ----------
 
+/// Whether mail of this account still has to be moved or marked on the server.
+pub fn triage_waiting(conn: &Connection, account_id: i64) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'inflight') AND json_extract(op, '$.type') IN ('move', 'setRead', 'setFlag'))",
+        [account_id],
+        |r| r.get(0),
+    )?)
+}
+
 /// Starts draining the queue unless a drain is already running.
 pub fn kick(app: impl Into<Core>) {
     let app = app.into();

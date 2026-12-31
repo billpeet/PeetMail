@@ -195,14 +195,21 @@ class MailStore {
   boot = $state<Bootstrap | null>(null);
   /** Signed-in accounts; their inboxes make up the unified inbox. */
   accounts = $derived(this.boot?.accounts.filter((a) => a.signedIn) ?? []);
-  /** The first signed-in account: the default for new mail and events. */
-  account = $derived(this.accounts[0] ?? null);
+  /** Those you sign in to yourself: the ones with a calendar, contacts and chat. The rest are shared mailboxes. */
+  ownAccounts = $derived(this.accounts.filter((a) => !a.sharedVia));
+  /** The first of them: the default for new mail and events. */
+  account = $derived(this.ownAccounts[0] ?? null);
 
   accountOf(id: number) {
     return this.boot?.accounts.find((a) => a.id === id) ?? null;
   }
 
-  /** True for any of your own addresses. */
+  /** The account a shared mailbox is opened with; any other account is its own. */
+  ownerOf(id: number) {
+    const a = this.accountOf(id);
+    return a?.sharedVia ? this.accountOf(a.sharedVia) : a;
+  }
+
   /** The signature settings for an account, if it has any. */
   signatureOf(accountId: number): Signature | null {
     const email = this.accountOf(accountId)?.email.toLowerCase();
@@ -214,14 +221,26 @@ class MailStore {
     return startingSignature(this.signatureOf(accountId), kind);
   }
 
-  isMe(address: string | null | undefined): boolean {
+  /** True for any of your own addresses. A shared mailbox's is only in its own mail: elsewhere
+   * it's whoever wrote from it. */
+  isMe(address: string | null | undefined, accountId: number | undefined = this.current?.accountId): boolean {
     const a = address?.toLowerCase();
-    return !!a && (this.boot?.accounts.some((x) => x.email.toLowerCase() === a) ?? false);
+    return !!a && (this.boot?.accounts.some((x) => x.email.toLowerCase() === a && (!x.sharedVia || x.id === accountId)) ?? false);
   }
 
   /** Accounts toggled off in the footer legend (still signed in). */
   get hiddenIds(): number[] {
     return visibility.among(this.accounts.map((a) => a.id));
+  }
+
+  /** Announce a shared mailbox's new mail, or don't. */
+  async setSharedNotify(id: number, on: boolean) {
+    try {
+      await api.setSharedMailboxNotify(id, on);
+      if (this.boot) this.boot = { ...this.boot, accounts: this.boot.accounts.map((a) => (a.id === id ? { ...a, notify: on } : a)) };
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
   }
 
   /** Footer legend click: hide or show an account's mail and events. */
@@ -299,6 +318,8 @@ class MailStore {
   thread = $state.raw<MessageRow[]>([]);
   /** Conversation that `thread` belongs to; lags `current` while a thread loads. */
   threadFor = $state<string | null>(null);
+  /** And whose: a conversation can be in two mailboxes, yours and a shared one. */
+  threadAccount = $state<number | null>(null);
   /** The meeting invite in the open conversation, if any (for the RSVP card and y/m/n). */
   invite = $state.raw<Invite | null>(null);
   /** The mailing list the open conversation's newest received message came from, if any. */
@@ -315,8 +336,9 @@ class MailStore {
   /** Bumped to bring that message into view. */
   focusTick = $state(0);
   /** Blocked senders, muted conversations, and senders whose pictures always load. */
-  rules = $state.raw<MailRules>({ blocked: [], images: [], muted: [] });
+  rules = $state.raw<MailRules>({ blocked: [], blockedIn: [], images: [], muted: [] });
   #blocked = $derived(new Set(this.rules.blocked));
+  #blockedIn = $derived(new Set(this.rules.blockedIn.map((b) => `${b.accountId}:${b.address}`)));
   #images = $derived(new Set(this.rules.images));
   #muted = $derived(new Set(this.rules.muted.map(selection.keyOf)));
   /** Remote images allowed for the open conversation. */
@@ -428,7 +450,7 @@ class MailStore {
   followScreen() {
     const c = this.#composer;
     const t = this.current;
-    const showing = !!t && t.draftId === undefined && this.threadFor === t.conversationId && (this.view === "reader" || (this.view === "list" && this.previewing));
+    const showing = !!t && t.draftId === undefined && this.#shows(t) && (this.view === "reader" || (this.view === "list" && this.previewing));
     const here = showing ? `${t!.accountId}:${t!.conversationId}` : null;
     if (this.#dismissed !== here) this.#dismissed = null;
     if (c) {
@@ -450,6 +472,16 @@ class MailStore {
     lastSaved.set(this.#composer!, JSON.stringify([shown.accountId, draftDoc(shown)]));
   }
 
+  #showing(t: ThreadRow) {
+    this.threadFor = t.conversationId;
+    this.threadAccount = t.accountId;
+  }
+
+  /** The conversation that's loaded is this one, in this mailbox. */
+  #shows(t: { accountId: number; conversationId: string | null }): boolean {
+    return this.threadFor !== null && this.threadFor === t.conversationId && this.threadAccount === t.accountId;
+  }
+
   /** Puts the cursor in the open composer. */
   focusComposer() {
     this.composerFocusTick++;
@@ -461,8 +493,8 @@ class MailStore {
       !!c &&
       // A reply, a forward, or a draft that answers this conversation (one started in Outlook).
       c.conversationId !== null &&
-      c.conversationId === this.threadFor &&
-      c.conversationId === this.current?.conversationId &&
+      this.#shows(c) &&
+      same(this.current, c) &&
       (this.view === "reader" || (this.view === "list" && this.previewing))
     );
   }
@@ -651,15 +683,16 @@ class MailStore {
   /** Settings another device changed (settings sync): shows their new values. */
   async reloadSettings(keys: string[]) {
     if (!this.boot) return;
-    if (keys.some((k) => k.startsWith("account:"))) {
+    if (keys.some((k) => /^(account|shared_mailbox):/.test(k))) {
       // An account added on another PC is offered here (once, as it arrives); one signed out
       // everywhere has gone from this PC too.
       const before = new Set(this.elsewhere.map((a) => `${a.provider}:${a.email}`));
       await this.init();
-      const arrived = this.elsewhere.filter((a) => !before.has(`${a.provider}:${a.email}`) && keys.includes(`account:${a.provider}:${a.email}`));
+      const key = (a: ElsewhereAccount) => (a.provider === "shared" ? `shared_mailbox:${a.email}` : `account:${a.provider}:${a.email}`);
+      const arrived = this.elsewhere.filter((a) => !before.has(`${a.provider}:${a.email}`) && keys.includes(key(a)));
       if (arrived.length) {
         const who = arrived.length === 1 ? arrived[0].email : `${arrived.length} accounts`;
-        this.showToast({ text: `${who} ${arrived.length === 1 ? "is" : "are"} on your other PC. Sign in here from Settings → Accounts.` });
+        this.showToast({ text: `${who} ${arrived.length === 1 ? "is" : "are"} on your other PC. ${arrived.every((a) => a.provider === "shared") ? "Add" : "Sign in"} here from Settings → Accounts.` });
       }
       return;
     }
@@ -668,7 +701,7 @@ class MailStore {
     calendar.setWeekStartsOn(preferences.weekStartsOn);
     if (keys.some((k) => k.startsWith("snippet:"))) this.snippets = await api.listSnippets();
     if (keys.some((k) => k.startsWith("signature:"))) this.signatures = await api.listSignatures();
-    if (keys.some((k) => /^(blocked_sender|image_sender|muted):/.test(k))) this.refreshRules();
+    if (keys.some((k) => /^(blocked_sender|blocked_in|image_sender|muted):/.test(k))) this.refreshRules();
     if (keys.some((k) => k.startsWith("split:"))) await this.refresh();
   }
 
@@ -721,12 +754,13 @@ class MailStore {
     return run;
   }
 
-  async #reload() {
+  async #reload(): Promise<void> {
     if (!this.account) return;
     const seq = ++this.#listSeq;
     const folderForSplits = null; // split tabs count the unified inbox
     const count = Math.max(PAGE, this.threads.length);
     const view = this.#viewKey;
+    const tab = this.splits[this.splitIndex];
     let [splits, rows, recent] = await Promise.all([
       api.listSplits(folderForSplits, this.hiddenIds),
       this.#rows(count),
@@ -739,6 +773,18 @@ class MailStore {
     this.#listed = view;
     this.recent = recent;
     this.splits = splits;
+    if (tab && splitKey(splits[this.splitIndex]) !== splitKey(tab)) {
+      // A shared mailbox's tab came or went before it, or it's the one that went: the list just
+      // loaded is another tab's.
+      const at = splits.findIndex((s) => splitKey(s) === splitKey(tab));
+      if (at < 0) {
+        this.selected = 0;
+        // What was open went with it: not on to a conversation nobody chose.
+        if (this.view === "reader" && !this.pinned) this.view = "list";
+      }
+      this.splitIndex = Math.max(0, at);
+      return this.#reload();
+    }
     if (this.splitIndex >= splits.length) this.splitIndex = 0;
     this.#exhausted = this.#special !== null || rows.length < count;
     rows = this.#mergeDrafts(rows, this.#exhausted);
@@ -758,7 +804,7 @@ class MailStore {
         const thread = await api.getThread(cur.accountId, cur.conversationId, this.#openedFrom);
         if (seq !== this.#listSeq) return;
         this.thread = thread;
-        this.threadFor = cur.conversationId;
+        this.#showing(cur);
         this.#loadInvite();
         this.#loadList();
       }
@@ -892,11 +938,11 @@ class MailStore {
     const nav = this.#navSeq;
     // Load the thread first (a local query) so the reader never flashes empty or stale.
     const rows = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
-    if (this.current?.conversationId !== t.conversationId) return;
+    if (!same(this.current, t)) return;
     // Esc (back to the list) while it loaded wins: don't reopen the reader behind it.
     if (nav !== this.#navSeq) return;
     this.thread = rows;
-    this.threadFor = t.conversationId;
+    this.#showing(t);
     this.#loadInvite();
     this.#loadList();
     this.view = "reader";
@@ -930,15 +976,15 @@ class MailStore {
       return;
     }
     const rows = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
-    if (this.current?.conversationId !== t.conversationId) return;
+    if (!same(this.current, t)) return;
     this.thread = rows;
-    this.threadFor = t.conversationId;
+    this.#showing(t);
     this.#loadInvite();
     this.#loadList();
     this.#fetchRestOfConversation(t);
     this.#dwellTimer = setTimeout(() => {
       // A selection covers the reading pane: the conversation wasn't on screen.
-      if (this.current?.conversationId !== t.conversationId || !this.previewing || this.batching) return;
+      if (!same(this.current, t) || !this.previewing || this.batching) return;
       api.recordOpen(t.accountId, t.conversationId).then(async () => (this.recent = await api.recentOpens()));
       if (t.unreadCount > 0) this.act("markRead", { undoable: false, quiet: true });
     }, PREVIEW_DWELL_MS);
@@ -1119,7 +1165,7 @@ class MailStore {
     this.#fetchedConversations.add(key);
     try {
       if (!(await api.fetchSearchConversation(t.accountId, t.conversationId))) return;
-      if (this.threadFor !== t.conversationId || this.current?.accountId !== t.accountId) return;
+      if (!this.#shows(t) || !same(this.current, t)) return;
       this.thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     } catch {
       // Offline or the server said no: the messages found still show; try again next open.
@@ -1235,8 +1281,15 @@ class MailStore {
     } catch {}
   }
 
-  isBlocked(address: string | null | undefined): boolean {
-    return !!address && this.#blocked.has(address.toLowerCase());
+  /** In this account's mail: a shared mailbox has blocked senders of its own. */
+  isBlocked(address: string | null | undefined, accountId: number | undefined = this.current?.accountId): boolean {
+    if (!address) return false;
+    const a = address.toLowerCase();
+    return this.#isShared(accountId) ? this.#blockedIn.has(`${accountId}:${a}`) : this.#blocked.has(a);
+  }
+
+  #isShared(accountId: number | undefined): boolean {
+    return !!this.boot?.accounts.find((a) => a.id === accountId)?.sharedVia;
   }
 
   isMuted(t: { accountId: number; conversationId: string }): boolean {
@@ -1294,9 +1347,9 @@ class MailStore {
     if (!t || t.draftId !== undefined) return;
     // From the list alone the conversation isn't loaded, or was before its newest reply came.
     // The one the row shows is meant.
-    if (!this.#onScreen || this.threadFor !== t.conversationId) {
+    if (!this.#onScreen || !this.#shows(t)) {
       const thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
-      if (this.current?.conversationId !== t.conversationId) return;
+      if (!same(this.current, t)) return;
       const shown = thread.find((m) => m.id === t.messageId);
       return this.#block(t, shown && this.#received(shown) ? shown : thread.findLast(this.#received));
     }
@@ -1305,7 +1358,7 @@ class MailStore {
 
   async #block(t: ThreadRow, m: MessageRow | undefined) {
     if (!m?.fromAddress) return this.showToast({ text: this.#noSender });
-    if (this.isBlocked(m.fromAddress)) return this.unblock(m.fromAddress);
+    if (this.isBlocked(m.fromAddress, t.accountId)) return this.unblock(m.fromAddress, t.accountId);
     await this.#movingOn(false, async () => {
       try {
         const address = await api.blockSender(t.accountId, m.id);
@@ -1321,11 +1374,12 @@ class MailStore {
     return this.focusedMessage ? "That message is from you" : "Nobody else has written in this conversation";
   }
 
-  async unblock(address: string) {
+  /** In your own accounts, or in the shared mailbox `accountId`. */
+  async unblock(address: string, accountId: number | null = null) {
     try {
-      await api.unblockSender(address);
+      await api.unblockSender(address, accountId);
       await this.refreshRules();
-      this.showToast({ text: `Unblocked ${address.toLowerCase()}. New mail from them comes to your inbox.` });
+      this.showToast({ text: `Unblocked ${address.toLowerCase()}. New mail from them comes to ${this.#isShared(accountId ?? undefined) ? "the" : "your"} inbox.` });
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }
@@ -1521,7 +1575,7 @@ class MailStore {
       const thread = await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
       const list = await this.#findList(t.accountId, thread);
       // Moved on, or opened something else, while it was looked up.
-      if (this.current?.conversationId !== t.conversationId || this.current.accountId !== t.accountId || this.overlay !== null) return;
+      if (!same(this.current, t) || this.overlay !== null) return;
       if (!list) return this.showToast({ text: "This isn't from a mailing list you can unsubscribe from" });
       this.leaving = list;
       this.overlay = "unsubscribe";
@@ -1796,7 +1850,7 @@ class MailStore {
   /** A composer closed or replaced: kept as a draft, or thrown away if it's empty. */
   #putAway(c: ComposerState, next: ComposerState | null, { quiet = false } = {}) {
     // Closed while its conversation shows: the draft stays a card there until you leave.
-    if (!quiet && next === null && c.conversationId !== null && this.threadFor === c.conversationId) {
+    if (!quiet && next === null && this.#shows(c)) {
       this.#dismissed = `${c.accountId}:${c.conversationId}`;
     }
     if (worthKeeping(c)) {
@@ -1939,7 +1993,7 @@ class MailStore {
     // Already writing one of these here (r and a share a reply; f a forward): carry on with
     // it, like Superhuman. Something else starts anew, keeping that one as a draft.
     const family = (k: DraftKind) => (k === "forward" ? "forward" : "reply");
-    const focused = this.threadFor === t.conversationId ? this.focusedMessage : undefined;
+    const focused = this.#shows(t) ? this.focusedMessage : undefined;
     // Nor is one to another message than the one you've gone to. One started in Outlook or
     // Gmail doesn't always say which it answers: then who it's to has to fit.
     const answers = (d: { to: string; referenceMessageId: number | null }, m: MessageRow) =>
@@ -1950,7 +2004,7 @@ class MailStore {
     const existing = this.drafts.find((d) => d.accountId === t.accountId && d.draft.conversationId === t.conversationId && carriesOn(d.draft));
     if (existing) return this.openDraft(existing);
     // In the list alone, what's loaded can be from before its newest reply came.
-    const msgs = this.#onScreen && this.threadFor === t.conversationId ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+    const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     // Reply to the newest message someone else sent, if there is one.
     const me = account.email.toLowerCase();
     const ref = focused ?? [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
@@ -2110,5 +2164,10 @@ class MailStore {
 }
 
 export const mail = new MailStore();
+
+/** The same conversation, in the same mailbox. */
+const same = (a: ThreadRow | null | undefined, b: { accountId: number; conversationId: string | null }) => !!a && a.accountId === b.accountId && a.conversationId === b.conversationId;
+/** A split, whatever its place among them. */
+const splitKey = (s: SplitInfo | undefined) => s && (s.builtin ? "inbox" : (s.id ?? s.query));
 
 const ref = (t: ThreadRow) => ({ accountId: t.accountId, conversationId: t.conversationId });

@@ -212,8 +212,18 @@ pub fn fts_match(text: &str) -> String {
         .join(" ")
 }
 
+fn escaped(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
 fn like(v: &str) -> SqlValue {
-    SqlValue::Text(format!("%{}%", v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")))
+    SqlValue::Text(format!("%{}%", escaped(v)))
+}
+
+/// `sales@contoso.com` rather than a part of an address: it isn't `presales@contoso.com`, nor
+/// `sales@contoso.com.au`.
+fn whole_address(v: &str) -> bool {
+    v.find('@').is_some_and(|at| at > 0)
 }
 
 /// How many free-text terms and how many operators (`from:`, `is:`…) a query has: its
@@ -235,7 +245,7 @@ fn compile_clauses(clauses: Vec<Clause>) -> Filter {
     for Clause { negated, term } in clauses {
         let cond = match term {
             Term::Account(v) => {
-                params.push(like(&v));
+                params.push(if whole_address(&v) { SqlValue::Text(escaped(&v)) } else { like(&v) });
                 "m.account_id IN (SELECT id FROM accounts WHERE email LIKE ? ESCAPE '\\')".to_string()
             }
             Term::From(v) => {
@@ -389,7 +399,7 @@ pub fn gmail_search(input: &str) -> Option<String> {
 pub fn account_matches(input: &str, email: &str) -> bool {
     let email = email.to_lowercase();
     parse(input).into_iter().all(|Clause { negated, term }| match term {
-        Term::Account(v) => email.contains(&v.to_lowercase()) != negated,
+        Term::Account(v) => (if whole_address(&v) { email == v.to_lowercase() } else { email.contains(&v.to_lowercase()) }) != negated,
         _ => true,
     })
 }
@@ -626,6 +636,11 @@ mod tests {
         assert!(account_matches("account:WORK budget", "me@work.com"));
         assert!(!account_matches("account:gmail", "me@work.com"));
         assert!(!account_matches("-account:work", "me@work.com"));
+        assert!(account_matches("account:Sales@work.com", "sales@work.com"));
+        assert!(!account_matches("account:sales@work.com", "presales@work.com"));
+        assert!(!account_matches("account:sales@work.com", "sales@work.com.au"));
+        assert_eq!(compile("account:sales@work.com").params[0], SqlValue::Text("sales@work.com".into()));
+        assert_eq!(compile("account:@work.com").params[0], SqlValue::Text("%@work.com%".into()));
     }
 
     #[test]

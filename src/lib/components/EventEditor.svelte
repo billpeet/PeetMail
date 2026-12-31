@@ -35,7 +35,7 @@
   let accountId = $state(
     req.mode === "edit"
       ? req.event.accountId
-      : (req.accountId ?? (mail.accounts.some((a) => a.id === remembered) ? remembered : (mail.account?.id ?? 0))),
+      : (req.accountId ?? (mail.ownAccounts.some((a) => a.id === remembered) ? remembered : (mail.account?.id ?? 0))),
   );
   let subject = $state("");
   let allDay = $state(false);
@@ -537,12 +537,12 @@
         <p data-testid="editor-error" class="text-sm text-danger">Couldn't load the event: {loadError}</p>
       {:else}
         <div class="grid grid-cols-[7rem_1fr] items-center gap-x-3 gap-y-3 text-sm text-ink-300">
-          {#if creating && mail.accounts.length > 1}
+          {#if creating && mail.ownAccounts.length > 1}
             <span>Calendar</span>
             <span class="flex items-center gap-2">
               <span class={["size-2.5 rounded-full", mail.accountColor(accountId)]}></span>
               <select data-testid="editor-calendar" bind:value={accountId} class={field}>
-                {#each mail.accounts as a (a.id)}
+                {#each mail.ownAccounts as a (a.id)}
                   <option value={a.id}>{a.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {a.email}</option>
                 {/each}
               </select>

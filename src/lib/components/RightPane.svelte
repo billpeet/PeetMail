@@ -36,7 +36,7 @@
     return out;
   });
 
-  const who = (r: RecentOpen) => (mail.isMe(r.fromAddress) ? "Me" : senderName(r.fromName, r.fromAddress));
+  const who = (r: RecentOpen) => (mail.isMe(r.fromAddress, r.accountId) ? "Me" : senderName(r.fromName, r.fromAddress));
   const isOpen = (r: RecentOpen) => mail.view === "reader" && mail.current?.conversationId === r.conversationId;
 </script>
 

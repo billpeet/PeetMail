@@ -42,6 +42,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0030_pictures.sql"),
     include_str!("../migrations/0031_draft_file_remote.sql"),
     include_str!("../migrations/0032_saved_contacts.sql"),
+    include_str!("../migrations/0033_shared_mailboxes.sql"),
 ];
 
 pub struct Db {
@@ -234,6 +235,11 @@ pub struct Account {
     pub signed_in: bool,
     /// The OAuth app it signed in with: "builtin" or "custom".
     pub oauth_app: String,
+    /// A shared mailbox (shared_mailboxes.rs): the account it's opened with.
+    pub shared_via: Option<i64>,
+    /// New mail in it is announced, if Settings says so for mail at all. A shared mailbox's
+    /// isn't until that's asked for.
+    pub notify: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -322,7 +328,7 @@ pub struct MessageUpsert {
 
 pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare(
-        "SELECT id, provider, email, display_name, token_blob IS NOT NULL, oauth_app FROM accounts ORDER BY id",
+        "SELECT id, provider, email, display_name, id IN (SELECT id FROM signed_in), oauth_app, shared_via FROM accounts ORDER BY id",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(Account {
@@ -332,11 +338,22 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>> {
             display_name: r.get(3)?,
             signed_in: r.get(4)?,
             oauth_app: r.get(5)?,
+            shared_via: r.get(6)?,
+            notify: true,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut accounts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    for a in accounts.iter_mut().filter(|a| a.shared_via.is_some()) {
+        a.notify = crate::shared_mailboxes::stored(conn, &a.email)?.is_some_and(|s| s.notify);
+    }
+    Ok(accounts)
 }
 
+/// The number a new account gets: never one a removed account had (see delete_account).
+const NEXT_ACCOUNT_ID: &str = "MAX(COALESCE((SELECT MAX(id) FROM accounts), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'account_id_floor'), 0)) + 1";
+
+/// Saves a sign-in: a new account, or the one with that address, which keeps its mail. A shared
+/// mailbox you sign in to yourself becomes an account of its own.
 pub fn upsert_account(
     conn: &Connection,
     provider: &str,
@@ -344,11 +361,20 @@ pub fn upsert_account(
     display_name: Option<&str>,
     token_blob: &[u8],
 ) -> Result<Account> {
+    // However either is capitalized: the address was typed for a shared mailbox.
+    let here: Option<(String, String)> =
+        conn.query_row("SELECT provider, email FROM accounts WHERE email = ?1 COLLATE NOCASE", [email], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    // Its mail is the other provider's, and would be asked for with this one's sign-in.
+    if let Some((other, _)) = here.as_ref().filter(|(p, _)| p != provider) {
+        let other = if other == "google" { "Google" } else { "Microsoft" };
+        return Err(AppError::Other(format!("{email} is already in PeetMail as a {other} mailbox. Remove that one under Settings → Accounts first.")));
+    }
+    let email = here.as_ref().map_or(email, |(_, e)| e.as_str());
     let (id, oauth_app): (i64, String) = conn.query_row(
-        "INSERT INTO accounts (id, provider, email, display_name, token_blob)
-         VALUES (MAX(COALESCE((SELECT MAX(id) FROM accounts), 0), COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'account_id_floor'), 0)) + 1, ?1, ?2, ?3, ?4)
-         ON CONFLICT (email) DO UPDATE SET display_name = excluded.display_name, token_blob = excluded.token_blob
-         RETURNING id, oauth_app",
+        &format!("INSERT INTO accounts (id, provider, email, display_name, token_blob)
+         VALUES ({NEXT_ACCOUNT_ID}, ?1, ?2, ?3, ?4)
+         ON CONFLICT (email) DO UPDATE SET display_name = excluded.display_name, token_blob = excluded.token_blob, shared_via = NULL
+         RETURNING id, oauth_app"),
         params![provider, email, display_name, token_blob],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
     )?;
@@ -359,7 +385,30 @@ pub fn upsert_account(
         display_name: display_name.map(Into::into),
         signed_in: true,
         oauth_app,
+        shared_via: None,
+        notify: true,
     })
+}
+
+/// Adds a shared mailbox, opened with the account `owner`. Returns its id.
+pub fn insert_shared_account(conn: &Connection, owner: i64, email: &str, display_name: Option<&str>) -> Result<i64> {
+    Ok(conn.query_row(
+        &format!("INSERT INTO accounts (id, provider, email, display_name, oauth_app, shared_via)
+         SELECT {NEXT_ACCOUNT_ID}, provider, ?2, ?3, oauth_app, id FROM accounts WHERE id = ?1 AND shared_via IS NULL RETURNING id"),
+        params![owner, email, display_name],
+        |r| r.get(0),
+    )?)
+}
+
+/// The account whose sign-in an account uses: its own, or a shared mailbox's owner's.
+pub fn signs_in_as(conn: &Connection, account_id: i64) -> Result<i64> {
+    let id = conn.prepare_cached("SELECT COALESCE(shared_via, id) FROM accounts WHERE id = ?1")?.query_row([account_id], |r| r.get(0)).optional()?;
+    Ok(id.unwrap_or(account_id))
+}
+
+/// The address of a shared mailbox. None for an account of your own.
+pub fn shared_address(conn: &Connection, account_id: i64) -> Result<Option<String>> {
+    Ok(conn.prepare_cached("SELECT email FROM accounts WHERE id = ?1 AND shared_via IS NOT NULL")?.query_row([account_id], |r| r.get(0)).optional()?)
 }
 
 /// Records which OAuth app an account signed in with ("builtin" or "custom").
@@ -401,7 +450,12 @@ pub fn account_provider(conn: &Connection, account_id: i64) -> Result<String> {
         .unwrap_or_else(|| "microsoft".into()))
 }
 
+/// Removes an account, and the shared mailboxes opened with it.
 pub fn delete_account(conn: &Connection, account_id: i64) -> Result<()> {
+    let shared: Vec<i64> = conn.prepare("SELECT id FROM accounts WHERE shared_via = ?1")?.query_map([account_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    for id in shared {
+        delete_account(conn, id)?;
+    }
     // Its number isn't given out again: what's still under way for it, or on screen in the chat
     // window, mustn't become another account's.
     conn.execute(
@@ -592,7 +646,7 @@ pub fn mail_folders(conn: &Connection) -> Result<Vec<MailFolder>> {
         "SELECT f.id, f.account_id, f.name, f.parent_path, f.role,
                 (SELECT COUNT(DISTINCT m.conversation_id) FROM messages m WHERE m.folder_id = f.id AND m.is_read = 0)
          FROM folders f JOIN accounts a ON a.id = f.account_id
-         WHERE a.token_blob IS NOT NULL AND (f.role IS NULL OR f.role IN ('inbox', 'archive'))
+         WHERE a.id IN (SELECT id FROM signed_in) AND (f.role IS NULL OR f.role IN ('inbox', 'archive'))
          ORDER BY f.account_id, f.role IS NULL, f.role = 'archive',
                   CASE f.parent_path WHEN '' THEN f.name ELSE f.parent_path || ' / ' || f.name END COLLATE NOCASE, f.id",
     )?;
@@ -1057,7 +1111,7 @@ const NO_REPLY: &str = "EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id =
 
 /// Signed-in accounts' folders with this role, as SQL over `?` (the role).
 const ROLE_FOLDERS: &str = "SELECT f.id FROM folders f JOIN accounts a ON a.id = f.account_id
-                            WHERE f.role = ? AND a.token_blob IS NOT NULL";
+                            WHERE f.role = ? AND a.id IN (SELECT id FROM signed_in)";
 
 impl Scope {
     /// SQL condition on `m` (messages), pushing any parameter it needs.
@@ -1085,7 +1139,7 @@ impl Scope {
                               SELECT w.id FROM followups fu CROSS JOIN accounts a ON a.id = fu.account_id
                               CROSS JOIN messages w ON w.account_id = fu.account_id AND w.conversation_id = fu.conversation_id
                               CROSS JOIN folders f ON f.id = w.folder_id
-                              WHERE fu.fired_at IS NOT NULL AND a.token_blob IS NOT NULL AND NOT {HIDDEN_ROLES})"
+                              WHERE fu.fired_at IS NOT NULL AND a.id IN (SELECT id FROM signed_in) AND NOT {HIDDEN_ROLES})"
                 )
             }
             Scope::Done => {
@@ -1100,7 +1154,7 @@ impl Scope {
             }
             Scope::AllMail => format!(
                 "m.folder_id NOT IN (SELECT f.id FROM folders f WHERE {HIDDEN_ROLES})
-                 AND m.account_id IN (SELECT id FROM accounts WHERE token_blob IS NOT NULL)"
+                 AND m.account_id IN (SELECT id FROM signed_in)"
             ),
         })
     }
@@ -1569,12 +1623,13 @@ pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &st
 }
 
 /// The server id of the message a reply or forward answers. None if it's gone, or if the id
-/// means another conversation's message now (it could before 0022).
-pub fn answered_message(conn: &Connection, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
+/// means another conversation's message now (it could before 0022), or another account's: two
+/// mailboxes can have the same conversation.
+pub fn answered_message(conn: &Connection, account_id: i64, message_id: i64, conversation_id: Option<&str>) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2)",
-            params![message_id, conversation_id],
+            "SELECT remote_id FROM messages WHERE id = ?1 AND (?2 IS NULL OR conversation_id = ?2) AND account_id = ?3",
+            params![message_id, conversation_id, account_id],
             |r| r.get(0),
         )
         .optional()?)
@@ -1793,9 +1848,10 @@ mod tests {
         let id: i64 = c.query_row("SELECT id FROM messages WHERE remote_id = 'other'", [], |r| r.get(0)).unwrap();
         assert_eq!(id, 10);
         // And one whose id was given away before the update.
-        assert_eq!(answered_message(&c, id, Some("c-gone")).unwrap(), None);
-        assert_eq!(answered_message(&c, id, Some("c-other")).unwrap().as_deref(), Some("other"));
-        assert_eq!(answered_message(&c, id, None).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 1, id, Some("c-gone")).unwrap(), None);
+        assert_eq!(answered_message(&c, 1, id, Some("c-other")).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 1, id, None).unwrap().as_deref(), Some("other"));
+        assert_eq!(answered_message(&c, 2, id, Some("c-other")).unwrap(), None, "another account's");
     }
 
     #[test]
@@ -1816,6 +1872,11 @@ mod tests {
         assert_eq!((response("waiting").as_str(), response("old").as_str()), ("declined", "accepted"));
     }
 
+    /// An account in a database from before accounts had all their columns.
+    fn old_account(c: &Connection, provider: &str, email: &str) -> i64 {
+        c.query_row("INSERT INTO accounts (provider, email, token_blob) VALUES (?1, ?2, x'00') RETURNING id", [provider, email], |r| r.get(0)).unwrap()
+    }
+
     #[test]
     fn a_removed_accounts_number_isnt_given_to_another() {
         let mut c = Connection::open_in_memory().unwrap();
@@ -1825,14 +1886,18 @@ mod tests {
         assert_eq!(add(&c, "a@x.com"), a, "signed in again, it's the same");
         delete_account(&c, b).unwrap();
         delete_account(&c, a).unwrap();
-        assert!(add(&c, "c@x.com") > b);
+        let c1 = add(&c, "c@x.com");
+        assert!(c1 > b);
+        let shared = insert_shared_account(&c, c1, "sales@x.com", None).unwrap();
+        delete_account(&c, shared).unwrap();
+        assert!(insert_shared_account(&c, c1, "help@x.com", None).unwrap() > shared, "nor a shared mailbox's");
     }
 
     #[test]
     fn a_new_account_never_gets_a_removed_ones_labels_and_folders() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_to(&mut c, 21).unwrap();
-        let a = upsert_account(&c, "google", "a@x.com", None, b"t").unwrap().id;
+        let a = old_account(&c, "google", "a@x.com");
         for (k, v) in [(format!("gmail_snooze_label:{a}"), "Label_7"), ("gmail_history:99".into(), "1"), ("snooze_folder:99".into(), "F")] {
             c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", params![k, v]).unwrap();
         }
@@ -1864,7 +1929,7 @@ mod tests {
     fn events_synced_before_reminders_are_fetched_again_and_still_show_meanwhile() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_to(&mut c, 19).unwrap();
-        let a = upsert_account(&c, "microsoft", "b@x.com", None, b"t").unwrap().id;
+        let a = old_account(&c, "microsoft", "b@x.com");
         c.execute("INSERT INTO events (account_id, remote_id, subject, start_at, end_at) VALUES (?1, 'e', 'Standup', '2026-10-27T03:00:00Z', '2026-10-27T03:15:00Z')", [a]).unwrap();
         c.execute("INSERT INTO calendar_sync (account_id, delta_link, window_start, window_end) VALUES (?1, 'link', '', '')", [a]).unwrap();
         migrate(&mut c).unwrap();
@@ -2167,7 +2232,7 @@ mod tests {
     fn outbox_ids_survive_the_migration_and_are_never_reused() {
         let mut c = Connection::open_in_memory().unwrap();
         migrate_to(&mut c, 14).unwrap();
-        let a = upsert_account(&c, "microsoft", "b@x.com", None, b"t").unwrap().id;
+        let a = old_account(&c, "microsoft", "b@x.com");
         c.execute("INSERT INTO outbox (id, account_id, remote_id, op) VALUES (7, ?1, 'm1', '{}')", [a]).unwrap();
         migrate(&mut c).unwrap();
         let kept: (i64, String) = c.query_row("SELECT id, remote_id FROM outbox", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

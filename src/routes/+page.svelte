@@ -162,8 +162,8 @@
   }
 
   // Again when an account comes or goes, but not each time the list is read.
-  const signedIn = $derived(mail.accounts.map((a) => a.id).join(" "));
-  $effect(() => (signedIn ? untrack(() => outOfOffice.watch(() => mail.accounts.map((a) => a.id))) : undefined));
+  const signedIn = $derived(mail.ownAccounts.map((a) => a.id).join(" "));
+  $effect(() => (signedIn ? untrack(() => outOfOffice.watch(() => mail.ownAccounts.map((a) => a.id))) : undefined));
 
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
@@ -542,7 +542,7 @@
                 data-hidden={hidden}
                 aria-pressed={!hidden}
                 onclick={() => mail.toggleAccount(a.id)}
-                title="{a.provider === 'google' ? 'Gmail' : 'Microsoft'} · click to {hidden ? 'show' : 'hide'} this account's mail and events"
+                title="{a.sharedVia ? 'Shared mailbox' : a.provider === 'google' ? 'Gmail' : 'Microsoft'} · click to {hidden ? 'show' : 'hide'} {a.sharedVia ? "its mail" : "this account's mail and events"}"
                 class={["flex max-w-56 items-center gap-1.5 hover:text-ink-100"]}
               >
                 <span class={["size-2 shrink-0 rounded-full", hidden ? "border border-ink-500 bg-transparent" : mail.accountColor(a.id)]}></span>

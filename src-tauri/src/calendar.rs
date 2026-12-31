@@ -714,6 +714,10 @@ pub async fn invite_for_message(state: &AppState, message_id: i64) -> Result<Opt
     if state.db.with(|c| crate::db::account_provider(c, account_id))? == "google" {
         return crate::gcal::invite_for_message(state, message_id, account_id, &remote_id).await;
     }
+    // Its calendar isn't synced, and answering for it needs another permission.
+    if state.db.with(|c| crate::db::shared_address(c, account_id))?.is_some() {
+        return Ok(None);
+    }
     // No $select: an updated invite (eventMessageRequest) also carries meetingRequestType and
     // previousStart/End/Location, which a base-type select would drop.
     let url = format!("{}/me/messages/{remote_id}?$expand=microsoft.graph.eventMessage/event", graph::base());
