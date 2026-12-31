@@ -1,4 +1,4 @@
-import { test, expect, row, selectWithKeys, selectedRow, showRecentPane, snap, syncNow, toasts, waitForSyncIdle, openSettings, showSettingsPage } from "./fixtures";
+import { closed, test, expect, row, selectWithKeys, selectedRow, showRecentPane, snap, syncNow, toasts, waitForSyncIdle, openSettings, showSettingsPage } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { GMAIL_ACCOUNT, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET } from "../harness/fake-gmail.ts";
 
@@ -53,6 +53,7 @@ test("a message sent with a reminder waits in Snoozed, and comes back when nobod
   // Through a draft: the only way Graph says which conversation it's in.
   await expect.poll(() => fake.state.sent.filter((s: any) => s.kind === "new").length, { timeout: 10_000 }).toBe(1);
   const conversation = (await fake.control(`message?id=${fake.state.sent.find((s: any) => s.kind === "new")!.id}`)).conversationId as string;
+  await closed(page, "composer");
   await go(page, "h", "snoozed");
   await expect(row(page, conversation)).toContainText("To priya@fabrikam.io", { timeout: 10_000 });
   await expect(row(page, conversation).getByTestId("thread-if-no-reply")).toBeVisible();
@@ -260,6 +261,7 @@ test.describe("from Gmail", () => {
     await page.getByTestId("compose-remind-preset").first().click();
     await page.keyboard.press("Control+Enter");
     await expect.poll(() => gmail.state.sent.filter((s) => s.kind === "send").length, { timeout: 15_000 }).toBe(1);
+    await closed(page, "composer");
     await go(page, "h", "snoozed");
     await expect(page.getByTestId("thread-row")).toContainText("Friday?", { timeout: 15_000 });
     await expect(page.getByTestId("thread-if-no-reply")).toBeVisible();

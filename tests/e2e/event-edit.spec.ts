@@ -88,6 +88,7 @@ test("a recurring event asks what to edit, and the editor says which", async ({ 
   expect(sentOf(fake, "update-event")[0]).toMatchObject({ id: "evt-review-1", body: { subject: "Weekly review (moved agenda)" } });
 
   // The whole series: the master, with its pattern shown.
+  await closed(page, "event-editor");
   await openEditor(page, "evt-review-1", "s");
   const scope = page.getByTestId("editor-scope");
   await expect(scope).toHaveAttribute("data-series", "true");
