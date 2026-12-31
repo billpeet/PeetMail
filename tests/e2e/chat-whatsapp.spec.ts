@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { test, expect, snap, toasts, clickNotification } from "./fixtures";
 import { bubble, chatPages, chatRow, closeWindow, connected, hold, open, openWindow, type App } from "./chatWindow";
-import { killTree, launchApp } from "../harness/app.ts";
+import { launchApp } from "../harness/app.ts";
 import { SAM_CHAT } from "../harness/fake-chat.ts";
 import { FAMILY, HIDDEN, ME, NEWCOMER, ROSA, startFakeWhatsApp, TOM } from "../harness/fake-whatsapp.ts";
 import { PIXEL_PNG } from "../harness/fixtures.ts";
@@ -396,7 +396,7 @@ it("restricted by WhatsApp, it stops and stays stopped until the user says so", 
   await expect(w.getByTestId("chat-live-problem")).toContainText("restricted your number until");
   await snap(w, testInfo, "whatsapp-restricted");
   await expect(chatRow(w, ROSA), "what's here stays").toBeVisible();
-  killTree(app.proc.pid);
+  await app.kill();
   const asked = phone.calls.length;
 
   const again = await launchApp({ fake, dataDir: app.dataDir, extraEnv: { PEETMAIL_WHATSAPP_URL: phone.url } });
@@ -435,7 +435,7 @@ it("let go by the phone, it keeps the messages and is linked again; unlinking ca
   await w.getByTestId("chat-ask-unlink-yes").click();
   await expect(w.getByTestId("chat-connect")).toBeVisible();
   expect(phone.of("unlink")).toHaveLength(1);
-  killTree(app.proc.pid);
+  await app.kill();
   // Gone from the file as well, not just from view.
   expect(existsSync(join(app.dataDir, "chat.db"))).toBe(true);
   for (const f of ["chat.db", "chat.db-wal"].map((f) => join(app.dataDir, f)).filter(existsSync)) {

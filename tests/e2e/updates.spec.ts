@@ -1,6 +1,6 @@
 import { test, expect, openSettings } from "./fixtures";
 import { join } from "node:path";
-import { killTree, launchApp } from "../harness/app.ts";
+import { launchApp } from "../harness/app.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { SIGNED_VERSION } from "../harness/fake-update.ts";
 import type { Page } from "@playwright/test";
@@ -115,8 +115,7 @@ test.describe("with update feeds", () => {
     await openUpdates(page);
     await page.getByTestId("update-check").click();
     await expect(page.getByTestId("update-install")).toBeVisible();
-    await app.browser.close().catch(() => {});
-    killTree(app.proc.pid);
+    await app.kill();
     const again = await launchApp({ fake, dataDir: app.dataDir, extraEnv: {
       PEETMAIL_UPDATE_URL: updates.url, PEETMAIL_FAKE_UPDATE_INSTALL: updates.installedPath,
     } });
@@ -130,8 +129,7 @@ test.describe("with update feeds", () => {
       await again.page.getByTestId("update-retry").click();
       await expect(again.page.getByTestId("update-ready")).toBeVisible();
     } finally {
-      await again.browser.close().catch(() => {});
-      killTree(again.proc.pid);
+      await again.close();
     }
   });
 

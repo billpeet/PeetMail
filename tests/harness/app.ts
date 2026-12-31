@@ -42,6 +42,9 @@ export type LaunchedApp = {
   dataDir: string;
   cdpPort: number;
   logPath: string;
+  /** Ends it as a crash would and waits until it's gone. Its data dir stays. */
+  kill(): Promise<void>;
+  /** `kill`, then deletes the data dir if `launchApp` made it. */
   close(): Promise<void>;
 };
 
@@ -282,7 +285,25 @@ export function killTree(pid: number | undefined) {
 }
 
 /**
- * Starts the app. Returns { page, browser, proc, dataDir, cdpPort, logPath, close }.
+ * Kills an app started here and waits until Windows has ended it. taskkill can return before
+ * that, with the app's files still open (on a busy machine, seconds before).
+ */
+async function killAndWait(proc: ReturnType<typeof spawnType>, timeoutMs = 10_000) {
+  const ended = () => proc.exitCode !== null || proc.signalCode !== null;
+  if (ended()) return;
+  killTree(proc.pid);
+  const deadline = Date.now() + timeoutMs;
+  while (!ended()) {
+    if (Date.now() > deadline) {
+      console.warn(`[harness] the app (pid ${proc.pid}) is still running ${timeoutMs / 1000}s after it was killed`);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/**
+ * Starts the app. Returns { page, browser, proc, dataDir, cdpPort, logPath, kill, close }.
  * `dev: true` runs `pnpm tauri dev` (hot reload) instead of the prebuilt exe.
  */
 /** Prefix of the temporary data dirs tests create (one per app launch). */
@@ -327,11 +348,12 @@ export async function removalsDone() {
 
 /**
  * Waits until a killed app's WebView2 has let go of its profile. Its processes outlive the
- * kill by a moment, and an app started on the profile before then can fail to make its
- * window ("The requested resource is in use"). Windows won't rename a folder with a file
- * open in it, so renaming the profile (and back) tells.
+ * kill by a moment (often by over 10 s with every CPU busy), and an app started on the
+ * profile before then can fail to make its window ("The requested resource is in use").
+ * Windows won't rename a folder with a file open in it, so renaming the profile (and back)
+ * tells.
  */
-export async function waitForFreeProfile(dataDir: string, timeoutMs = 10_000) {
+export async function waitForFreeProfile(dataDir: string, timeoutMs = 30_000) {
   const profile = join(dataDir, "webview2");
   if (!existsSync(profile)) return;
   const moved = `${profile}-free`;
@@ -407,6 +429,10 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
   await page.locator("body").waitFor();
   await waitForKeyboard(page);
 
+  const kill = async () => {
+    await browser.close().catch(() => {});
+    await killAndWait(proc);
+  };
   return {
     page,
     browser,
@@ -414,9 +440,9 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
     dataDir,
     cdpPort,
     logPath,
+    kill,
     async close() {
-      await browser.close().catch(() => {});
-      killTree(proc.pid);
+      await kill();
       if (ownsDataDir) removeInBackground(dataDir!);
     },
   };
