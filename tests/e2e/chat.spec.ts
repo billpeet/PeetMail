@@ -1,6 +1,6 @@
 // Teams chat (experimental), in its own window: docs/CHAT.md. The fake Teams is
 // tests/harness/fake-chat.ts.
-import { test, expect, openSettings, snap, waitForQuiet, toasts } from "./fixtures";
+import { test, expect, muteChatNotifications, openSettings, snap, waitForQuiet, toasts } from "./fixtures";
 import { bubble, chatPages, chatRequests, chatRow, closeWindow, connected, hold, open, openWindow } from "./chatWindow";
 import { JO, LAUNCH_CHAT, SAM_CHAT, TRIO_CHAT, HIDDEN_CHAT } from "../harness/fake-chat.ts";
 import { PIXEL_PNG } from "../harness/fixtures.ts";
@@ -549,7 +549,7 @@ test("a snoozed chat that's due is announced, with the window closed", async ({ 
   expect(chatRequests(fake, before)).toEqual([]);
 
   await openSettings(page, "notifications");
-  await page.getByTestId("notify-chat").uncheck();
+  await muteChatNotifications(page);
   await snooze(LAUNCH_CHAT, Date.now() + 200);
   await page.waitForTimeout(2000);
   expect(await toasts(app)).toHaveLength(1);

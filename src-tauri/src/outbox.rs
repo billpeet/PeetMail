@@ -22,6 +22,9 @@ use crate::{mail, sanitize};
 /// Triage ops wait this long before going out, so a quick undo never touches the server.
 pub const GRACE: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: i64 = 8;
+/// As far as attempts that never reached the server count (offline, signed out): they go on
+/// for as long as that lasts, and the backoff stays under a sync tick.
+const UNSENT_ATTEMPTS: i64 = 5;
 /// The same for a send that may have gone already, where an attempt first asks what became of it.
 const MAX_LOOKS: i64 = 40;
 
@@ -549,7 +552,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             // user to find out.
             let handoff = crate::graph_send::handoff(c, row.id)?;
             let uncertain = handoff.as_ref().is_some_and(|h| h.asked_at.is_some());
-            let given_up = result.as_ref().is_err_and(|e| is_permanent(e) || row.attempts + 1 >= if uncertain { MAX_LOOKS } else { MAX_ATTEMPTS });
+            let given_up = result.as_ref().is_err_and(|e| is_permanent(e) || !never_arrived(e) && row.attempts + 1 >= if uncertain { MAX_LOOKS } else { MAX_ATTEMPTS });
             let finished = result.is_ok() || given_up;
             if given_up {
                 delete_leftover(c, row.account_id, handoff.as_ref().filter(|h| !h.hands_off()))?;
@@ -625,11 +628,12 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                 }
                 Err(e) => {
                     let backoff = 2i64.pow(row.attempts.min(8) as u32).min(300);
+                    let attempts = if never_arrived(e) { row.attempts.max((row.attempts + 1).min(UNSENT_ATTEMPTS)) } else { row.attempts + 1 };
                     log::warn!("outbox op {} failed ({e}), retrying in {backoff}s", row.id);
                     c.execute(
-                        "UPDATE outbox SET status = 'pending', attempts = attempts + 1, last_error = ?2,
+                        "UPDATE outbox SET status = 'pending', attempts = ?4, last_error = ?2,
                            not_before = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?3) WHERE id = ?1",
-                        params![row.id, e.to_string(), format!("+{backoff} seconds")],
+                        params![row.id, e.to_string(), format!("+{backoff} seconds"), attempts],
                     )?;
                 }
             }
@@ -687,6 +691,16 @@ fn sync_soon(app: &Core) {
 
 fn is_permanent(e: &AppError) -> bool {
     matches!(e, AppError::Graph { status, .. } if (400..500).contains(status) && *status != 408 && *status != 429)
+}
+
+/// The server was never asked: there's no connection, or the account has to sign in again.
+/// Nothing is wrong with the change itself, so it waits.
+fn never_arrived(e: &AppError) -> bool {
+    match e {
+        AppError::Auth(_) => true,
+        AppError::Http(e) => e.is_connect(),
+        _ => false,
+    }
 }
 
 pub fn emit_status(app: impl Into<Core>, state: &AppState) {
@@ -1216,5 +1230,48 @@ mod tests {
         let (_, _, body) = send_request("https://g", None, &Draft { kind: DraftKind::New, html: "<p><strong>Hi</strong></p>".into(), ..d.clone() }).unwrap();
         assert!(body["message"]["body"]["content"].as_str().unwrap().contains("<div><strong>Hi</strong></div>"));
         assert!(send_request("https://g", None, &Draft { kind: DraftKind::Reply, ..d }).is_err());
+    }
+
+    /// PeetMail with one archive and one send waiting, and nothing to reach the server with.
+    fn cut_off(blob: Option<&[u8]>) -> (Core, i64) {
+        // A port nothing listens on: refused at once, and nothing leaves this computer.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let mut state = AppState::new(Db::open_in_memory().unwrap());
+        state.http = reqwest::Client::builder().no_proxy().resolve("graph.microsoft.com", closed).build().unwrap();
+        let account = state
+            .db
+            .with(|c| {
+                let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+                c.execute("UPDATE accounts SET token_blob = ?2 WHERE id = ?1", params![a, blob])?;
+                enqueue(c, a, Some("m1"), &Op::move_to("archive"), Duration::ZERO)?;
+                enqueue(c, a, None, &Op::Send(Draft { to: vec!["p@x.com".into()], subject: "Hi".into(), body: "b".into(), ..Default::default() }), Duration::ZERO)?;
+                Ok(a)
+            })
+            .unwrap();
+        (Core::headless(state), account)
+    }
+
+    /// As many sync ticks as twenty minutes has, each with every backoff over.
+    async fn twenty_minutes(core: &Core) -> (i64, i64, i64) {
+        let state = core.state();
+        for _ in 0..20 {
+            state.db.with(|c| Ok(c.execute("UPDATE outbox SET not_before = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [])?)).unwrap();
+            drain(core, state).await.unwrap();
+        }
+        state.db.with(|c| Ok(c.query_row("SELECT COUNT(*) FILTER (WHERE status = 'pending'), COUNT(*) FILTER (WHERE status = 'failed'), MAX(attempts) FROM outbox", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn nothing_waiting_is_given_up_while_offline() {
+        let (core, account) = cut_off(Some(b"t"));
+        let tokens = crate::auth::TokenSet { access_token: "t".into(), refresh_token: "r".into(), expires_at: chrono::Utc::now().timestamp() + 3600, scopes: None };
+        core.state().remember_tokens(account, tokens).await;
+        assert_eq!(twenty_minutes(&core).await, (2, 0, UNSENT_ATTEMPTS), "and there are tries left for when it's back");
+    }
+
+    #[tokio::test]
+    async fn nothing_waiting_is_given_up_while_the_account_needs_signing_in_again() {
+        let (core, _) = cut_off(None);
+        assert_eq!(twenty_minutes(&core).await, (2, 0, UNSENT_ATTEMPTS));
     }
 }

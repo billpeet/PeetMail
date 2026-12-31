@@ -1,4 +1,4 @@
-import { test, expect, selectedRow, selectWithKeys, snap, openSettings } from "./fixtures";
+import { closed, test, expect, selectedRow, selectWithKeys, snap, openSettings } from "./fixtures";
 import type { Page } from "@playwright/test";
 
 type Fake = Parameters<Parameters<typeof test>[2]>[0]["fake"];
@@ -48,6 +48,7 @@ test.describe("a long undo window", () => {
   test("triage during a send's undo window isn't held up by it", async ({ inbox: page, fake }) => {
     await draft(page, "Slow one");
     await page.keyboard.press("Control+Enter");
+    await closed(page, "composer");
     await selectWithKeys(page, "conv-plain");
     await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", "conv-plain");
     const before = fake.state.requests.length;

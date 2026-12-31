@@ -40,12 +40,18 @@ export class ReportLimiter {
   }
 }
 
+/**
+ * What the browser says when a resize made something else resize, and it leaves the rest for
+ * the next frame. Nothing is broken, and there's nothing to act on.
+ */
+const isResizeNotice = (message: string) => /^ResizeObserver loop (completed with undelivered notifications|limit exceeded)/.test(message);
+
 /** Hooks window errors and unhandled promise rejections up to `send`. */
 export function installErrorReporting(send: (r: ErrorReport) => Promise<unknown>, target: Pick<Window, "addEventListener"> = window) {
   const limiter = new ReportLimiter();
   const report = (r: ErrorReport) => {
     // A failed report must never raise another one.
-    if (limiter.allow(r)) send(r).catch(() => {});
+    if (!isResizeNotice(r.message) && limiter.allow(r)) send(r).catch(() => {});
   };
   target.addEventListener("error", (e: ErrorEvent) => report(toReport(e.error ?? e.message, "onerror")));
   target.addEventListener("unhandledrejection", (e: PromiseRejectionEvent) => report(toReport(e.reason, "onunhandledrejection")));

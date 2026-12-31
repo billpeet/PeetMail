@@ -47,6 +47,8 @@ describe("installErrorReporting", () => {
       { addEventListener: ((type: string, h: (e: unknown) => void) => (handlers[type] = h)) as Window["addEventListener"] },
     );
     handlers.error({ error: new RangeError("bad index"), message: "bad index" });
+    // The browser's own notice, which has no error object, isn't one of ours.
+    handlers.error({ error: null, message: "ResizeObserver loop completed with undelivered notifications." });
     handlers.unhandledrejection({ reason: "nope" });
     await Promise.resolve();
     expect(sent.map((s) => [s.name, s.message, s.mechanism])).toEqual([
