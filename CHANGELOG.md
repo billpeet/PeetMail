@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- On Hyprland, Sway and other tiling desktops, PeetMail fits its tile instead of looking squashed when the tile is narrow or short.
 - Signal in the chat window: link your phone with a code, bring your messages along, and read, answer and search your chats beside Teams and WhatsApp. Signal doesn't officially support other apps, so read about the risk under **Help → Chat** first. It's an early version.
 - WhatsApp in the chat window: link your phone with a code, and read, answer and search your chats beside Teams. WhatsApp doesn't officially allow other apps to connect, so read about the risk under **Help → Chat** first. It's an early version.
 - The chat window shows the chats of all your accounts in one list, Teams and WhatsApp together, each with a coloured dot for where it's from. Click an account at the bottom left to hide its chats or show them again, or press **a** to see one account at a time. It opens without a Microsoft account, too.

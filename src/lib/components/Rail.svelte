@@ -52,7 +52,7 @@
   </button>
 {/snippet}
 
-<nav data-testid="rail" aria-label="Mailboxes" class="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-ink-800 bg-chrome py-3">
+<nav data-testid="rail" aria-label="Mailboxes" class="flex w-12 shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-ink-800 bg-chrome py-3 [scrollbar-width:none]">
   {#each mailItems as it (it.id)}{@render button(it)}{/each}
   {#if mail.hasFolders}{@render button(folderItem)}{/if}
   <span class="my-1 h-px w-6 shrink-0 bg-ink-800"></span>
