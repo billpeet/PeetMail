@@ -224,6 +224,8 @@ export type Preferences = {
   /** "list": Enter opens a conversation. "preview": list with a reading pane beside it. */
   layout: Layout;
   listWidth: number;
+  /** How large messages are shown, in percent. */
+  messageZoom: number;
   /** What the right pane shows. */
   rightPaneTab: "recent" | "calendar";
   /** First day of the week: 0 = Sunday, 1 = Monday ... 6 = Saturday. */
@@ -530,6 +532,12 @@ export const api = {
   setUpdateChannel: (channel: UpdateChannel) => invoke<UpdateStatus>("set_update_channel", { channel }),
   downloadAttachment: (messageId: number, attachmentId: string, name: string) =>
     invoke<string>("download_attachment", { messageId, attachmentId, name }),
+  /** An attachment's bytes, to show it here. */
+  attachmentPreview: (messageId: number, attachmentId: string) => invoke<ArrayBuffer>("attachment_preview", { messageId, attachmentId }),
+  /** Saves all of a message's attachments to Downloads. */
+  saveAllAttachments: (messageId: number) => invoke<{ saved: string[]; failed: string[]; error: string | null }>("save_all_attachments", { messageId }),
+  /** Where a message is on Outlook's or Gmail's own site. */
+  messageWebLink: (messageId: number) => invoke<string>("message_web_link", { messageId }),
   /** Opens an attachment in its default app (refused for files that run programs). */
   openAttachment: (messageId: number, attachmentId: string, name: string) =>
     invoke<void>("open_attachment", { messageId, attachmentId, name }),

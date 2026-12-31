@@ -8,6 +8,7 @@
   import { keymap } from "#lib/keys.svelte.js";
   import { autostartLabel, isDesktop, platform } from "#lib/platform.js";
   import { mail, type SettingsPage } from "#lib/mail.svelte.js";
+  import { ZOOM_STEPS } from "#lib/zoom.js";
   import { layout } from "#lib/layout.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { installation } from "#lib/installation.svelte.js";
@@ -195,6 +196,11 @@
         </SettingRow>
       </SettingsCard>
       <SettingsCard title="Reading">
+        <SettingRow label="Message size" hint={layout.compact ? undefined : "Ctrl+= and Ctrl+- change it while you read, and Ctrl+0 puts it back. Only on this PC."}>
+          <select data-testid="message-zoom-select" aria-label="Message size" value={mail.zoom} onchange={(e) => mail.setPreference("messageZoom", Number(e.currentTarget.value))} class={select}>
+            {#each ZOOM_STEPS as z (z)}<option value={z}>{z}%</option>{/each}
+          </select>
+        </SettingRow>
         <SettingRow label="After archiving or deleting" hint="Where you go when the conversation you're on is archived, deleted, snoozed or moved.">
           <select data-testid="after-triage-select" aria-label="After archiving or deleting" value={mail.boot?.preferences.afterTriage ?? "next"} onchange={(e) => mail.setPreference("afterTriage", e.currentTarget.value as "next" | "previous" | "list")} class={select}>
             <option value="next">Next conversation</option>

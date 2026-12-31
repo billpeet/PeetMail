@@ -915,17 +915,9 @@ pub async fn list_attachments(state: &AppState, message_id: i64) -> Result<Vec<A
     if is_google(state, account_id)? {
         return crate::gmail::list_attachments(state, account_id, &remote_id).await;
     }
-    let v = graph_get(
-        state,
-        account_id,
-        &format!("{}/me/messages/{remote_id}/attachments?$select=id,name,contentType,size,isInline", graph::base()),
-        &[PREFER_IMMUTABLE],
-    )
-    .await?;
-    Ok(v["value"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let all = crate::graph_send::attachments(state, account_id, &format!("{}/me/messages/{remote_id}", graph::base()), "id,name,contentType,size,isInline").await?;
+    Ok(all
+        .iter()
         .filter(|a| !a["isInline"].as_bool().unwrap_or(false))
         .map(|a| Attachment {
             id: a["id"].as_str().unwrap_or_default().into(),
@@ -943,6 +935,53 @@ async fn attachment_bytes(state: &AppState, message_id: i64, attachment_id: &str
     } else {
         graph_bytes(state, account_id, &format!("{}/me/messages/{remote_id}/attachments/{attachment_id}/$value", graph::base())).await
     }
+}
+
+/// The largest attachment shown in PeetMail itself: it's all in memory, here and in the page.
+const MAX_PREVIEW_BYTES: usize = 50 * 1024 * 1024;
+
+/// An attachment's bytes, for the page to show.
+pub async fn attachment_preview(state: &AppState, message_id: i64, attachment_id: &str) -> Result<Vec<u8>> {
+    let bytes = attachment_bytes(state, message_id, attachment_id).await?;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        return Err(AppError::Other("It's too large to show here.".into()));
+    }
+    Ok(bytes)
+}
+
+/// Where a message is on Outlook's or Gmail's own site.
+pub async fn web_link(state: &AppState, message_id: i64) -> Result<String> {
+    let (account_id, remote_id) = remote_of(state, message_id)?;
+    if is_google(state, account_id)? {
+        let (email, thread) = state.db.with(|c| db::account_and_conversation(c, message_id))?;
+        return Ok(gmail_link(&email, &thread));
+    }
+    // Without PREFER_IMMUTABLE, unlike everywhere else: Outlook's site doesn't know messages by
+    // that id in every mailbox ("This message might have been moved or deleted").
+    let v = graph_get(state, account_id, &format!("{}/me/messages/{remote_id}?$select=webLink", graph::base()), &[]).await?;
+    let shared = state.db.with(|c| db::shared_address(c, account_id))?;
+    outlook_link(v["webLink"].as_str().unwrap_or_default(), shared.as_deref()).ok_or_else(|| AppError::Other("Outlook didn't say where this message is.".into()))
+}
+
+/// The page to open for the `webLink` Graph gave. That one looks for the message in the mailbox of
+/// whoever is signed in. Outlook's server turns it into `/mail/deeplink/read/<id>`, the page for one
+/// message; it doesn't for a link that names a `shared` mailbox, which then only opens the mailbox.
+/// So for one of those this is that page, in that mailbox.
+fn outlook_link(web_link: &str, shared: Option<&str>) -> Option<String> {
+    // It's opened in the browser: only ever a web page.
+    let link = url::Url::parse(web_link).ok().filter(|l| l.scheme() == "https")?;
+    let Some(address) = shared else { return Some(web_link.into()) };
+    let id = link.query_pairs().find(|(k, _)| k.eq_ignore_ascii_case("ItemID"))?.1.into_owned();
+    let encoded = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    // As Outlook's server writes it in the path (each the other way round than usual in base64url).
+    let in_path = encoded(&id.replace('/', "-").replace('+', "_"));
+    Some(format!("https://outlook.cloud.microsoft/mail/{}/deeplink/read/{in_path}?ItemID={}&exvsurl=1", shared_mailboxes::segment(address), encoded(&id)))
+}
+
+/// Gmail's page for a conversation, in the account that has it (someone can be signed in to several).
+fn gmail_link(email: &str, thread: &str) -> String {
+    let encoded = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    format!("https://mail.google.com/mail/?authuser={}#all/{}", encoded(email), encoded(thread))
 }
 
 /// Downloads an attachment into `dir` under a free, sanitized file name. Returns the path.
@@ -993,7 +1032,7 @@ pub async fn attachment_for_opening(
 ) -> Result<std::path::PathBuf> {
     if let Some(ext) = risky_extension(name) {
         return Err(AppError::Other(format!(
-            "PeetMail doesn't open .{ext} files directly, because they can run programs. Click it to save it to Downloads instead."
+            "PeetMail doesn't open .{ext} files directly, because they can run programs. You can save it to Downloads instead."
         )));
     }
     copy_for_opening(&dir.join(message_id.to_string()), attachment_id, name, attachment_bytes(state, message_id, attachment_id)).await
@@ -1025,7 +1064,7 @@ pub async fn copy_for_opening(dir: &std::path::Path, key: &str, name: &str, fetc
     if let Err(e) = mark_from_internet(&path) {
         log::warn!("couldn't mark an opened attachment as from the internet: {e}");
         return Err(AppError::Other(format!(
-            "PeetMail couldn't mark {name} as downloaded from the internet, so it won't open it directly. Click it to save it to Downloads instead."
+            "PeetMail couldn't mark {name} as downloaded from the internet, so it won't open it directly. You can save it to Downloads instead."
         )));
     }
     Ok(path)
@@ -1075,6 +1114,25 @@ mod tests {
         let core = Core::headless(AppState::new(db::Db::open_in_memory().unwrap()));
         let size = std::mem::size_of_val(&sync_all(&core));
         assert!(size < 2048, "{size} bytes: PeetMail crashed on Windows when this was a whole sync");
+    }
+
+    #[test]
+    fn gmails_page_is_opened_in_the_right_account() {
+        assert_eq!(gmail_link("me+x@gmail.com", "18c2f"), "https://mail.google.com/mail/?authuser=me%2Bx%40gmail.com#all/18c2f");
+    }
+
+    #[test]
+    fn outlooks_page_for_a_shared_mailboxs_message_names_the_mailbox() {
+        let given = "https://outlook.office365.com/owa/?ItemID=AAMk%2Fa%2BbQ%3D%3D&exvsurl=1&viewmodel=ReadMessageItem";
+        assert_eq!(outlook_link(given, None).as_deref(), Some(given));
+        assert_eq!(
+            outlook_link(given, Some("sales+au@x.com")).as_deref(),
+            Some("https://outlook.cloud.microsoft/mail/sales%2Bau@x.com/deeplink/read/AAMk-a_bQ%3D%3D?ItemID=AAMk%2Fa%2BbQ%3D%3D&exvsurl=1")
+        );
+        for bad in ["", "http://outlook.office365.com/owa/?ItemID=a", "file:///etc/passwd"] {
+            assert_eq!(outlook_link(bad, None), None, "{bad}");
+        }
+        assert_eq!(outlook_link("https://outlook.office365.com/owa/", Some("sales@x.com")), None, "no message to name");
     }
 
     #[test]

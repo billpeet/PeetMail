@@ -71,6 +71,10 @@ Everything has a keyboard shortcut. The ones to start with:
 | **M** / **B** | Mute the conversation / block the sender |
 | **.** / **,** | Next / previous message in the conversation |
 | **Ctrl+F** | Find in the conversation |
+| **A** / **D** | Look at the attachments / save them all |
+| **Ctrl+P** | Print, or save as PDF |
+| **Ctrl+=** / **Ctrl+-** | Larger / smaller messages (**Ctrl+0** puts them back) |
+| **W** | Open in Outlook or Gmail on the web |
 | **Ctrl+U** | Mark everything in the view as read |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
@@ -142,6 +146,16 @@ Some people answer inside the quoted text. PeetMail leaves a message whole when 
 
 Mail from a mailing list says so at the top. Press **U** (Shift+U) or click **Unsubscribe** to leave the list: PeetMail tells you how it will do that, and does it when you press **Enter**. Some lists take a request straight from PeetMail, some want an email (sent from the account the mail came to; you see what it says first), and some have a page of their own, which opens in your browser. For mail from senders you don't know, press **!** (spam) instead: unsubscribing tells them someone reads your mail.
 
+## Attachments, printing and size
+
+Click an attachment to look at it: pictures, PDFs and text files show in PeetMail. **A** does it from the keyboard, **←** and **→** go through the rest, **s** saves the one you're on and **o** opens it in its own app. A double-click opens it there straight away. Other files, such as Word documents, are saved by a click. Saved files go in your Downloads folder; **D** or **Save all** saves everything on the message.
+
+**Ctrl+P** prints the messages that are open in the conversation, so fold the ones you don't want (**O** opens or folds them all). Folded quotes aren't printed. To make a PDF, choose **Save as PDF** or **Print to File** as the printer.
+
+**Ctrl+=** and **Ctrl+-** (or Ctrl and the mouse wheel) change the size of messages, and PeetMail keeps it for next time. It's also under **Settings → Mail → Reading**.
+
+**W** opens the message in Outlook or Gmail on the web, for anything PeetMail doesn't do. **More actions** can copy its link, which works for people who can open that mailbox.
+
 ## Out of office
 
 Under **Settings → Out of office**, turn on replies for an account and write what they say. Leave the dates empty to start now, or choose when they start and end. With Outlook you can write another message for people outside your organisation. It starts as a copy of the first; after that, changes to one don't touch the other. The first time, PeetMail asks for permission in your browser.
@@ -150,7 +164,7 @@ Outlook or Gmail sends the replies, so they go out with your PC off, and what yo
 
 ## Your mail on this PC
 
-PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. For a sender you trust, choose **Always load from** above the message, or press **I** (Shift+I), and theirs load by themselves from then on, except in Junk and Trash. **Settings → Mail → Reading** lists them. A message's attachments are listed under it: click one to save it to your Downloads folder, or double-click it to open it. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
+PeetMail keeps recent mail on your PC, so it opens instantly and you can read it offline. How much it keeps is under **Settings → Storage**. An open message shows the sender's address next to their name. Check it when a message asks for money or a password: a name can say anything, the address is harder to fake. Pictures in messages are blocked until you press **i**, so senders can't tell when you've read their mail. For a sender you trust, choose **Always load from** above the message, or press **I** (Shift+I), and theirs load by themselves from then on, except in Junk and Trash. **Settings → Mail → Reading** lists them. PeetMail won't open files that can run programs (such as `.exe` or `.js`) with a double-click; save them instead, and only open them if you trust the sender.
 
 On KDE Plasma, the down chevron minimises the window. The up chevron maximises it and changes to a diamond you can click to restore the previous size.
 

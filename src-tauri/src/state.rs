@@ -49,6 +49,7 @@ pub const DEFAULT_LIST_WIDTH: i64 = 420;
 pub const KEY_RIGHT_PANE_TAB: &str = "right_pane_tab";
 pub const KEY_WEEK_STARTS_ON: &str = "week_starts_on";
 pub const KEY_UNDO_SEND_SECS: &str = "undo_send_secs";
+pub const KEY_MESSAGE_ZOOM: &str = "message_zoom";
 pub const KEY_AFTER_TRIAGE: &str = "after_triage";
 pub const KEY_NOTIFY: &str = "notify";
 pub const KEY_EVENT_REMINDERS: &str = "event_reminders";
@@ -146,6 +147,8 @@ pub struct Preferences {
     pub layout: String,
     /// Width of the list in the preview layout, in CSS pixels.
     pub list_width: i64,
+    /// How large messages are shown, in percent. Each PC's own: it's about its screen.
+    pub message_zoom: i64,
     /// What the right pane shows: "calendar" (day view, the default) or "recent" (Recent Opens).
     pub right_pane_tab: String,
     /// First day of the week in the calendar: 0 = Sunday, 1 = Monday ... 6 = Saturday.
@@ -295,6 +298,7 @@ impl AppState {
                     _ => "list".into(),
                 },
                 list_width: db::get_setting(c, KEY_LIST_WIDTH)?.and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_LIST_WIDTH),
+                message_zoom: db::get_setting(c, KEY_MESSAGE_ZOOM)?.and_then(|v| v.parse::<i64>().ok()).map_or(100, |z| z.clamp(50, 300)),
                 right_pane_tab: match db::get_setting(c, KEY_RIGHT_PANE_TAB)?.as_deref() {
                     // Calendar unless Recent Opens was chosen.
                     Some("recent") => "recent".into(),
@@ -340,6 +344,7 @@ impl AppState {
             db::set_setting(c, KEY_RIGHT_PANE_WIDTH, &p.right_pane_width.clamp(160, 2000).to_string())?;
             db::set_setting(c, KEY_LAYOUT, if p.layout == "preview" { "preview" } else { "list" })?;
             db::set_setting(c, KEY_LIST_WIDTH, &p.list_width.clamp(200, 2000).to_string())?;
+            db::set_setting(c, KEY_MESSAGE_ZOOM, &p.message_zoom.clamp(50, 300).to_string())?;
             db::set_setting(c, KEY_RIGHT_PANE_TAB, if p.right_pane_tab == "recent" { "recent" } else { "calendar" })?;
             db::set_setting(c, KEY_WEEK_STARTS_ON, &p.week_starts_on.rem_euclid(7).to_string())?;
             db::set_setting(c, KEY_UNDO_SEND_SECS, &p.undo_send_secs.clamp(0, 60).to_string())?;

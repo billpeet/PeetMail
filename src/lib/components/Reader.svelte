@@ -9,10 +9,12 @@
   import FindBar from "./FindBar.svelte";
   import { untrack } from "svelte";
   import { find } from "#lib/find.svelte.js";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, FolderInput, Forward, Image, ImageOff, Inbox, Mail, Maximize2, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, ExternalLink, FolderInput, Forward, Image, ImageOff, Inbox, Link, Mail, Maximize2, Printer, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
   import { isForward } from "#lib/quotes.js";
+  import { printConversation } from "#lib/print.js";
+  import { isDesktop } from "#lib/platform.js";
 
   /** Shown as the reading pane beside the list (preview layout), not full width. */
   const inPane = $derived(mail.previewing && mail.view === "list");
@@ -149,6 +151,13 @@
   </button>
 {/snippet}
 
+{#snippet elsewhereItems()}
+  <!-- Android's webview can't print by itself. -->
+  {#if isDesktop()}{@render menuItem("reader-print", "Print or save as PDF", () => printConversation(), Printer, "", "Ctrl P")}{/if}
+  {@render menuItem("reader-web", `Open in ${mail.webName} on the web`, () => mail.onTheWeb("open"), ExternalLink, "", "W")}
+  {@render menuItem("reader-copy-link", `Copy ${mail.webName} link`, () => mail.onTheWeb("copy"), Link)}
+{/snippet}
+
 <!-- What applies to the conversation's future mail, and its sender's. -->
 {#snippet senderItems()}
   {@render menuItem("reader-mute", muted ? "Unmute conversation" : "Mute conversation", () => mail.toggleMute(), BellOff, "", "M")}
@@ -203,6 +212,7 @@
         <div role="presentation" onclick={() => (more = false)} class="fixed inset-0 z-10"></div>
         <div data-testid="reader-menu" role="menu" class="absolute top-full left-0 z-20 mt-1 w-80 overflow-hidden rounded-lg border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-find", "Find in this conversation", () => find.start(), Search, "", "Ctrl F")}
+          {@render elsewhereItems()}
           {@render senderItems()}
         </div>
       {/if}
@@ -341,6 +351,7 @@
           {@render menuItem("reader-quotes", quotes ? "Hide quoted text" : "Show quoted text", () => mail.toggleQuotes(), TextQuote)}
           {#if !images}{@render menuItem("reader-images", "Load images", () => (mail.imagesFor = mail.threadFor), Image)}{/if}
           {@render menuItem("reader-find", "Find in this conversation", () => find.start(), Search)}
+          {@render elsewhereItems()}
           {@render senderItems()}
         </div>
       {/if}

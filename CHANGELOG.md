@@ -32,6 +32,11 @@ Unreleased into that version's section when cutting a stable release.
 - Search older mail: in a search, **Ctrl+Enter** (or **Search the server for older mail** under the results) asks Microsoft or Gmail for matches from before your mail window. They show among the other results and open, reply and file like any mail, without filling up your PC.
 - Search by date with `after:`, `before:` and `on:`, as in `from:sam after:october` or `on:"last week"`. It works in splits and when searching the server too.
 - PeetMail checks for mail once, not again and again, after a long sync during which you kept working.
+- Look at attachments without leaving PeetMail: click a picture, a PDF or a text file, or press `A`. The arrows go to the next one. A double-click still opens a file in its own app, and the button on each one saves it.
+- Save all of a message's attachments at once with `D`, or **Save all** beside them.
+- Print a conversation or save it as a PDF with **Ctrl+P**: the messages you have open, without PeetMail around them.
+- Make messages larger or smaller with **Ctrl+=** and **Ctrl+-**, or Ctrl and the mouse wheel. **Ctrl+0** puts them back.
+- Open a message in Outlook or Gmail on the web with `W`, or copy its link from **More actions**.
 - Shared mailboxes (Microsoft 365): add `support@` or `sales@` under **Settings → Accounts → Add shared mailbox** and read, answer, file and search its mail like your own. It can have its own inbox tab, and what you send from it goes out from its address.
 - Address people you haven't emailed before: as you type a name in a message or an invitation, PeetMail can also suggest your saved Outlook or Google contacts and people in your organisation. It offers when nobody in your mail has that name, and asks for permission once; **Settings → Mail → Address suggestions** has it too.
 - Set out-of-office replies for Outlook and Gmail under **Settings → Out of office**, now or for dates ahead. The bottom of the window says so while they're on. Each account asks for a new permission the first time.

@@ -183,6 +183,10 @@ export type FakeConfig = {
   busyAttachment: number;
   /** How long an attachment that was added takes to answer, in ms. */
   slowAttachment: number;
+  /** Attachments of a received message listed per answer (0: all), the rest behind a nextLink. */
+  attachmentPage: number;
+  /** Downloading the received attachment with this name fails. */
+  failDownload: string;
   /** Every Graph request's connection drops. */
   offline: boolean;
   /** The account is a personal one (Outlook.com): a short id, and no Teams. */
@@ -218,7 +222,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, loseAttachmentAnswer: 0, busyAttachment: 0, slowAttachment: 0, offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, loseAttachmentAnswer: 0, busyAttachment: 0, slowAttachment: 0, attachmentPage: 0, failDownload: "", offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     /** mailboxSettings.automaticRepliesSetting. */
@@ -758,6 +762,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       const msg = state.messages.get(decodeURIComponent(attachmentValue[1]));
       const att = msg?.attachments?.find((a) => a.id === decodeURIComponent(attachmentValue[2]));
       if (!att) return graphError(reply, 404, "ErrorItemNotFound", "Attachment not found");
+      if (att.name === state.config.failDownload) return graphError(reply, 400, "ErrorAttachmentFailed", "Can't be downloaded (test)");
       return reply.bytes(200, Buffer.from(att.contentBytes, "base64"), att.contentType);
     }
     const attachments = p.match(/^\/me\/messages\/([^/]+)\/attachments$/);
@@ -771,7 +776,12 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
         "@odata.type": "#microsoft.graph.fileAttachment",
         ...(select ? Object.fromEntries(Object.entries(a).filter(([k]) => select.split(",").includes(k))) : a),
       }));
-      return reply(200, { value });
+      const size = state.config.attachmentPage;
+      if (!size) return reply(200, { value });
+      const skip = Number(url.searchParams.get("$skip") ?? 0);
+      const next = new URL(url);
+      next.searchParams.set("$skip", String(skip + size));
+      return reply(200, { value: value.slice(skip, skip + size), ...(skip + size < value.length ? { "@odata.nextLink": `${origin}/v1.0${p}${next.search}` } : {}) });
     }
 
     // The whole mailbox: $search (KQL) or a conversation ($filter=conversationId eq '...').
@@ -825,6 +835,11 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       }
       if (url.searchParams.get("$select")?.startsWith("isDraft")) return reply(200, { id: msg.id, isDraft: false, sentDateTime: msg.receivedDateTime });
       if (url.searchParams.get("$select") === "parentFolderId") return reply(200, { id: msg.id, parentFolderId: msg.parentFolderId });
+      if (url.searchParams.get("$select") === "webLink") {
+        // Outlook's site can't always open a message by its immutable id, so a link made of one is of no use.
+        const id = /immutableid/i.test(String(req.headers.prefer ?? "")) ? `immutable/${msg.id}` : `web/${msg.id}`;
+        return reply(200, { id: msg.id, webLink: `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(id)}&exvsurl=1&viewmodel=ReadMessageItem` });
+      }
       if (state.config.failBody) return graphError(reply, 500, "InternalServerError", "Body fetch failed (test)");
       const fields = (url.searchParams.get("$select") ?? "body").split(",");
       return reply(200, { id: msg.id, ...(fields.includes("body") ? { body: msg.body } : {}), ...(fields.includes("internetMessageHeaders") ? { internetMessageHeaders: msg.internetMessageHeaders ?? [] } : {}) });
@@ -1361,7 +1376,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
             "POST /_test/draft {subject?, html?, to?: [address], bcc?, attachments?: [{name, text, inline?} or {name, contentId} or {name, text, type: itemAttachment}]}   POST /_test/draft-update {id, subject?, html?, detach?: name, attach?: {name, text}}   POST /_test/draft-remove {id}",
             "POST /_test/throttle {count?=1, status?=429, retryAfter?=1}",
             "POST /_test/move {id, folder: inbox|archive|deleteditems|junkemail|sentitems}",
-            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, loseAttachmentAnswer?: count, busyAttachment?: count, slowAttachment?: ms, offline?, tidyWhileListing?: count}",
+            "POST /_test/config {rejectDeltaFilter?, expireDelta?, unlisted?: [message id], deltaCap?: count, failDelta?: folder id, throttleBatched?: count, tokenTtl?, latencyMs?, failBody?, failInvite?, failWrites?: status, dropWrites?: count, dropSendResponse?: count, busySend?: count, refuseSend?: count, editRefused?, slowSend?: count, throttleSend?: count, sentMeanwhile?: count, failDraftLookup?: count, loseSend?: count, offlineAtAttachment?: count, loseAttachmentAnswer?: count, busyAttachment?: count, slowAttachment?: ms, attachmentPage?: count, failDownload?: name, offline?, tidyWhileListing?: count}",
             "GET  /_test/sent   (writes the app made: send, reply, move, patch, rsvp, event)",
             "POST /_test/event {id, subject?, start?, end? (ISO), allDay?, location?, response?, attendees?: [[name, address]], reminder? (minutes), join?}   POST /_test/event-remove {id}   GET /_test/event?id=",
             "GET  /_test/message?id=...",

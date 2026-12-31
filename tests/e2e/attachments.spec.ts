@@ -16,7 +16,7 @@ test("attachments are listed and download to disk", async ({ inbox: page, app },
   await expect(chip).toHaveCount(1); // the inline chart isn't listed
   await expect(chip).toContainText("Q4 plan.pdf");
   await snap(page, testInfo, "attachments");
-  await chip.click();
+  await page.getByTestId("attachment-save").click();
   await expect(page.getByTestId("toast")).toContainText("Saved Q4 plan.pdf");
   expect(await readFile(join(app.dataDir, "downloads", "Q4 plan.pdf"), "utf8")).toBe("%PDF-1.4 fake plan");
 });
@@ -49,6 +49,8 @@ test("double-clicking an attachment opens it, without saving a copy to Downloads
   await page.keyboard.press("Enter");
   await page.getByTestId("attachment").dblclick();
   await expect(page.getByTestId("toast")).toContainText("Opening Q4 plan.pdf");
+  // The first click showed it here; the second took it to its app.
+  await expect(page.getByTestId("attachment-viewer")).toHaveCount(0);
   // The app opened a copy in its temp folder (tests log the path instead of launching an app).
   const opened = await readFile(join(app.dataDir, "opened.txt"), "utf8").then((t) => t.trim().split("\n").at(-1)!);
   expect(basename(opened)).toBe("Q4 plan.pdf");

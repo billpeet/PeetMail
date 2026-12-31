@@ -41,7 +41,7 @@ Saved sign-ins are encrypted with a key kept in the phone's secure hardware (the
 
 ## Attachments
 
-- **Tap** an attachment to open it in an app on your phone. Use the download button beside it to save it to **Downloads**.
+- **Tap** an attachment to look at it: pictures, PDFs and text show in PeetMail, with a button to open them in another app. Other files open in an app on your phone. Use the download button beside it to save it to **Downloads**.
 - The paperclip in a new message attaches files from your phone.
 - **Share → PeetMail** from another app (Photos, Files, a web page) starts a new message with the file or link in it.
 

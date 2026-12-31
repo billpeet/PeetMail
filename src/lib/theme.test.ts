@@ -156,6 +156,9 @@ describe("components", () => {
     "lib/components/ThreadList.svelte": ["bg-emerald-600", "bg-amber-600", "text-white"],
     // The white page emails are shown on.
     "lib/components/MessageBody.svelte": ["bg-white", "bg-white/90", "#1a1a1f", "#fff", "#d4d4dc", "#555", "#3b4fd8", "#e8e8ee"],
+    // Paper.
+    "lib/print.ts": ["#000", "#fff", "#999", "#555", "#d4d4dc", "#3b4fd8"],
+    "lib/components/PdfPages.svelte": ["bg-white"],
     "lib/findText.ts": ["#ffe37a", "#ff9632", "#1a1a1f"],
     // A JPEG has no transparency.
     "lib/pictures.ts": ["#fff"],

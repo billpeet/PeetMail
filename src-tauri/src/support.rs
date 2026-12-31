@@ -44,6 +44,7 @@ const SAFE_SETTINGS: &[&str] = &[
     "show_right_pane",
     "right_pane_width",
     "list_width",
+    "message_zoom",
     "hide_empty_splits",
     "layout",
     "right_pane_tab",

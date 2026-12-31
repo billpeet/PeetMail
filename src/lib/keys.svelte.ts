@@ -22,6 +22,8 @@ type Pressed = Pick<KeyboardEvent, "key" | "ctrlKey" | "altKey" | "metaKey" | "s
 export function normalizeKey(e: Pressed) {
   if (MODIFIER_KEYS.has(e.key)) return null;
   let key = e.key === " " ? "Space" : e.key;
+  // Ctrl+= and Ctrl++ are one key, with or without Shift, and on the number pad.
+  if (e.ctrlKey && !e.altKey && !e.metaKey && (key === "+" || key === "=")) return "ctrl+=";
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("ctrl");
   if (e.altKey) mods.push("alt");

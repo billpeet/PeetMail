@@ -44,6 +44,7 @@ const LOCAL: &[&str] = &[
     "right_pane_tab",
     "layout",
     "list_width",
+    "message_zoom",
     "close_to_tray",
     // Off where another calendar app already reminds you, which is about that device.
     "event_reminders",
