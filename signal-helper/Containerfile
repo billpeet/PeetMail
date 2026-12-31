@@ -1,7 +1,10 @@
-FROM docker.io/library/rust:1-bookworm
+# What's built here is signed and installed, so what it's built with is named exactly.
+FROM docker.io/library/rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     clang libclang-dev cmake ninja-build protobuf-compiler libprotobuf-dev nasm \
     g++-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix libz-mingw-w64-dev zlib1g-dev >/dev/null \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz | tar xz -C /usr/local
+RUN curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o /tmp/go.tar.gz \
+ && echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go.tar.gz" | sha256sum -c - \
+ && tar xzf /tmp/go.tar.gz -C /usr/local && rm /tmp/go.tar.gz
 ENV PATH=/usr/local/go/bin:$PATH

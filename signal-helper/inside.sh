@@ -26,14 +26,14 @@ if [ ! -s $lib/done ]; then
     export BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="--sysroot=/usr/$w -I/usr/$w/include"
     export CMAKE_GENERATOR=Ninja
     # BoringSSL calls P-256 assembly here that it only builds for ELF and Apple; newer ones have this condition too.
-    cargo fetch -q
+    cargo fetch -q --locked
     h=$(find $CARGO_HOME -path '*boringssl/third_party/fiat/p256_64.h' | head -1)
     sed -i 's/^#if !defined(OPENSSL_NO_ASM) && defined(__GNUC__) && defined(__x86_64__)$/& \&\& (defined(__ELF__) || defined(__APPLE__))/' "$h"
     test "$(grep -c '(defined(__ELF__) || defined(__APPLE__))' "$h")" -ge 3
   fi
   # Its list of system libraries only comes with an actual build.
   touch rust/bridge/ffi/src/lib.rs
-  cargo rustc -p libsignal-ffi --release --target $target --crate-type staticlib -- --print native-static-libs > /tmp/rust.log 2>&1 || { tail -60 /tmp/rust.log; exit 1; }
+  cargo rustc --locked -p libsignal-ffi --release --target $target --crate-type staticlib -- --print native-static-libs > /tmp/rust.log 2>&1 || { tail -60 /tmp/rust.log; exit 1; }
   mkdir -p $lib
   cp target/$target/release/libsignal_ffi.a $lib/
   if [ "$os" = windows ]; then
@@ -53,7 +53,8 @@ else
   export CGO_LDFLAGS="-L$lib"
   if [ "$2" = test ]; then
     test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
-    go vet . && go test .
+    go vet .
+    go test .
   fi
   go build -trimpath -ldflags="-s -w" -o out/peetmail-signal-x86_64-unknown-linux-gnu .
   # For `go test` outside the container.

@@ -21,14 +21,20 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/events"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 )
 
 const (
 	// A code lasts for about a minute; a new one is asked for before that.
 	codeLasts = 45 * time.Second
 	codes     = 5
-	// Between looking up one person or group and the next.
+	// The most that may pass between the phone's yes and being linked.
+	settling = 2 * time.Minute
+	// Between looking up one person or group and the next, and the same group again.
 	lookPause = time.Second
+	lookAgain = time.Minute
+	// How long Signal may turn the connection down before that's taken for an answer.
+	refusing = 10 * time.Minute
 	// The most a long text may weigh, in UTF-8.
 	maxText = 256 * 1024
 	// What fits in a message itself. The whole of a longer text goes along as a file.
@@ -38,7 +44,11 @@ const (
 var (
 	errOffline = errors.New("not connected")
 	errAsked   = errors.New("PeetMail asked for something that makes no sense")
+	errNotYet  = errors.New("not known yet whether that's wanted")
 )
+
+// How long to wait before asking for the history again, when something went wrong.
+var historyAgain = []time.Duration{30 * time.Second, 5 * time.Minute}
 
 type client struct {
 	pipe *pipe
@@ -67,7 +77,7 @@ func (c *client) open(ctx context.Context, path, key, name string) (map[string]a
 	c.name, c.look = name, make(chan func(context.Context), 4096)
 	go func() {
 		for f := range c.look {
-			f(ctx)
+			_ = safely("a lookup", func() { f(ctx) })
 			time.Sleep(lookPause)
 		}
 	}()
@@ -134,12 +144,15 @@ func (c *client) linkOnce(ctx context.Context) (again bool, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	steps := signalmeow.PerformProvisioning(ctx, c.kept, c.name, true)
-	late := time.After(codeLasts)
+	late, scanned := time.After(codeLasts), false
 	for {
 		select {
 		case <-late:
 			cancel()
 			for range steps {
+			}
+			if scanned {
+				return false, errors.New("the phone said yes, and then nothing came")
 			}
 			return true, nil
 		case s, ok := <-steps:
@@ -152,7 +165,7 @@ func (c *client) linkOnce(ctx context.Context) (again bool, err error) {
 			case signalmeow.StateProvisioningURLReceived:
 				c.pipe.say(map[string]any{"type": "code", "code": s.ProvisioningURL})
 			case signalmeow.StateProvisioningProcessingResponse:
-				late = nil
+				late, scanned = time.After(settling), true
 				c.pipe.say(map[string]any{"type": "scanned"})
 				s.AllowContinue()
 			case signalmeow.StateProvisioningDataReceived:
@@ -172,8 +185,17 @@ func (c *client) connect(ctx context.Context) error {
 	}
 	go func() {
 		once := false
+		refuse := func(err error) {
+			complain("refused", err)
+			c.pipe.say(map[string]any{"type": "refused"})
+		}
+		// Each state is only told when it changes, so being turned down again and again is silent.
+		var turnedDown *time.Timer
 		for s := range states {
 			up := s.Event == signalmeow.SignalConnectionEventConnected
+			if turnedDown != nil {
+				turnedDown.Stop()
+			}
 			c.lock.Lock()
 			c.online = up
 			c.lock.Unlock()
@@ -187,9 +209,15 @@ func (c *client) connect(ctx context.Context) error {
 			case signalmeow.SignalConnectionEventLoggedOut:
 				c.pipe.say(map[string]any{"type": "loggedOut"})
 			case signalmeow.SignalConnectionEventFatalError:
-				complain("refused", s.Err)
-				c.pipe.say(map[string]any{"type": "refused"})
+				refuse(s.Err)
 			case signalmeow.SignalConnectionEventDisconnected, signalmeow.SignalConnectionEventError:
+				if after, no := refusal(s.Err); no {
+					if after == 0 {
+						refuse(s.Err)
+						continue
+					}
+					turnedDown = time.AfterFunc(after, func() { refuse(s.Err) })
+				}
 				complain("disconnected", s.Err)
 				c.pipe.say(map[string]any{"type": "disconnected"})
 			}
@@ -198,28 +226,81 @@ func (c *client) connect(ctx context.Context) error {
 	return nil
 }
 
+// refusal says whether Signal doesn't want this program, and how long to be sure of that. The
+// library underneath would keep asking for ever.
+func refusal(err error) (after time.Duration, no bool) {
+	var status web.HTTPStatusError
+	if !errors.As(err, &status) || status.StatusCode < 400 || status.StatusCode >= 500 || status.StatusCode == 408 || status.StatusCode == 429 {
+		return 0, false
+	}
+	if status.StatusCode == 499 {
+		// Too old.
+		return 0, true
+	}
+	return refusing, true
+}
+
 // first is what's done once per run, after connecting.
 func (c *client) first(ctx context.Context) {
 	ctx = c.log.WithContext(ctx)
-	if err := c.history(ctx); err != nil && ctx.Err() == nil {
+	// Names, blocked people, and whether to send read receipts: none go out before that's known,
+	// and the history can take an hour.
+	c.cli.StorageSync(ctx)
+	for n := 0; ; n++ {
+		err := c.history(ctx)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
 		complain("the history", err)
-		c.pipe.say(map[string]any{"type": "history", "state": "failed"})
+		if n == len(historyAgain) {
+			break
+		}
+		time.Sleep(historyAgain[n])
 	}
-	// Names, blocked people, and whether to send read receipts.
-	c.cli.QueueStorageSync(ctx)
+	// What didn't come is still wanted the next time this starts.
+	c.pipe.say(map[string]any{"type": "history", "state": "failed"})
 }
 
 // event is called for everything that arrives, one after another. True tells Signal that it's
-// safe here, so it's only true once PeetMail has it. What the user wrote on another device
-// counts as received whatever this returns: `tell` doesn't return before it's stored.
-func (c *client) event(e events.SignalEvent) bool {
+// safe here, so it's only true once PeetMail has it.
+func (c *client) event(e events.SignalEvent) (done bool) {
+	if safely(fmt.Sprintf("something that arrived (%T)", e), func() { done = c.heard(e) }) != nil {
+		// Whoever sent it can send anything. Kept, it would come back each time, and nothing after it.
+		return true
+	}
+	return done
+}
+
+// safely keeps what others came up with, and the library didn't expect, from ending the program.
+func safely(what string, do func()) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("it went wrong: %v", r)
+			complain(what, err)
+		}
+	}()
+	do()
+	return nil
+}
+
+// keep tells PeetMail something it has to store, and returns once it has. When PeetMail is gone
+// it never returns, and the program is about to end: what the user wrote on another device
+// counts as received whatever `event` says of it.
+func (c *client) keep(v map[string]any) bool {
+	if !c.pipe.tell(v) {
+		select {}
+	}
+	return true
+}
+
+func (c *client) heard(e events.SignalEvent) bool {
 	switch e := e.(type) {
 	case *events.ChatEvent:
 		return c.chatted(e)
 	case *events.Call:
 		return c.called(e)
 	case *events.DecryptionError:
-		return c.pipe.tell(map[string]any{"type": "unreadable", "target": Target{From: aciOf(e.Sender), At: e.Timestamp}})
+		return c.keep(map[string]any{"type": "unreadable", "target": Target{From: aciOf(e.Sender), At: e.Timestamp}})
 	case *events.ReadSelf:
 		var all []Target
 		for _, m := range e.Messages {
@@ -227,13 +308,13 @@ func (c *client) event(e events.SignalEvent) bool {
 				all = append(all, Target{From: aciOf(who), At: m.GetTimestamp()})
 			}
 		}
-		return len(all) == 0 || c.pipe.tell(map[string]any{"type": "read", "messages": all, "at": e.Timestamp})
+		return len(all) == 0 || c.keep(map[string]any{"type": "read", "messages": all, "at": e.Timestamp})
 	case *events.DeleteForMe:
 		return c.removed(e)
 	case *events.ContactList:
 		c.people(e.Contacts)
 	case *events.ACIFound:
-		return c.pipe.tell(map[string]any{"type": "same", "pni": serviceID(e.PNI), "aci": serviceID(e.ACI)})
+		return c.keep(map[string]any{"type": "same", "pni": serviceID(e.PNI), "aci": serviceID(e.ACI)})
 	case *events.ProfileKeyChanged:
 		c.meet(e.ACI, true)
 	case *events.IdentityChange:
@@ -254,6 +335,7 @@ func (c *client) chatted(e *events.ChatEvent) bool {
 	}
 	ctx := c.log.WithContext(context.Background())
 	var m *Message
+	var gv2 *signalpb.GroupContextV2
 	switch got := e.Event.(type) {
 	case *signalpb.DataMessage:
 		var rest *signalpb.AttachmentPointer
@@ -264,11 +346,8 @@ func (c *client) chatted(e *events.ChatEvent) bool {
 			complain("somebody who isn't an administrator tried to delete another's message", nil)
 			m = nil
 		}
-		if gv2 := got.GetGroupV2(); gv2 != nil {
-			if m == nil && gv2.GetGroupChange() != nil {
-				m = c.regrouped(ctx, chat, e.Info.Sender, got)
-			}
-			c.visit(chat, e.Info.ChatID, gv2.GetRevision())
+		if gv2 = got.GetGroupV2(); m == nil && gv2.GetGroupChange() != nil {
+			m = c.regrouped(ctx, chat, e.Info.Sender, got)
 		}
 	case *signalpb.EditMessage:
 		s, rest := said(got.GetDataMessage())
@@ -277,24 +356,33 @@ func (c *client) chatted(e *events.ChatEvent) bool {
 		}
 		m = &Message{Chat: chat, From: aciOf(e.Info.Sender), At: got.GetDataMessage().GetTimestamp(), Edit: &Edit{got.GetTargetSentTimestamp(), *s}}
 	}
-	if m == nil {
-		return true
+	if m != nil {
+		c.meet(e.Info.Sender, false)
+		c.keep(map[string]any{"type": "message", "message": m})
 	}
-	c.meet(e.Info.Sender, false)
-	return c.pipe.tell(map[string]any{"type": "message", "message": m})
+	// PeetMail only has somewhere to put what a group is like once there's something in it.
+	_, known := c.groups.Load(chat)
+	if gv2 != nil && (known || (m != nil && (m.Said != nil || m.Group != nil))) {
+		c.visit(chat, e.Info.ChatID, gv2.GetRevision())
+	}
+	return true
 }
 
 // administers says whether the sender runs the group. Only Signal's apps would hold themselves
 // to that: anybody in the group can send anything.
 func (c *client) administers(ctx context.Context, i events.MessageInfo) bool {
-	g, _, err := c.cli.RetrieveGroupByID(ctx, types.GroupIdentifier(i.ChatID), i.GroupRevision)
-	if err != nil {
+	// It's only told once.
+	for _, wait := range []time.Duration{0, 2 * time.Second, 10 * time.Second} {
+		time.Sleep(wait)
+		g, _, err := c.cli.RetrieveGroupByID(ctx, types.GroupIdentifier(i.ChatID), i.GroupRevision)
+		if err == nil {
+			return slices.ContainsFunc(g.Members, func(m *signalmeow.GroupMember) bool {
+				return m.ACI == i.Sender && m.Role == signalmeow.GroupMember_ADMINISTRATOR
+			})
+		}
 		complain("a group's administrators", err)
-		return false
 	}
-	return slices.ContainsFunc(g.Members, func(m *signalmeow.GroupMember) bool {
-		return m.ACI == i.Sender && m.Role == signalmeow.GroupMember_ADMINISTRATOR
-	})
+	return false
 }
 
 func (c *client) called(e *events.Call) bool {
@@ -315,7 +403,7 @@ func (c *client) called(e *events.Call) bool {
 	if chat == "" {
 		return true
 	}
-	return c.pipe.tell(map[string]any{"type": "message", "message": Message{Chat: chat, From: aciOf(e.Info.Sender), At: e.Timestamp, Call: kind}})
+	return c.keep(map[string]any{"type": "message", "message": Message{Chat: chat, From: aciOf(e.Info.Sender), At: e.Timestamp, Call: kind}})
 }
 
 // regrouped is what a group's change says was done to it; nil when it's nothing to mention.
@@ -371,14 +459,14 @@ func (c *client) removed(e *events.DeleteForMe) bool {
 	ok := true
 	for _, d := range e.GetMessageDeletes() {
 		if id := chat(d.GetConversation()); id != "" {
-			ok = ok && c.pipe.tell(map[string]any{"type": "removed", "chat": id, "messages": targets(d.GetMessages())})
+			ok = ok && c.keep(map[string]any{"type": "removed", "chat": id, "messages": targets(d.GetMessages())})
 		}
 	}
 	for _, d := range e.GetConversationDeletes() {
 		// It names the last few: what came after those stays.
 		recent := append(targets(d.GetMostRecentMessages()), targets(d.GetMostRecentNonExpiringMessages())...)
 		if id := chat(d.GetConversation()); id != "" && len(recent) > 0 {
-			ok = ok && c.pipe.tell(map[string]any{"type": "cleared", "chat": id, "messages": recent, "whole": d.GetIsFullDelete()})
+			ok = ok && c.keep(map[string]any{"type": "cleared", "chat": id, "messages": recent, "whole": d.GetIsFullDelete()})
 		}
 	}
 	return ok
@@ -386,7 +474,7 @@ func (c *client) removed(e *events.DeleteForMe) bool {
 
 // lengthen puts the whole of a long text in place of its beginning.
 func (c *client) lengthen(s *Said, rest *signalpb.AttachmentPointer) {
-	ctx, cancel := context.WithTimeout(c.log.WithContext(context.Background()), 20*time.Second)
+	ctx, cancel := context.WithTimeout(c.log.WithContext(context.Background()), 30*time.Second)
 	defer cancel()
 	if s == nil || s.Once {
 		return
@@ -396,6 +484,11 @@ func (c *client) lengthen(s *Said, rest *signalpb.AttachmentPointer) {
 		return
 	}
 	whole, err := fetch(ctx, rest, nil)
+	for n := 0; n < 2 && err != nil && !errors.Is(err, signalmeow.ErrAttachmentNotFound) && ctx.Err() == nil; n++ {
+		// The connection may have been away for a moment, and nothing asks for it later.
+		time.Sleep(2 * time.Second)
+		whole, err = fetch(ctx, rest, nil)
+	}
 	if err != nil || !utf8.Valid(whole) {
 		complain("the rest of a long text", err)
 		s.Cut = true
@@ -443,11 +536,13 @@ func (c *client) people(all []*types.Recipient) {
 	}
 }
 
-// later looks something up in its turn. Too many at once, and it's for the next time.
-func (c *client) later(f func(context.Context)) {
+// later looks something up in its turn. False with too many at once: it's for the next time.
+func (c *client) later(f func(context.Context)) bool {
 	select {
 	case c.look <- f:
+		return true
 	default:
+		return false
 	}
 }
 
@@ -459,7 +554,7 @@ func (c *client) meet(who uuid.UUID, again bool) {
 	if _, met := c.asked.LoadOrStore(who, true); met && !again {
 		return
 	}
-	c.later(func(ctx context.Context) {
+	if !c.later(func(ctx context.Context) {
 		r, err := c.cli.ContactByACI(c.log.WithContext(ctx), who)
 		if err != nil {
 			complain("somebody's profile", err)
@@ -467,36 +562,53 @@ func (c *client) meet(who uuid.UUID, again bool) {
 			return
 		}
 		c.people([]*types.Recipient{r})
-	})
+	}) {
+		c.asked.Delete(who)
+	}
+}
+
+// seen is as of which change a group is known, and when that was asked for.
+type seen struct {
+	revision uint32
+	at       time.Time
+}
+
+// known says whether there's no need to look: what a message says of the group's revision is
+// only what whoever sent it says.
+func (s seen) known(revision uint32) bool {
+	return s.revision >= revision || time.Since(s.at) < lookAgain
 }
 
 // visit finds out what a group is like, when that isn't known as of this revision.
 func (c *client) visit(chat, id string, revision uint32) {
-	if known, ok := c.groups.Load(chat); ok && known.(uint32) >= revision {
+	if s, ok := c.groups.Load(chat); ok && s.(seen).known(revision) {
 		return
 	}
-	c.groups.Store(chat, revision)
-	c.later(func(ctx context.Context) {
-		g, err := c.group(ctx, id, revision)
+	c.groups.Store(chat, seen{revision, time.Now()})
+	if !c.later(func(ctx context.Context) {
+		g, now, err := c.group(ctx, id, revision)
 		if err != nil {
 			complain("a group", err)
 			c.groups.Delete(chat)
 			return
 		}
+		c.groups.Store(chat, seen{now, time.Now()})
 		c.pipe.tell(map[string]any{"type": "group", "group": g})
-	})
+	}) {
+		c.groups.Delete(chat)
+	}
 }
 
-func (c *client) group(ctx context.Context, id string, revision uint32) (*Group, error) {
+func (c *client) group(ctx context.Context, id string, revision uint32) (*Group, uint32, error) {
 	g, _, err := c.cli.RetrieveGroupByID(c.log.WithContext(ctx), types.GroupIdentifier(id), revision)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := &Group{ID: chatID(id), Title: g.Title, Lasts: g.DisappearingMessagesDuration, Members: []string{}}
 	for _, m := range g.Members {
 		out.Members = append(out.Members, aciOf(m.ACI))
 	}
-	return out, nil
+	return out, g.Revision, nil
 }
 
 // ready is the client, for something that has to go out now.
@@ -509,7 +621,9 @@ func (c *client) ready() (*signalmeow.Client, error) {
 	return c.cli, nil
 }
 
-func (c *client) deliver(ctx context.Context, chat string, content *signalpb.Content) (err error) {
+// deliver returns how many people in a group it didn't get to, not counting those who have left
+// Signal. It's an error when it got to nobody.
+func (c *client) deliver(ctx context.Context, chat string, content *signalpb.Content) (missed int, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("sending: %v", r)
@@ -517,29 +631,44 @@ func (c *client) deliver(ctx context.Context, chat string, content *signalpb.Con
 	}()
 	cli, err := c.ready()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	who, group, ok := parsed(chat)
 	if !ok {
-		return errAsked
+		return 0, errAsked
 	}
 	if group != "" {
-		_, err = cli.SendGroupMessage(ctx, types.GroupIdentifier(group), content)
-		return err
+		res, err := cli.SendGroupMessage(ctx, types.GroupIdentifier(group), content)
+		return unreached(res), err
 	}
 	if res := cli.SendMessage(ctx, who, content); !res.WasSuccessful {
 		if res.Error == nil {
-			return errOffline
+			return 0, errOffline
 		}
-		return res.Error
+		return 0, res.Error
 	}
-	return nil
+	return 0, nil
+}
+
+func unreached(res *signalmeow.GroupMessageSendResult) (n int) {
+	if res == nil {
+		return 0
+	}
+	for _, f := range res.FailedToSendTo {
+		if !errors.Is(f.Error, signalmeow.ErrUnregisteredUser) {
+			complain("somebody in the group", f.Error)
+			n++
+		}
+	}
+	return n
 }
 
 func (r Range) wire() *signalpb.BodyRange {
 	out := &signalpb.BodyRange{Start: &r.Start, Length: &r.Length}
 	if who, _, ok := parsed(r.Who); ok {
 		out.AssociatedValue = &signalpb.BodyRange_MentionAciBinary{MentionAciBinary: who.UUID[:]}
+	} else if r.Style != "" {
+		out.AssociatedValue = &signalpb.BodyRange_Style_{Style: signalpb.BodyRange_Style(styleNumber(r.Style))}
 	}
 	return out
 }
@@ -588,9 +717,8 @@ func (c *client) send(ctx context.Context, o outgoing) (map[string]any, error) {
 		}
 		m.Quote = &signalpb.DataMessage_Quote{Id: &q.At, AuthorAciBinary: who.UUID[:], Text: &q.Text, Type: signalpb.DataMessage_Quote_NORMAL.Enum()}
 		for _, r := range q.Ranges {
-			if r.Who != "" {
-				m.Quote.BodyRanges = append(m.Quote.BodyRanges, r.wire())
-			}
+			// What was hidden stays hidden in the answer.
+			m.Quote.BodyRanges = append(m.Quote.BodyRanges, r.wire())
 		}
 		if q.Kind != "" {
 			mime := map[string]string{"image": "image/jpeg", "sticker": "image/webp", "gif": "video/mp4", "video": "video/mp4", "audio": "audio/aac", "voice": "audio/aac"}[q.Kind]
@@ -600,7 +728,8 @@ func (c *client) send(ctx context.Context, o outgoing) (map[string]any, error) {
 			m.Quote.Attachments = []*signalpb.DataMessage_Quote_QuotedAttachment{{ContentType: &mime}}
 		}
 	}
-	return map[string]any{"files": files}, c.deliver(ctx, o.Chat, signalmeow.WrapDataMessage(m))
+	missed, err := c.deliver(ctx, o.Chat, signalmeow.WrapDataMessage(m))
+	return map[string]any{"files": files, "missed": missed}, err
 }
 
 func (c *client) write(ctx context.Context, m *signalpb.DataMessage, text string, ranges []Range, t Timer) error {
@@ -654,18 +783,18 @@ type change struct {
 	Remove bool    `json:"remove"`
 }
 
-func (c *client) edit(ctx context.Context, e change) error {
+func (c *client) edit(ctx context.Context, e change) (int, error) {
 	m := &signalpb.DataMessage{Timestamp: &e.At}
 	if err := c.write(ctx, m, e.Text, e.Ranges, e.Timer); err != nil {
-		return err
+		return 0, err
 	}
 	return c.deliver(ctx, e.Chat, signalmeow.WrapEditMessage(&signalpb.EditMessage{TargetSentTimestamp: &e.Target.At, DataMessage: m}))
 }
 
-func (c *client) react(ctx context.Context, r change) error {
+func (c *client) react(ctx context.Context, r change) (int, error) {
 	who, _, ok := parsed(r.Target.From)
 	if !ok {
-		return errAsked
+		return 0, errAsked
 	}
 	return c.deliver(ctx, r.Chat, signalmeow.WrapDataMessage(&signalpb.DataMessage{
 		Timestamp: &r.At, RequiredProtocolVersion: proto.Uint32(uint32(signalpb.DataMessage_REACTIONS)),
@@ -673,14 +802,23 @@ func (c *client) react(ctx context.Context, r change) error {
 	}))
 }
 
-func (c *client) delete(ctx context.Context, d change) error {
+func (c *client) delete(ctx context.Context, d change) (int, error) {
 	return c.deliver(ctx, d.Chat, signalmeow.WrapDataMessage(&signalpb.DataMessage{Timestamp: &d.At, Delete: &signalpb.DataMessage_Delete{TargetSentTimestamp: &d.Target.At}}))
 }
 
 // read tells somebody that their messages were read, unless the user has that turned off in
-// Signal, and the user's other devices either way.
+// Signal, and the user's other devices either way. Until it's known how they have it, nobody
+// hears anything.
 func (c *client) read(ctx context.Context, from string, at []uint64) error {
-	return c.deliver(ctx, from, signalmeow.ReadReceptMessageForTimestamps(at))
+	cli, err := c.ready()
+	if err != nil {
+		return err
+	}
+	if cli.Store.AccountRecord == nil {
+		return errNotYet
+	}
+	_, err = c.deliver(ctx, from, signalmeow.ReadReceptMessageForTimestamps(at))
+	return err
 }
 
 // lookUp finds who has a number; nil when nobody on Signal does, or they don't want it known.
@@ -738,6 +876,8 @@ func code(err error) string {
 	switch {
 	case errors.Is(err, errOffline):
 		return "offline"
+	case errors.Is(err, errNotYet):
+		return "notYet"
 	case errors.Is(err, signalmeow.ErrAttachmentNotFound):
 		return "gone"
 	case errors.Is(err, signalmeow.ErrRateLimited) && strings.Contains(err.Error(), "returned 428"):

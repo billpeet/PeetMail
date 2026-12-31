@@ -107,6 +107,9 @@ pub fn happened(c: &Connection, acct: &str, chat: &str, id: &str, at: i64, who: 
 /// A chat seen for the first time in the history starts out done when it's read and this old.
 pub const SETTLED_MS: i64 = 7 * 86_400_000;
 
+/// How long a change to a message that isn't here is kept, in case it comes.
+pub const EARLY_SECS: i64 = 30 * 86_400;
+
 /// The most read receipts sent at once, for a chat nobody has opened in a long time.
 pub const RECEIPTS: i64 = 100;
 
@@ -251,12 +254,19 @@ pub fn mark_read(c: &Connection, acct: &str, chat: &str) -> Result<()> {
 }
 
 pub fn vanishing(seconds: u32) -> String {
-    match (seconds, seconds / 86_400, seconds / 3600) {
-        (0, ..) => "turned off disappearing messages".into(),
-        (_, 0, hours) => format!("made new messages disappear after {hours} hours"),
-        (_, 1, _) => "made new messages disappear after a day".into(),
-        (_, days, _) => format!("made new messages disappear after {days} days"),
-    }
+    let (n, unit) = match seconds {
+        0 => return "turned off disappearing messages".into(),
+        1..60 => (seconds, "second"),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        _ => (seconds / 86_400, "day"),
+    };
+    let long = match (n, unit) {
+        (1, "hour") => "an hour".into(),
+        (1, _) => format!("a {unit}"),
+        _ => format!("{n} {unit}s"),
+    };
+    format!("made new messages disappear after {long}")
 }
 
 /// `at` in milliseconds.
@@ -303,6 +313,8 @@ pub fn forget_messages(c: &Connection, which: &str, p: impl rusqlite::Params + C
         c.prepare(&format!("DELETE FROM messages WHERE {which} RETURNING acct, chat_id, id"))?.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     for (acct, chat, id) in gone {
         drop_picture(c, &acct, &chat, &id)?;
+        // Its words are in an answer that was begun, too.
+        c.prepare_cached("UPDATE drafts SET json = json_remove(json, '$.quote') WHERE acct = ?1 AND chat_id = ?2 AND json ->> '$.quote.messageId' = ?3")?.execute([&acct, &chat, &id])?;
     }
     Ok(())
 }
@@ -356,11 +368,13 @@ impl Store {
         })
     }
 
-    /// Links that were begun and never finished, now that nothing is.
+    /// Links that were begun and never finished, now that nothing is. Changes to messages that
+    /// never came go as well.
     pub fn abandoned_links(&self, service: &str) -> Result<Vec<i64>> {
         if self.unused() {
             return Ok(vec![]);
         }
+        self.with(|c| c.execute("DELETE FROM early WHERE at < ?1", [crate::chat::now() / 1000 - EARLY_SECS]).map(|_| ()).map_err(Into::into))?;
         self.with(|c| Ok(c.prepare("DELETE FROM links WHERE acct IS NULL AND service = ?1 RETURNING id")?.query_map([service], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
     }
 
@@ -522,5 +536,18 @@ impl Store {
             tx.commit()?;
             Ok(id)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vanishing;
+
+    #[test]
+    fn how_long_messages_last_is_said_in_words() {
+        for (seconds, long) in [(30, "30 seconds"), (60, "a minute"), (300, "5 minutes"), (3600, "an hour"), (28_800, "8 hours"), (86_400, "a day"), (604_800, "7 days")] {
+            assert_eq!(vanishing(seconds), format!("made new messages disappear after {long}"));
+        }
+        assert_eq!(vanishing(0), "turned off disappearing messages");
     }
 }

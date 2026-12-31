@@ -7,7 +7,7 @@
 //! It stops for good when the phone lets go of it or Signal refuses it. Only the user starts
 //! it again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +28,8 @@ use crate::error::{AppError, Result};
 use crate::state::AppState;
 
 pub const UNLINKED: &str = "This PC isn't linked to your phone any more. Your messages are still here; link it again to send and receive.";
+const LINKING: &str = "Your phone is still being linked. Wait a moment, then try again.";
+const HALFWAY: &str = "Linking didn't work. If your phone lists PeetMail under Settings → Linked devices, remove it there, and try again.";
 const BROKEN: &str = "The part of PeetMail that talks to Signal keeps stopping. Restart PeetMail; if that doesn't help, link your phone again.";
 /// How often it's started again before that's said. Counted anew once it ran for a while.
 const TRIES: u32 = 5;
@@ -82,6 +84,12 @@ pub struct Session {
     saying: Mutex<()>,
     /// How the history is coming, while it is.
     history: Mutex<Option<String>>,
+    /// The phone has said yes: from here on it lists this device.
+    scanned: AtomicBool,
+    /// Connected at the moment.
+    up: AtomicBool,
+    /// Messages somebody has been told were read, while others in the chat haven't yet.
+    receipted: Mutex<HashSet<String>>,
     /// Counts changes to names, so a flood of them reaches the window once.
     renamed: AtomicU64,
 }
@@ -146,6 +154,9 @@ pub fn connect(app: &AppHandle, id: i64) {
 /// Starts linking a phone. Returns the number `chat-link` events are about.
 pub fn link(app: &AppHandle) -> Result<i64> {
     if let Some(s) = linking() {
+        if s.scanned.load(Ordering::SeqCst) {
+            return Err(AppError::Other(LINKING.into()));
+        }
         s.cancel();
     }
     let state = app.state::<AppState>();
@@ -163,9 +174,11 @@ pub fn link(app: &AppHandle) -> Result<i64> {
     Ok(id)
 }
 
-/// Gives up linking a phone, if it's still that attempt.
+/// Gives up linking a phone, if it's still that attempt. Once the phone has said yes it's too
+/// late: it would keep listing a device that isn't there. The account shows a moment later, to
+/// be unlinked like any other.
 pub fn cancel_link(id: i64) {
-    if let Some(s) = linking().filter(|s| s.id == id) {
+    if let Some(s) = linking().filter(|s| s.id == id && !s.scanned.load(Ordering::SeqCst)) {
         s.cancel();
     }
 }
@@ -183,6 +196,9 @@ fn run(app: &AppHandle, id: i64, who: Option<Who>) {
         ended: Notify::new(),
         saying: Mutex::default(),
         history: Mutex::default(),
+        scanned: AtomicBool::new(false),
+        up: AtomicBool::new(false),
+        receipted: Mutex::default(),
         renamed: AtomicU64::new(0),
     });
     sessions().insert(id, s.clone());
@@ -215,6 +231,7 @@ impl Session {
                 log::warn!(target: "signal", "the program: {}", scrubbed(&e.to_string()));
             }
             self.line.attach(None);
+            self.up.store(false, Ordering::SeqCst);
             if self.is_over() {
                 break;
             }
@@ -223,7 +240,7 @@ impl Session {
             }
             tries += 1;
             if self.who.get().is_none() {
-                self.stop("failed", "Linking didn't work. Try again.", false);
+                self.stop("failed", if self.scanned.load(Ordering::SeqCst) { HALFWAY } else { "Linking didn't work. Try again." }, false);
             } else if tries > TRIES {
                 self.stop("failed", BROKEN, true);
             } else {
@@ -367,11 +384,12 @@ impl Session {
                 Some((size, path)) if self.who.get().is_none() => drop(self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "code", "size": size, "path": path }))),
                 _ => self.stop("failed", "PeetMail couldn't draw the code to scan.", false),
             },
-            Event::Scanned | Event::CaughtUp => {}
-            Event::Failed { why } => self.stop("failed", unlinkable(&why), false),
+            Event::Scanned => self.scanned.store(true, Ordering::SeqCst),
+            Event::CaughtUp => {}
+            Event::Failed { why } => self.stop("failed", if why == "other" && self.scanned.load(Ordering::SeqCst) { HALFWAY } else { unlinkable(&why) }, false),
             Event::Linked { aci, pni, number } => self.settle(aci, pni, number).await?,
-            Event::Connected => self.say(Phase::Live, None),
-            Event::Disconnected => self.say(Phase::Connecting, None),
+            Event::Connected => self.connected(true),
+            Event::Disconnected => self.connected(false),
             Event::LoggedOut => self.stop("unlinked", UNLINKED, false),
             Event::Refused => self.stop("refused", "Signal refused the connection. It may need a newer PeetMail: update it, then connect again.", true),
             Event::History { state } => self.progress(match state.as_str() {
@@ -379,8 +397,9 @@ impl Session {
                 "fetching" => Some("Getting your messages from your phone…".into()),
                 "failed" => {
                     log::warn!(target: "signal", "the history didn't come");
-                    None
+                    Some("Some of your older messages didn't arrive from your phone. PeetMail tries again the next time it starts.".into())
                 }
+                "unanswered" => Some("Your phone didn't send your older messages. To get them, unlink PeetMail and link it again.".into()),
                 _ => None,
             }),
             Event::Past { past } => {
@@ -403,7 +422,7 @@ impl Session {
                 .await?;
             }
             Event::Unreadable { target } => self.change(move |who, state| Ok(state.chats.sg_unreadable(&who.acct, &who.me, &target)?.into_iter().collect())).await?,
-            Event::Read { messages } => self.change(move |who, state| state.chats.sg_read(&who.acct, &messages)).await?,
+            Event::Read { messages, at } => self.change(move |who, state| state.chats.sg_read(&who.acct, &messages, at)).await?,
             Event::Removed { chat, messages } => self.change(move |who, state| Ok(vec![state.chats.sg_removed(&who.acct, &chat, &messages)?])).await?,
             Event::Cleared { chat, messages, whole } => self.change(move |who, state| Ok(vec![state.chats.sg_cleared(&who.acct, &chat, &messages, whole)?])).await?,
             Event::People { people } => {
@@ -499,11 +518,24 @@ impl Session {
 
     fn progress(&self, words: Option<String>) {
         *self.history.lock().unwrap_or_else(|e| e.into_inner()) = words;
-        self.say(Phase::Live, None);
+        self.say(if self.up.load(Ordering::SeqCst) { Phase::Live } else { Phase::Connecting }, None);
+    }
+
+    fn connected(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+        self.say(if up { Phase::Live } else { Phase::Connecting }, None);
+    }
+
+    pub fn receipted(&self, message: &str) -> bool {
+        self.receipted.lock().unwrap_or_else(|e| e.into_inner()).contains(message)
+    }
+
+    pub fn set_receipted(&self, messages: Vec<String>) {
+        self.receipted.lock().unwrap_or_else(|e| e.into_inner()).extend(messages);
     }
 
     /// Shows the window the chats as they are now.
-    fn tell(&self, changed: &[String]) {
+    pub fn tell(&self, changed: &[String]) {
         let Ok(who) = self.who() else { return };
         match self.state().chats.chats(&who.acct) {
             Ok(chats) => live::tell_window(&self.app, account(self.id), chats, changed),

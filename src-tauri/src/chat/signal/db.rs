@@ -12,9 +12,6 @@ use crate::chat::names::{plain, token};
 use crate::chat::store::{erase, search_text, Store};
 use crate::error::{AppError, Result};
 
-/// How long a change to a message that isn't here is kept, in case it comes.
-const EARLY_SECS: i64 = 30 * 86_400;
-
 /// The account's name in the store. Not by its number, which can change.
 pub fn acct_of(aci: &str) -> String {
     format!("signal:{}", aci.split('@').next().unwrap_or_default())
@@ -34,6 +31,41 @@ fn named(c: &Connection, acct: &str, from: &str, at: i64) -> Result<String> {
     let id = id_of(from, at);
     let first = c.prepare_cached("SELECT message_id FROM versions WHERE acct = ?1 AND id = ?2")?.query_row([acct, &id], |r| r.get(0)).optional()?;
     Ok(first.unwrap_or(id))
+}
+
+/// The time a message goes by at the moment: that of its last edit.
+fn newest(c: &Connection, acct: &str, id: &str) -> Result<i64> {
+    let mut q = c.prepare_cached("SELECT id FROM versions WHERE acct = ?1 AND message_id = ?2")?;
+    let ids = q.query_map([acct, id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids.iter().map(String::as_str).chain([id]).filter_map(parse::target).map(|t| t.1).max().unwrap_or_default())
+}
+
+/// Read on the phone, but not here yet: kept until it comes, with the changes that are.
+fn read_early(c: &Connection, acct: &str, id: &str, at: i64) -> Result<()> {
+    c.prepare_cached("INSERT OR IGNORE INTO early (acct, chat_id, message_id, sender, by_admin, revoke, raw, at) VALUES (?1, '', ?2, '', 0, 0, ?3, ?4)")?
+        .execute(params![acct, id, at.to_string().into_bytes(), crate::chat::now() / 1000])?;
+    Ok(())
+}
+
+/// Whether a message that has just come had been read already. If it disappears, its time has
+/// been running since.
+fn was_read(c: &Connection, acct: &str, id: &str) -> Result<bool> {
+    let raw: Option<Vec<u8>> = c.prepare_cached("DELETE FROM early WHERE acct = ?1 AND chat_id = '' AND message_id = ?2 RETURNING raw")?.query_row([acct, id], |r| r.get(0)).optional()?;
+    let Some(at) = raw.and_then(|r| String::from_utf8(r).ok()?.parse().ok()) else { return Ok(false) };
+    run(c, acct, id, at)?;
+    Ok(true)
+}
+
+/// Starts the time of a message that disappears, as of when it was read.
+fn run(c: &Connection, acct: &str, id: &str, read_at: i64) -> Result<()> {
+    c.prepare_cached("UPDATE messages SET expires_at = MAX(at, ?3) + lasts * 1000 WHERE acct = ?1 AND id = ?2 AND lasts IS NOT NULL AND expires_at IS NULL")?.execute(params![acct, id, read_at.min(crate::chat::now())])?;
+    Ok(())
+}
+
+/// How long what's written in a group lasts, when nothing has said so yet.
+fn time_if_unknown(c: &Connection, acct: &str, chat: &str, lasts: u32) -> Result<()> {
+    c.prepare_cached("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2 AND vanish_secs IS NULL")?.execute(params![acct, chat, lasts])?;
+    Ok(())
 }
 
 /// How long what's written in a chat lasts from now on. Signal's apps count the changes, and
@@ -78,19 +110,23 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
         let raw = serde_json::to_vec(said)?;
         let lasts = Some(said.lasts).filter(|l| *l > 0 && expires_at.is_none());
         if !insert(c, acct, &Row { chat: &chat, message: &message, at: m.at, who: Some((&from, &m.from)), raw: Some(&raw), expires_at, lasts })? {
-            return Ok(None);
+            // It's here, but it can have been changed while PeetMail wasn't there to see.
+            let Some(last) = m.versions.iter().max().filter(|at| newest(c, acct, &id).is_ok_and(|n| **at > n)) else { return Ok(None) };
+            let changed = amend(c, acct, me, &chat, &id, &from, false, Some((&Edit { at: m.at, new: said.clone() }, *last)))?;
+            versions(c, acct, &from, m, &id)?;
+            return Ok(matches!(changed, Amended::Yes).then_some(chat));
         }
-        for at in &m.before {
-            version(c, acct, &id_of(&from, *at), &id)?;
-        }
+        versions(c, acct, &from, m, &id)?;
         overtaken(c, acct, me, &chat, &id, &from)?;
         return Ok(Some(chat));
     }
     if let Some(e) = &m.edit {
         let of = named(c, acct, &m.from, e.at)?;
-        return match amend(c, acct, me, &chat, &of, &from, false, Some(e))? {
+        return match amend(c, acct, me, &chat, &of, &from, false, Some((e, m.at)))? {
             Amended::Yes => {
                 version(c, acct, &id, &of)?;
+                // Something may have been waiting that names it by this edit.
+                overtaken(c, acct, me, &chat, &of, &from)?;
                 Ok(Some(chat))
             }
             Amended::No => Ok(None),
@@ -116,6 +152,7 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
     }
     if m.gone {
         // The phone has it as deleted: so it is, whatever's here.
+        let id = named(c, acct, &from, m.at)?;
         if matches!(amend(c, acct, me, &chat, &id, "", true, None)?, Amended::Yes) || is_gone(c, acct, &chat, &id, m.at)? {
             return Ok(Some(chat));
         }
@@ -129,7 +166,8 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
     }
     let who = token(&from);
     let mut events = Vec::new();
-    if let Some(t) = m.timer {
+    // In a group that's a change to the group, which not everybody may make.
+    if let Some(t) = m.timer.filter(|_| !is_group(&chat)) {
         list(c, acct, &chat, &chat)?;
         if time(c, acct, &chat, t)? {
             events.push(format!("{who} {}", vanishing(t.lasts)));
@@ -190,14 +228,34 @@ fn rename(c: &Connection, acct: &str, chat: &str, title: &str) -> Result<()> {
     call(c, acct, &Called { id: chat.into(), saved: Some(title.into()), ..Called::default() })
 }
 
+/// An edit's own time names the message too. What was waiting for one by that name is about
+/// this one.
 fn version(c: &Connection, acct: &str, id: &str, of: &str) -> Result<()> {
-    c.prepare_cached("INSERT OR IGNORE INTO versions (acct, id, message_id) SELECT ?1, ?2, ?3 WHERE ?2 <> ?3")?.execute([acct, id, of])?;
+    if id == of {
+        return Ok(());
+    }
+    c.prepare_cached("INSERT OR IGNORE INTO versions (acct, id, message_id) VALUES (?1, ?2, ?3)")?.execute([acct, id, of])?;
+    // Of two changes by one person the deletion stays, or else the later.
+    c.prepare_cached(
+        "DELETE FROM early WHERE acct = ?1 AND message_id = ?2 AND EXISTS (SELECT 1 FROM early e WHERE e.acct = ?1 AND e.message_id = ?3
+           AND e.chat_id = early.chat_id AND e.sender = early.sender AND (e.revoke, e.at) > (early.revoke, early.at))",
+    )?
+    .execute([acct, id, of])?;
+    c.prepare_cached("UPDATE OR REPLACE early SET message_id = ?3 WHERE acct = ?1 AND message_id = ?2")?.execute([acct, id, of])?;
+    let mut q = c.prepare_cached("DELETE FROM reactions WHERE acct = ?1 AND message_id = ?2 RETURNING chat_id, sender, emoji, at")?;
+    let moved = q.query_map([acct, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (chat, who, emoji, at) in moved {
+        react(c, acct, &chat, of, &who, &emoji, at)?;
+    }
     Ok(())
+}
+
+fn versions(c: &Connection, acct: &str, from: &str, m: &Msg, of: &str) -> Result<()> {
+    m.versions.iter().try_for_each(|at| version(c, acct, &id_of(from, *at), of))
 }
 
 /// Keeps a change until its message comes: the history follows what's new.
 fn early(c: &Connection, acct: &str, chat: &str, of: &str, from: &str, m: &Msg) -> Result<()> {
-    c.execute("DELETE FROM early WHERE at < ?1", [crate::chat::now() / 1000 - EARLY_SECS])?;
     c.prepare_cached(
         "INSERT INTO early (acct, chat_id, message_id, sender, by_admin, revoke, raw, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT DO UPDATE SET by_admin = excluded.by_admin, revoke = excluded.revoke, raw = excluded.raw, at = excluded.at
@@ -209,19 +267,26 @@ fn early(c: &Connection, acct: &str, chat: &str, of: &str, from: &str, m: &Msg) 
 
 /// Does to a message that has just come what was said about it before.
 fn overtaken(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str) -> Result<()> {
+    // An edit that's done can bring up others, which named the message by it.
+    while overtaken_once(c, acct, me, chat, id, from)? {}
+    Ok(())
+}
+
+fn overtaken_once(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str) -> Result<bool> {
     let mut q = c.prepare_cached("DELETE FROM early WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3 RETURNING sender, by_admin, raw, revoke")?;
     let mut changes = q.query_map([acct, chat, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, bool>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     changes.sort_by_key(|c| c.3);
+    let any_left = !changes.is_empty();
     for (who, any, raw, _) in changes {
         let Ok(m) = serde_json::from_slice::<Msg>(&raw) else { continue };
         if any || who == from {
-            amend(c, acct, me, chat, id, &who, any, m.edit.as_ref())?;
+            amend(c, acct, me, chat, id, &who, any, m.edit.as_ref().map(|e| (e, m.at)))?;
             if m.edit.is_some() {
-                version(c, acct, &id_of(&m.from, m.at), id)?;
+                version(c, acct, &id_of(&who, m.at), id)?;
             }
         }
     }
-    Ok(())
+    Ok(any_left)
 }
 
 enum Amended {
@@ -232,9 +297,10 @@ enum Amended {
     NotHere,
 }
 
-/// Changes a message, or with no `edit` takes it back, for whoever wrote it, or for `any` of them.
+/// Changes a message, or with no `edit` takes it back, for whoever wrote it, or for `any` of
+/// them. An edit comes with its time: one from before the last changes nothing.
 #[allow(clippy::too_many_arguments)]
-fn amend(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str, any: bool, edit: Option<&Edit>) -> Result<Amended> {
+fn amend(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str, any: bool, edit: Option<(&Edit, i64)>) -> Result<Amended> {
     let found: Option<(String, Option<Vec<u8>>, Option<String>)> =
         c.prepare_cached("SELECT json, raw, sender FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3")?.query_row([acct, chat, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((json, raw, wrote)) = found else { return Ok(Amended::NotHere) };
@@ -242,7 +308,7 @@ fn amend(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str,
         return Ok(Amended::No);
     }
     let mut old: Message = serde_json::from_str(&json)?;
-    let Some(edit) = edit else {
+    let Some((edit, at)) = edit else {
         (old.deleted, old.html, old.edit_text) = (true, String::new(), None);
         old.quotes.clear();
         old.attachments.clear();
@@ -256,6 +322,9 @@ fn amend(c: &Connection, acct: &str, me: &str, chat: &str, id: &str, from: &str,
         Some(raw) if raw.is_empty() => return Ok(Amended::No),
         Some(raw) => serde_json::from_slice(&raw)?,
     };
+    if at <= newest(c, acct, id)? {
+        return Ok(Amended::Yes);
+    }
     let mut new = edit.new.clone();
     // An edit is about the words. What it doesn't bring along stays.
     if new.files.is_empty() {
@@ -274,8 +343,9 @@ fn settle(c: &Connection, acct: &str, chat: &str, p: &Past) -> Result<()> {
     freshen(c, acct, chat)?;
     let settled: bool = c.query_row("SELECT receipted_at IS NOT NULL FROM chats WHERE acct = ?1 AND id = ?2", [acct, chat], |r| r.get(0))?;
     if settled {
-        // Known from before, and something came while the phone wasn't linked.
-        return mark_new(c, acct, chat, None);
+        // Known from before, and something came while the phone wasn't linked, or was read.
+        mark_new(c, acct, chat, None)?;
+        return mark_read(c, acct, chat);
     }
     let waiting: bool = c.query_row("SELECT COALESCE(theirs_at, 0) > COALESCE(read_at, 0) FROM chats WHERE acct = ?1 AND id = ?2", [acct, chat], |r| r.get(0))?;
     let waiting = waiting || p.unread;
@@ -284,8 +354,9 @@ fn settle(c: &Connection, acct: &str, chat: &str, p: &Past) -> Result<()> {
     c.execute("UPDATE chats SET receipted_at = COALESCE(read_at, last_at), muted = ?3, muted_until = ?4 WHERE acct = ?1 AND id = ?2", params![acct, chat, muted, until])?;
     // Seen for the first time: read and answered, or read and old, isn't waiting for anything.
     c.execute(
-        "UPDATE chats SET done_at = last_at WHERE acct = ?1 AND id = ?2 AND (?3 OR (NOT ?5 AND (COALESCE(theirs_at, 0) < last_at OR last_at < ?4)))",
-        params![acct, chat, p.archived, crate::chat::now() - SETTLED_MS, waiting],
+        // Put away there doesn't go for what has come since.
+        "UPDATE chats SET done_at = MIN(last_at, ?6) WHERE acct = ?1 AND id = ?2 AND (?3 OR (NOT ?5 AND (COALESCE(theirs_at, 0) < last_at OR last_at < ?4)))",
+        params![acct, chat, p.archived, crate::chat::now() - SETTLED_MS, waiting, if p.archived && p.newest > 0 { p.newest } else { i64::MAX }],
     )?;
     Ok(())
 }
@@ -343,6 +414,16 @@ impl Store {
                     mark_new(&tx, acct, &chat, mine.then(|| id_of(&m.from, m.at)).as_deref())?;
                     if !is_group(&chat) {
                         time(&tx, acct, &chat, Timer { lasts: said.lasts, version: said.version })?;
+                    } else if !mine || said.lasts > 0 {
+                        // Until it's known what the group is like: an answer has to do the same.
+                        time_if_unknown(&tx, acct, &chat, said.lasts)?;
+                    }
+                    if !mine && was_read(&tx, acct, &id_of(&canon(&tx, acct, &m.from)?, m.at))? {
+                        tx.execute(
+                            "UPDATE chats SET read_at = MAX(COALESCE(read_at, 0), ?3), receipted_at = CASE WHEN receipted_at IS NOT NULL THEN MAX(receipted_at, ?3) END WHERE acct = ?1 AND id = ?2",
+                            params![acct, chat, m.at],
+                        )?;
+                        mark_read(&tx, acct, &chat)?;
                     }
                 }
                 None => mark_read(&tx, acct, &chat)?,
@@ -357,8 +438,13 @@ impl Store {
         self.with_care(|c| {
             let tx = begin(c, acct)?;
             let chat = canon(&tx, acct, &p.chat)?;
+            // Up to where it was read there: before the first that wasn't.
+            let mut unread: Option<i64> = None;
             for m in &p.messages {
                 receive(&tx, acct, me, m)?;
+                if !was_read(&tx, acct, &id_of(&canon(&tx, acct, &m.from)?, m.at))? && m.unread {
+                    unread = Some(unread.unwrap_or(i64::MAX).min(m.at - 1));
+                }
                 for r in &m.reactions {
                     react(&tx, acct, &chat, &named(&tx, acct, &m.from, m.at)?, &canon(&tx, acct, &r.from)?, &plain(&r.emoji), r.at)?;
                 }
@@ -366,28 +452,41 @@ impl Store {
             if let Some(g) = &p.group {
                 rename(&tx, acct, &chat, &g.title)?;
             }
+            // A group says it itself.
+            let lasts = p.group.as_ref().map_or(p.timer.lasts, |g| g.lasts);
             let there: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM chats WHERE acct = ?1 AND id = ?2)", [acct, &chat], |r| r.get(0))?;
             if !there {
                 // Most of what a phone lists has nothing in it. How it's set is for when there is.
                 let (muted, until) = muted_there(p);
-                if p.last && (muted || p.timer.lasts > 0) {
-                    set_up(&tx, acct, &chat, (muted, until), Some(p.timer.lasts))?;
+                if p.last && (muted || lasts > 0) {
+                    set_up(&tx, acct, &chat, (muted, until), Some(lasts))?;
                 }
                 tx.commit()?;
                 return Ok(None);
             }
-            // Up to where it was read there: before the first that wasn't.
-            let unread = p.messages.iter().filter(|m| m.unread).map(|m| m.at - 1).min();
             let newest = p.messages.iter().map(|m| m.at).max();
             tx.execute(
                 "UPDATE chats SET read_at = CASE WHEN ?3 IS NOT NULL THEN MIN(COALESCE(read_at, ?3), ?3) ELSE COALESCE(read_at, ?4) END WHERE acct = ?1 AND id = ?2 AND receipted_at IS NULL",
                 params![acct, chat, unread, newest],
             )?;
+            // Known from before, it can have been read there since. With only unread ones in this
+            // part, it's for the next to say.
+            if p.last || unread.is_none_or(|u| p.messages.iter().any(|m| m.at <= u)) {
+                tx.execute(
+                    "UPDATE chats SET read_at = MAX(read_at, ?3), receipted_at = MAX(receipted_at, ?3) WHERE acct = ?1 AND id = ?2 AND receipted_at IS NOT NULL AND read_at IS NOT NULL AND ?3 IS NOT NULL",
+                    params![acct, chat, unread.or(newest)],
+                )?;
+            }
+            // From the first part on: it can be answered before the rest is here.
+            if is_group(&chat) {
+                tx.execute("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2 AND (vanish_secs IS NULL OR receipted_at IS NOT NULL)", params![acct, chat, lasts])?;
+            } else {
+                time(&tx, acct, &chat, p.timer)?;
+            }
             if p.last {
                 if let Some(g) = &p.group {
                     members(&tx, acct, me, &chat, &g.members)?;
                 }
-                time(&tx, acct, &chat, p.timer)?;
                 settle(&tx, acct, &chat, p)?;
             } else {
                 freshen(&tx, acct, &chat)?;
@@ -445,7 +544,10 @@ impl Store {
             let tx = begin(c, acct)?;
             rename(&tx, acct, &g.id, &g.title)?;
             members(&tx, acct, me, &g.id, &g.members)?;
-            tx.execute("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2", params![acct, g.id, g.lasts])?;
+            if tx.execute("UPDATE chats SET vanish_secs = ?3 WHERE acct = ?1 AND id = ?2", params![acct, g.id, g.lasts])? == 0 {
+                // Nothing has been said in it yet.
+                tx.execute("INSERT INTO set_up (acct, chat_id, vanish_secs) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET vanish_secs = excluded.vanish_secs", params![acct, g.id, g.lasts])?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -467,15 +569,19 @@ impl Store {
 
     // ---------- done elsewhere ----------
 
-    /// Read on the phone. Returns the chats they were in.
-    pub fn sg_read(&self, acct: &str, messages: &[Target]) -> Result<Vec<String>> {
+    /// Read on the phone, `read_at`. Returns the chats they were in.
+    pub fn sg_read(&self, acct: &str, messages: &[Target], read_at: i64) -> Result<Vec<String>> {
         self.with(|c| {
             let tx = begin(c, acct)?;
             let mut changed: Vec<String> = Vec::new();
             for t in messages {
                 let id = named(&tx, acct, &t.from, t.at)?;
                 let found: Option<(String, i64)> = tx.prepare_cached("SELECT chat_id, at FROM messages WHERE acct = ?1 AND id = ?2")?.query_row([acct, &id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                let Some((chat, at)) = found else { continue };
+                let Some((chat, at)) = found else {
+                    read_early(&tx, acct, &id, read_at)?;
+                    continue;
+                };
+                run(&tx, acct, &id, read_at)?;
                 tx.execute("UPDATE chats SET read_at = MAX(COALESCE(read_at, 0), ?3), receipted_at = MAX(COALESCE(receipted_at, 0), ?3) WHERE acct = ?1 AND id = ?2", params![acct, chat, at])?;
                 mark_read(&tx, acct, &chat)?;
                 if !changed.contains(&chat) {
@@ -543,11 +649,17 @@ impl Store {
 
     /// The time a message goes by at the moment: that of its last edit, which is what the next
     /// change to it has to name.
-    pub fn sg_latest(&self, acct: &str, id: &str, at: i64) -> Result<i64> {
+    pub fn sg_latest(&self, acct: &str, id: &str) -> Result<i64> {
+        self.with(|c| newest(c, acct, id))
+    }
+
+    /// Something I did in a group that didn't get to everybody.
+    pub fn sg_missed(&self, acct: &str, me: &str, chat: &str, at: i64, text: String) -> Result<()> {
         self.with(|c| {
-            let mut q = c.prepare_cached("SELECT id FROM versions WHERE acct = ?1 AND message_id = ?2")?;
-            let ids = q.query_map([acct, id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(ids.iter().filter_map(|i| parse::target(i)).map(|t| t.1).chain([at]).max().unwrap_or(at))
+            let tx = begin(c, acct)?;
+            happened(&tx, acct, chat, &format!("event:missed:{at}"), at, me, text)?;
+            tx.commit()?;
+            Ok(())
         })
     }
 
@@ -681,7 +793,7 @@ mod tests {
         get(&s, &[says(CREW, SAM, t, "one"), edits(CREW, SAM, t + 10, t, "two"), edits(CREW, SAM, t + 20, t + 10, "three")]);
         assert_eq!(shown(&s, CREW), ["three"]);
         assert!(s.message(ACCT, CREW, &id).unwrap().unwrap().edited);
-        assert_eq!(s.sg_latest(ACCT, &id, t).unwrap(), t + 20);
+        assert_eq!(s.sg_latest(ACCT, &id).unwrap(), t + 20);
         get(&s, &[reacts(CREW, KIM, t + 30, SAM, t + 20, "👍", false)]);
         assert_eq!(reactions(&s, CREW, &id), ["👍 Someone on Signal"]);
         let answer = Msg { said: Some(Said { text: "ok".into(), quote: Some(Quoted { from: SAM.into(), at: t + 20, text: "three".into(), ..Quoted::default() }), ..Said::default() }), ..msg(CREW, KIM, t + 40) };
@@ -716,7 +828,7 @@ mod tests {
         get(&s, &[says(SAM, SAM, t, "old"), says(SAM, SAM, t + 3, "never mind")]);
         assert_eq!(shown(&s, SAM), ["new", "(deleted)"]);
         assert_eq!(reactions(&s, SAM, &id_of(SAM, t)), ["🎉 You"]);
-        assert_eq!(s.sg_latest(ACCT, &id_of(SAM, t), t).unwrap(), t + 1);
+        assert_eq!(s.sg_latest(ACCT, &id_of(SAM, t)).unwrap(), t + 1);
     }
 
     #[test]
@@ -763,14 +875,14 @@ mod tests {
         // The newest part first.
         let unread = |at: i64| Msg { unread: true, ..says(SAM, SAM, at, "new") };
         s.sg_past(ACCT, ME, &Past { last: false, ..past(vec![says(SAM, SAM, t + 3, "read"), unread(t + 4), unread(t + 5)]) }).unwrap();
-        let old = Msg { edited: true, before: vec![t - 5], reactions: vec![Reaction { from: ME.into(), emoji: "👍".into(), at: t + 1 }], ..says(SAM, SAM, t, "old") };
+        let old = Msg { edited: true, versions: vec![t + 1], reactions: vec![Reaction { from: ME.into(), emoji: "👍".into(), at: t + 1 }], ..says(SAM, SAM, t, "old") };
         s.sg_past(ACCT, ME, &Past { timer: Timer { lasts: 60, version: 4 }, muted_until: u64::MAX, ..past(vec![Msg { gone: true, ..msg(SAM, SAM, t - 100) }, old]) }).unwrap();
         assert_eq!(shown(&s, SAM), ["(deleted)", "old", "read", "new", "new"]);
         let c = chat(&s, SAM);
         assert!(c.unread && !c.done && c.muted);
         assert_eq!(c.read_at, Some(t + 3));
         assert_eq!(reactions(&s, SAM, &id_of(SAM, t)), ["👍 You"]);
-        assert_eq!(s.sg_latest(ACCT, &id_of(SAM, t), t).unwrap(), t);
+        assert_eq!(s.sg_latest(ACCT, &id_of(SAM, t)).unwrap(), t + 1);
         assert_eq!(s.sg_timer(ACCT, SAM).unwrap(), Timer { lasts: 60, version: 4 });
         // Only what wasn't read there is told to have been read here.
         assert_eq!(s.unreceipted(ACCT, SAM).unwrap().0, [(SAM.to_string(), vec![id_of(SAM, t + 4), id_of(SAM, t + 5)])]);
@@ -791,6 +903,130 @@ mod tests {
         s.sg_past(ACCT, ME, &past(vec![says(SAM, SAM, t, "old")])).unwrap();
         let c = chat(&s, SAM);
         assert_eq!((shown(&s, SAM), c.unread, c.done, c.preview.as_str()), (vec!["old".to_string(), "live".to_string()], true, false, "live"));
+    }
+
+    #[test]
+    fn what_names_a_message_by_an_edit_that_waits_too_finds_it() {
+        let s = store();
+        let t = now() - 1000;
+        // The original comes last, and everything else is about its edits.
+        get(&s, &[deletes(SAM, SAM, t + 30, SAM, t + 10, false), edits(SAM, SAM, t + 10, t, "said too much")]);
+        get(&s, &[edits(SAM, SAM, t + 11, t + 1, "two"), edits(SAM, SAM, t + 12, t + 11, "three"), reacts(SAM, ME, t + 13, SAM, t + 12, "👍", false)]);
+        get(&s, &[says(SAM, SAM, t, "?"), says(SAM, SAM, t + 1, "one")]);
+        assert_eq!(shown(&s, SAM), ["(deleted)", "three"]);
+        assert_eq!(reactions(&s, SAM, &id_of(SAM, t + 1)), ["👍 You"]);
+        // The original is here, and one that names an edit still comes before that.
+        get(&s, &[says(SAM, SAM, t + 2, "a"), deletes(SAM, SAM, t + 40, SAM, t + 20, false), edits(SAM, SAM, t + 20, t + 2, "b")]);
+        assert_eq!(shown(&s, SAM), ["(deleted)", "three", "(deleted)"]);
+    }
+
+    #[test]
+    fn an_older_edit_doesnt_undo_a_newer_one() {
+        let s = store();
+        let t = now() - 1000;
+        get(&s, &[says(SAM, SAM, t, "one"), edits(SAM, SAM, t + 20, t, "three"), edits(SAM, SAM, t + 10, t, "two")]);
+        assert_eq!((shown(&s, SAM), s.sg_latest(ACCT, &id_of(SAM, t)).unwrap()), (vec!["three".to_string()], t + 20));
+    }
+
+    #[test]
+    fn a_message_edited_here_and_in_the_history_is_one() {
+        let s = store();
+        let t = now() - 1000;
+        let there = |versions: &[i64], text: &str| Msg { edited: true, versions: versions.to_vec(), ..says(SAM, SAM, t, text) };
+        get(&s, &[says(SAM, SAM, t, "one"), edits(SAM, SAM, t + 10, t, "two")]);
+        s.sg_past(ACCT, ME, &past(vec![there(&[t + 10], "two")])).unwrap();
+        assert_eq!(shown(&s, SAM), ["two"]);
+        // Changed again while this wasn't linked.
+        s.sg_past(ACCT, ME, &past(vec![there(&[t + 20, t + 10], "three")])).unwrap();
+        assert_eq!((shown(&s, SAM), s.sg_latest(ACCT, &id_of(SAM, t)).unwrap()), (vec!["three".to_string()], t + 20));
+        s.sg_past(ACCT, ME, &past(vec![there(&[t + 10], "two")])).unwrap();
+        assert_eq!(shown(&s, SAM), ["three"]);
+        // Deleted there: it's named by its last change.
+        s.sg_past(ACCT, ME, &past(vec![Msg { gone: true, ..msg(SAM, SAM, t + 20) }])).unwrap();
+        assert_eq!(shown(&s, SAM), ["(deleted)"]);
+    }
+
+    #[test]
+    fn what_was_read_on_the_phone_has_been_running_since() {
+        let s = store();
+        let t = now() - 60_000;
+        let lasting = |at: i64| Msg { unread: true, said: Some(Said { text: "psst".into(), lasts: 30, ..Said::default() }), ..msg(SAM, SAM, at) };
+        let read = |at: i64, when: i64| s.sg_read(ACCT, &[Target { from: SAM.into(), at, admin: false }], when).unwrap();
+        get(&s, &[lasting(t)]);
+        read(t, t + 100);
+        s.expire(now()).unwrap();
+        assert!(shown(&s, SAM).is_empty(), "its 30 seconds are over");
+        // Read before it got here, live or from the history.
+        read(t + 1, now() - 10_000);
+        read(t + 2, now() - 10_000);
+        get(&s, &[lasting(t + 1)]);
+        assert!(!chat(&s, SAM).unread);
+        s.sg_past(ACCT, ME, &past(vec![lasting(t + 2)])).unwrap();
+        assert!(!chat(&s, SAM).unread);
+        s.expire(now()).unwrap();
+        assert_eq!(shown(&s, SAM).len(), 2);
+        s.expire(now() + 21_000).unwrap();
+        assert!(shown(&s, SAM).is_empty());
+    }
+
+    #[test]
+    fn one_that_waited_to_be_sent_lasts_from_when_it_went() {
+        let s = store();
+        let t = now() - 60_000;
+        let said = Said { text: "psst".into(), lasts: 30, ..Said::default() };
+        get(&s, &[Msg { began: now(), said: Some(said), ..msg(SAM, ME, t) }]);
+        assert_eq!(shown(&s, SAM), ["psst"]);
+        s.expire(now() + 31_000).unwrap();
+        assert_eq!((shown(&s, SAM).len(), chat(&s, SAM).preview.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn an_answer_that_was_begun_lets_go_of_what_disappeared() {
+        let s = store();
+        let t = now();
+        get(&s, &[Msg { said: Some(Said { text: "psst".into(), lasts: 5, ..Said::default() }), ..msg(SAM, SAM, t) }]);
+        s.set_draft(ACCT, SAM, Some(&serde_json::json!({ "text": "sure", "quote": { "messageId": id_of(SAM, t), "preview": "psst" } }))).unwrap();
+        s.set_unread(ACCT, SAM, false).unwrap();
+        s.expire(now()).unwrap();
+        s.expire(now() + 6000).unwrap();
+        let left = s.with(|c| Ok(c.query_row("SELECT json FROM drafts", [], |r| r.get::<_, String>(0))?)).unwrap();
+        assert!(left.contains("sure") && !left.contains("psst"), "{left}");
+    }
+
+    #[test]
+    fn an_answer_in_a_group_lasts_as_long_as_what_it_answers() {
+        let s = store();
+        let t = now() - 60_000;
+        let group = |id: &str, lasts: u32| Group { id: id.into(), title: "Crew".into(), members: vec![ME.into(), SAM.into()], lasts };
+        let lasting = |chat: &str, at: i64, lasts: u32| Msg { said: Some(Said { text: "psst".into(), lasts, ..Said::default() }), ..msg(chat, SAM, at) };
+        let lasts = |chat: &str| s.sg_timer(ACCT, chat).unwrap().lasts;
+        // Before anybody has said what the group is like.
+        get(&s, &[lasting(CREW, t, 90)]);
+        assert_eq!(lasts(CREW), 90);
+        // Then it's the group that counts: anybody can write anything in a message.
+        s.sg_group(ACCT, ME, &group(CREW, 60)).unwrap();
+        get(&s, &[lasting(CREW, t + 1, 5), Msg { timer: Some(Timer { lasts: 0, version: 9 }), ..msg(CREW, SAM, t + 2) }]);
+        assert_eq!((lasts(CREW), shown(&s, CREW).len()), (60, 2));
+        // It was looked up before there was anything in it.
+        let other = CREW.replace("ab", "cd");
+        s.sg_group(ACCT, ME, &group(&other, 60)).unwrap();
+        get(&s, &[says(&other, SAM, t, "hi")]);
+        assert_eq!(lasts(&other), 60);
+        // From the first part of its history on.
+        let third = CREW.replace("ab", "ef");
+        s.sg_past(ACCT, ME, &Past { chat: third.clone(), group: Some(group(&third, 60)), last: false, ..past(vec![says(&third, SAM, t, "hi")]) }).unwrap();
+        assert_eq!(lasts(&third), 60);
+    }
+
+    #[test]
+    fn what_comes_in_a_chat_thats_put_away_on_the_phone_brings_it_back() {
+        let s = store();
+        let t = now() - 60_000;
+        get(&s, &[says(SAM, SAM, t + 100, "live")]);
+        s.sg_past(ACCT, ME, &Past { archived: true, newest: t, ..past(vec![says(SAM, SAM, t, "old")]) }).unwrap();
+        assert!(!chat(&s, SAM).done);
+        s.sg_past(ACCT, ME, &Past { chat: KIM.into(), archived: true, newest: t, ..past(vec![says(KIM, KIM, t, "old")]) }).unwrap();
+        assert!(chat(&s, KIM).done);
     }
 
     #[test]
@@ -831,9 +1067,9 @@ mod tests {
         let t = now() - 1000;
         get(&s, &[says(SAM, SAM, t, "1"), says(SAM, SAM, t + 1, "2"), says(SAM, SAM, t + 2, "3")]);
         let one = |at: i64| Target { from: SAM.into(), at, admin: false };
-        assert_eq!(s.sg_read(ACCT, &[one(t + 1), one(t + 99)]).unwrap(), [SAM]);
+        assert_eq!(s.sg_read(ACCT, &[one(t + 1), one(t + 99)], t + 100).unwrap(), [SAM]);
         assert!(chat(&s, SAM).unread);
-        s.sg_read(ACCT, &[one(t + 2)]).unwrap();
+        s.sg_read(ACCT, &[one(t + 2)], t + 100).unwrap();
         assert!(!chat(&s, SAM).unread);
         s.sg_removed(ACCT, SAM, &[one(t + 2)]).unwrap();
         assert_eq!(shown(&s, SAM), ["1", "2"]);
@@ -911,5 +1147,8 @@ mod tests {
         // What came while it wasn't linked is in the history, and new.
         s.sg_past(ACCT, ME, &past(vec![says(SAM, SAM, t, "1"), Msg { unread: true, ..says(SAM, SAM, t + 5, "2") }])).unwrap();
         assert_eq!((shown(&s, SAM).len(), chat(&s, SAM).unread), (2, true));
+        // And read on the phone, the next time.
+        s.sg_past(ACCT, ME, &past(vec![says(SAM, SAM, t + 5, "2"), says(SAM, SAM, t + 6, "3")])).unwrap();
+        assert!(!chat(&s, SAM).unread && s.unreceipted(ACCT, SAM).unwrap().0.is_empty());
     }
 }

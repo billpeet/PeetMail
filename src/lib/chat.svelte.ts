@@ -997,7 +997,7 @@ class ChatStore {
   quote(m: ChatMessage) {
     if (!this.openKey) return;
     this.editing = null;
-    const quote: Quote = { messageId: m.id, from: m.mine ? "You" : m.fromName, preview: plainText(m.html) };
+    const quote: Quote = { messageId: m.id, from: m.mine ? "You" : m.fromName, preview: plainText(concealed(m.html)) };
     this.setDraft(this.openKey, { quote });
   }
 
@@ -1080,6 +1080,11 @@ class ChatStore {
     if (this.toast?.undo) this.toast = null;
     run?.();
   }
+}
+
+/** What its writer hid isn't given away by whoever answers it. */
+export function concealed(html: string): string {
+  return html.replace(/<span data-spoiler="">.*?<\/span>/g, "■■■■");
 }
 
 /** Text of a message's (sanitized) HTML. Parsed inertly: nothing in it loads or runs. */

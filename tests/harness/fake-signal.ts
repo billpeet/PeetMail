@@ -31,6 +31,7 @@ export async function startFakeSignal() {
   const waiting = new Map<number, (kept: boolean) => void>();
   let fail: ((c: SignalCall) => string | null) | null = null;
   let protocol = 1;
+  let missed = 0;
   let n = 0;
   let clock = 0;
 
@@ -38,7 +39,7 @@ export async function startFakeSignal() {
   const say = (run: Run | undefined, v: Json) => run?.socket.write(JSON.stringify(v) + "\n");
 
   const answer = (c: SignalCall): unknown => {
-    if (c.op === "send") return { files: (c.images as Json[]).map((i, n) => ({ kind: "image", type: i.type, width: i.width, height: i.height, pointer: `sent-${n}` })) };
+    if (c.op === "send") return { files: (c.images as Json[]).map((i, n) => ({ kind: "image", type: i.type, width: i.width, height: i.height, pointer: `sent-${n}` })), missed };
     if (c.op === "lookUp") return c.number === "+61400000009" ? { id: NEWCOMER, number: c.number } : null;
     if (c.op === "download") return { data: PIXEL_PNG };
     return null;
@@ -98,6 +99,10 @@ export async function startFakeSignal() {
     set fail(which: ((c: SignalCall) => string | null) | null) {
       fail = which;
     },
+    /** How many people in a group a message doesn't get to. */
+    set missed(n: number) {
+      missed = n;
+    },
     set protocol(p: number) {
       protocol = p;
     },
@@ -139,7 +144,7 @@ export async function startFakeSignal() {
     async history() {
       fake.say({ type: "history", state: "waiting" });
       await fake.tell({ type: "people", people: [{ id: ROSA, name: "Rosa Diaz", number: "+61400000002" }, { id: TOM, profile: "Tommy" }] });
-          for (const [i, p] of all.entries()) await fake.tell({ type: "past", past: { last: true, done: i + 1, total: all.length, ...p } });
+      for (const [i, p] of all.entries()) await fake.tell({ type: "past", past: { last: true, done: i + 1, total: all.length, ...p } });
       fake.say({ type: "history", state: "done" });
     },
     async link() {

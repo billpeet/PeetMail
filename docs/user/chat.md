@@ -38,7 +38,7 @@ After that, messages show as they arrive. When PeetMail is closed they wait, and
 
 If your phone unlinks PeetMail, or Signal refuses it, PeetMail says so under the list and waits until you press **Connect again**. Your messages stay on this PC. To disconnect, press the unplug button beside your number.
 
-The part of PeetMail that talks to Signal is a program of its own, built on Signal's library and [mautrix-signal](https://github.com/mautrix/signal). It's free software under the GNU AGPL, version 3; [its source](https://github.com/billpeet/PeetMail/tree/master/signal-helper) is with PeetMail's.
+The part of PeetMail that talks to Signal is a program of its own, built on Signal's library and [mautrix-signal](https://github.com/mautrix/signal). It's free software under the GNU AGPL, version 3. Its source is in the `signal-helper` folder of [PeetMail's](https://github.com/billpeet/PeetMail/tags): pick your version there (**Settings → Updates** shows it).
 
 ## New messages from Teams
 
@@ -66,7 +66,7 @@ Press **h** to snooze a chat instead. It waits in Done and comes back on top of 
 
 ## Finding things
 
-Press **/** or **Ctrl+K** and type. You get chats from every account you haven't hidden, people (in your organisation, or in WhatsApp's or Signal's contacts), messages, and commands. Choosing a message opens its chat at that place. Search covers the messages kept on this PC: the chats you've opened, and those in your inbox. For anything older, search in Teams. In WhatsApp it covers everything PeetMail has received.
+Press **/** or **Ctrl+K** and type. You get chats from every account you haven't hidden, people (in your organisation, or in WhatsApp's or Signal's contacts), messages, and commands. Choosing a message opens its chat at that place. Search covers the messages kept on this PC: the chats you've opened, and those in your inbox. For anything older, search in Teams. In WhatsApp and Signal it covers everything PeetMail has received.
 
 A **New** line in a chat shows where you'd read to. If something new arrives while you're reading further up, the round arrow gets a dot. Press **G** to go to the latest message.
 
@@ -96,7 +96,7 @@ A **New** line in a chat shows where you'd read to. If something new arrives whi
 | **Esc** | Close the chat |
 | **?** | All the keys |
 
-While you're writing, **Enter** sends, **Ctrl+Enter** sends and marks the chat done, **Shift+Enter** starts a new line, **@** names someone in a group, **↑** in an empty box edits your last message, and **Esc** leaves the box so the keys above work. Paste a picture or drop one on the box to send it, up to 3 MB in a message for Teams and 16 MB for WhatsApp.
+While you're writing, **Enter** sends, **Ctrl+Enter** sends and marks the chat done, **Shift+Enter** starts a new line, **@** names someone in a group, **↑** in an empty box edits your last message, and **Esc** leaves the box so the keys above work. Paste a picture or drop one on the box to send it, up to 3 MB in a message for Teams and 16 MB for WhatsApp and Signal.
 
 If a message can't be sent, or the service turns it down, it stays in the chat, marked **Not sent**, with **Try again** and **Discard**. Closing the window doesn't lose it, or a message you're still writing.
 
@@ -113,6 +113,7 @@ If a message can't be sent, or the service turns it down, it stays in the chat, 
 ## What's different in Signal
 
 - People you write to see that you've read their messages when you open the chat, unless you've turned read receipts off in Signal.
+- When a message, or a change to one, doesn't reach everyone in a group, the chat says so.
 - You can change a message for 24 hours, if it's plain text, and delete it for everyone in that time. That can't be undone, so PeetMail asks first.
 - Each person has one reaction to a message. Another takes its place.
 - To write to somebody new, press **c** and type their name, or their number with the country code (**+61…**). Some people don't let others find them by number.

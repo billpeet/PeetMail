@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -15,6 +18,14 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
 )
+
+var errBlind = errors.New("can't look")
+
+type blind struct{ store.BackupStore }
+
+func (blind) GetBackupRecipient(context.Context, uint64) (*backuppb.Recipient, error) {
+	return nil, errBlind
+}
 
 // A long chat goes over in parts, and none of it twice or never, also when PeetMail closes
 // halfway and starts again.
@@ -92,6 +103,15 @@ func TestTheWholeHistoryGetsThereOnceEvenWhenCutShort(t *testing.T) {
 		}
 	}
 	session(1)
+	// Nobody can be looked up for a moment: that isn't the same as nobody being there.
+	whole := device.BackupStore
+	device.BackupStore = blind{whole}
+	c := &client{pipe: newPipe(strings.NewReader(""), io.Discard), log: zerolog.Nop(), kept: kept}
+	c.cli = signalmeow.NewClient(device, c.log, c.event)
+	if err = c.history(ctx); !errors.Is(err, errBlind) {
+		t.Errorf("a chat went by unseen: %v", err)
+	}
+	device.BackupStore = whole
 	last := session(-1)
 	if len(seen) != n || people == 0 {
 		t.Errorf("%d of %d messages, %d times names", len(seen), n, people)
@@ -100,6 +120,9 @@ func TestTheWholeHistoryGetsThereOnceEvenWhenCutShort(t *testing.T) {
 		if times != 1 {
 			t.Errorf("message %s came %d times", text, times)
 		}
+	}
+	if last["newest"] != float64(1000+n-1) {
+		t.Errorf("the last part doesn't say when the chat ended: %v", last["newest"])
 	}
 	if last["last"] != true || last["archived"] != true || last["timer"].(map[string]any)["lasts"] != 60.0 {
 		t.Errorf("the last part has no settings: %v", last["timer"])

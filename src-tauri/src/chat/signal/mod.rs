@@ -156,7 +156,7 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
     if let Some(q) = &out.quote {
         // Quoting one that's gone would only be possible with words nobody can check.
         let o = state.chats.sg_original(&acct, &chat_id, &q.message_id)?.ok_or_else(|| other("The message you're answering isn't there any more. Take the quote off and send again."))?;
-        said.quote = Some(quoted(&o, state.chats.sg_latest(&acct, &q.message_id, o.at)?));
+        said.quote = Some(quoted(&o, state.chats.sg_latest(&acct, &q.message_id)?));
     }
     let mut images = Vec::new();
     for i in &out.images {
@@ -166,11 +166,14 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
     }
     let sent = session.line.wants("send", json!({ "chat": chat_id, "at": at, "text": said.text, "ranges": said.ranges, "quote": said.quote, "images": images, "timer": timer })).await?;
     said.files = serde_json::from_value(sent["files"].clone()).unwrap_or_default();
-    let m = Msg { chat: chat_id.clone(), from: me.clone(), at, said: Some(said), ..Msg::default() };
-    // It has gone, whatever happens here.
+    // It may have waited in the outbox for longer than it lasts: that counts from now.
+    let m = Msg { chat: chat_id.clone(), from: me.clone(), at, said: Some(said), began: super::now(), ..Msg::default() };
     if let Err(e) = state.chats.sg_receive(&acct, &me, &m) {
         log::error!("Signal: a sent message wasn't stored: {e}");
+        // Nobody gets it twice: it goes by the same time.
+        return Err(other("It was sent, but PeetMail couldn't save it here. Try again to keep it: nobody gets it twice."));
     }
+    missed(state, &session, &acct, &me, (&chat_id, at), &sent, "The last message");
     if let Some(shown) = state.chats.message(&acct, &chat_id, &sent_id)? {
         return Ok(shown);
     }
@@ -178,10 +181,24 @@ pub async fn post(state: &AppState, id: i64, chat_id: &str, outbox: &str, out: &
     Ok(Message { from_name: "You".into(), ..super::content::message(content, sent_id, &me, true, at) })
 }
 
+/// Says so in the group when something didn't get to everybody in it. It isn't sent again by
+/// itself: most have it.
+fn missed(state: &AppState, session: &Session, acct: &str, me: &str, (chat, at): (&str, i64), got: &Value, what: &str) {
+    let text = match got["missed"].as_u64().unwrap_or_default() {
+        0 => return,
+        1 => format!("{what} didn't reach one person in this group"),
+        n => format!("{what} didn't reach {n} people in this group"),
+    };
+    match state.chats.sg_missed(acct, me, chat, at, text) {
+        Ok(()) => session.tell(&[chat.to_string()]),
+        Err(e) => log::error!("Signal: {e}"),
+    }
+}
+
 /// One of my messages, to change or delete, and the time it goes by.
 fn own(state: &AppState, acct: &str, chat_id: &str, message_id: &str) -> Result<(Original, i64)> {
     let o = state.chats.sg_original(acct, chat_id, message_id)?.filter(|o| o.mine).ok_or_else(|| other("That message can't be changed."))?;
-    let latest = state.chats.sg_latest(acct, message_id, o.at)?;
+    let latest = state.chats.sg_latest(acct, message_id)?;
     Ok((o, latest))
 }
 
@@ -194,11 +211,13 @@ pub async fn edit(state: &AppState, id: i64, chat_id: &str, message_id: &str, te
     if o.at < super::now() - EDITABLE_MS {
         return Err(other("Signal only lets you change a message in the first 24 hours."));
     }
-    let (at, text) = (super::now(), text.trim().replace("\r\n", "\n"));
+    // After the last change, also when the phone that made it is ahead.
+    let (at, text) = (super::now().max(latest + 1), text.trim().replace("\r\n", "\n"));
     let new = Said { text: text.clone(), lasts: o.said.lasts, version: o.said.version, ..Said::default() };
     let target = Target { from: me.clone(), at: latest, admin: false };
-    session.line.wants("edit", json!({ "chat": chat_id, "at": at, "target": target, "text": text, "timer": { "lasts": new.lasts, "version": new.version } })).await?;
-    state.chats.sg_receive(&acct, &me, &Msg { chat: chat_id, from: me.clone(), at, edit: Some(Edit { at: latest, new }), ..Msg::default() })?;
+    let sent = session.line.wants("edit", json!({ "chat": chat_id, "at": at, "target": target, "text": text, "timer": { "lasts": new.lasts, "version": new.version } })).await?;
+    state.chats.sg_receive(&acct, &me, &Msg { chat: chat_id.clone(), from: me.clone(), at, edit: Some(Edit { at: latest, new }), ..Msg::default() })?;
+    missed(state, &session, &acct, &me, (&chat_id, at), &sent, "The change to a message");
     Ok(Edited { html: parse::rich(&text, &[], &me), edit_text: Some(text) })
 }
 
@@ -216,8 +235,10 @@ pub async fn delete(state: &AppState, id: i64, chat_id: &str, message_id: &str, 
         return Err(other("Signal only lets you delete a message for everyone in the first 24 hours. You can still delete it for yourself on your phone."));
     }
     let (at, target) = (super::now(), Target { from: me.clone(), at: latest, admin: false });
-    session.line.wants("delete", json!({ "chat": chat_id, "at": at, "target": target })).await?;
-    state.chats.sg_receive(&acct, &me, &Msg { chat: chat_id, from: me.clone(), at, delete: Some(target), ..Msg::default() }).map(|_| ())
+    let sent = session.line.wants("delete", json!({ "chat": chat_id, "at": at, "target": target })).await?;
+    state.chats.sg_receive(&acct, &me, &Msg { chat: chat_id.clone(), from: me.clone(), at, delete: Some(target), ..Msg::default() })?;
+    missed(state, &session, &acct, &me, (&chat_id, at), &sent, "Deleting a message");
+    Ok(())
 }
 
 /// A person has one reaction to a message: another takes its place.
@@ -226,7 +247,7 @@ pub async fn react(state: &AppState, id: i64, chat_id: &str, message_id: &str, e
     let acct = key_of(state, id)?;
     let chat_id = state.chats.chat_id_now(&acct, chat_id)?;
     let o = state.chats.sg_original(&acct, &chat_id, message_id)?.ok_or_else(|| other("That message can't be reacted to."))?;
-    let (at, latest) = (super::now(), state.chats.sg_latest(&acct, message_id, o.at)?);
+    let (at, latest) = (super::now(), state.chats.sg_latest(&acct, message_id)?);
     let target = Target { from: o.from.clone(), at: latest, admin: false };
     session.line.wants("react", json!({ "chat": chat_id, "at": at, "target": target, "emoji": emoji, "remove": !on })).await?;
     // The one it replaces may have been put on by a phone whose clock is ahead.
@@ -234,7 +255,8 @@ pub async fn react(state: &AppState, id: i64, chat_id: &str, message_id: &str, e
 }
 
 /// Read: the people who wrote hear it if the user has that on in Signal, and the user's other
-/// devices do either way. There's no such thing as unread there, so that's only here.
+/// devices do either way. There's no such thing as unread there, so that's only here. When it
+/// can't be told, it's still read; they hear along with the next one.
 pub async fn mark(state: &AppState, id: i64, chat_id: &str, unread: bool) -> Result<()> {
     // Not connected: it's read here, and the others hear along with the next one.
     let (false, Ok(session)) = (unread, online(state, id)) else { return Ok(()) };
@@ -245,8 +267,17 @@ pub async fn mark(state: &AppState, id: i64, chat_id: &str, unread: bool) -> Res
         return Ok(());
     }
     for (author, ids) in waiting {
-        let at: Vec<i64> = ids.iter().filter_map(|i| parse::target(i)).map(|t| t.1).collect();
-        session.line.wants("read", json!({ "from": author, "at": at })).await?;
+        let at: Vec<i64> = ids.iter().filter(|i| !session.receipted(i)).filter_map(|i| parse::target(i)).map(|t| t.1).collect();
+        if at.is_empty() {
+            continue;
+        }
+        match session.line.try_ask("read", json!({ "from": author, "at": at }), wire::WANTS).await {
+            Ok(_) => {}
+            // There's nobody to hear it any more.
+            Err(code) if code == "unregistered" => {}
+            Err(_) => return Ok(()),
+        }
+        session.set_receipted(ids);
     }
     state.chats.receipted(&acct, &chat_id, through)
 }

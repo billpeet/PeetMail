@@ -122,7 +122,7 @@ func TestTheHistorySaysTheSameAsAMessage(t *testing.T) {
 	item := &backuppb.ChatItem{
 		AuthorId: 2, DateSent: 7, ExpiresInMs: proto.Uint64(60_000), ExpireStartDate: proto.Uint64(8),
 		DirectionalDetails: &backuppb.ChatItem_Incoming{Incoming: &backuppb.ChatItem_IncomingMessageDetails{}},
-		Revisions:          []*backuppb.ChatItem{{DateSent: 6}},
+		Revisions:          []*backuppb.ChatItem{{DateSent: 5}, {DateSent: 6}},
 		Item: &backuppb.ChatItem_StandardMessage{StandardMessage: &backuppb.StandardMessage{
 			Text:  &backuppb.Text{Body: "hi", BodyRanges: []*backuppb.BodyRange{{Start: 0, Length: 2, AssociatedValue: &backuppb.BodyRange_Style_{Style: backuppb.BodyRange_SPOILER}}}},
 			Quote: &backuppb.Quote{AuthorId: 1, TargetSentTimestamp: proto.Uint64(3), Attachments: []*backuppb.Quote_QuotedAttachment{{ContentType: proto.String("video/mp4")}}},
@@ -132,7 +132,7 @@ func TestTheHistorySaysTheSameAsAMessage(t *testing.T) {
 		}},
 	}
 	m, _ := b.item(aciOf(sam), item)
-	same(t, m, `{"chat":"`+aciOf(sam)+`","from":"`+aciOf(sam)+`","at":7,"said":{"text":"hi","ranges":[{"start":0,"length":2,"style":"h"}],"files":[{"pointer":"IAV6AWs=","hash":"aA==","kind":"voice","type":"audio/aac","size":5}],"quote":{"from":"`+aciOf(kim)+`","at":3,"kind":"video"},"lasts":60},"reactions":[{"from":"`+aciOf(kim)+`","emoji":"🎉","at":9}],"edited":true,"before":[6],"unread":true,"began":8}`)
+	same(t, m, `{"chat":"`+aciOf(sam)+`","from":"`+aciOf(sam)+`","at":5,"said":{"text":"hi","ranges":[{"start":0,"length":2,"style":"h"}],"files":[{"pointer":"IAV6AWs=","hash":"aA==","kind":"voice","type":"audio/aac","size":5}],"quote":{"from":"`+aciOf(kim)+`","at":3,"kind":"video"},"lasts":60},"reactions":[{"from":"`+aciOf(kim)+`","emoji":"🎉","at":9}],"edited":true,"versions":[7,6],"unread":true,"began":8}`)
 	same(t, contact(b.known[2].GetContact()), `{"id":"`+aciOf(sam)+`","name":"Sam Carter","profile":"sammy","number":"+61400000002"}`)
 	if b.chat(3) != "" {
 		t.Error("Signal's announcements pass for a chat")

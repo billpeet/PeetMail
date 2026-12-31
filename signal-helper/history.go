@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/backuppb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/store"
@@ -29,6 +31,8 @@ type Past struct {
 	MutedUntil uint64 `json:"mutedUntil,omitempty"`
 	Timer      Timer  `json:"timer"`
 	Last       bool   `json:"last"`
+	// When the last thing in the whole chat happened, as the phone had it.
+	Newest uint64 `json:"newest,omitempty"`
 	// Of how many chats this is which.
 	Done  int `json:"done"`
 	Total int `json:"total"`
@@ -40,16 +44,17 @@ func (c *client) history(ctx context.Context) error {
 	if c.cli.Store.EphemeralBackupKey != nil {
 		c.pipe.say(map[string]any{"type": "history", "state": "waiting"})
 		meta, err := c.cli.WaitForTransfer(ctx)
-		if err != nil {
+		late := errors.Is(err, signalmeow.ErrTransferTimedOut)
+		if err != nil && !late {
 			return err
 		}
-		if meta.Error != "" {
-			// Asked on the phone, and the answer was no.
+		if late || meta.Error != "" {
+			// Asked on the phone, and the answer was no, or none in an hour: it won't come any more.
 			c.cli.Store.EphemeralBackupKey = nil
 			if err = c.cli.Store.DeviceStore.PutDevice(ctx, &c.cli.Store.DeviceData); err != nil {
 				return err
 			}
-			c.pipe.say(map[string]any{"type": "history", "state": "none"})
+			c.pipe.say(map[string]any{"type": "history", "state": map[bool]string{true: "unanswered", false: "none"}[late]})
 			return nil
 		}
 		c.pipe.say(map[string]any{"type": "history", "state": "fetching"})
@@ -70,7 +75,9 @@ func (c *client) history(ctx context.Context) error {
 	}
 	c.people(contacts)
 	for _, chat := range chats {
-		if r := b.recipient(chat.RecipientId).GetContact(); r != nil {
+		if r := b.recipient(chat.RecipientId).GetContact(); b.err != nil {
+			return b.err
+		} else if r != nil {
 			if p := contact(r); p != nil {
 				c.pipe.tell(map[string]any{"type": "people", "people": []Person{*p}})
 			}
@@ -92,11 +99,14 @@ func (c *client) history(ctx context.Context) error {
 
 func (c *client) chat(b *book, chat *store.BackupChat, n, total int) error {
 	past := Past{Chat: b.chat(chat.RecipientId), Done: n, Total: total}
-	if past.Chat == "" {
+	if b.err != nil {
+		return b.err
+	} else if past.Chat == "" {
 		// Signal's own announcements, a call link, a list to send stories to.
 		return b.kept.DeleteBackupChat(b.ctx, chat.Id)
 	}
 	past.Archived, past.Unread, past.MutedUntil = chat.Archived, chat.MarkedUnread, chat.GetMuteUntilMs()
+	past.Newest = chat.LatestMessageID
 	past.Timer = Timer{uint32(chat.GetExpirationTimerMs() / 1000), chat.ExpireTimerVersion}
 	past.Group = group(past.Chat, b.recipient(chat.RecipientId).GetGroup())
 
@@ -115,7 +125,10 @@ func (c *client) chat(b *book, chat *store.BackupChat, n, total int) error {
 		}
 		for _, item := range items {
 			m, rest := b.item(past.Chat, item)
-			if m == nil {
+			if b.err != nil {
+				// Not who wrote it, but whether that's known, isn't known: it stays for the next time.
+				return b.err
+			} else if m == nil {
 				continue
 			}
 			if rest != nil {
@@ -143,13 +156,19 @@ type book struct {
 	kept  store.BackupStore
 	me    uuid.UUID
 	known map[uint64]*backuppb.Recipient
+	// Looking somebody up went wrong: what was made of it since doesn't count.
+	err error
 }
 
 func (b *book) recipient(id uint64) *backuppb.Recipient {
 	if r, ok := b.known[id]; ok {
 		return r
 	}
-	r, _ := b.kept.GetBackupRecipient(b.ctx, id)
+	r, err := b.kept.GetBackupRecipient(b.ctx, id)
+	if err != nil {
+		b.err = errors.Join(b.err, err)
+		return nil
+	}
 	b.known[id] = r
 	return r
 }
@@ -279,9 +298,15 @@ func (b *book) item(chat string, i *backuppb.ChatItem) (*Message, *signalpb.Atta
 			m.Reactions = append(m.Reactions, Reaction{who, r.Emoji, r.SentTimestamp})
 		}
 	}
+	// The phone names it by its last change. Here it goes by the time it was first sent, as it
+	// does when it's seen to change.
 	for _, old := range i.Revisions {
+		if old.DateSent == 0 {
+			continue
+		}
 		m.Edited = true
-		m.Before = append(m.Before, old.DateSent)
+		m.Versions = append(m.Versions, max(m.At, old.DateSent))
+		m.At = min(m.At, old.DateSent)
 	}
 	return m, rest
 }

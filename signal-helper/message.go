@@ -38,9 +38,9 @@ type Message struct {
 	// History only.
 	Reactions []Reaction `json:"reactions,omitempty"`
 	Edited    bool       `json:"edited,omitempty"`
-	// The times its earlier versions went by.
-	Before []uint64 `json:"before,omitempty"`
-	Unread bool     `json:"unread,omitempty"`
+	// The times its later versions went by; At is that of the first.
+	Versions []uint64 `json:"versions,omitempty"`
+	Unread   bool     `json:"unread,omitempty"`
 	// When its time began to run.
 	Began uint64 `json:"began,omitempty"`
 }
@@ -266,8 +266,19 @@ func ranges(all []*signalpb.BodyRange) []Range {
 }
 
 // The numbers are the same in live messages and the history.
+var styles = map[int32]string{1: "b", 2: "i", 3: "h", 4: "s", 5: "m"}
+
 func style(n int32) string {
-	return map[int32]string{1: "b", 2: "i", 3: "h", 4: "s", 5: "m"}[n]
+	return styles[n]
+}
+
+func styleNumber(letter string) int32 {
+	for n, l := range styles {
+		if l == letter {
+			return n
+		}
+	}
+	return 0
 }
 
 func kindOf(mime string, flags uint32) string {

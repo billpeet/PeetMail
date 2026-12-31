@@ -81,7 +81,8 @@ func run(p *pipe) {
 }
 
 func (c *client) do(ctx context.Context, a *asked) (any, error) {
-	within, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	// Less than PeetMail waits for it (wire.rs): what it takes for failed mustn't still go out.
+	within, cancel := context.WithTimeout(ctx, 110*time.Second)
 	defer cancel()
 	switch a.Op {
 	case "link":
@@ -100,7 +101,8 @@ func (c *client) do(ctx context.Context, a *asked) (any, error) {
 		if a.into(&o) != nil {
 			return nil, errAsked
 		}
-		return nil, map[string]func(context.Context, change) error{"edit": c.edit, "react": c.react, "delete": c.delete}[a.Op](within, o)
+		missed, err := map[string]func(context.Context, change) (int, error){"edit": c.edit, "react": c.react, "delete": c.delete}[a.Op](within, o)
+		return map[string]any{"missed": missed}, err
 	case "read":
 		var o struct {
 			From string

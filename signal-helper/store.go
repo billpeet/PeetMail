@@ -25,7 +25,9 @@ func openStore(ctx context.Context, path string, key []byte, log zerolog.Logger)
 	q := url.Values{"vfs": {"adiantum"}, "_txlock": {"immediate"}}
 	// The key comes before anything that reads the file.
 	q["_pragma"] = []string{"hexkey('" + hex.EncodeToString(key) + "')", "busy_timeout(10000)", "journal_mode(wal)", "synchronous(full)", "foreign_keys(on)", "temp_store(memory)", "secure_delete(on)"}
-	u := url.URL{Scheme: "file", Opaque: filepath.ToSlash(path), RawQuery: q.Encode()}
+	// A # in a folder's name would cut off the rest, and with that the encryption.
+	name := url.URL{Path: filepath.ToSlash(path)}
+	u := url.URL{Scheme: "file", Opaque: name.EscapedPath(), RawQuery: q.Encode()}
 	raw, err := sql.Open("sqlite3", u.String())
 	if err != nil {
 		return nil, err

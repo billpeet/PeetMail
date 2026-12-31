@@ -12,7 +12,10 @@
 
 ; The program that talks to Signal ends when PeetMail does, but not always before its file is
 ; replaced. It can be stopped at any time: what PeetMail hasn't stored Signal still has.
+; PeetMail itself has to be closed first, or it starts it again. Tauri's template does that
+; right after this, too late.
 !macro PEET_STOP_SIGNAL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   nsis_tauri_utils::KillProcessCurrentUser "peetmail-signal.exe"
   Pop $R0
   ${If} $R0 = 0

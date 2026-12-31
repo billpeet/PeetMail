@@ -69,7 +69,13 @@ it("a phone is linked with a code, and its messages come along", async ({ inbox:
   await expect(bubble(w, "Who has the keys?").first()).toContainText("Tommy");
   await expect(bubble(w, "Who has the keys?").first().getByTestId("chat-reaction")).toHaveText("👍 1");
   // Text stays text, and what's hidden stays that way until it's looked at.
-  await expect(bubble(w, "Good <b>morning</b>").locator("[data-spoiler]")).toHaveText("spoiler");
+  const hidden = bubble(w, "Good <b>morning</b>").locator("[data-spoiler]");
+  await expect(hidden).toHaveText("spoiler");
+  const ink = () => hidden.evaluate((e) => getComputedStyle(e).color);
+  await w.getByTestId("chat-thread").hover({ position: { x: 5, y: 5 } });
+  await expect.poll(ink).toMatch(/, 0\)$|\/ 0\)$|transparent/);
+  await hidden.hover();
+  await expect.poll(ink).not.toMatch(/, 0\)$|\/ 0\)$|transparent/);
   await expect(bubble(w, "does").locator("at[data-me]")).toHaveText("You");
   await expect(bubble(w, "does").getByTestId("chat-quote")).toContainText("Tommy");
   await snap(w, testInfo, "signal-group");
@@ -102,13 +108,27 @@ it("sending, answering, reacting, editing and deleting reach Signal once each", 
   await sent(w, "ask Rosa");
   expect(signal.of("send")).toMatchObject([{ chat: FAMILY, text: "\u{FFFC} ask Rosa", ranges: [{ start: 0, length: 1, who: TOM }], quote: null }]);
 
+  // Answering doesn't give away what was hidden.
+  await bubble(w, "Good <b>morning</b>").hover();
+  await bubble(w, "Good <b>morning</b>").getByTestId("chat-reply").click();
+  await expect(w.getByTestId("chat-quoting")).toContainText("■■■■");
+  await expect(w.getByTestId("chat-quoting")).not.toContainText("spoiler");
+  signal.missed = 2;
+  await input(w).fill("A what?");
+  await w.keyboard.press("Enter");
+  await sent(w, "A what?");
+  expect(signal.of("send")[1].quote).toMatchObject({ from: ROSA, ranges: [{ start: 33, length: 7, style: "h" }] });
+  // It got to some of them: that's said, and it isn't sent again.
+  await expect(w.getByTestId("chat-event").last()).toHaveText(/The last message didn't reach 2 people in this group/);
+  signal.missed = 0;
+
   await open(w, ROSA);
   await w.keyboard.press("q");
   await input(w).fill("Perfect");
   await w.keyboard.press("Enter");
   await expect(bubble(w, "Perfect").getByTestId("chat-quote")).toContainText("See you at noon");
   await sent(w, "Perfect");
-  expect(signal.of("send")[1]).toMatchObject({ chat: ROSA, text: "Perfect", quote: { from: ROSA, at: LAST.at, text: "See you at noon" } });
+  expect(signal.of("send")[2]).toMatchObject({ chat: ROSA, text: "Perfect", quote: { from: ROSA, at: LAST.at, text: "See you at noon" } });
 
   const noon = bubble(w, "See you at noon").first();
   await noon.hover();
@@ -122,7 +142,7 @@ it("sending, answering, reacting, editing and deleting reach Signal once each", 
   await input(w).fill("Bringing cake");
   await w.keyboard.press("Enter");
   await sent(w, "Bringing cake");
-  const first = signal.of("send")[2].at;
+  const first = signal.of("send")[3].at;
   for (const [was, is] of [["cake", "pie"], ["pie", "wine"]]) {
     await bubble(w, `Bringing ${was}`).hover();
     await bubble(w, `Bringing ${was}`).getByTestId("chat-edit").click();
@@ -161,7 +181,7 @@ it("messages, edits and deletions show as they arrive, and what's read on the ph
 
   const last = await signal.receive(ROSA, ROSA, "Running late");
   await expect(chatRow(w, ROSA)).toHaveAttribute("data-unread", "true");
-  await signal.tell({ type: "read", messages: [{ from: ROSA, at: last }] });
+  await signal.tell({ type: "read", messages: [{ from: ROSA, at: last }], at: signal.time() });
   await expect(chatRow(w, ROSA)).toHaveAttribute("data-unread", "false");
 
   // Written on the phone.
@@ -217,6 +237,19 @@ it("when the program stops it's started again, and a message tried twice is the 
   await expect(bubble(w, "It did")).toBeVisible();
 });
 
+it("a chat is read here also when nobody can be told so", async ({ inbox: _, app, signal }) => {
+  const w = await linked(app, signal);
+  signal.fail = (c) => (c.op === "read" ? "notYet" : null);
+  await open(w, ROSA);
+  await expect.poll(() => signal.calls.filter((c) => c.op === "read").length).toBe(1);
+  await expect(chatRow(w, ROSA)).toHaveAttribute("data-unread", "false");
+  await expect(w.getByTestId("chat-error")).toHaveCount(0);
+  // They hear along with the next one.
+  signal.fail = null;
+  const at = await signal.receive(ROSA, ROSA, "Hello?");
+  await expect.poll(() => signal.of("read").map((c) => c.at)).toEqual([[LAST.at, at]]);
+});
+
 it("a chat starts by name or number, and only a number is looked up", async ({ inbox: _, app, signal }) => {
   const w = await linked(app, signal);
   await w.keyboard.press("c");
@@ -263,6 +296,20 @@ it("closing the dialog stops the program, and one that doesn't fit isn't used", 
   await w.getByTestId("chat-connect-signal").click();
   await w.getByTestId("chat-link-start").click();
   await expect(w.getByTestId("chat-link-error")).toContainText("don't match");
+});
+
+it("once the phone has said yes, closing the dialog doesn't leave it with a device that isn't there", async ({ inbox: _, app, signal }) => {
+  const w = await openWindow(app);
+  await w.getByTestId("chat-connect-signal").click();
+  await w.getByTestId("chat-link-start").click();
+  await signal.asked("link");
+  signal.say({ type: "scanned" });
+  await w.waitForTimeout(300);
+  await w.keyboard.press("Escape");
+  await expect(w.getByTestId("chat-link")).toHaveCount(0);
+  await signal.link();
+  await expect(account(w)).toHaveCount(1);
+  await expect(chatRow(w, ROSA)).toContainText("Rosa Diaz");
 });
 
 it("with the window closed, a new message is announced", async ({ inbox: _, app, signal }) => {

@@ -15,8 +15,6 @@ use crate::error::Result;
 
 /// Messages stored at a time while the history comes in, so the window isn't kept waiting.
 const BATCH: usize = 300;
-/// How long a change to a message that isn't here is kept, in case it comes.
-const EARLY_SECS: i64 = 30 * 86_400;
 
 /// The account's name in the store, from the user's own number.
 pub fn acct_of(pn: &str) -> String {

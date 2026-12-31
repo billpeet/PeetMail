@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -17,6 +17,29 @@ use crate::error::{AppError, Result};
 
 /// Has to be the program's own.
 pub const PROTOCOL: u32 = 1;
+
+/// A time in milliseconds. Whoever writes a message makes these up, and one that's out of all
+/// proportion mustn't take what came along with it down.
+fn ms<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    Ok(within(&Value::deserialize(d)?))
+}
+
+fn all_ms<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<i64>, D::Error> {
+    Ok(Vec::<Value>::deserialize(d)?.iter().map(within).collect())
+}
+
+fn within(v: &Value) -> i64 {
+    /// The end of the year 9999.
+    const LAST: i64 = 253_402_300_799_999;
+    v.as_i64().unwrap_or(LAST).clamp(0, LAST)
+}
+
+/// The messages of a chat. One that isn't understood is left out, not the rest with it.
+fn each<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Msg>, D::Error> {
+    let all = Option::<Vec<Value>>::deserialize(d)?.unwrap_or_default();
+    let one = |v| serde_json::from_value(v).inspect_err(|_| log::error!("Signal: a message in the history wasn't understood")).ok();
+    Ok(all.into_iter().filter_map(one).collect())
+}
 
 /// Something that happened in a chat. People and chats go by an id with what it is behind the
 /// @: "…@signal", "…@pni" for somebody known only by their number, "…@group".
@@ -26,6 +49,7 @@ pub struct Msg {
     pub chat: String,
     pub from: String,
     /// When it was sent, in milliseconds.
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
 
     // One of these.
@@ -50,9 +74,12 @@ pub struct Msg {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reactions: Vec<Reaction>,
     pub edited: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub before: Vec<i64>,
+    /// The times it went by after `at`: an edit has one of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "all_ms")]
+    pub versions: Vec<i64>,
     pub unread: bool,
+    /// When its time began to run, if it disappears.
+    #[serde(deserialize_with = "ms")]
     pub began: i64,
 }
 
@@ -124,6 +151,7 @@ pub struct File {
 #[serde(default)]
 pub struct Quoted {
     pub from: String,
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
     pub text: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +178,7 @@ pub struct Poll {
 #[serde(default)]
 pub struct Target {
     pub from: String,
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
     pub admin: bool,
 }
@@ -157,6 +186,7 @@ pub struct Target {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Edit {
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
     pub new: Said,
 }
@@ -165,6 +195,7 @@ pub struct Edit {
 #[serde(default)]
 pub struct React {
     pub from: String,
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
     pub emoji: String,
     pub remove: bool,
@@ -175,6 +206,7 @@ pub struct React {
 pub struct Reaction {
     pub from: String,
     pub emoji: String,
+    #[serde(deserialize_with = "ms")]
     pub at: i64,
 }
 
@@ -211,6 +243,7 @@ pub struct Named {
 pub struct Past {
     pub chat: String,
     pub group: Option<Group>,
+    #[serde(deserialize_with = "each")]
     pub messages: Vec<Msg>,
     pub archived: bool,
     pub unread: bool,
@@ -218,6 +251,9 @@ pub struct Past {
     pub timer: Timer,
     /// No more of this chat follows.
     pub last: bool,
+    /// When the last thing in the whole chat happened, as the phone had it.
+    #[serde(deserialize_with = "ms")]
+    pub newest: i64,
     pub done: u32,
     pub total: u32,
 }
@@ -236,12 +272,14 @@ pub enum Event {
     LoggedOut,
     Refused,
     CaughtUp,
-    /// How the phone's history is coming: "waiting", "fetching", "none", "failed" or "done".
+    /// How the phone's history is coming: "waiting", "fetching", "none", "unanswered", "failed"
+    /// or "done".
     History { state: String },
     Past { past: Past },
     Message { message: Box<Msg> },
     Unreadable { target: Target },
-    Read { messages: Vec<Target> },
+    /// `at`: when, on the phone.
+    Read { messages: Vec<Target>, #[serde(default, deserialize_with = "ms")] at: i64 },
     Removed { chat: String, messages: Vec<Target> },
     Cleared { chat: String, messages: Vec<Target>, whole: bool },
     People { people: Vec<Named> },
@@ -264,6 +302,8 @@ fn words(code: &str) -> &'static str {
         _ => "Signal didn't take it. Check your connection and try again.",
     }
 }
+
+pub const WANTS: Duration = Duration::from_secs(120);
 
 /// The line to the program.
 #[derive(Default)]
@@ -302,7 +342,12 @@ impl Line {
         }
     }
 
-    pub async fn ask(&self, op: &str, mut what: Value, most: Duration) -> Result<Value> {
+    pub async fn ask(&self, op: &str, what: Value, most: Duration) -> Result<Value> {
+        self.try_ask(op, what, most).await.map_err(|code| AppError::Other(words(&code).into()))
+    }
+
+    /// The same, and what went wrong as the program calls it.
+    pub async fn try_ask(&self, op: &str, mut what: Value, most: Duration) -> std::result::Result<Value, String> {
         let n = self.last.fetch_add(1, Ordering::SeqCst) + 1;
         let (tell, answer) = oneshot::channel();
         self.waiting().insert(n, tell);
@@ -318,12 +363,13 @@ impl Line {
             Err(_) => "slow".into(),
         };
         log::warn!(target: "signal", "{op}: {code}");
-        Err(AppError::Other(words(&code).into()))
+        Err(code)
     }
 
-    /// For what the user does: as long as a slow connection may need.
+    /// For what the user does: as long as a slow connection may need. The program gives up
+    /// first (main.go), so nothing goes out that was said to have failed.
     pub async fn wants(&self, op: &str, what: Value) -> Result<Value> {
-        self.ask(op, what, Duration::from_secs(120)).await
+        self.ask(op, what, WANTS).await
     }
 
     /// PeetMail has something that was told, or couldn't keep it.
@@ -375,5 +421,17 @@ mod tests {
         let Event::Past { past } = serde_json::from_str(v).unwrap() else { panic!() };
         assert!(past.last && past.messages[0].gone && past.timer.lasts == 60);
         assert!(serde_json::from_str::<Event>(r#"{"type":"loggedOut"}"#).is_ok());
+    }
+
+    #[test]
+    fn a_message_made_up_to_go_wrong_doesnt_take_others_along() {
+        let v = r#"{"type":"past","past":{"chat":"s@signal","messages":[
+            {"chat":"s@signal","from":"s@signal","at":7,"said":{"text":"a","quote":{"from":"k@signal","at":18446744073709551615}}},
+            {"chat":"s@signal","from":"s@signal","at":8,"said":{"text":"b","lasts":"soon"}},
+            {"chat":"s@signal","from":"s@signal","at":9,"said":{"text":"c"}}]}}"#;
+        let Event::Past { past } = serde_json::from_str(v).unwrap() else { panic!() };
+        assert_eq!(past.messages.iter().map(|m| m.at).collect::<Vec<_>>(), [7, 9]);
+        let quote = past.messages[0].said.as_ref().unwrap().quote.as_ref().unwrap();
+        assert!(quote.at > 0 && quote.at.checked_add(i64::from(u32::MAX) * 1000).is_some());
     }
 }

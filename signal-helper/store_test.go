@@ -16,7 +16,7 @@ import (
 
 func TestTheSessionFileIsNoUseWithoutItsKey(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "a folder", "signal-1.db")
+	path := filepath.Join(t.TempDir(), "a folder #1, 100%", "signal-1.db")
 	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
