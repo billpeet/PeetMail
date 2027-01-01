@@ -27,7 +27,11 @@ vi.mock("./api", () => ({
     recentOpens: () => Promise.resolve([]),
     recordOpen: () => Promise.resolve(),
     clearServerSearch: () => Promise.resolve(),
-    getThread: (_a: number, id: string) => Promise.resolve([...(threads[id] ?? [])]),
+    // Who answers go to is the core's to say (ops/compose.rs); here it's always the sender.
+    getThread: (_a: number, id: string) => {
+      const answered = (threads[id] ?? []).findLast((m) => m.fromAddress !== ME);
+      return Promise.resolve((threads[id] ?? []).map((m) => ({ ...m, answerThis: m === answered })));
+    },
     unsubscribeWay: () => Promise.resolve(null),
     mailRules: () => Promise.resolve({ blocked: [], blockedIn: [], images: ["news@x.com"], muted: [] }),
     threadAction: (_a: number, id: string, action: string) => act(action, [id]),
@@ -48,7 +52,10 @@ const { find } = await import("./find.svelte");
 
 const row = (id: string, messageId = 1) => ({ accountId: 1, conversationId: id, messageId, sortAt: "2026-10-28T00:00:00Z", receivedAt: "2026-10-28T00:00:00Z", unreadCount: 0 }) as unknown as ThreadRow;
 const message = (id: number, from: string, folderRole = "inbox") =>
-  ({ id, fromAddress: from, fromName: null, folderRole, subject: "Hi", to: [], cc: [], isRead: true, receivedAt: `2026-10-0${id}T00:00:00Z` }) as unknown as MessageRow;
+  ({
+    id, fromAddress: from, fromName: null, folderRole, subject: "Hi", to: [], cc: [], isRead: true, receivedAt: `2026-10-0${id}T00:00:00Z`,
+    reply: { to: from, cc: "", subject: "RE: Hi" }, replyAll: { to: from, cc: "ana@x.com", subject: "RE: Hi" }, forward: { to: "", cc: "", subject: "FW: Hi" },
+  }) as unknown as MessageRow;
 const ME = "me@x.com";
 const last = () => mail.current?.conversationId;
 
@@ -88,6 +95,22 @@ describe("which message is meant", () => {
     threads.a = [...threads.a, message(3, "carol@x.com")];
     await mail.respond("reply");
     expect(mail.composer).toMatchObject({ referenceMessageId: 3, to: "carol@x.com" });
+  });
+
+  it("R, A and F each start as the core says", async () => {
+    for (const [kind, filledIn] of [["reply", { to: "bob@x.com", cc: "", subject: "RE: Hi" }], ["replyAll", { to: "bob@x.com", cc: "ana@x.com", subject: "RE: Hi" }], ["forward", { to: "", cc: "", subject: "FW: Hi" }]] as const) {
+      await start();
+      await mail.open();
+      await mail.respond(kind);
+      expect(mail.composer).toMatchObject({ kind, referenceMessageId: 2, conversationId: "a", bcc: "", body: "", ...filledIn });
+    }
+  });
+
+  it("in the reader the reply opens at once: what you type next is for it", async () => {
+    await start();
+    await mail.open();
+    mail.respond("reply"); // not awaited
+    expect(mail.composer?.to).toBe("bob@x.com");
   });
 
   it("a message you were on is forgotten once you go to another mailbox", async () => {

@@ -2,7 +2,7 @@
 
 Coding agents such as Claude Code can use PeetMail for you. They search and read your mail and chats, archive, snooze and write drafts. They can ask to send, and you approve each message in PeetMail.
 
-They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Nothing here is built yet.
+They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Only stage 1a is built so far.
 
 ## Decisions
 
@@ -63,15 +63,15 @@ The Tauri commands hold logic that `peetmail-cli` needs: undo steps, events, and
 ```rust
 #[tauri::command]
 pub fn threads_action(app: AppHandle, targets: Vec<ThreadRef>, action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
-    ops::triage::apply(&Core::from(&app), &targets, action, folder_id)
+    ops::triage::apply(&Core::from(&app), &thread_refs(targets), action, folder_id)
 }
 ```
 
 `Core` rather than `AppHandle`, as sync and the outbox take it. Then unit tests can call these without Tauri's runtime.
 
-Only what agents use moves. The commands for settings, updates, themes and sign-in stay as they are.
+Only what agents use moves. Undo and taking back a send came along, as they reverse it. The commands for settings, updates, themes and sign-in stay as they are.
 
-**Replies.** Who a reply goes to, its `RE:` subject and its signature are worked out in `mail.svelte.ts` (`respond`). That moves to `ops::compose::respond`, and the composer asks for it. Two versions would drift apart, and the difference would be somebody missing from a reply-all.
+**Replies.** Who a reply goes to and its subject are worked out in `ops::compose`, for the composer too. Two versions would drift apart, and the difference would be somebody missing from a reply-all. The window gets them with the conversation rather than asking when you press `r`: what you type next would arrive before the answer, and run as shortcuts. The signature is still added in the window (`signatures.ts`) until stage 2, when agents' drafts need it.
 
 ### The list of operations
 
@@ -223,7 +223,7 @@ Before stage 3, use stage 2 for a while. It shows how often agents get things wr
 
 ## Tests
 
-- **Operations** (Rust, in memory): what `ops/` does is the same from a command and from `peetmail-cli`. The composer tests for replies move with the code.
+- **Operations** (Rust, in memory): what `ops/` does is the same from a command and from `peetmail-cli`.
 - **Access:** two accounts, one not ticked, its mail and chats full of a marker word. Every operation runs, and the marker is in no answer, error or count. Operations are taken from the enum, so a new one is covered.
 - **Approvals:** nothing on the fake servers before the user approves. A draft that changes needs approving again. Declining, withdrawing and quitting send nothing. `Ctrl+Enter` in the composer as a request arrives sends the composer's message only.
 - **Reading is quiet:** no request to Teams, and nothing told to WhatsApp or Signal (`phone.of("read")`). Mail stays unread.

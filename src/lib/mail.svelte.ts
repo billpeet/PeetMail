@@ -2052,29 +2052,15 @@ class MailStore {
     if (existing) return this.openDraft(existing);
     // In the list alone, what's loaded can be from before its newest reply came.
     const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
-    // Reply to the newest message someone else sent, if there is one.
-    const me = account.email.toLowerCase();
-    const ref = focused ?? [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
+    const ref = focused ?? msgs.find((m) => m.answerThis);
     if (!ref) return;
-    const notMe = (a: string | null | undefined): a is string => !!a && a.toLowerCase() !== me;
-    const fromIsMe = !notMe(ref.fromAddress);
-    let to: string[] = [];
-    let cc: string[] = [];
-    if (kind === "reply") to = fromIsMe ? ref.to.map((r) => r.address).filter(notMe) : [ref.fromAddress!];
-    if (kind === "replyAll") {
-      to = [...new Set([ref.fromAddress, ...ref.to.map((r) => r.address)].filter(notMe))];
-      cc = ref.cc.map((r) => r.address).filter(notMe);
-    }
-    const bare = ref.subject.replace(/^((re|fw|fwd):\s*)+/i, "");
     this.composer = {
       accountId: account.id,
       kind,
       referenceMessageId: ref.id,
       conversationId: t.conversationId,
-      to: to.join(", "),
-      cc: cc.join(", "),
+      ...ref[kind],
       bcc: "",
-      subject: (kind === "forward" ? "FW: " : "RE: ") + bare,
       body: "",
       html: withSignature("", this.startingSignature(account.id, kind)),
       attachments: [],
