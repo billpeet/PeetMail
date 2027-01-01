@@ -1,0 +1,5 @@
+# The chat bridge (docs/CHAT-BRIDGE.md). The service itself comes in stage 3; so far there's
+# only what it shares with the app.
+[workspace]
+members = ["protocol"]
+resolver = "3"
