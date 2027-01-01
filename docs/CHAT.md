@@ -1,6 +1,6 @@
 # Chat
 
-An experiment: Teams (over Microsoft Graph), WhatsApp and Signal (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
+An experiment: Teams (over Microsoft Graph), WhatsApp and Signal (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`. A plan to have one linked device for all your PCs, on your own server: [CHAT-BRIDGE.md](CHAT-BRIDGE.md).
 
 ## Shape
 
