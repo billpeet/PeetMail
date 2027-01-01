@@ -321,6 +321,7 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 ### General
 
 - **Chat** (Teams, WhatsApp and Signal; experimental, in its own window). Live messages need a webhook relay, probably the sync server. `docs/CHAT.md`.
+- **Agent access**: coding agents on your PC read, sort and draft through a command-line program, `peetmail-cli`, and ask to send, which you approve in PeetMail. Planned in `docs/AGENT-ACCESS.md`.
 - **Cloud sync** of settings, signatures, snippets, splits and the account list between devices, end-to-end encrypted through a self-hosted server. Planned in `docs/SYNC.md`.
 - Density options (compact rows).
 - An unread-only toggle per view (today only `is:unread` in search or a split).
