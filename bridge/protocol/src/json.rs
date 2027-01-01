@@ -1,13 +1,19 @@
 //! JSON with the version in it. Something newer is told apart from something broken.
 //!
-//! A field that's added gets a default, and older versions leave it out. Anything they have to
-//! know about, such as another kind of event, command or message, is a new `PROTOCOL`.
+//! The version in a message is the one it takes to understand it, not the newest there is: an app
+//! and a bridge that aren't updated at the same moment have to go on talking. So a field that's
+//! added gets a default and changes nothing here. Another kind of event or command is a new
+//! `PROTOCOL`, and only messages with that in them say so. `Unlock` always stays at 1: a bridge
+//! that can't be unlocked can't say that it needs updating either.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{Error, PROTOCOL, Result};
+
+/// What it takes to understand everything there is so far.
+const NEEDS: u32 = 1;
 
 #[derive(Serialize)]
 struct Written<'a, T> {
@@ -36,7 +42,7 @@ pub fn write<T: Serialize>(body: &T) -> Zeroizing<Vec<u8>> {
             Ok(())
         }
     }
-    let (all, mut length) = (Written { v: PROTOCOL, is: body }, Count(0));
+    let (all, mut length) = (Written { v: NEEDS, is: body }, Count(0));
     serde_json::to_writer(&mut length, &all).expect("our own types are JSON");
     // All the room it needs at once: a buffer that grows leaves copies of secrets behind.
     let mut text = Zeroizing::new(Vec::with_capacity(length.0));

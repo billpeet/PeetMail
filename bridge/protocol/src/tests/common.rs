@@ -1,15 +1,14 @@
 //! What the tests with PCs and a bridge share.
-#![allow(dead_code)]
 
 use std::cell::{RefCell, RefMut};
 
-use peetmail_bridge_protocol::bridge::{Locked, Running};
-use peetmail_bridge_protocol::chat_keys::ChatKeys;
-use peetmail_bridge_protocol::keys::Token;
-use peetmail_bridge_protocol::line::{Heard, Line};
-use peetmail_bridge_protocol::log::{End, Entry, Event, LogId, Mark, Read, Record, Tail};
-use peetmail_bridge_protocol::say::{Command, FromBridge, Op, Said, Status, ToBridge};
-use peetmail_bridge_protocol::{PROTOCOL, Result};
+use crate::bridge::{Locked, Running};
+use crate::chat_keys::ChatKeys;
+use crate::keys::Token;
+use crate::line::{Heard, Line};
+use crate::log::{End, Entry, Event, LogId, Mark, Read, Record, Tail};
+use crate::say::{Command, FromBridge, Op, Said, Status, ToBridge};
+use crate::{PROTOCOL, Result};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -27,13 +26,13 @@ pub struct Pc {
 /// Another PC with the same keys. It has a line of its own.
 impl Clone for Pc {
     fn clone(&self) -> Self {
-        Self { keys: self.keys.clone(), line: Line::default() }
+        Self { keys: self.keys.clone(), line: Line::new("Desk") }
     }
 }
 
 impl Pc {
     pub fn new() -> Self {
-        Self { keys: ChatKeys::new("b1"), line: Line::default() }
+        Self { keys: ChatKeys::new("b1"), line: Line::new("Desk") }
     }
 
     pub fn hear(&mut self, word: &FromBridge) -> Result<Heard> {
@@ -91,7 +90,7 @@ impl Machine {
 
     /// A PC answers that it's locked. Then it's saved, before anything else.
     pub fn unlock(&mut self, pc: &mut Pc) -> Result<()> {
-        let locked = self.locked.as_ref().expect("it's locked");
+        let locked = self.locked.as_mut().expect("it's locked");
         for word in locked.words() {
             if let Heard::Locked(ToBridge::Unlock(blob)) = pc.hear(&word)? {
                 self.run.replace(Some(locked.open(&blob)?));
@@ -198,15 +197,25 @@ pub fn replace(pc: &mut Pc, m: &mut Machine) {
     pc.meet(m).unwrap();
     let end = m.tail.end();
     m.ended = end.at;
-    m.begin_after(Some(end.clone()));
-    pc.keys.close(end);
+    let begun = begin(Some(end));
+    m.begin_after(begun_after(&begun));
+    pc.keys.begun(&m.tail.log, &begun.event).unwrap();
+}
+
+fn begun_after(r: &Record) -> Option<End> {
+    let Event::Begin { after, .. } = &r.event else { return None };
+    after.clone()
 }
 
 /// Everything that's in a log, without what was removed.
 pub fn read_all(keys: &ChatKeys, log: &LogId, server: &[Entry]) -> Result<(Vec<Record>, Mark)> {
+    read_with(|mark, entry| keys.read(log, mark, entry), server)
+}
+
+pub fn read_with(read: impl Fn(&Mark, &Entry) -> Result<(Read, Mark)>, server: &[Entry]) -> Result<(Vec<Record>, Mark)> {
     let (mut all, mut mark) = (vec![], Mark::default());
     for entry in server {
-        let (read, after) = keys.read(log, &mark, &sent(entry))?;
+        let (read, after) = read(&mark, &sent(entry))?;
         mark = after;
         if let Read::Record(r) = read {
             all.push(r);

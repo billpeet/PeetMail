@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use crate::envelope::{self, Place};
 use crate::keys::{BoxSecret, Key, KeyId, SignPublic, SignSecret, Token, decode, encode};
 use crate::log::{Record, Tail};
-use crate::say::{self, BridgePublic, Code, Command, FromBridge, Hello, Known, NewKeys, Notice, PcsPublic, Said, Saying, ToBridge, Unlock};
-use crate::{Error, Result, json};
+use crate::say::{self, BridgePublic, Code, Command, FromBridge, Hello, NewKeys, Notice, PcsPublic, Said, Saying, ToBridge, Unlock};
+use crate::{Error, PROTOCOL, Result, json};
 
 const START: &str = "peetmail-bridge-";
 /// No command holds for longer than this, so the bridge needn't remember them for ever.
@@ -41,15 +41,6 @@ struct Secrets {
     pcs: PcsPublic,
     /// For its other files. The newest first: each set of keys brings another.
     files: Vec<Key>,
-    pairing: Pairing,
-}
-
-/// The code the user gave it. Later sets come in commands, and it counts them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Pairing {
-    set: KeyId,
-    secret: Key,
-    n: u64,
 }
 
 /// Not encrypted. Whoever has it can ask to be unlocked, if they can get at the server as the
@@ -83,13 +74,12 @@ fn secrets(bridge: &str) -> Place {
 }
 
 /// The bridge's half of a new set.
-fn answer(code: &Code, pairing: Pairing, token: Option<Token>, mut files: Vec<Key>) -> (Boot, Secrets) {
+fn answer(code: &Code, token: Option<Token>, mut files: Vec<Key>) -> (Boot, Secrets) {
     let (record, boot) = (SignSecret::generate(), SignSecret::generate());
     let keys = BridgePublic { record: record.public(), boot: boot.public() };
-    let known = Known { keys, paired: pairing.set, n: pairing.n };
-    let hello = say::hello(&code.bridge, &code.pcs.log.id(), &known, &pairing.secret, &code.secret);
+    let hello = Hello::new(&code.bridge, code.set(), keys, &code.secret);
     files.insert(0, Key::generate());
-    (Boot { bridge: code.bridge.clone(), key: boot, command: code.pcs.command, hello, token }, Secrets { record, pcs: code.pcs, files, pairing })
+    (Boot { bridge: code.bridge.clone(), key: boot, command: code.pcs.command, hello, token }, Secrets { record, pcs: code.pcs, files })
 }
 
 /// A bridge that has started. It makes a key pair in memory for as long as it runs, so what the
@@ -98,15 +88,15 @@ pub struct Locked {
     boot: Boot,
     rest: Rest,
     session: BoxSecret,
+    open: bool,
 }
 
 impl Locked {
     /// A bridge without a file, with the code the user gave it. If it's stopped before it's
     /// unlocked and saved, it does this again.
     pub fn pair(code: &Code) -> Self {
-        let pairing = Pairing { set: code.pcs.log.id(), secret: code.secret.clone(), n: 1 };
-        let (boot, new) = answer(code, pairing, code.token.clone(), vec![]);
-        Self { boot, rest: Rest::New(Box::new(new)), session: BoxSecret::generate() }
+        let (boot, new) = answer(code, code.token.clone(), vec![]);
+        Self { boot, rest: Rest::New(Box::new(new)), session: BoxSecret::generate(), open: false }
     }
 
     /// `saved` is what `Running::save` made.
@@ -116,7 +106,7 @@ impl Locked {
 
     pub(crate) fn with(saved: &[u8], session: BoxSecret) -> Result<Self> {
         let Saved { boot, needs, secrets } = json::read(saved)?;
-        Ok(Self { boot, rest: Rest::Saved { needs, secrets }, session })
+        Ok(Self { boot, rest: Rest::Saved { needs, secrets }, session, open: false })
     }
 
     /// What gets it in at the server.
@@ -131,33 +121,38 @@ impl Locked {
             Rest::Saved { needs, .. } => Some(*needs),
         };
         let session = self.session.public();
-        let signature = encode(&self.boot.key.sign(say::locked(&self.boot.bridge, &session, needs).bytes()));
-        [FromBridge::Hello(self.boot.hello.clone()), FromBridge::Locked(Notice { by: self.boot.key.public().id(), session, needs, signature })]
+        let signature = encode(&self.boot.key.sign(say::locked(&self.boot.bridge, &session, needs, PROTOCOL).bytes()));
+        [FromBridge::Hello(self.boot.hello.clone()), FromBridge::Locked(Notice { by: self.boot.key.public().id(), session, needs, protocol: PROTOCOL, signature })]
     }
 
     /// Takes a PC's answer. After an error, go on waiting for another. `save` it before it says
-    /// or does anything.
-    pub fn open(&self, unlock: &str) -> Result<Running> {
+    /// or does anything. It opens once: a second answer is `Again`.
+    pub fn open(&mut self, unlock: &str) -> Result<Running> {
+        if self.open {
+            return Err(Error::Again);
+        }
         let session = self.session.public();
         let text = envelope::open(&say::unlock(&self.boot.bridge, &session), &self.session, &self.boot.command, unlock)?;
-        let Unlock { key } = json::read(&text)?;
+        let Unlock { key, by } = json::read(&text)?;
         let secrets = match &self.rest {
             Rest::New(new) => (**new).clone(),
             Rest::Saved { needs, .. } if *needs != key.id() => return Err(Error::UnknownKey),
             Rest::Saved { secrets: blob, .. } => json::read(&envelope::unlock(&secrets(&self.boot.bridge), &key, &decode(blob)?)?)?,
         };
-        Ok(Running { boot: self.boot.clone(), secrets, unlock: key, session: self.session.clone(), n: 0, had: HashMap::new() })
+        self.open = true;
+        Ok(Running { boot: self.boot.clone(), secrets, unlock: key, unlocked_by: by, session: self.session.clone(), n: 0, had: HashMap::new() })
     }
 }
 
 /// A bridge that's unlocked.
 ///
 /// `now` is the same everywhere: milliseconds since it started, from a clock that nobody can
-/// put forward or back.
+/// put forward or back, and that goes on while the machine sleeps (Linux: `CLOCK_BOOTTIME`).
 pub struct Running {
     boot: Boot,
     secrets: Secrets,
     unlock: Key,
+    unlocked_by: String,
     session: BoxSecret,
     n: u64,
     /// The commands it has had, until they're over. Not saved: after a restart nobody can play
@@ -172,6 +167,13 @@ impl Running {
         json::write(&Saved { boot: self.boot.clone(), needs: self.unlock.id(), secrets }).to_vec()
     }
 
+    /// What somebody does who has a code, and asks nobody.
+    #[cfg(test)]
+    pub(crate) fn forged(code: &Code) -> Self {
+        let (boot, secrets) = answer(code, None, vec![]);
+        Self { boot, secrets, unlock: Key::generate(), unlocked_by: String::new(), session: BoxSecret::generate(), n: 0, had: HashMap::new() }
+    }
+
     #[cfg(test)]
     pub(crate) fn session(&self) -> &BoxSecret {
         &self.session
@@ -184,6 +186,11 @@ impl Running {
     /// `save` it before using the new one.
     pub fn set_token(&mut self, token: Token) {
         self.boot.token = Some(token);
+    }
+
+    /// For `Status`: what the PC that unlocked it is called.
+    pub fn unlocked_by(&self) -> &str {
+        &self.unlocked_by
     }
 
     /// Encrypts another of its files. `name` is part of it, so they can't be swapped.
@@ -205,7 +212,9 @@ impl Running {
         Place::new("bridge file").and(self.boot.bridge.as_bytes()).and(name.as_bytes())
     }
 
-    /// Starts a log. Its first record has to be `Event::Begin`.
+    /// Starts a log. Its first record has to be `Event::Begin`. When the server has lost that, it
+    /// has to be written again after the `Event::Missing`, or nobody knows where the log before
+    /// it ended.
     pub fn log(&self) -> Tail {
         Tail::new(&self.secrets.record.public())
     }
@@ -235,7 +244,7 @@ impl Running {
         let ToBridge::Command(blob) = command else { return Err(Error::Garbled) };
         let c: Command = json::read(&envelope::open(&say::command(&self.boot.bridge), &self.session, &self.secrets.pcs.command, blob)?)?;
         // One that holds too long is as wrong as one that's over.
-        if c.until < now || c.until > now.saturating_add(MOST_MS) {
+        if !c.holds(now) || c.until > now.saturating_add(MOST_MS) {
             return Err(Error::Late);
         }
         self.had.retain(|_, until| *until >= now);
@@ -252,8 +261,7 @@ impl Running {
         if new.code.bridge != self.boot.bridge {
             return Err(Error::Forged);
         }
-        let pairing = Pairing { n: self.secrets.pairing.n + 1, ..self.secrets.pairing.clone() };
-        (self.boot, self.secrets) = answer(&new.code, pairing, self.boot.token.clone(), self.secrets.files.clone());
+        (self.boot, self.secrets) = answer(&new.code, self.boot.token.clone(), self.secrets.files.clone());
         self.unlock = new.unlock.clone();
         Ok(())
     }

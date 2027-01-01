@@ -74,9 +74,9 @@ fn read_all(keys: &ChatKeys, end: &End, entries: &[Entry]) -> Vec<Option<Record>
 #[ignore = "writes the sample"]
 fn write_the_sample() {
     assert!(!std::fs::exists(PATH).unwrap(), "what's there has to stay as it is");
-    let (mut keys, mut line) = (ChatKeys::new("b1"), Line::default());
+    let (mut keys, mut line) = (ChatKeys::new("b1"), Line::new("Desk"));
     let code = keys.pair(Token("token".into()), 0);
-    let locked = Locked::pair(&code);
+    let mut locked = Locked::pair(&code);
     let [hello, notice] = locked.words();
     line.hear(&mut keys, &hello, 0).unwrap();
     let Heard::Locked(ToBridge::Unlock(unlock)) = line.hear(&mut keys, &notice, 0).unwrap() else { unreachable!() };
@@ -112,7 +112,7 @@ fn write_the_sample() {
     for e in [begin(Some(first.end())), record(Event::Missing { from: 2, to: 2 })] {
         r.write(&mut second, &e).unwrap();
     }
-    keys.close(first.end());
+    keys.begun(&second.log, &begin(Some(first.end())).event).unwrap();
     keys.close(older.end());
     logs.push((second.end(), second.waiting().to_vec()));
     logs.push((older.end(), older.waiting().to_vec()));
@@ -176,16 +176,16 @@ fn what_version_1_wrote_still_opens() {
     let code: say::Code = s.code.parse().unwrap();
     assert_eq!(code.token, Some(Token("token".into())));
     let FromBridge::Hello(hello) = &s.hello else { panic!() };
-    hello.check("b1", &code.secret, &code.secret).unwrap();
+    hello.check("b1", &code.secret).unwrap();
     let FromBridge::Locked(notice) = &s.locked else { panic!() };
-    hello.bridge.keys.boot.check(say::locked("b1", &notice.session, notice.needs).bytes(), &crate::keys::decode(&notice.signature).unwrap()).unwrap();
+    hello.keys.boot.check(say::locked("b1", &notice.session, notice.needs, notice.protocol).bytes(), &crate::keys::decode(&notice.signature).unwrap()).unwrap();
 
     // A bridge with this key pair in memory.
     let text = envelope::open(&say::unlock("b1", &s.session.public()), &s.session, &code.pcs.command, &s.unlock).unwrap();
     let _: Unlock = json::read(&text).unwrap();
-    let locked = Locked::with(s.disk.as_bytes(), s.session.clone()).unwrap();
+    let mut locked = Locked::with(s.disk.as_bytes(), s.session.clone()).unwrap();
     let mut pc = keys.clone();
-    let Heard::Locked(ToBridge::Unlock(unlock)) = Line::default().hear(&mut pc, &locked.words()[1], 0).unwrap() else { panic!() };
+    let Heard::Locked(ToBridge::Unlock(unlock)) = Line::new("Desk").hear(&mut pc, &locked.words()[1], 0).unwrap() else { panic!() };
     let mut r = locked.open(&unlock).unwrap();
     assert_eq!(&r.unlock_file("signal", &s.other_file).unwrap()[..], b"session");
     for (sealed, op) in &s.commands {

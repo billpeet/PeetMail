@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::envelope::Place;
 use crate::keys::{BoxPublic, Key, KeyId, SignPublic, Token};
 use crate::log::LogId;
-use crate::{Error, Result};
+use crate::Result;
 
 /// How long a command holds: a little less than the app waits for it. What the user was told
 /// has failed mustn't still go out.
@@ -47,20 +47,9 @@ pub struct Code {
 pub struct Hello {
     /// Which set it's for: the id of its log key.
     pub(crate) set: KeyId,
-    pub(crate) bridge: Known,
-    /// Shows that it has the secret of this set's code, and of the one it was paired with.
+    pub(crate) keys: BridgePublic,
+    /// Shows that it has the secret of this set's code.
     pub(crate) mac: String,
-}
-
-/// A bridge, and which set of keys it's on. Only the bridge can count those: PCs that haven't
-/// heard of each other's would give two the same number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Known {
-    pub keys: BridgePublic,
-    /// The set it was paired with.
-    pub paired: KeyId,
-    /// How many sets it has had since, with this one.
-    pub n: u64,
 }
 
 /// What the bridge needs to know of the PCs.
@@ -72,7 +61,7 @@ pub struct PcsPublic {
 }
 
 /// What the PCs need to know of the bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BridgePublic {
     pub(crate) record: SignPublic,
     pub(crate) boot: SignPublic,
@@ -86,12 +75,16 @@ pub struct Notice {
     pub(crate) session: BoxPublic,
     /// Which key its file needs. None when it's new and has no file.
     pub(crate) needs: Option<KeyId>,
+    /// The newest version it knows. A PC can only tell it to be updated while it's locked by this.
+    pub protocol: u32,
     pub(crate) signature: String,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Unlock {
     pub key: Key,
+    /// What the PC is called, to show on the others.
+    pub by: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,25 +166,37 @@ pub(crate) fn said(bridge: &str) -> Place {
     Place::new("said").and(bridge.as_bytes())
 }
 
-/// `paired` is the secret of the code it was paired with, and `code` that of this set's.
-pub(crate) fn hello(bridge: &str, set: &KeyId, k: &Known, paired: &Key, code: &Key) -> Hello {
-    let place = Place::new("hello").and(bridge.as_bytes()).and(&set.0).and(k.keys.record.bytes()).and(k.keys.boot.bytes()).and(&k.paired.0).number(k.n);
-    let one = code.mac(place.bytes());
-    Hello { set: *set, bridge: *k, mac: paired.mac(place.and(one.as_bytes()).bytes()) }
+fn greeting(bridge: &str, set: &KeyId, k: &BridgePublic) -> Place {
+    Place::new("hello").and(bridge.as_bytes()).and(&set.0).and(k.record.bytes()).and(k.boot.bytes())
 }
 
 impl Hello {
-    /// `paired` and `code` as above.
-    pub(crate) fn check(&self, bridge: &str, paired: &Key, code: &Key) -> Result<()> {
-        let right = hello(bridge, &self.set, &self.bridge, paired, code).mac;
-        // Under a key made for the occasion, how far they agree can't be told from how long it takes.
-        let blind = Key::generate();
-        if blind.mac(right.as_bytes()) == blind.mac(self.mac.as_bytes()) { Ok(()) } else { Err(Error::Forged) }
+    /// `secret` is that of the set's code.
+    pub(crate) fn new(bridge: &str, set: KeyId, keys: BridgePublic, secret: &Key) -> Self {
+        Self { set, keys, mac: secret.mac(greeting(bridge, &set, &keys).bytes()) }
+    }
+
+    pub(crate) fn check(&self, bridge: &str, secret: &Key) -> Result<()> {
+        secret.check_mac(greeting(bridge, &self.set, &self.keys).bytes(), &self.mac)
     }
 }
 
-pub(crate) fn locked(bridge: &str, session: &BoxPublic, needs: Option<KeyId>) -> Place {
-    let place = Place::new("locked").and(bridge.as_bytes()).and(session.bytes());
+impl Code {
+    /// The set it's for: `ChatKeys::stands` says whether it's still any good.
+    pub fn set(&self) -> KeyId {
+        self.pcs.log.id()
+    }
+}
+
+impl Command {
+    /// Whether it may still be done. Ask again right before doing it, if it had to wait.
+    pub fn holds(&self, now: i64) -> bool {
+        now <= self.until
+    }
+}
+
+pub(crate) fn locked(bridge: &str, session: &BoxPublic, needs: Option<KeyId>, protocol: u32) -> Place {
+    let place = Place::new("locked").and(bridge.as_bytes()).and(session.bytes()).number(protocol.into());
     match needs {
         Some(id) => place.and(&id.0),
         None => place,

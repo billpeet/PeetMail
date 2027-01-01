@@ -69,7 +69,7 @@ macro_rules! secret {
 
 macro_rules! public {
     ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         pub struct $name([u8; 32]);
 
         impl $name {
@@ -205,6 +205,10 @@ impl Key {
 
     pub(crate) fn mac(&self, text: &[u8]) -> String {
         encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]), text).as_ref())
+    }
+
+    pub(crate) fn check_mac(&self, text: &[u8], mac: &str) -> Result<()> {
+        hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]), text, &decode(mac)?).map_err(|_| Error::Forged)
     }
 
 }

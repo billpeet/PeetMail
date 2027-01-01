@@ -33,6 +33,8 @@ pub mod say;
 
 #[cfg(test)]
 mod sample;
+#[cfg(test)]
+mod tests;
 
 /// The version both sides have to agree on.
 pub const PROTOCOL: u32 = 1;
@@ -63,7 +65,7 @@ pub enum Error {
     /// The log was closed before this record.
     #[error("it's past the end of its log")]
     PastEnd,
-    /// The log should be closed, and it isn't known yet where. `ChatKeys::close` says so.
+    /// The log should be closed, and it isn't known yet where (`ChatKeys::close`, `begun`).
     #[error("it isn't known where this log ends")]
     NotClosed,
     #[error("it's too big")]
