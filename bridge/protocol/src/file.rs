@@ -32,6 +32,13 @@ impl StoredFile {
         (n < self.pieces()).then(|| PIECE.min(self.size - n * PIECE))
     }
 
+    /// Encrypts something that's in memory anyway, in one go.
+    pub fn of(data: &[u8]) -> (Self, Vec<Vec<u8>>) {
+        let f = Self::new(data.len() as u64);
+        let pieces = data.chunks(PIECE as usize).zip(0..).map(|(piece, n)| envelope::lock(&f.place(n), &f.key, piece)).collect();
+        (f, pieces)
+    }
+
     fn place(&self, n: u64) -> Place {
         Place::new("file").and(self.id.as_bytes()).number(n)
     }
@@ -59,6 +66,8 @@ mod tests {
         let data: Vec<u8> = (0..PIECE + 10).map(|i| (i % 251) as u8).collect();
         let f = StoredFile::new(data.len() as u64);
         let sealed: Vec<Vec<u8>> = data.chunks(PIECE as usize).enumerate().map(|(n, p)| f.seal(n as u64, p).unwrap()).collect();
+        let (whole, pieces) = StoredFile::of(&data);
+        assert!(whole.open(1, &pieces[1]).unwrap()[..] == data[PIECE as usize..]);
         assert_eq!((f.pieces(), sealed.len()), (2, 2));
         assert!(sealed[0].len() < 4_000_000);
         let back: Vec<u8> = (0..2).flat_map(|n| f.open(n, &sealed[n as usize]).unwrap().to_vec()).collect();

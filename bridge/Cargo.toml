@@ -3,3 +3,7 @@
 [workspace]
 members = ["protocol"]
 resolver = "3"
+
+# The tests encrypt a lot, and unoptimised that's slow.
+[profile.dev.package."*"]
+opt-level = 3

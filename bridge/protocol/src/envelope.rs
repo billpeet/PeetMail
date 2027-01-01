@@ -1,6 +1,6 @@
 //! How a message is encrypted to one key and signed with another.
 //!
-//! `version (1) ‖ id of the key it's for (16) ‖ signature (64) ‖ HPKE key (32) ‖ ciphertext`
+//! `version (1) ‖ id of the key it's for (16) ‖ id of the signer's (16) ‖ signature (64) ‖ HPKE key (32) ‖ ciphertext`
 //!
 //! What it is and where it belongs (the log and the record's number, say) is never in it. Both
 //! sides know that, and it's part of what's encrypted and signed (`Place`). So a message put
@@ -41,8 +41,8 @@ impl Place {
         &self.0
     }
 
-    fn signed(&self, to: &KeyId, sealed: &[u8]) -> Vec<u8> {
-        Self(self.0.clone()).and(&to.0).and(sealed).0
+    fn signed(&self, to: &KeyId, from: &KeyId, sealed: &[u8]) -> Vec<u8> {
+        Self(self.0.clone()).and(&to.0).and(&from.0).and(sealed).0
     }
 }
 
@@ -50,32 +50,50 @@ pub fn seal(place: &Place, to: &BoxPublic, by: &SignSecret, text: &[u8]) -> Resu
     let key = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(to.bytes()).map_err(|_| Error::Garbled)?;
     let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, X25519HkdfSha256>(&OpModeS::Base, &key, place.bytes(), text, b"").map_err(|_| Error::Garbled)?;
     let sealed = [&enc.to_bytes()[..], &ct].concat();
-    let to = to.id();
-    Ok(encode(&[&[VERSION], &to.0[..], &by.sign(&place.signed(&to, &sealed)), &sealed].concat()))
+    let (to, from) = (to.id(), by.public().id());
+    Ok(encode(&[&[VERSION], &to.0[..], &from.0, &by.sign(&place.signed(&to, &from, &sealed)), &sealed].concat()))
 }
 
-/// The parts of a message that one of `by` has signed: the key it's for, and what's for that
-/// key to open. Nothing about a message means anything before this.
-pub fn signed(place: &Place, by: &[SignPublic], blob: &str) -> Result<(KeyId, Vec<u8>)> {
+struct Parts {
+    to: KeyId,
+    from: KeyId,
+    signature: [u8; 64],
+    sealed: Vec<u8>,
+}
+
+fn parts(blob: &str) -> Result<Parts> {
     let raw = decode(blob)?;
     let (&version, rest) = raw.split_first().ok_or(Error::Garbled)?;
     if version != VERSION {
         return Err(Error::Newer);
     }
-    let (id, rest) = rest.split_first_chunk().ok_or(Error::Garbled)?;
-    let (signature, sealed) = rest.split_first_chunk::<64>().ok_or(Error::Garbled)?;
-    let id = KeyId(*id);
-    let text = place.signed(&id, sealed);
-    if by.iter().any(|k| k.check(&text, signature).is_ok()) { Ok((id, sealed.to_vec())) } else { Err(Error::Forged) }
+    let (to, rest) = rest.split_first_chunk().ok_or(Error::Garbled)?;
+    let (from, rest) = rest.split_first_chunk().ok_or(Error::Garbled)?;
+    let (signature, sealed) = rest.split_first_chunk().ok_or(Error::Garbled)?;
+    Ok(Parts { to: KeyId(*to), from: KeyId(*from), signature: *signature, sealed: sealed.to_vec() })
 }
 
-/// Opens a message that one of `by` has signed, for one of the keys in `to`.
-pub fn open<'k>(place: &Place, to: impl IntoIterator<Item = &'k BoxSecret>, by: &[SignPublic], blob: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let (id, sealed) = signed(place, by, blob)?;
-    let (enc, ct) = sealed.split_first_chunk::<32>().ok_or(Error::Garbled)?;
-    let key = to.into_iter().find(|k| k.public().id() == id).ok_or(Error::UnknownKey)?;
+/// Who a message says it's from. Nothing has been checked yet: it's for finding the key to do
+/// that with.
+pub fn signer(blob: &str) -> Result<KeyId> {
+    Ok(parts(blob)?.from)
+}
+
+/// Opens a message from the owner of `by` for the owner of `to`. `UnknownKey` if it says that
+/// it's from or for somebody else.
+pub fn open(place: &Place, to: &BoxSecret, by: &SignPublic, blob: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let p = parts(blob)?;
+    if p.from != by.id() {
+        return Err(Error::UnknownKey);
+    }
+    // Who it's from comes first: nothing else about it means anything before that.
+    by.check(&place.signed(&p.to, &p.from, &p.sealed), &p.signature)?;
+    if p.to != to.public().id() {
+        return Err(Error::UnknownKey);
+    }
+    let (enc, ct) = p.sealed.split_first_chunk::<32>().ok_or(Error::Garbled)?;
     let enc = Deserializable::from_bytes(enc).map_err(|_| Error::Garbled)?;
-    single_shot_open::<AesGcm256, HkdfSha256, X25519HkdfSha256>(&OpModeR::Base, &key.hpke(), &enc, place.bytes(), ct, b"").map(Zeroizing::new).map_err(|_| Error::Forged)
+    single_shot_open::<AesGcm256, HkdfSha256, X25519HkdfSha256>(&OpModeR::Base, &to.hpke(), &enc, place.bytes(), ct, b"").map(Zeroizing::new).map_err(|_| Error::Forged)
 }
 
 fn cipher(key: &Key) -> LessSafeKey {
@@ -117,11 +135,15 @@ mod tests {
         let (to, by) = (BoxSecret::generate(), SignSecret::generate());
         let place = || Place::new("test").and(b"a").number(1);
         let blob = seal(&place(), &to.public(), &by, b"hi").unwrap();
-        assert_eq!(&open(&place(), [&to], &[by.public()], &blob).unwrap()[..], b"hi");
-        assert_eq!(open(&Place::new("test").and(b"a").number(2), [&to], &[by.public()], &blob), Err(Error::Forged), "another place");
-        assert_eq!(open(&place(), [&to], &[SignSecret::generate().public()], &blob), Err(Error::Forged), "another sender");
-        assert_eq!(open(&place(), [&BoxSecret::generate()], &[by.public()], &blob), Err(Error::UnknownKey));
-        assert_eq!(open(&place(), [&to], &[], &blob), Err(Error::Forged), "nobody to have sent it");
+        assert_eq!(signer(&blob), Ok(by.public().id()));
+        assert_eq!(&open(&place(), &to, &by.public(), &blob).unwrap()[..], b"hi");
+        assert_eq!(open(&Place::new("test").and(b"a").number(2), &to, &by.public(), &blob), Err(Error::Forged), "another place");
+        assert_eq!(open(&place(), &to, &SignSecret::generate().public(), &blob), Err(Error::UnknownKey), "another sender");
+        assert_eq!(open(&place(), &BoxSecret::generate(), &by.public(), &blob), Err(Error::UnknownKey), "for somebody else");
+        // Somebody else who says that they're the sender.
+        let mut raw = decode(&seal(&place(), &to.public(), &SignSecret::generate(), b"hi").unwrap()).unwrap();
+        raw[17..33].copy_from_slice(&by.public().id().0);
+        assert_eq!(open(&place(), &to, &by.public(), &encode(&raw)), Err(Error::Forged));
     }
 
     #[test]
@@ -132,8 +154,8 @@ mod tests {
         for i in 0..raw.len() {
             let mut bad = raw.clone();
             bad[i] ^= 1;
-            assert!(open(&place, [&to], &[by.public()], &encode(&bad)).is_err(), "byte {i}");
-            assert!(open(&place, [&to], &[by.public()], &encode(&raw[..i])).is_err(), "cut at {i}");
+            assert!(open(&place, &to, &by.public(), &encode(&bad)).is_err(), "byte {i}");
+            assert!(open(&place, &to, &by.public(), &encode(&raw[..i])).is_err(), "cut at {i}");
         }
         let key = Key::generate();
         let raw = lock(&place, &key, b"hi");

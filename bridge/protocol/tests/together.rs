@@ -1,408 +1,679 @@
 //! PCs and a bridge together, with the sync server in between doing its worst.
 
-use peetmail_bridge_protocol::bridge::{Boot, Bridge};
-use peetmail_bridge_protocol::chat_keys::{ChatKeys, NewKeys};
-use peetmail_bridge_protocol::keys::{Key, new_id};
-use peetmail_bridge_protocol::log::{Entry, Event, Log, Read, Record, Writer};
-use peetmail_bridge_protocol::pairing::{Code, Hello};
-use peetmail_bridge_protocol::say::{Command, Said, Status};
-use peetmail_bridge_protocol::unlock::{Locked, Notice};
-use peetmail_bridge_protocol::{Error, PROTOCOL};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+mod common;
+
+use common::*;
+use peetmail_bridge_protocol::bridge::Locked;
+use peetmail_bridge_protocol::chat_keys::ChatKeys;
+use peetmail_bridge_protocol::file::StoredFile;
+use peetmail_bridge_protocol::keys::{Key, Token};
+use peetmail_bridge_protocol::line::{Heard, Line};
+use peetmail_bridge_protocol::log::{End, Entry, Event, LogId, Mark, Read, Tail};
+use peetmail_bridge_protocol::Error;
+use peetmail_bridge_protocol::say::{Code, FromBridge, Op, Said, ToBridge};
 use serde_json::{Value, json};
 
-const NOW: i64 = 1_800_000_000_000;
-
-/// As it arrives at the other end.
-fn sent<T: Serialize + DeserializeOwned>(x: &T) -> T {
-    serde_json::from_str(&serde_json::to_string(x).unwrap()).unwrap()
-}
-
-/// The bridge's disk, and the bridge while it runs.
-struct Machine {
-    boot: Boot,
-    saved: Vec<u8>,
-    bridge: Bridge,
-}
-
-impl Machine {
-    fn status(&self) -> Status {
-        Status { protocol: PROTOCOL, version: "1".into(), now: NOW, started: NOW, unlocked_by: None, log_key: self.bridge.log_key(), logs: vec![] }
-    }
-
-    /// Starts again with what's on the disk.
-    fn restart(&mut self, pc: &ChatKeys) -> Result<(), Error> {
-        let locked = Locked::new(&self.boot, Some(&self.saved), NOW)?;
-        let key = locked.open(&pc.unlock(&sent(&locked.notice))?)?;
-        self.bridge = Bridge::open(&self.boot, &key, &self.saved)?;
-        Ok(())
-    }
-}
-
-/// What a PC does when it hears the bridge's status.
-fn hear_status(pc: &mut ChatKeys, m: &Machine) -> bool {
-    let Ok(Said::Status(s)) = pc.hear(&m.bridge.say(&Said::Status(m.status())).unwrap()) else { panic!("not a status") };
-    pc.settle(&s)
-}
-
-fn start(pc: &mut ChatKeys, code: &Code) -> Machine {
-    let (bridge, boot, hello) = Bridge::pair(&code.to_string().parse().unwrap());
-    pc.greet(&sent(&hello)).unwrap();
-    let locked = Locked::new(&boot, None, NOW).unwrap();
-    let key = locked.open(&pc.unlock(&sent(&locked.notice)).unwrap()).unwrap();
-    Machine { saved: bridge.save(&key), boot, bridge }
-}
-
-fn paired() -> (ChatKeys, Machine) {
-    let mut pc = ChatKeys::generate("b1");
-    let code = pc.pair("token");
-    let m = start(&mut pc, &code);
-    assert!(hear_status(&mut pc, &m), "that ends the pairing");
-    (pc, m)
-}
-
-fn log() -> Log {
-    Log { id: "l1".into(), writer: Writer::Bridge }
-}
-
-fn says(text: &str) -> Record {
-    Record { at: NOW, event: Event::Service(json!({ "type": "message", "message": { "chat": "a@signal", "text": text } })) }
-}
-
-fn missing(from: u64, to: u64) -> Record {
-    Record { at: NOW, event: Event::Missing { from, to } }
-}
-
-fn send() -> Command {
-    Command::new("send", Some("l1"), json!({ "text": "hi" }), NOW)
+/// Another log's id with the key of this one.
+fn copy_of(id: &LogId, start: &str) -> LogId {
+    let text = id.as_str();
+    serde_json::from_value(json!(format!("{start}{}", &text[start.len()..]))).unwrap()
 }
 
 #[test]
 fn what_the_bridge_writes_every_pc_can_read_and_the_bridge_cant() {
-    let (pc, m) = paired();
-    let entry = m.bridge.write(&log(), 1, &says("hi")).unwrap();
-    assert!(!entry.blob.contains("hi") && m.bridge.wrote(&log(), &entry));
+    let (pc, mut m) = paired();
+    m.write(&says("nobodyshouldseethis"));
+    assert!(!m.server[1].blob.contains("nobodyshouldseethis"));
 
     // A PC that joins later has nothing but the passphrase, and so the master key.
     let master = Key::generate();
-    let other = ChatKeys::unwrap("b1", &master, &pc.wrap(&master)).unwrap();
-    for pc in [&pc, &other] {
-        assert_eq!(pc.read(&log(), 1, &sent(&entry)), Ok(Read::Record(says("hi"))));
+    let other = ChatKeys::unwrap("b1", &master, &pc.keys.wrap(&master)).unwrap();
+    for keys in [&pc.keys, &other] {
+        assert_eq!(read_all(keys, &m.tail.log, &m.server).unwrap().0, [begin(None), says("nobodyshouldseethis")]);
     }
-    assert_eq!(ChatKeys::unwrap("b1", &Key::generate(), &pc.wrap(&master)), Err(Error::Forged));
-    assert_eq!(ChatKeys::unwrap("b2", &master, &pc.wrap(&master)), Err(Error::Forged));
-
-    // All the bridge knows, on disk and in memory, has no key to what it wrote.
-    let all = serde_json::to_string(&(&m.bridge, &m.boot)).unwrap();
-    let pcs: Value = serde_json::to_value(&pc).unwrap();
-    assert!(!all.contains(pcs["log"][0].as_str().unwrap()));
-    assert!(!all.contains(pcs["command"].as_str().unwrap()));
+    assert_eq!(ChatKeys::unwrap("b1", &Key::generate(), &pc.keys.wrap(&master)), Err(Error::Forged));
+    assert_eq!(ChatKeys::unwrap("b2", &master, &pc.keys.wrap(&master)), Err(Error::Forged));
 }
 
 #[test]
 fn the_server_cant_change_what_was_written() {
-    let (pc, m) = paired();
-    let [one, two]: [Entry; 2] = [1, 2].map(|n| m.bridge.write(&log(), n, &says("hi")).unwrap());
+    let (pc, mut m) = paired();
+    let begun = read_all(&pc.keys, &m.tail.log, &m.server).unwrap().1;
+    m.write(&says("one"));
+    m.write(&says("two"));
+    let [_, one, two] = m.server.clone().try_into().unwrap();
+    let log = m.tail.log.clone();
+    let read = |mark: &Mark, e: &Entry| pc.keys.read(&log, mark, e).map(|r| r.0);
+    let after_one = pc.keys.read(&log, &begun, &one).unwrap().1;
 
-    assert_eq!(pc.read(&log(), 1, &two), Err(Error::Gap { expected: 1, got: 2 }), "one left out");
-    assert_eq!(pc.read(&log(), 2, &one), Err(Error::Gap { expected: 2, got: 1 }), "one played again");
-    assert_eq!(pc.read(&log(), 1, &Entry { seq: 1, ..two.clone() }), Err(Error::Forged), "renumbered");
-    let other = Log { id: "l2".into(), ..log() };
-    assert_eq!(pc.read(&other, 1, &one), Err(Error::Forged), "from another log");
-    let pcs = Log { writer: Writer::Pc, ..log() };
-    assert_eq!(pc.read(&pcs, 1, &one), Err(Error::Forged), "said to be a PC's");
-    assert_eq!(pc.read(&log(), 1, &Entry { removed: true, ..one.clone() }).unwrap_err(), Error::Forged, "said to be removed");
-    // Another bridge's, for the same PCs to read.
+    assert_eq!(read(&begun, &two), Err(Error::Gap { expected: 2, got: 3 }), "one left out");
+    assert_eq!(read(&after_one, &one), Err(Error::Gap { expected: 3, got: 2 }), "one played again");
+    assert_eq!(read(&begun, &Entry { seq: 2, ..two.clone() }), Err(Error::Forged), "renumbered");
+    assert_eq!(read(&begun, &Entry { removed: true, ..one.clone() }).unwrap_err(), Error::UnknownKey, "said to be removed");
+    assert_eq!(pc.keys.read(&copy_of(&log, "AAAA"), &begun, &one), Err(Error::Forged), "from another log of the same bridge");
+    // Another bridge's, for other PCs.
     let (_, stranger) = paired();
-    assert_eq!(pc.read(&log(), 1, &stranger.bridge.write(&log(), 1, &says("hi")).unwrap()), Err(Error::Forged));
-    assert!(!stranger.bridge.wrote(&log(), &one));
+    assert_eq!(pc.keys.read(&stranger.tail.log, &Mark::default(), &stranger.server[0]), Err(Error::UnknownKey));
+    assert_eq!(read(&begun, &Entry { seq: 2, ..stranger.server[0].clone() }), Err(Error::UnknownKey));
+}
+
+#[test]
+fn the_server_cant_show_one_pc_something_else_than_another() {
+    let (pc, mut m) = paired();
+    // It says that it failed to store X. A bridge that was put back from a copy, or that wrote
+    // it anew against what `Tail` says, signs another record with the same number.
+    let before = m.tail.clone();
+    m.write(&says("X"));
+    let x = m.server.pop().unwrap();
+    m.tail = before;
+    m.write(&says("Y"));
+    let y = m.server.last().unwrap().clone();
+    m.write(&says("X"));
+    let after = m.server.last().unwrap().clone();
+
+    assert_eq!((x.seq, y.seq), (2, 2));
+    assert!(read_all(&pc.keys, &m.tail.log, &m.server).is_ok());
+    let forked = [m.server[0].clone(), x.clone(), after.clone()];
+    assert_eq!(read_all(&pc.keys, &m.tail.log, &forked), Err(Error::Split), "Y would never have been missed");
+    // And not by way of a removal: that's of X, and not of what has its number.
+    // Nor when it's the last of a log that has been closed.
+    let mut keys = pc.keys.clone();
+    keys.close(End { log: m.tail.log.clone(), at: read_all(&pc.keys, &m.tail.log, &m.server[..2]).unwrap().1 });
+    assert!(read_all(&keys, &m.tail.log, &m.server[..2]).is_ok());
+    assert_eq!(read_all(&keys, &m.tail.log, &[m.server[0].clone(), x.clone()]), Err(Error::Split));
+    let forked = [m.server[0].clone(), pc.keys.remove(&m.tail.log, &x).unwrap(), after];
+    assert_eq!(read_all(&pc.keys, &m.tail.log, &forked), Err(Error::Split));
+}
+
+#[test]
+fn what_waits_to_be_sent_is_sent_as_it_was() {
+    let (pc, m) = paired();
+    let mut tail = m.tail.clone();
+    for t in ["a", "b"] {
+        m.running().write(&mut tail, &says(t)).unwrap();
+    }
+    // Saved, and then the bridge was stopped.
+    let mut tail: Tail = sent(&tail);
+    let waiting = tail.waiting().to_vec();
+    assert_eq!(waiting.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
+    tail.stored(2);
+    assert_eq!(tail.waiting(), &waiting[1..]);
+    let all = [&m.server[..], &waiting].concat();
+    assert_eq!(read_all(&pc.keys, &tail.log, &all).unwrap().1, tail.end().at);
 }
 
 #[test]
 fn only_a_record_that_accounts_for_all_of_a_gap_can_follow_it() {
-    let (pc, m) = paired();
-    let read = |next, seq, r: &Record| pc.read(&log(), next, &m.bridge.write(&log(), seq, r).unwrap());
-    assert_eq!(read(5, 8, &missing(5, 7)), Ok(Read::Record(missing(5, 7))));
-    assert_eq!(read(7, 8, &missing(5, 7)), Ok(Read::Record(missing(5, 7))), "this PC had some of them");
-    assert_eq!(read(8, 8, &missing(5, 7)), Ok(Read::Record(missing(5, 7))), "this PC had them all");
-    for (next, r) in [(4, missing(5, 7)), (5, missing(5, 6)), (5, missing(5, 9)), (5, says("hi"))] {
-        assert_eq!(read(next, 8, &r), Err(Error::Gap { expected: next, got: 8 }));
+    let (pc, mut m) = paired();
+    for n in 2..=7 {
+        m.write(&says(&n.to_string()));
+    }
+    let marks: Vec<Mark> = (1..=7).map(|n| read_all(&pc.keys, &m.tail.log, &m.server[..n]).unwrap().1).collect();
+    let before = m.tail.clone();
+    let mut try_it = |mark: &Mark, event: Event| {
+        m.tail = before.clone();
+        let record = record(event);
+        m.write(&record);
+        pc.keys.read(&m.tail.log, mark, m.server.last().unwrap()).map(|r| assert_eq!(r.0, Read::Record(record)))
+    };
+    for had in 4..=7 {
+        assert_eq!(try_it(&marks[had - 1], Event::Missing { from: 5, to: 7 }), Ok(()), "this PC had {had} of them");
+    }
+    for (had, event) in [(3, Event::Missing { from: 5, to: 7 }), (4, Event::Missing { from: 5, to: 6 }), (4, Event::Missing { from: 5, to: 8 }), (4, says("hi").event)] {
+        assert_eq!(try_it(&marks[had - 1], event), Err(Error::Gap { expected: had as u64 + 1, got: 8 }));
     }
 }
 
 #[test]
 fn a_removed_record_needs_a_pc_to_have_removed_it() {
-    let (pc, m) = paired();
-    let gone = pc.remove(&log(), 1);
-    assert_eq!(pc.read(&log(), 1, &sent(&gone)), Ok(Read::Removed));
-    assert_eq!(pc.read(&log(), 2, &Entry { seq: 2, ..gone.clone() }), Err(Error::Forged), "another record");
-    assert_eq!(pc.read(&log(), 1, &pc.remove(&log(), 2)), Err(Error::Gap { expected: 1, got: 2 }));
-    assert_eq!(pc.read(&Log { id: "l2".into(), ..log() }, 1, &gone), Err(Error::Forged), "another log");
-    assert_eq!(pc.read(&log(), 1, &paired().0.remove(&log(), 1)), Err(Error::Forged), "somebody else's PC");
-    assert!(!m.bridge.wrote(&log(), &gone));
-}
-
-#[test]
-fn a_pc_can_add_a_log_of_its_own_but_not_to_the_bridges() {
-    let (pc, m) = paired();
-    let mine = Log { id: new_id(), writer: Writer::Pc };
-    let entry = pc.write(&mine, 1, &says("old")).unwrap();
-    assert_eq!(pc.read(&mine, 1, &entry), Ok(Read::Record(says("old"))));
-    assert_eq!(pc.write(&log(), 1, &says("old")), Err(Error::Forged));
-    assert_eq!(m.bridge.write(&mine, 1, &says("old")), Err(Error::Forged));
-    assert_eq!(pc.read(&Log { writer: Writer::Bridge, ..mine }, 1, &entry), Err(Error::Forged));
-}
-
-#[test]
-fn a_record_has_a_most_it_can_be() {
-    let (_, m) = paired();
-    assert!(m.bridge.write(&log(), 1, &says(&"a".repeat(180_000))).is_ok());
-    assert_eq!(m.bridge.write(&log(), 1, &says(&"a".repeat(200_000))), Err(Error::TooBig));
-}
-
-#[test]
-fn a_command_reaches_the_bridge_once_even_over_a_restart() {
     let (pc, mut m) = paired();
-    let blob = pc.command(&send()).unwrap();
-    let got = m.bridge.take(&blob, NOW).unwrap();
-    assert_eq!((got.op.as_str(), got.log.as_deref(), &got.what), ("send", Some("l1"), &json!({ "text": "hi" })));
-    let Value::Object(keys) = serde_json::to_value(&pc).unwrap() else { unreachable!() };
-    m.saved = m.bridge.save(&serde_json::from_value(keys["unlock"].clone()).unwrap());
-    m.restart(&pc).unwrap();
-    assert_eq!(m.bridge.take(&blob, NOW), Err(Error::Again));
+    let begun = read_all(&pc.keys, &m.tail.log, &m.server).unwrap().1;
+    m.write(&says("one"));
+    m.write(&says("two"));
+    let log = m.tail.log.clone();
+    let gone = pc.keys.remove(&log, &m.server[1]).unwrap();
+    assert_eq!(pc.keys.remove(&log, &gone).unwrap(), gone, "once is enough");
+    assert_eq!(pc.keys.read(&log, &begun, &pc.keys.remove(&log, &m.server[2]).unwrap()), Err(Error::Gap { expected: 2, got: 3 }));
+    assert_eq!(pc.keys.read(&log, &begun, &Entry { seq: 3, ..gone.clone() }), Err(Error::Forged), "another record");
+    assert_eq!(pc.keys.read(&copy_of(&log, "AAAA"), &begun, &gone), Err(Error::Forged), "another log");
+    assert_eq!(pc.keys.read(&log, &begun, &paired().0.keys.remove(&log, &m.server[1]).unwrap()), Err(Error::UnknownKey), "somebody else's PC");
 
-    let late = pc.command(&send()).unwrap();
-    assert_eq!(m.bridge.take(&late, NOW + 120_000), Err(Error::Late), "after the app said that it failed");
-    assert_eq!(m.bridge.take(&paired().0.command(&send()).unwrap(), NOW), Err(Error::Forged), "somebody else's PC");
+    m.server[1] = sent(&gone);
+    let (read, at) = read_all(&pc.keys, &log, &m.server).unwrap();
+    assert_eq!((read, at), (vec![begin(None), says("two")], m.tail.end().at), "the rest can still be read");
 }
 
 #[test]
-fn what_the_bridge_says_is_from_the_bridge() {
+fn what_doesnt_fit_in_a_record_goes_in_a_file() {
+    let (pc, mut m) = paired();
+    let before = m.tail.clone();
+    // Control characters take six times the room in JSON.
+    let big = says(&"\u{1}".repeat(256 * 1024));
+    assert_eq!(m.running().write(&mut m.tail.clone(), &big), Err(Error::TooBig));
+    assert_eq!(m.tail, before);
+    let deep = (0..125).fold(json!(1), |v, _| json!([v]));
+    assert_eq!(m.running().write(&mut m.tail.clone(), &record(Event::Service(deep))), Err(Error::TooBig), "it couldn't be read again");
+    let (file, pieces) = StoredFile::of(&serde_json::to_vec(&big.event).unwrap());
+    m.write(&record(Event::Big(file)));
+    let Read::Record(r) = pc.keys.read(&m.tail.log, &read_all(&pc.keys, &m.tail.log, &m.server[..1]).unwrap().1, &m.server[1]).unwrap().0 else { panic!() };
+    let Event::Big(file) = r.event else { panic!() };
+    let back: Vec<u8> = (0..).zip(&pieces).flat_map(|(n, p)| file.open(n, p).unwrap().to_vec()).collect();
+    assert_eq!(serde_json::from_slice::<Event>(&back).unwrap(), big.event);
+}
+
+#[test]
+fn a_log_from_a_pc_is_only_read_once_its_finished() {
     let (pc, m) = paired();
-    let all = [
-        Said::Answer { to: "c1".into(), result: Ok(json!({ "files": [] })) },
-        Said::Answer { to: "c1".into(), result: Err("offline".into()) },
-        Said::Live { about: "l1".into(), event: json!({ "type": "code", "code": "sgnl://…" }) },
-        Said::Status(m.status()),
-    ];
-    for said in all {
-        assert_eq!(pc.hear(&m.bridge.say(&said).unwrap()), Ok(said.clone()));
-        assert_eq!(pc.hear(&paired().1.bridge.say(&said).unwrap()), Err(Error::Forged));
+    let mut tail = pc.keys.log().unwrap();
+    for r in [begin(None), says("old")] {
+        pc.keys.write(&mut tail, &r).unwrap();
     }
-    // A command isn't something the bridge said, whoever can read it.
-    assert!(pc.hear(&pc.command(&send()).unwrap()).is_err());
+    let server = tail.waiting().to_vec();
+    let mut other = pc.keys.clone();
+    assert_eq!(read_all(&other, &tail.log, &server), Err(Error::NotClosed));
+    let mut keys = pc.keys.clone();
+    keys.close(tail.end());
+    other.merge(&sent(&keys)).unwrap();
+    assert_eq!(read_all(&other, &tail.log, &server).unwrap().0, [begin(None), says("old")]);
+
+    // Whatever comes after isn't read, also when it's genuine.
+    let mark = tail.end().at;
+    pc.keys.write(&mut tail, &says("more")).unwrap();
+    assert_eq!(other.read(&tail.log, &mark, tail.waiting().last().unwrap()), Err(Error::PastEnd));
+    // Nobody adds to somebody else's.
+    assert_eq!(pc.keys.write(&mut m.tail.clone(), &says("x")), Err(Error::UnknownKey));
+    assert_eq!(m.running().write(&mut tail, &says("x")), Err(Error::Replaced));
+}
+
+#[test]
+fn a_command_is_done_once_and_in_time() {
+    let (mut pc, mut m) = paired();
+    let (id, sealed) = pc.command(send(&m), 1_000);
+    let got = m.running().take(&sent(&sealed), 2_000).unwrap();
+    assert_eq!((got.id, got.op), (id, send(&m)));
+    assert_eq!(m.running().take(&sealed, 3_000), Err(Error::Again));
+    let (_, late) = pc.command(send(&m), 1_000);
+    assert_eq!(m.running().take(&late, 121_000), Err(Error::Late), "the app has said that it failed");
+    assert_eq!(m.running().take(&sealed, 1_000_000), Err(Error::Late));
+    let (mut strange, n) = paired();
+    assert_eq!(m.running().take(&strange.command(send(&n), 0).1, 0), Err(Error::UnknownKey), "somebody else's PC");
+
+    // After a restart it's for a session that's over, whatever the clock says.
+    let (_, before) = pc.command(send(&m), 0);
+    m.restart(&mut pc).unwrap();
+    assert_eq!(m.running().take(&before, 0), Err(Error::UnknownKey));
+    pc.meet(&mut m).unwrap();
+    assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok());
+}
+
+#[test]
+fn a_clock_thats_wrong_makes_no_difference() {
+    let (mut pc, mut m) = paired();
+    // The PC has been on for a year, and the bridge for a minute.
+    let year = 365 * 86_400_000;
+    pc.line = Line::default();
+    pc.meet_at(&mut m, year, 60_000).unwrap();
+    let (_, sealed) = pc.command(send(&m), year + 5_000);
+    assert!(m.running().take(&sealed, 66_000).is_ok());
+    let (_, sealed) = pc.command(send(&m), year + 5_000);
+    assert_eq!(m.running().take(&sealed, 65_000 + 111_000), Err(Error::Late));
+}
+
+#[test]
+fn what_the_bridge_says_cant_be_played_again() {
+    let (mut pc, mut m) = paired();
+    let live = |n: i32| Said::Live { about: "l1".into(), event: json!({ "type": "code", "code": n }) };
+    let [one, two] = [1, 2].map(|n| m.running().say(live(n), None, 0).unwrap());
+    assert_eq!(pc.hear(&two), Ok(Heard::Said(live(2))));
+    assert_eq!(pc.hear(&one), Err(Error::Again));
+    assert_eq!(pc.hear(&two), Err(Error::Again));
+
+    // A PC that has just connected doesn't know how old something is, until it has asked.
+    let old = m.answer(&pc.line.ask());
+    pc.line = Line::default();
+    for word in &old[1..] {
+        assert_eq!(pc.hear(word), Ok(Heard::Ask));
+    }
+    assert!(pc.line.command(&pc.keys, send(&m), 0).is_err());
+    let new = m.answer(&pc.line.ask());
+    assert!(matches!(pc.hear(&new[1]), Ok(Heard::Said(Said::Status(_)))));
+    // Nor after the bridge has restarted.
+    let before = new;
+    m.restart(&mut pc).unwrap();
+    let new = m.running().say(live(3), None, 0).unwrap();
+    assert_eq!(pc.hear(&new), Ok(Heard::Ask));
+    pc.meet(&mut m).unwrap();
+    for word in [&old[1], &before[1]] {
+        assert_eq!(pc.hear(word), Ok(Heard::Ask), "from the session before");
+    }
+
+    for said in [Said::Answer { to: "c1".into(), result: Ok(json!({ "files": [] })) }, Said::Answer { to: "c1".into(), result: Err("offline".into()) }] {
+        let word = m.running().say(said.clone(), None, 0).unwrap();
+        assert_eq!(pc.hear(&sent(&word)), Ok(Heard::Said(said)));
+        assert_eq!(paired().0.hear(&word), Err(Error::UnknownKey));
+    }
 }
 
 #[test]
 fn only_who_has_the_code_can_be_the_bridge() {
-    let mut pc = ChatKeys::generate("b1");
-    assert_eq!(pc.command(&send()), Err(Error::NotPaired));
-    let code = pc.pair("token");
-    assert_eq!(code.token, "token");
+    let mut pc = Pc::new();
+    assert_eq!(pc.keys.replace(0), Err(Error::NotPaired));
+    assert!(pc.keys.log().is_err());
+    let code = pc.keys.pair(Token("token".into()), 0);
+    assert_eq!(code.token, Some(Token("token".into())));
+    assert_eq!(code.to_string().parse::<Code>().unwrap(), code);
 
-    // The server has seen another code, and the keys of a bridge that had this one.
-    let (_, _, strange) = Bridge::pair(&ChatKeys::generate("b1").pair("token"));
-    assert_eq!(pc.greet(&strange), Err(Error::Forged));
-    let (_, _, hello) = Bridge::pair(&code);
-    let mut mixed = serde_json::to_value(&hello).unwrap();
-    mixed["keys"]["inbox"] = serde_json::to_value(&strange).unwrap()["keys"]["inbox"].clone();
-    assert_eq!(pc.greet(&serde_json::from_value::<Hello>(mixed).unwrap()), Err(Error::Forged));
+    let strange = Locked::pair(&Pc::new().keys.pair(Token("token".into()), 0));
+    assert_eq!(pc.hear(&strange.words()[0]), Err(Error::UnknownKey));
+    // The server puts its own keys in.
+    let mut mixed = serde_json::to_value(&Locked::pair(&code).words()[0]).unwrap();
+    mixed["hello"]["bridge"]["keys"] = serde_json::to_value(&strange.words()[0]).unwrap()["hello"]["bridge"]["keys"].clone();
+    assert_eq!(pc.hear(&serde_json::from_value(mixed).unwrap()), Err(Error::Forged));
 
-    // One that stops before it's unlocked has saved nothing, and starts over.
-    pc.greet(&hello).unwrap();
-    let m = start(&mut pc, &code);
-    assert!(hear_status(&mut pc, &m));
-    assert!(pc.hear(&m.bridge.say(&Said::Status(m.status())).unwrap()).is_ok());
+    // One that's stopped while it's pairing has saved nothing, and starts over. Whatever the
+    // server repeats of the one before makes no difference.
+    let dead = Locked::pair(&code).words();
+    pc.hear(&dead[0]).unwrap();
+    let mut m = Machine::start(Locked::pair(&code));
+    m.unlock(&mut pc).unwrap();
+    pc.hear(&dead[0]).unwrap();
+    assert!(matches!(pc.hear(&dead[1]), Ok(Heard::Locked(_))));
+    pc.meet(&mut m).unwrap();
+    assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok());
 
-    // Afterwards the code is worth nothing to whoever finds it.
-    assert_eq!(pc.greet(&Bridge::pair(&code).2), Err(Error::NotPaired));
+    // From then on the code is worth nothing to whoever finds it.
+    let thief = Locked::pair(&code).words();
+    for words in [thief, dead] {
+        assert_eq!(pc.hear(&words[0]), Ok(Heard::Nothing));
+        assert_eq!(pc.hear(&words[1]), Err(Error::UnknownKey));
+    }
     for bad in ["", "peetmail-bridge-", "peetmail-bridge-AAAA", "hello"] {
         assert_eq!(bad.parse::<Code>(), Err(Error::Garbled));
     }
 }
 
 #[test]
+fn a_pairing_thats_given_up_changes_nothing() {
+    let (mut pc, mut m) = paired();
+    let first = pc.keys.pair(Token("2".into()), 0);
+    let begun = Locked::pair(&first).words();
+    pc.hear(&begun[0]).unwrap();
+    assert!(matches!(pc.hear(&begun[1]), Ok(Heard::Locked(_))));
+    let works = |pc: &mut Pc, m: &mut Machine| {
+        m.restart(pc).unwrap();
+        pc.meet(m).unwrap();
+        assert!(m.running().take(&pc.command(send(m), 0).1, 0).is_ok());
+    };
+    works(&mut pc, &mut m);
+    let second = pc.keys.pair(Token("3".into()), 0);
+    let words = Locked::pair(&first).words();
+    assert_eq!((pc.hear(&words[0]), pc.hear(&words[1])), (Ok(Heard::Nothing), Err(Error::UnknownKey)), "the code before");
+    assert_eq!(pc.hear(&begun[1]), Err(Error::UnknownKey), "also when it had answered already");
+    pc.keys.cancel_pairing();
+    let words = Locked::pair(&second).words();
+    assert_eq!((pc.hear(&words[0]), pc.hear(&words[1])), (Ok(Heard::Nothing), Err(Error::UnknownKey)), "cancelled");
+    works(&mut pc, &mut m);
+    pc.keys.replace(0).unwrap();
+    replace(&mut pc, &mut m);
+    works(&mut pc, &mut m);
+}
+
+#[test]
 fn a_locked_bridge_gives_nothing_away_and_only_our_pcs_unlock_it() {
-    let (pc, mut m) = paired();
-    // Not a secret in it, nor even a name.
-    let Value::Object(secrets) = serde_json::to_value(&m.bridge).unwrap() else { unreachable!() };
-    let disk = [m.saved.clone(), serde_json::to_vec(&m.boot).unwrap()].concat();
-    let disk = String::from_utf8_lossy(&disk);
-    for name in ["record", "inbox", "files"] {
-        assert!(!disk.contains(secrets[name].as_str().unwrap()), "{name}");
+    let (mut pc, mut m) = paired();
+    let disk = String::from_utf8(m.disk.clone().unwrap()).unwrap();
+    for name in ["\"record\":\"", "\"files\"", "\"pcs\""] {
+        assert_eq!(disk.matches(name).count(), usize::from(name.contains("record")), "{name}: only the public one, in hello");
     }
-    assert!(!String::from_utf8_lossy(&m.saved).contains("inbox"));
+    m.restart(&mut pc).unwrap();
+    assert!(m.disk.clone().unwrap() != disk.as_bytes(), "each time with another nonce");
 
-    let before = m.bridge.clone();
-    m.restart(&pc).unwrap();
-    assert!(m.bridge == before);
-
-    let (strange_pc, strange) = paired();
-    let locked = Locked::new(&m.boot, Some(&m.saved), NOW).unwrap();
-    assert_eq!(strange_pc.unlock(&locked.notice), Err(Error::Forged), "another bridge's PC");
-    assert_eq!(pc.unlock(&Locked::new(&strange.boot, None, NOW).unwrap().notice), Err(Error::Forged), "another bridge");
-    // The server can't say when it started, or have it unlocked for a key pair of its own.
-    for (field, value) in [("started", json!(NOW + 1)), ("session", serde_json::to_value(strange_pc.public().log).unwrap()), ("needs", Value::Null)] {
-        let mut notice = serde_json::to_value(&locked.notice).unwrap();
-        notice[field] = value;
-        assert_eq!(pc.unlock(&serde_json::from_value::<Notice>(notice).unwrap()), Err(Error::Forged), "{field}");
+    let (mut strange_pc, strange) = paired();
+    let locked = Locked::load(m.disk.as_ref().unwrap()).unwrap();
+    let [_, notice] = locked.words();
+    assert_eq!(strange_pc.hear(&notice), Err(Error::UnknownKey), "another bridge's PC");
+    assert_eq!(pc.hear(&Locked::load(strange.disk.as_ref().unwrap()).unwrap().words()[1]), Err(Error::UnknownKey), "another bridge");
+    // The server can't have it unlocked for a key pair of its own, or as if it were new.
+    assert!(strange_pc.hear(&Locked::load(strange.disk.as_ref().unwrap()).unwrap().words()[1]).is_ok());
+    for (field, value) in [("session", serde_json::to_value(&Locked::load(m.disk.as_ref().unwrap()).unwrap().words()[1]).unwrap()["locked"]["session"].clone()), ("needs", Value::Null)] {
+        let mut changed = serde_json::to_value(&notice).unwrap();
+        changed["locked"][field] = value;
+        assert_eq!(pc.hear(&serde_json::from_value(changed).unwrap()), Err(Error::Forged), "{field}");
     }
     // What unlocked it once doesn't again.
-    let blob = pc.unlock(&locked.notice).unwrap();
+    let Ok(Heard::Locked(ToBridge::Unlock(blob))) = pc.hear(&notice) else { panic!() };
     assert!(locked.open(&blob).is_ok());
-    assert!(Locked::new(&m.boot, Some(&m.saved), NOW).unwrap().open(&blob).is_err());
+    assert!(Locked::load(m.disk.as_ref().unwrap()).unwrap().open(&blob).is_err());
+}
+
+#[test]
+fn a_bridge_we_know_is_never_unlocked_as_if_it_were_new() {
+    // While it's pairing it has no file, and any key will do. Somebody with its boot key could
+    // say the same later, to get a key that's newer than what they have.
+    let (mut pc, m) = paired();
+    let words = m.locked.as_ref().unwrap().words();
+    assert_eq!(pc.hear(&words[1]), Err(Error::Forged));
+
+    // One that needs a key that isn't here: another PC has made new ones.
+    let mut disk: Value = serde_json::from_slice(m.disk.as_ref().unwrap()).unwrap();
+    disk["is"]["needs"] = json!("AAAAAAAAAAAAAAAAAAAAAA");
+    let words = Locked::load(&serde_json::to_vec(&disk).unwrap()).unwrap().words();
+    assert_eq!(pc.hear(&words[1]), Err(Error::UnknownKey));
 }
 
 #[test]
 fn the_bridges_other_files_are_its_own() {
-    let (_, m) = paired();
-    let blob = m.bridge.lock_file("signal", b"session");
-    assert_eq!(&m.bridge.unlock_file("signal", &blob).unwrap()[..], b"session");
-    assert!(m.bridge.unlock_file("whatsapp", &blob).is_err());
-    assert!(paired().1.bridge.unlock_file("signal", &blob).is_err());
+    let (mut pc, mut m) = paired();
+    let blob = m.running().lock_file("signal", b"session");
+    assert_eq!(&m.running().unlock_file("signal", &blob).unwrap()[..], b"session");
+    assert!(m.running().unlock_file("whatsapp", &blob).is_err());
+    assert!(paired().1.running().unlock_file("signal", &blob).is_err());
+
+    pc.keys.replace(0).unwrap();
+    replace(&mut pc, &mut m);
+    assert!(m.running().unlock_file("signal", &blob).is_ok(), "until it has been locked again");
+    let again = m.running().lock_file("signal", b"session");
+    m.running().forget_old_files();
+    assert!(m.running().unlock_file("signal", &blob).is_err());
+    assert!(m.running().unlock_file("signal", &again).is_ok());
 }
 
-/// What the bridge does with a "keys" command, up to `steps` of its three writes to disk.
-fn switch(m: &mut Machine, blob: &str, steps: usize) {
-    let c = m.bridge.take(blob, NOW).unwrap();
-    let new: NewKeys = serde_json::from_value(c.what).unwrap();
-    let boot = m.bridge.switch(&m.boot, &new);
-    if steps > 0 {
-        m.boot = boot;
+#[test]
+fn a_lost_pc_and_an_old_disk_are_worth_nothing_once_the_keys_are_replaced() {
+    let (mut pc, mut m) = paired();
+    m.write(&says("before"));
+    let (mut lost, old_disk) = (pc.clone(), m.disk.clone().unwrap());
+    let old_log = (m.tail.log.clone(), m.server.clone());
+
+    pc.keys.replace(0).unwrap();
+    let told = pc.command(Op::Replace(pc.keys.new_keys().unwrap()), 0).1;
+    replace(&mut pc, &mut m);
+    m.write(&says("after"));
+    let order = pc.command(send(&m), 0).1;
+
+    // The lost PC by itself.
+    assert_eq!(read_all(&lost.keys, &m.tail.log, &m.server), Err(Error::UnknownKey));
+    assert_eq!(lost.hear(&m.running().hello()), Err(Error::UnknownKey));
+    assert_eq!(lost.hear(&Locked::load(m.disk.as_ref().unwrap()).unwrap().words()[1]), Err(Error::UnknownKey));
+    let fake = lost.keys.remove(&m.tail.log, &m.server[1]).unwrap();
+    let begun = read_all(&pc.keys, &m.tail.log, &m.server[..1]).unwrap().1;
+    assert_eq!(pc.keys.read(&m.tail.log, &begun, &fake), Err(Error::Forged), "it has no say in what came later");
+    let mut made_up = lost.keys.log().unwrap();
+    lost.keys.write(&mut made_up, &says("I never said this")).unwrap();
+    assert_eq!(pc.keys.read(&made_up.log, &Mark::default(), &made_up.waiting()[0]), Err(Error::NotClosed));
+
+    // With the old disk as well: the thief's own copy of the bridge, as it was.
+    let locked = Locked::load(&old_disk).unwrap();
+    let Ok(Heard::Locked(ToBridge::Unlock(blob))) = lost.hear(&locked.words()[1]) else { panic!() };
+    let mut thief = locked.open(&blob).unwrap();
+    assert_eq!(pc.hear(&locked.words()[1]), Err(Error::Replaced), "our PCs don't unlock it");
+    for sealed in [told, order] {
+        assert_eq!(thief.take(&sealed, 0), Err(Error::UnknownKey), "what went over the line before");
     }
-    if steps > 1 {
-        m.saved = m.bridge.save(&new.unlock);
-    }
-    if steps > 2 {
-        m.boot = m.boot.settled(&m.bridge);
-    }
+    assert_eq!(pc.hear(&thief.say(Said::Live { about: String::new(), event: Value::Null }, None, 0).unwrap()), Err(Error::Replaced));
+    let file = m.running().lock_file("signal", b"session");
+    assert!(thief.unlock_file("signal", &file).is_err());
+    let mut tail = tail_of(&old_log.0, m.ended);
+    thief.write(&mut tail, &says("forged")).unwrap();
+    assert_eq!(pc.keys.read(&old_log.0, &m.ended, tail.waiting().last().unwrap()), Err(Error::PastEnd));
+
+    // What was there before can still be read.
+    assert_eq!(read_all(&pc.keys, &old_log.0, &old_log.1).unwrap().0, [begin(None), says("before")]);
 }
 
-fn keys_command(pc: &ChatKeys) -> String {
-    pc.command(&Command::new("keys", None, serde_json::to_value(pc.new_keys().unwrap()).unwrap(), NOW)).unwrap()
+#[test]
+fn a_bridge_that_was_broken_into_is_out_once_another_is_paired() {
+    let (mut pc, mut old) = paired();
+    old.write(&says("before"));
+    let mark = read_all(&pc.keys, &old.tail.log, &old.server).unwrap().1;
+    let m = pair(&mut pc);
+    pc.keys.close(End { log: old.tail.log.clone(), at: mark });
+    assert_eq!(read_all(&pc.keys, &old.tail.log, &old.server).unwrap().0, [begin(None), says("before")]);
+    old.write(&says("forged"));
+    assert_eq!(pc.keys.read(&old.tail.log, &mark, old.server.last().unwrap()), Err(Error::PastEnd));
+    // It can count as far as it likes, and say that it's the one that was paired last.
+    let mut hello = serde_json::to_value(old.running().hello()).unwrap();
+    hello["hello"]["bridge"]["n"] = json!(99);
+    assert_eq!(pc.hear(&serde_json::from_value(hello.clone()).unwrap()), Err(Error::Forged));
+    hello["hello"]["bridge"]["paired"] = serde_json::to_value(m.running().hello()).unwrap()["hello"]["set"].clone();
+    assert_eq!(pc.hear(&serde_json::from_value(hello).unwrap()), Err(Error::Forged));
+    let mut another = old.running().log();
+    old.running().write(&mut another, &says("forged")).unwrap();
+    assert_eq!(pc.keys.read(&another.log, &Mark::default(), &another.waiting()[0]), Err(Error::NotClosed));
+    assert_eq!(pc.hear(&old.running().say(Said::Live { about: String::new(), event: Value::Null }, None, 0).unwrap()), Err(Error::Replaced));
+    assert_eq!(pc.hear(&Locked::load(old.disk.as_ref().unwrap()).unwrap().words()[1]), Err(Error::Replaced));
+    assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok());
 }
 
 #[test]
 fn keys_can_be_replaced_wherever_that_stops() {
-    for steps in 0..=3 {
+    for saved in [false, true] {
         let (mut pc, mut m) = paired();
-        let lost = pc.clone();
-        let old = m.bridge.write(&log(), 1, &says("before")).unwrap();
-        let removed = pc.remove(&log(), 2);
-        let (mine, own) = (Log { id: "mine".into(), writer: Writer::Pc }, pc.clone());
-        let uploaded = own.write(&mine, 1, &says("older")).unwrap();
-
-        pc.replace().unwrap();
-        assert!(pc.rev > lost.rev);
+        pc.keys.replace(0).unwrap();
         // Until the bridge has heard, everything goes on as before.
-        assert!(!hear_status(&mut pc, &m));
-        assert!(m.bridge.take(&pc.command(&send()).unwrap(), NOW).is_ok());
+        pc.meet(&mut m).unwrap();
+        assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok());
 
-        switch(&mut m, &keys_command(&pc), steps);
-        m.restart(&pc).unwrap();
-        if steps < 2 {
-            assert!(!hear_status(&mut pc, &m), "it didn't get that far: {steps}");
-            switch(&mut m, &keys_command(&pc), 3);
+        let new = pc.keys.new_keys().unwrap();
+        m.running().renew(&new).unwrap();
+        if saved {
+            m.save();
         }
-        assert!(hear_status(&mut pc, &m));
-        assert!(pc.new_keys().is_none());
-        m.boot = m.boot.settled(&m.bridge);
-        assert_eq!(serde_json::to_value(&m.boot).unwrap()["commands"], json!([pc.public().command]), "nobody else may unlock it");
-        m.restart(&pc).unwrap();
+        // Stopped before anybody heard that it has.
+        m.restart(&mut pc).unwrap();
+        pc.meet(&mut m).unwrap();
+        assert_eq!(pc.keys.new_keys().is_none(), saved);
+        if !saved {
+            replace(&mut pc, &mut m);
+        }
+        assert!(pc.keys.new_keys().is_none());
+        m.restart(&mut pc).unwrap();
+        pc.meet(&mut m).unwrap();
+        assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok());
+    }
+    let (_, m) = paired();
+    let mut other = ChatKeys::new("b2");
+    let mut n = Machine::start(Locked::pair(&other.pair(Token("t".into()), 0)));
+    let mut pc = Pc { keys: other, line: Line::default() };
+    n.unlock(&mut pc).unwrap();
+    pc.meet(&mut n).unwrap();
+    pc.keys.replace(0).unwrap();
+    assert_eq!(m.running().renew(&pc.keys.new_keys().unwrap()), Err(Error::Forged), "another bridge's");
+}
 
-        // The PC that was lost can do nothing any more, and reads nothing new.
-        let new = m.bridge.write(&log(), 3, &says("after")).unwrap();
-        assert_eq!(lost.read(&log(), 3, &new), Err(Error::UnknownKey));
-        assert_eq!(m.bridge.take(&lost.command(&send()).unwrap(), NOW), Err(Error::Forged));
-        assert_eq!(m.restart(&lost), Err(Error::UnknownKey));
-        // The others read everything.
-        assert_eq!(pc.read(&log(), 1, &old), Ok(Read::Record(says("before"))));
-        assert_eq!(pc.read(&log(), 2, &removed), Ok(Read::Removed));
-        assert_eq!(pc.read(&log(), 3, &new), Ok(Read::Record(says("after"))));
-        assert_eq!(pc.read(&mine, 1, &uploaded), Ok(Read::Record(says("older"))));
-        assert!(m.bridge.take(&pc.command(&send()).unwrap(), NOW).is_ok());
+#[test]
+fn losing_another_pc_meanwhile_takes_other_keys_again() {
+    for heard_of_the_first in [false, true] {
+        let (mut pc, mut m) = paired();
+        pc.keys.replace(0).unwrap();
+        let second = pc.clone();
+        let first = pc.keys.new_keys().unwrap();
+        if heard_of_the_first {
+            m.running().renew(&first).unwrap();
+            m.save();
+        }
+        pc.keys.replace(0).unwrap();
+        assert_ne!(pc.keys.new_keys().unwrap(), first);
+        pc.meet(&mut m).unwrap();
+        replace(&mut pc, &mut m);
+        m.write(&says("after"));
+        assert!(pc.keys.new_keys().is_none());
+        assert!(read_all(&pc.keys, &m.tail.log, &m.server).is_ok());
+        assert_eq!(read_all(&second.keys, &m.tail.log, &m.server), Err(Error::UnknownKey));
     }
 }
 
 #[test]
-fn a_bridge_that_lost_its_disk_can_be_paired_again() {
-    // Also half way through replacing the keys.
-    for replacing in [false, true] {
-        let (mut pc, old) = paired();
-        let before = old.bridge.write(&log(), 1, &says("before")).unwrap();
-        if replacing {
-            pc.replace().unwrap();
+fn copies_of_the_keys_can_always_be_put_together() {
+    let (pc, mut m) = paired();
+    let old = pc.keys.clone();
+    // Two PCs make new keys at the same time, and a third starts pairing.
+    let [mut a, mut b, mut c] = [pc.clone(), pc.clone(), pc.clone()];
+    a.keys.replace(0).unwrap();
+    b.keys.replace(0).unwrap();
+    c.keys.pair(Token("t".into()), 0);
+    c.keys.close(m.tail.end());
+    let all = [&a.keys, &b.keys, &c.keys, &old];
+    let mut results = vec![];
+    for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2], [2, 0, 3, 1]] {
+        let mut k = all[order[0]].clone();
+        for i in &order[1..] {
+            k.merge(&sent(all[*i])).unwrap();
         }
-        let code = pc.pair("token 2");
-        assert_eq!(pc.replace(), Err(Error::NotPaired), "the code has the keys in it");
-        let mut m = start(&mut pc, &code);
-        assert!(m.bridge.take(&pc.command(&send()).unwrap(), NOW).is_ok(), "before its first status");
-        assert!(hear_status(&mut pc, &m));
-        assert!(m.bridge.take(&pc.command(&send()).unwrap(), NOW).is_ok());
-        m.restart(&pc).unwrap();
-        assert_eq!(pc.read(&log(), 1, &before), Ok(Read::Record(says("before"))));
-        assert_eq!(pc.hear(&old.bridge.say(&Said::Status(old.status())).unwrap()), Err(Error::Forged), "the old one");
+        results.push(k);
+    }
+    assert!(results.windows(2).all(|w| w[0] == w[1]), "in whatever order");
+    let mut again = results[0].clone();
+    again.merge(&results[0]).unwrap();
+    assert_eq!(again, results[0]);
+    assert!(again.merge(&ChatKeys::new("b2")).is_err());
+
+    // The bridge heard of one before they were. Nothing's lost: what it writes can be read.
+    m.running().renew(&a.keys.new_keys().unwrap()).unwrap();
+    m.save();
+    b.keys = results[0].clone();
+    b.meet(&mut m).unwrap();
+    m.begin_after(Some(m.tail.end()));
+    assert!(read_all(&b.keys, &m.tail.log, &m.server).is_ok());
+
+    // An old copy from the server takes nothing away.
+    let now = b.keys.clone();
+    b.keys.merge(&old).unwrap();
+    assert_eq!(b.keys, now);
+}
+
+#[test]
+fn what_a_newer_version_added_is_kept() {
+    let (pc, _) = paired();
+    let mut v = serde_json::to_value(&pc.keys).unwrap();
+    v["added"] = json!("later");
+    v["sets"][0]["added"] = json!({ "a": 1 });
+    let newer: ChatKeys = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&newer).unwrap(), v);
+    let mut old = pc.keys.clone();
+    old.merge(&newer).unwrap();
+    assert_eq!(old, newer);
+}
+
+#[test]
+fn secrets_dont_show_in_debug_output() {
+    let (mut pc, m) = paired();
+    pc.keys.replace(0).unwrap();
+    let new = pc.keys.new_keys().unwrap();
+    let c = m.running().take(&pc.command(Op::Replace(new.clone()), 0).1, 0).unwrap();
+    let code = pc.keys.pair(Token("TOKEN".into()), 0);
+    let shown = format!("{c:?} {code:?} {:?}", pc.keys);
+    let v = serde_json::to_value(&new).unwrap();
+    for secret in [v["unlock"].as_str().unwrap(), v["code"]["secret"].as_str().unwrap(), "TOKEN"] {
+        assert!(!shown.contains(secret));
+    }
+}
+
+/// Everything at random, with a server that loses messages and puts back old copies of the keys,
+/// a bridge that's stopped at any moment, and PCs that make new keys whenever they like. In the
+/// end they have to get along, and everything that was written has to be there.
+fn whatever_happens(seeds: std::ops::RangeInclusive<u64>) {
+    for seed in seeds {
+        let mut dice = Dice(seed);
+        let (first, mut m) = paired();
+        let mut pcs = [first.clone(), first.clone(), first.clone()];
+        let mut copies = vec![first.keys.clone()];
+        let mut logs: Vec<(FromBridge, LogId, Vec<Entry>, usize)> = vec![];
+        let mut count = 1;
+        for now in 0..60 {
+            let i = dice.roll(3);
+            match dice.roll(9) {
+                0 => pcs[i].keys.replace(now).unwrap(),
+                1 => {
+                    pcs[i].keys.pair(Token("t".into()), now);
+                }
+                // The server has its copy, or an older one. New keys go there before they're used.
+                2 | 3 => {
+                    let from = if dice.roll(4) == 0 { dice.roll(copies.len()) } else { copies.len() - 1 };
+                    sync(&mut pcs[i], &mut copies, from);
+                }
+                4 => drop(m.restart(&mut pcs[i])),
+                5 => drop(pcs[i].meet(&mut m)),
+                6 => {
+                    sync(&mut pcs[i], &mut copies, usize::MAX);
+                    if let Some(new) = pcs[i].keys.new_keys()
+                        && let Ok((_, sealed)) = pcs[i].line.command(&pcs[i].keys, Op::Replace(new), 0)
+                        && m.runs()
+                        && let Ok(c) = m.take(&sealed)
+                        && let Op::Replace(new) = c.op
+                    {
+                        m.running().renew(&new).unwrap();
+                        // Stopped before it was saved, now and then.
+                        if dice.roll(3) > 0 {
+                            let hello = m.hello();
+                            m.save();
+                            let ended = m.tail.end();
+                            logs.push((hello, ended.log.clone(), std::mem::take(&mut m.server), count));
+                            m.begin_after(Some(ended));
+                            count = 1;
+                        } else {
+                            m.stop();
+                        }
+                    }
+                }
+                // The bridge has lost its disk, or the user starts over.
+                7 if dice.roll(3) == 0 => {
+                    sync(&mut pcs[i], &mut copies, usize::MAX);
+                    let code = pcs[i].keys.pair(Token("t".into()), now);
+                    sync(&mut pcs[i], &mut copies, usize::MAX);
+                    pcs[i].keys.close(m.tail.end());
+                    logs.push((m.hello(), m.tail.log.clone(), std::mem::take(&mut m.server), count));
+                    m = Machine::start(Locked::pair(&code));
+                    m.unlock(&mut pcs[i]).unwrap();
+                    pcs[i].meet(&mut m).unwrap();
+                    m.begin_after(None);
+                    count = 1;
+                }
+                _ if m.runs() => {
+                    m.write(&says("x"));
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        // Now everybody gets through.
+        for _ in 0..2 {
+            for pc in &mut pcs {
+                sync(pc, &mut copies, usize::MAX);
+            }
+        }
+        for pc in &mut pcs {
+            m.restart(pc).unwrap_or_else(|e| panic!("seed {seed}: locked out: {e}"));
+            pc.meet(&mut m).unwrap_or_else(|e| panic!("seed {seed}: can't talk: {e}"));
+            assert!(m.running().take(&pc.command(send(&m), 0).1, 0).is_ok(), "seed {seed}");
+        }
+        let pc = &mut pcs[0];
+        logs.push((m.hello(), m.tail.log.clone(), m.server.clone(), count));
+        for (hello, log, server, count) in logs.iter().rev() {
+            pc.hear(hello).unwrap();
+            let (read, _) = read_all(&pc.keys, log, server).unwrap_or_else(|e| panic!("seed {seed}: unreadable: {e}"));
+            assert_eq!(read.len(), *count, "seed {seed}");
+            let Event::Begin { after, .. } = &read[0].event else { panic!("seed {seed}") };
+            after.iter().for_each(|end| pc.keys.close(end.clone()));
+        }
     }
 }
 
 #[test]
-fn pairing_can_be_started_over() {
-    let mut pc = ChatKeys::generate("b1");
-    let first = pc.pair("token");
-    pc.greet(&Bridge::pair(&first).2).unwrap();
-    let second = pc.pair("token 2");
-    assert_eq!(pc.greet(&Bridge::pair(&first).2), Err(Error::Forged), "the code before");
-    let m = start(&mut pc, &second);
-    assert!(hear_status(&mut pc, &m));
-    assert_eq!(serde_json::to_value(&pc).unwrap()["bridges"].as_array().unwrap().len(), 1);
+fn whatever_happens_nobody_is_locked_out_and_nothing_is_lost() {
+    // Side by side, as they take a while.
+    std::thread::scope(|all| {
+        for n in 0..4 {
+            all.spawn(move || whatever_happens(n * 50 + 1..=n * 50 + 50));
+        }
+    });
 }
 
-/// Something of every kind, as version 1 wrote it. Logs are kept for years, so whatever changes,
-/// this has to open. The keys in it are made up and used for nothing else.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Sample {
-    master: Key,
-    chat_keys: String,
-    record: Entry,
-    removed: Entry,
-    unlock: Key,
-    boot: Boot,
-    saved: String,
-    command: String,
-    said: String,
-}
-
-const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/v1.json");
-
-/// Only for a new version, which gets a file of its own: `cargo test -- --ignored`.
-#[test]
-#[ignore = "writes the sample"]
-fn write_the_sample() {
-    assert!(!std::fs::exists(SAMPLE).unwrap(), "what's there has to stay as it is");
-    let (pc, m) = paired();
-    let master = Key::generate();
-    let sample = Sample {
-        chat_keys: pc.wrap(&master),
-        record: m.bridge.write(&log(), 1, &says("hi")).unwrap(),
-        removed: pc.remove(&log(), 2),
-        unlock: serde_json::from_value(serde_json::to_value(&pc).unwrap()["unlock"].clone()).unwrap(),
-        saved: serde_json::to_string(&m.saved).unwrap(),
-        command: pc.command(&send()).unwrap(),
-        said: m.bridge.say(&Said::Answer { to: "c1".into(), result: Err("offline".into()) }).unwrap(),
-        boot: m.boot,
-        master,
-    };
-    std::fs::write(SAMPLE, serde_json::to_string_pretty(&sample).unwrap() + "\n").unwrap();
-}
-
-#[test]
-fn what_version_1_wrote_still_opens() {
-    let s: Sample = serde_json::from_str(&std::fs::read_to_string(SAMPLE).unwrap()).unwrap();
-    let pc = ChatKeys::unwrap("b1", &s.master, &s.chat_keys).unwrap();
-    assert_eq!(pc.read(&log(), 1, &s.record), Ok(Read::Record(says("hi"))));
-    assert_eq!(pc.read(&log(), 2, &s.removed), Ok(Read::Removed));
-    assert_eq!(pc.hear(&s.said), Ok(Said::Answer { to: "c1".into(), result: Err("offline".into()) }));
-    let mut bridge = Bridge::open(&s.boot, &s.unlock, &serde_json::from_str::<Vec<u8>>(&s.saved).unwrap()).unwrap();
-    assert_eq!(bridge.take(&s.command, NOW).unwrap().op, "send");
+/// Merge with the server's copy and upload the result.
+fn sync(pc: &mut Pc, copies: &mut Vec<ChatKeys>, from: usize) {
+    let from = from.min(copies.len() - 1);
+    pc.keys.merge(&copies[from]).unwrap();
+    if pc.keys != copies[from] {
+        copies.push(pc.keys.clone());
+    }
 }

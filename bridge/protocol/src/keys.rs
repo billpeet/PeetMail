@@ -87,7 +87,7 @@ macro_rules! public {
 }
 
 /// Which key something was made for: the start of the key's SHA-256.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KeyId(pub(crate) [u8; 16]);
 
 impl KeyId {
@@ -110,11 +110,78 @@ impl<'de> Deserialize<'de> for KeyId {
     }
 }
 
+/// The SHA-256 of an entry in a log, by which the next one names it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hash([u8; 32]);
+
+bytes32!(Hash);
+
+impl Hash {
+    pub(crate) fn of(text: &[u8]) -> Self {
+        Self(digest::digest(&digest::SHA256, text).as_ref().try_into().expect("a SHA-256 is 32 bytes"))
+    }
+
+    pub(crate) fn from_bytes(raw: [u8; 32]) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// What gets the bridge in at the sync server. Text, but as secret as a key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Token(pub String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
 secret!(Key);
-secret!(BoxSecret);
-secret!(SignSecret);
 public!(BoxPublic);
 public!(SignPublic);
+
+/// A secret key that has a public half, which is worked out once.
+macro_rules! pair {
+    ($name:ident, $public:ident) => {
+        #[derive(Clone, PartialEq, Eq)]
+        pub struct $name {
+            raw: Key,
+            public: $public,
+        }
+
+        impl $name {
+            pub fn public(&self) -> $public {
+                self.public
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($name), "(..)"))
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                self.raw.serialize(s)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                Key::deserialize(d).map(Self::of)
+            }
+        }
+    };
+}
+
+pair!(BoxSecret, BoxPublic);
+pair!(SignSecret, SignPublic);
 
 /// For encrypting and for MACs, by whoever has it.
 impl Key {
@@ -140,42 +207,45 @@ impl Key {
         encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]), text).as_ref())
     }
 
-    pub(crate) fn check_mac(&self, text: &[u8], mac: &str) -> Result<()> {
-        hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, &self.0[..]), text, &decode(mac)?).map_err(|_| Error::Forged)
-    }
 }
 
 /// For reading what was encrypted to its public half.
 impl BoxSecret {
     pub fn generate() -> Self {
-        Self(Zeroizing::new(X25519HkdfSha256::gen_keypair().0.to_bytes().into()))
+        Self::of(Key::generate())
+    }
+
+    fn of(raw: Key) -> Self {
+        let public = BoxPublic(X25519HkdfSha256::sk_to_pk(&Self::secret(&raw)).to_bytes().into());
+        Self { raw, public }
+    }
+
+    fn secret(raw: &Key) -> <X25519HkdfSha256 as Kem>::PrivateKey {
+        Deserializable::from_bytes(raw.bytes()).expect("any 32 bytes are an X25519 key")
     }
 
     pub(crate) fn hpke(&self) -> <X25519HkdfSha256 as Kem>::PrivateKey {
-        Deserializable::from_bytes(&self.0[..]).expect("any 32 bytes are an X25519 key")
-    }
-
-    pub fn public(&self) -> BoxPublic {
-        BoxPublic(X25519HkdfSha256::sk_to_pk(&self.hpke()).to_bytes().into())
+        Self::secret(&self.raw)
     }
 }
 
 /// For showing who something is from.
 impl SignSecret {
     pub fn generate() -> Self {
-        Self(random().into())
+        Self::of(Key::generate())
     }
 
-    fn pair(&self) -> Ed25519KeyPair {
-        Ed25519KeyPair::from_seed_unchecked(&self.0[..]).expect("any 32 bytes are an Ed25519 seed")
+    fn of(raw: Key) -> Self {
+        let public = SignPublic(Self::pair(&raw).public_key().as_ref().try_into().expect("an Ed25519 key is 32 bytes"));
+        Self { raw, public }
     }
 
-    pub fn public(&self) -> SignPublic {
-        SignPublic(self.pair().public_key().as_ref().try_into().expect("an Ed25519 key is 32 bytes"))
+    fn pair(raw: &Key) -> Ed25519KeyPair {
+        Ed25519KeyPair::from_seed_unchecked(raw.bytes()).expect("any 32 bytes are an Ed25519 seed")
     }
 
     pub(crate) fn sign(&self, text: &[u8]) -> [u8; 64] {
-        self.pair().sign(text).as_ref().try_into().expect("an Ed25519 signature is 64 bytes")
+        Self::pair(&self.raw).sign(text).as_ref().try_into().expect("an Ed25519 signature is 64 bytes")
     }
 }
 

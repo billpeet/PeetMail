@@ -8,12 +8,17 @@
 //! - `keys`: the kinds of key there are.
 //! - `envelope`: how a message is encrypted and signed.
 //! - `log`: the numbered records of an account's messages.
-//! - `say`: commands to the bridge, and what it answers.
-//! - `chat_keys`: everything the PCs know, and replacing it.
-//! - `bridge`: what the bridge itself knows.
-//! - `pairing`: how the bridge and the PCs get each other's keys.
-//! - `unlock`: how a bridge that has restarted gets at its own files.
 //! - `file`: pictures and other files.
+//! - `say`: commands to the bridge, and what it says.
+//! - `bridge`: the bridge's side of it all.
+//! - `chat_keys`: what the PCs know, all of them the same.
+//! - `line`: one PC's conversation with the bridge.
+//!
+//! The PCs and the bridge have a **set** of keys between them: each makes its own half. Keys are
+//! only ever replaced as a set, by making another. That goes the same way each time: a PC gives
+//! the bridge a `Code` with its public keys and a secret, and the bridge answers with its own
+//! and a MAC made with that secret (`Hello`). The first time, and after the bridge has lost its
+//! disk, the user carries the code there. Otherwise it goes along in a command.
 
 mod envelope;
 mod json;
@@ -22,10 +27,12 @@ pub mod bridge;
 pub mod chat_keys;
 pub mod file;
 pub mod keys;
+pub mod line;
 pub mod log;
-pub mod pairing;
 pub mod say;
-pub mod unlock;
+
+#[cfg(test)]
+mod sample;
 
 /// The version both sides have to agree on.
 pub const PROTOCOL: u32 = 1;
@@ -35,9 +42,13 @@ pub enum Error {
     /// Changed on the way, made by somebody else, or meant for another place.
     #[error("it isn't genuine")]
     Forged,
-    /// Genuine as far as can be told, but for a key that isn't here.
-    #[error("it's for a key that isn't here")]
+    /// It names a key that isn't here. Another PC may have made new ones: get the chat keys from
+    /// the server, and `merge` them.
+    #[error("it's for or from a key that isn't here")]
     UnknownKey,
+    /// Said with keys that have been replaced since.
+    #[error("it's from keys that were replaced")]
+    Replaced,
     /// Not in a shape this version knows.
     #[error("it can't be understood")]
     Garbled,
@@ -46,17 +57,29 @@ pub enum Error {
     /// A record isn't the one that comes next.
     #[error("record {expected} should be next, not {got}")]
     Gap { expected: u64, got: u64 },
+    /// A record doesn't follow on the one before: the server has shown somebody something else.
+    #[error("it doesn't follow on what came before")]
+    Split,
+    /// The log was closed before this record.
+    #[error("it's past the end of its log")]
+    PastEnd,
+    /// The log should be closed, and it isn't known yet where. `ChatKeys::close` says so.
+    #[error("it isn't known where this log ends")]
+    NotClosed,
     #[error("it's too big")]
     TooBig,
     /// A command that came after its time.
     #[error("it came too late")]
     Late,
-    /// A command that was here before.
+    /// Something that was here before.
     #[error("it was here before")]
     Again,
-    /// Nobody is pairing a bridge, or none is paired.
+    /// No bridge is paired.
     #[error("there's no bridge to do this with")]
     NotPaired,
+    /// The bridge hasn't been heard yet.
+    #[error("the bridge isn't there")]
+    Away,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

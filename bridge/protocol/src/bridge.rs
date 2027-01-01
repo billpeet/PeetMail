@@ -1,120 +1,260 @@
-//! What the bridge itself knows. `Bridge` is its secrets, in a file encrypted with the unlock
-//! key. `Boot` is the little it needs before that, in a file that isn't.
+//! The bridge's side. It starts out `Locked`, and a PC makes it `Running`.
+//!
+//! All it has to remember is in one file (`Running::save`), to be replaced in one go: what it
+//! needs to ask for the unlock key as it is, and the rest encrypted with that key. One file, so
+//! that there's no moment at which one half is newer than the other.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::chat_keys::{NewKeys, PcsPublic};
 use crate::envelope::{self, Place};
-use crate::keys::{BoxPublic, BoxSecret, Key, KeyId, SignPublic, SignSecret};
-use crate::log::{Entry, Log, Record, Writer};
-use crate::say::{self, Command, Ledger, Said};
+use crate::keys::{BoxSecret, Key, KeyId, SignPublic, SignSecret, Token, decode, encode};
+use crate::log::{Record, Tail};
+use crate::say::{self, BridgePublic, Code, Command, FromBridge, Hello, Known, NewKeys, Notice, PcsPublic, Said, Saying, ToBridge, Unlock};
 use crate::{Error, Result, json};
 
-/// What the PCs know of the bridge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BridgePublic {
-    pub record: SignPublic,
-    pub inbox: BoxPublic,
-    pub boot: SignPublic,
+const START: &str = "peetmail-bridge-";
+/// No command holds for longer than this, so the bridge needn't remember them for ever.
+const MOST_MS: i64 = 10 * 60_000;
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{START}{}", encode(&json::write(self)))
+    }
+}
+
+impl FromStr for Code {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        json::read(&decode(text.trim().strip_prefix(START).ok_or(Error::Garbled)?)?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Bridge {
-    pub(crate) id: String,
-    pub(crate) record: SignSecret,
-    pub(crate) inbox: BoxSecret,
-    pub(crate) pcs: PcsPublic,
-    /// Encrypts its other files. It stays the same when the unlock key is replaced, so that
-    /// only changes one file.
-    pub(crate) files: Key,
-    pub(crate) had: Ledger,
+struct Secrets {
+    record: SignSecret,
+    pcs: PcsPublic,
+    /// For its other files. The newest first: each set of keys brings another.
+    files: Vec<Key>,
+    pairing: Pairing,
 }
 
-/// Not encrypted. Whoever has it can ask to be unlocked, if they can reach the server as the
+/// The code the user gave it. Later sets come in commands, and it counts them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Pairing {
+    set: KeyId,
+    secret: Key,
+    n: u64,
+}
+
+/// Not encrypted. Whoever has it can ask to be unlocked, if they can get at the server as the
 /// bridge does.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Boot {
-    pub(crate) bridge: String,
-    pub(crate) key: SignSecret,
-    /// Who may unlock it. Two while the keys are being replaced.
-    pub(crate) commands: Vec<SignPublic>,
+struct Boot {
+    bridge: String,
+    key: SignSecret,
+    /// Who may unlock it.
+    command: SignPublic,
+    hello: Hello,
+    token: Option<Token>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    boot: Boot,
+    /// The id of the unlock key.
+    needs: KeyId,
+    secrets: String,
+}
+
+enum Rest {
+    /// Just made, and not saved anywhere.
+    New(Box<Secrets>),
+    Saved { needs: KeyId, secrets: String },
 }
 
 fn secrets(bridge: &str) -> Place {
     Place::new("bridge secrets").and(bridge.as_bytes())
 }
 
-/// Which unlock key a file of secrets needs.
-pub(crate) fn needs(saved: &[u8]) -> Result<(KeyId, &[u8])> {
-    let (id, rest) = saved.split_first_chunk().ok_or(Error::Garbled)?;
-    Ok((KeyId(*id), rest))
+/// The bridge's half of a new set.
+fn answer(code: &Code, pairing: Pairing, token: Option<Token>, mut files: Vec<Key>) -> (Boot, Secrets) {
+    let (record, boot) = (SignSecret::generate(), SignSecret::generate());
+    let keys = BridgePublic { record: record.public(), boot: boot.public() };
+    let known = Known { keys, paired: pairing.set, n: pairing.n };
+    let hello = say::hello(&code.bridge, &code.pcs.log.id(), &known, &pairing.secret, &code.secret);
+    files.insert(0, Key::generate());
+    (Boot { bridge: code.bridge.clone(), key: boot, command: code.pcs.command, hello, token }, Secrets { record, pcs: code.pcs, files, pairing })
 }
 
-impl Bridge {
-    /// For the disk: the id of the unlock key, then everything encrypted with it.
-    pub fn save(&self, unlock: &Key) -> Vec<u8> {
-        [&unlock.id().0[..], &envelope::lock(&secrets(&self.id), unlock, &json::write(self))].concat()
+/// A bridge that has started. It makes a key pair in memory for as long as it runs, so what the
+/// PCs send it is of no use to whoever gets at its disk later.
+pub struct Locked {
+    boot: Boot,
+    rest: Rest,
+    session: BoxSecret,
+}
+
+impl Locked {
+    /// A bridge without a file, with the code the user gave it. If it's stopped before it's
+    /// unlocked and saved, it does this again.
+    pub fn pair(code: &Code) -> Self {
+        let pairing = Pairing { set: code.pcs.log.id(), secret: code.secret.clone(), n: 1 };
+        let (boot, new) = answer(code, pairing, code.token.clone(), vec![]);
+        Self { boot, rest: Rest::New(Box::new(new)), session: BoxSecret::generate() }
     }
 
-    pub fn open(boot: &Boot, unlock: &Key, saved: &[u8]) -> Result<Self> {
-        let (id, rest) = needs(saved)?;
-        if id != unlock.id() {
-            return Err(Error::UnknownKey);
-        }
-        json::read(&envelope::unlock(&secrets(&boot.bridge), unlock, rest)?)
+    /// `saved` is what `Running::save` made.
+    pub fn load(saved: &[u8]) -> Result<Self> {
+        Self::with(saved, BoxSecret::generate())
+    }
+
+    pub(crate) fn with(saved: &[u8], session: BoxSecret) -> Result<Self> {
+        let Saved { boot, needs, secrets } = json::read(saved)?;
+        Ok(Self { boot, rest: Rest::Saved { needs, secrets }, session })
+    }
+
+    /// What gets it in at the server.
+    pub fn token(&self) -> Option<&Token> {
+        self.boot.token.as_ref()
+    }
+
+    /// What it says when it starts and whenever it's asked.
+    pub fn words(&self) -> [FromBridge; 2] {
+        let needs = match &self.rest {
+            Rest::New(_) => None,
+            Rest::Saved { needs, .. } => Some(*needs),
+        };
+        let session = self.session.public();
+        let signature = encode(&self.boot.key.sign(say::locked(&self.boot.bridge, &session, needs).bytes()));
+        [FromBridge::Hello(self.boot.hello.clone()), FromBridge::Locked(Notice { by: self.boot.key.public().id(), session, needs, signature })]
+    }
+
+    /// Takes a PC's answer. After an error, go on waiting for another. `save` it before it says
+    /// or does anything.
+    pub fn open(&self, unlock: &str) -> Result<Running> {
+        let session = self.session.public();
+        let text = envelope::open(&say::unlock(&self.boot.bridge, &session), &self.session, &self.boot.command, unlock)?;
+        let Unlock { key } = json::read(&text)?;
+        let secrets = match &self.rest {
+            Rest::New(new) => (**new).clone(),
+            Rest::Saved { needs, .. } if *needs != key.id() => return Err(Error::UnknownKey),
+            Rest::Saved { secrets: blob, .. } => json::read(&envelope::unlock(&secrets(&self.boot.bridge), &key, &decode(blob)?)?)?,
+        };
+        Ok(Running { boot: self.boot.clone(), secrets, unlock: key, session: self.session.clone(), n: 0, had: HashMap::new() })
+    }
+}
+
+/// A bridge that's unlocked.
+///
+/// `now` is the same everywhere: milliseconds since it started, from a clock that nobody can
+/// put forward or back.
+pub struct Running {
+    boot: Boot,
+    secrets: Secrets,
+    unlock: Key,
+    session: BoxSecret,
+    n: u64,
+    /// The commands it has had, until they're over. Not saved: after a restart nobody can play
+    /// them again, as they were for another session.
+    had: HashMap<String, i64>,
+}
+
+impl Running {
+    /// Everything it has to remember. Put it where the last one was in one go.
+    pub fn save(&self) -> Vec<u8> {
+        let secrets = encode(&envelope::lock(&secrets(&self.boot.bridge), &self.unlock, &json::write(&self.secrets)));
+        json::write(&Saved { boot: self.boot.clone(), needs: self.unlock.id(), secrets }).to_vec()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> &BoxSecret {
+        &self.session
+    }
+
+    pub fn token(&self) -> Option<&Token> {
+        self.boot.token.as_ref()
+    }
+
+    /// `save` it before using the new one.
+    pub fn set_token(&mut self, token: Token) {
+        self.boot.token = Some(token);
     }
 
     /// Encrypts another of its files. `name` is part of it, so they can't be swapped.
     pub fn lock_file(&self, name: &str, data: &[u8]) -> Vec<u8> {
-        envelope::lock(&Place::new("bridge file").and(self.id.as_bytes()).and(name.as_bytes()), &self.files, data)
+        envelope::lock(&self.file(name), &self.secrets.files[0], data)
     }
 
     pub fn unlock_file(&self, name: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        envelope::unlock(&Place::new("bridge file").and(self.id.as_bytes()).and(name.as_bytes()), &self.files, blob)
+        let all = self.secrets.files.iter().map(|k| envelope::unlock(&self.file(name), k, blob));
+        all.reduce(|a, b| a.or(b)).unwrap_or(Err(Error::UnknownKey))
     }
 
-    /// For `Status`: the log key it encrypts to.
-    pub fn log_key(&self) -> KeyId {
-        self.pcs.log.id()
+    /// Lets go of the keys to files from before the last `renew`, once all have been locked again.
+    pub fn forget_old_files(&mut self) {
+        self.secrets.files.truncate(1);
     }
 
-    pub fn write(&self, log: &Log, seq: u64, record: &Record) -> Result<Entry> {
-        if log.writer != Writer::Bridge {
+    fn file(&self, name: &str) -> Place {
+        Place::new("bridge file").and(self.boot.bridge.as_bytes()).and(name.as_bytes())
+    }
+
+    /// Starts a log. Its first record has to be `Event::Begin`.
+    pub fn log(&self) -> Tail {
+        Tail::new(&self.secrets.record.public())
+    }
+
+    /// Adds to a log it started with the keys it has now. See `Tail` for what to do next.
+    pub fn write(&self, tail: &mut Tail, record: &Record) -> Result<()> {
+        if tail.log.by()? != self.secrets.record.public().id() {
+            return Err(Error::Replaced);
+        }
+        tail.write(record, &self.secrets.pcs.log, &self.secrets.record)
+    }
+
+    /// `asked` is what came with `ToBridge::Ask`, which a status answers.
+    pub fn say(&mut self, said: Said, asked: Option<&str>, now: i64) -> Result<FromBridge> {
+        self.n += 1;
+        let saying = Saying { session: self.session.public(), n: self.n, now, asked: asked.map(Into::into), said };
+        envelope::seal(&say::said(&self.boot.bridge), &self.secrets.pcs.log, &self.secrets.record, &json::write(&saying)).map(FromBridge::Said)
+    }
+
+    /// Goes before a status: a PC that has never heard of this bridge's keys learns them by it.
+    pub fn hello(&self) -> FromBridge {
+        FromBridge::Hello(self.boot.hello.clone())
+    }
+
+    /// A command to carry out.
+    pub fn take(&mut self, command: &ToBridge, now: i64) -> Result<Command> {
+        let ToBridge::Command(blob) = command else { return Err(Error::Garbled) };
+        let c: Command = json::read(&envelope::open(&say::command(&self.boot.bridge), &self.session, &self.secrets.pcs.command, blob)?)?;
+        // One that holds too long is as wrong as one that's over.
+        if c.until < now || c.until > now.saturating_add(MOST_MS) {
+            return Err(Error::Late);
+        }
+        self.had.retain(|_, until| *until >= now);
+        match self.had.insert(c.id.clone(), c.until) {
+            Some(_) => Err(Error::Again),
+            None => Ok(c),
+        }
+    }
+
+    /// Goes over to another set of keys, all its own included. Then, in this order: `save` it,
+    /// say `hello` and a status, and go on in a new log for every account, which begins with the
+    /// `end` of the one before. If it stops before it's saved, nothing has happened.
+    pub fn renew(&mut self, new: &NewKeys) -> Result<()> {
+        if new.code.bridge != self.boot.bridge {
             return Err(Error::Forged);
         }
-        log.seal(seq, record, &self.pcs.log, &self.record)
-    }
-
-    /// Whether the bridge wrote this itself. After a crash the server can be ahead of what the
-    /// bridge remembers, and that's how it knows that it's right.
-    pub fn wrote(&self, log: &Log, entry: &Entry) -> bool {
-        log.writer == Writer::Bridge && log.sealed_by(entry, &self.record.public())
-    }
-
-    pub fn say(&self, said: &Said) -> Result<String> {
-        say::seal_said(&self.id, said, &self.pcs.log, &self.record)
-    }
-
-    /// A command to carry out. Save the bridge (`save`) before doing so: if it was stopped half
-    /// way, it mustn't take the same one again.
-    pub fn take(&mut self, blob: &str, now: i64) -> Result<Command> {
-        let c = say::open_command(&self.id, blob, &self.inbox, &self.pcs.command)?;
-        self.had.take(&c, now)?;
-        Ok(c)
-    }
-
-    /// Goes over to new keys. Save in this order, so that it can be unlocked wherever it stops:
-    /// what this returns, then the bridge with the new unlock key, then `Boot::settled`.
-    pub fn switch(&mut self, boot: &Boot, new: &NewKeys) -> Boot {
-        let old = std::mem::replace(&mut self.pcs, new.pcs);
-        Boot { commands: vec![new.pcs.command, old.command], ..boot.clone() }
-    }
-}
-
-impl Boot {
-    /// Once the secrets are saved, only the PCs they name may unlock it.
-    pub fn settled(&self, bridge: &Bridge) -> Self {
-        Self { commands: vec![bridge.pcs.command], ..self.clone() }
+        let pairing = Pairing { n: self.secrets.pairing.n + 1, ..self.secrets.pairing.clone() };
+        (self.boot, self.secrets) = answer(&new.code, pairing, self.boot.token.clone(), self.secrets.files.clone());
+        self.unlock = new.unlock.clone();
+        Ok(())
     }
 }
