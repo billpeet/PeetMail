@@ -15,6 +15,7 @@ beforeAll(async () => {
     allowRegister: [],
     clientIds: { microsoft: [TEST_MS_APP], google: [TEST_GOOGLE_APP] },
     discoveryUrls: issuer.discoveryUrls,
+    bridgePort: null,
   };
 });
 afterAll(() => issuer.close());

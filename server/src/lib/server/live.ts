@@ -14,16 +14,20 @@ const PER_DEVICE = 5;
 const BACKLOG = 1000;
 
 type Stream = { userId: number; deviceId: number; send: (text: string) => void; close: () => void };
-type User = { count: number; log: { n: number; event: LiveEvent }[] };
+type User<Event> = { count: number; log: { n: number; event: Event }[] };
 
-export function createLive() {
+export function createLive<Event extends { type: string } = LiveEvent>(changed: (who: { userId: number; deviceId: number }, connected: boolean) => void = () => {}) {
   // Ids from before a restart mean nothing after it.
   const run = randomBytes(6).toString("hex");
-  const users = new Map<number, User>();
+  const users = new Map<number, User<Event>>();
   const streams = new Set<Stream>();
 
   const user = (id: number) => users.get(id) ?? users.set(id, { count: 0, log: [] }).get(id)!;
-  const frame = (event: LiveEvent, n?: number) => `${n === undefined ? "" : `id: ${run}-${n}\n`}data: ${JSON.stringify(event)}\n\n`;
+  const frame = (event: Event | { type: "gap" } | { type: "ready" }, n?: number) => `${n === undefined ? "" : `id: ${run}-${n}\n`}data: ${JSON.stringify(event)}\n\n`;
+
+  function gone(s: Stream) {
+    if (![...streams].some((o) => o.deviceId === s.deviceId)) changed(s, false);
+  }
 
   function close(which: (s: Stream) => boolean) {
     for (const s of [...streams].filter(which)) s.close();
@@ -33,12 +37,21 @@ export function createLive() {
     close,
 
     /** Tells the user's devices, and those that come back later. */
-    say(userId: number, event: LiveEvent) {
+    say(userId: number, event: Event) {
       const u = user(userId);
       u.log.push({ n: ++u.count, event });
       if (u.log.length > REMEMBER) u.log.shift();
       for (const s of streams) if (s.userId === userId) s.send(frame(event, u.count));
     },
+
+    /** Tells those of the user's devices that are listening, and nobody later. Returns whether any were. */
+    pass(userId: number, event: Event, to: (deviceId: number) => boolean = () => true): boolean {
+      const now = [...streams].filter((s) => s.userId === userId && to(s.deviceId));
+      for (const s of now) s.send(frame(event));
+      return now.length > 0;
+    },
+
+    listening: (deviceId: number) => [...streams].some((s) => s.deviceId === deviceId),
 
     listen({ userId, deviceId }: { userId: number; deviceId: number }, lastId: string | null): ReadableStream<Uint8Array> {
       const text = new TextEncoder();
@@ -56,12 +69,16 @@ export function createLive() {
             },
             close() {
               clearInterval(beat);
-              if (streams.delete(this)) controller.close();
+              if (!streams.delete(this)) return;
+              controller.close();
+              gone(this);
             },
           };
           const mine = [...streams].filter((s) => s.deviceId === deviceId);
           for (const s of mine.slice(0, Math.max(0, mine.length + 1 - PER_DEVICE))) s.close();
+          const first = ![...streams].some((s) => s.deviceId === deviceId);
           streams.add(stream);
+          if (first) changed(stream, true);
 
           const u = user(userId);
           const [, from, n] = lastId?.match(/^(\w+)-(\d+)$/) ?? [];
@@ -71,7 +88,7 @@ export function createLive() {
           stream.send(hello + frame({ type: "ready" }, u.count));
         },
         cancel() {
-          streams.delete(stream);
+          if (streams.delete(stream)) gone(stream);
           stream.close();
         },
       });

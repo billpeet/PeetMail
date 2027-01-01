@@ -22,6 +22,7 @@ import {
   type SessionRequest,
 } from "#lib/protocol.js";
 import type { Config, RegisterRule } from "./config.js";
+import { createBridging } from "./bridging.js";
 import type { Db } from "./db.js";
 import { SyncError } from "./errors.js";
 import { createLive } from "./live.js";
@@ -33,9 +34,22 @@ export type Auth = { userId: number; deviceId: number };
 
 const TOKEN_PREFIX = "pmd_";
 /** Don't rewrite last_seen_at on every request. */
-const SEEN_EVERY_MS = 5 * 60 * 1000;
+export const SEEN_EVERY_MS = 5 * 60 * 1000;
 
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
+
+function newToken() {
+  const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
+  return { token, tokenHash: hash(token) };
+}
+
+/** The hash of the token in an Authorization header. */
+function bearer(header: string | null): string {
+  const token = header?.match(/^Bearer\s+(\S+)$/i)?.[1];
+  if (!token?.startsWith(TOKEN_PREFIX)) throw new SyncError(401, "unauthorized", "Sign in to sync first.");
+  return hash(token);
+}
+
 const nowIso = (now: number) => new Date(now).toISOString();
 
 /** Whether `identity` may create a sync account under the server's ALLOW_REGISTER rules. */
@@ -57,13 +71,14 @@ export function mayRegister(identity: Identity, rules: RegisterRule[]): boolean 
 
 export function createService(db: Db, verify: Verifier, config: Config, now: () => number = Date.now) {
   const live = createLive();
+  const bridging = createBridging(db, live, { newToken, bearer, now, on: config.bridgePort !== null });
 
   function newDevice(userId: number, name: string) {
-    const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
+    const { token, tokenHash } = newToken();
     const at = nowIso(now());
     const row = db
       .insert(devices)
-      .values({ userId, name, tokenHash: hash(token), createdAt: at, lastSeenAt: at })
+      .values({ userId, name, tokenHash, createdAt: at, lastSeenAt: at })
       .returning({ id: devices.id })
       .get();
     return { deviceId: row.id, deviceToken: token };
@@ -82,6 +97,8 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
       .get();
 
   return {
+    bridging,
+
     /** Signs a device in with a linked mail account. */
     async signIn(req: SessionRequest): Promise<Session> {
       const identity = await verify(req.provider, req.idToken);
@@ -113,12 +130,10 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
       });
     },
 
-    /** The device behind a bearer token. */
+    /** The PC behind a bearer token. A bridge's is no good here: see `bridging.authenticate`. */
     authenticate(header: string | null): Auth {
-      const token = header?.match(/^Bearer\s+(\S+)$/i)?.[1];
-      if (!token?.startsWith(TOKEN_PREFIX)) throw new SyncError(401, "unauthorized", "Sign in to sync first.");
-      const device = db.select().from(devices).where(eq(devices.tokenHash, hash(token))).get();
-      if (!device) throw new SyncError(401, "unauthorized", "This device isn't signed in to sync.");
+      const device = db.select().from(devices).where(eq(devices.tokenHash, bearer(header))).get();
+      if (!device || device.bridgeId) throw new SyncError(401, "unauthorized", "This device isn't signed in to sync.");
       if (device.revokedAt) throw new SyncError(401, "device_revoked", "This device was signed out of sync.");
       if (now() - Date.parse(device.lastSeenAt) > SEEN_EVERY_MS) {
         db.update(devices).set({ lastSeenAt: nowIso(now()) }).where(eq(devices.id, device.id)).run();
@@ -211,13 +226,13 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
       return db
         .select()
         .from(devices)
-        .where(and(eq(devices.userId, auth.userId), isNull(devices.revokedAt)))
+        .where(and(eq(devices.userId, auth.userId), isNull(devices.revokedAt), isNull(devices.bridgeId)))
         .orderBy(asc(devices.id))
         .all()
         .map((d) => ({ id: d.id, name: d.name, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, current: d.id === auth.deviceId }));
     },
 
-    /** Signs a device out of sync (this one included). */
+    /** Signs a device out of sync (this one included), or a container that's a bridge. */
     revokeDevice(auth: Auth, id: number): void {
       const done = db
         .update(devices)
@@ -226,6 +241,7 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
         .run();
       if (!done.changes) throw new SyncError(404, "not_found", "No such device.");
       live.close((s) => s.deviceId === id);
+      bridging.close((s) => s.deviceId === id);
     },
 
     /** A new passphrase: the same master key, wrapped again. */
@@ -237,6 +253,7 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
     deleteUser(auth: Auth): void {
       db.delete(users).where(eq(users.id, auth.userId)).run();
       live.forget(auth.userId);
+      bridging.close((s) => s.userId === auth.userId);
       console.log(`deleted sync account ${auth.userId}`);
     },
 
@@ -287,6 +304,7 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
     /** The server is stopping: open streams would hold it up. */
     stopListening(): void {
       live.close(() => true);
+      bridging.close(() => true);
     },
 
     /** How many users, for the startup log. */

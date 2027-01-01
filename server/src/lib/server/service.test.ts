@@ -25,6 +25,7 @@ const config: Config = {
   allowRegister: [{ kind: "domain", value: "example.com" }],
   clientIds: { microsoft: ["app"], google: [] },
   discoveryUrls: { microsoft: "", google: "" },
+  bridgePort: 3001,
 };
 
 beforeEach(() => {

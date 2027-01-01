@@ -1,7 +1,7 @@
 // Glue between SvelteKit routes and the service: one service per process, JSON bodies in,
 // JSON (or 204) out, SyncErrors as `{error, message}` with their status.
 import { json, type RequestEvent, type RequestHandler } from "@sveltejs/kit";
-import type { ErrorBody } from "#lib/protocol.js";
+import { LIMITS, type ErrorBody } from "#lib/protocol.js";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
 import { badRequest, SyncError } from "./errors.js";
@@ -25,26 +25,43 @@ export function resetService() {
 }
 
 export function route(fn: (event: RequestEvent) => unknown): RequestHandler {
-  return async (event) => {
-    try {
-      const result = await fn(event);
-      if (result instanceof Response) return result;
-      return result === undefined ? new Response(null, { status: 204 }) : json(result);
-    } catch (e) {
-      if (e instanceof SyncError) return json({ error: e.code, message: e.message } satisfies ErrorBody, { status: e.status });
-      console.error(`${event.request.method} ${event.url.pathname} failed:`, e);
-      return json({ error: "server_error", message: "Something went wrong on the sync server." } satisfies ErrorBody, { status: 500 });
-    }
-  };
+  return (event) => answer(event.request, () => fn(event));
 }
 
-export async function body(event: RequestEvent): Promise<unknown> {
+/** What `fn` returns, or what it throws, as a response. */
+export async function answer(request: Request, fn: () => unknown): Promise<Response> {
   try {
-    return await event.request.json();
+    const result = await fn();
+    if (result instanceof Response) return result;
+    return result === undefined ? new Response(null, { status: 204 }) : json(result);
+  } catch (e) {
+    if (e instanceof SyncError) return json({ error: e.code, message: e.message, ...e.more } satisfies ErrorBody, { status: e.status });
+    console.error(`${request.method} ${new URL(request.url).pathname} failed:`, e);
+    return json({ error: "server_error", message: "Something went wrong on the sync server." } satisfies ErrorBody, { status: 500 });
+  }
+}
+
+export async function body({ request }: { request: Request }): Promise<unknown> {
+  try {
+    return await request.json();
   } catch {
     throw badRequest("The request body must be JSON.");
   }
 }
+
+/** A piece of a file, as it is. */
+export async function bytes({ request }: { request: Request }): Promise<Buffer> {
+  const data = Buffer.from(await request.arrayBuffer());
+  if (!data.length || data.length > LIMITS.piece) throw badRequest(`A piece is at most ${LIMITS.piece} bytes.`);
+  return data;
+}
+
+export const piece = (data: Buffer) =>
+  new Response(new Uint8Array(data), { headers: { "content-type": "application/octet-stream", "x-content-type-options": "nosniff", "cache-control": "no-store" } });
+
+// no-transform and X-Accel-Buffering: a proxy that compresses or collects would hold events back.
+export const eventStream = (events: ReadableStream<Uint8Array>) =>
+  new Response(events, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", "x-accel-buffering": "no" } });
 
 export const auth = (event: RequestEvent): Auth => service().authenticate(event.request.headers.get("authorization"));
 

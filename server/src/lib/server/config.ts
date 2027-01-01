@@ -17,6 +17,8 @@ export type Config = {
   clientIds: Record<Provider, string[]>;
   /** OpenID discovery documents. Overridable so tests can stand in a fake provider. */
   discoveryUrls: Record<Provider, string>;
+  /** Where chat bridges connect (docs/CHAT-BRIDGE.md). Null: there are none. */
+  bridgePort: number | null;
 };
 
 /** PeetMail's built-in Microsoft app (docs/DISTRIBUTION.md, stage 5). */
@@ -50,6 +52,13 @@ export function parseRegisterRules(raw: string | undefined): RegisterRule[] {
   return rules;
 }
 
+function port(raw: string | undefined): number | null {
+  if (!raw?.trim()) return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) throw new ConfigError(`BRIDGE_PORT: "${raw}" isn't a port.`);
+  return n;
+}
+
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
   const microsoft = env.MICROSOFT_CLIENT_IDS === undefined ? [PEETMAIL_MICROSOFT_CLIENT_ID] : list(env.MICROSOFT_CLIENT_IDS);
   // PeetMail's built-in Google app isn't registered yet, so Google sign-in is off by default.
@@ -63,5 +72,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       microsoft: env.MICROSOFT_DISCOVERY_URL || DEFAULT_DISCOVERY.microsoft,
       google: env.GOOGLE_DISCOVERY_URL || DEFAULT_DISCOVERY.google,
     },
+    bridgePort: port(env.BRIDGE_PORT),
   };
 }

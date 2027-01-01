@@ -2,7 +2,7 @@
 
 WhatsApp allows four linked devices and Signal five. Each PeetMail install takes one of each, and both halves of a dual-boot PC count. A **bridge** is a small service on your own server that is the linked device for all of them. It passes messages to your PCs through the sync server, which can't read them.
 
-Stage 1 is built: the protocol, in `bridge/protocol/`. Nothing uses it yet. How chat works today: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md).
+Stages 1 and 2 are built: the protocol, in `bridge/protocol/`, and the sync server's part. Nothing uses them yet. How chat works today: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md).
 
 ## Decisions
 
@@ -37,7 +37,7 @@ A linked device has to decrypt messages to receive them. So a passphrase can pro
 
 **If a PC is lost:** sign it out under Settings → Sync, then replace the chat keys (see [Keys](#keys)).
 
-**If the bridge is broken into, or its disk copied:** unlink it on the phone. That cuts it off from WhatsApp and Signal at once, whatever state the server is in. Then pair a new one, which closes the old one's logs: nothing it signs after that is believed.
+**If the bridge is broken into, or its disk copied:** unlink it on the phone. That cuts it off from WhatsApp and Signal at once, whatever state the server is in. Then pair a new one. That closes the old one's logs, and no PC that has heard of it believes anything the old one signs after that.
 
 ## Shape
 
@@ -86,16 +86,23 @@ The PCs and the bridge have a **set** of keys between them. Each side makes its 
 
 **Nothing in them is ever thrown away,** and any two copies can be merged, in any order, with the same result. So it doesn't matter which PC makes keys when, or that the server comes up with an old copy after a restore. A PC that meets a key it doesn't know gets the server's copy, merges it with its own, and uploads the result if that's different. New keys are uploaded before the bridge hears of them, so it never encrypts to a key that could still get lost.
 
-**Making a set** always goes the same way. A PC makes its half and a **code**: its public keys and a secret. The bridge answers with its own public keys and a MAC that only somebody with that secret can make (`hello`), so the server can't put other keys in their place. The bridge counts its sets, and the MAC also covers that number and which pairing it came from. A PC goes by the set with the highest number of the latest pairing. So a bridge that was broken into can't pass itself off as newer than the one that was paired after it.
+**Making a set** always goes the same way. A PC makes its half and a **code**: its public keys and a secret. The bridge answers with its own public keys and a MAC that only somebody with that secret can make (`hello`), so the server can't put other keys in their place.
 
 - **Pairing:** the user carries the code to the bridge, when it's new or has lost its disk.
 - **Replacing,** after losing a PC: the code goes along in a command, signed with the old command key. It can stop after any step without locking anybody out, and can be done again before the bridge has heard of the last one. Afterwards the old keys open nothing new: not with a lost PC, not with an old copy of the bridge's disk, and not with both.
+
+**Which set counts** is for the PCs to work out, and never for a bridge to say. Each set is made for one pairing, and comes after the ones made before it.
+
+- The set in use is the latest of the latest pairing. An older one is dead, also if nobody ever used it: a lost PC may know it.
+- A pairing code is void as soon as any other keys are made. Whoever knew the keys there were when it was made knows the code too.
+- A PC gets and merges the server's copy before it makes keys, and checks that they still count after uploading them (`stands`). If another PC made some at the same moment, it makes them again.
 
 What replacing doesn't do:
 
 - A lost PC may have kept what it already had.
 - It has the master key too, and could open the new chat keys if it ever got hold of them. SYNC.md plans a button to replace that. It isn't built, and this needs it.
 - Until the bridge has heard of the new keys, the lost PC can give commands as well as you can, if it can still reach the server. It could even replace the keys first. Then the bridge has to be paired again.
+- **A new PC has only the server's word** for which keys are the latest. A server that's against you could give it a copy from before you replaced a bridge, and it would talk to the old one. Nothing in here can prevent that, so each PC shows a few characters that say which set it goes by (`fingerprint`). They should be the same on all of them.
 
 ### Pairing
 
@@ -103,7 +110,8 @@ What replacing doesn't do:
 2. The code goes into the container's `PAIRING_CODE`, and the container is started.
 3. The bridge makes its half and says `hello`, and that it's locked. The PC checks it and sends the unlock key, as below. The bridge saves its keys.
 4. The bridge says how it is, which shows the PCs that it's there. From then on the code is worthless, and can stay in the container's settings.
-5. **Link Signal** then works as now. The QR code comes from the bridge over the same encrypted line.
+5. If there was a bridge before, the PC closes its logs where it had read them to. So it reads every log to the end before it shows the code. If it's stopped before it has closed them, another can still find the end (`read_unclosed`). That's not for a bridge that was broken into, which could still add to them.
+6. **Link Signal** then works as now. The QR code comes from the bridge over the same encrypted line.
 
 Until step 3 is done the bridge has nothing on disk. If it's stopped, it starts over with the same code. So the code's token has to keep working until the bridge has saved another and used it: it asks for that once it's unlocked.
 
@@ -117,6 +125,8 @@ If no PC is running, the bridge waits. WhatsApp and Signal hold messages meanwhi
 
 This happens without asking, because futura restarts the container on every deploy, and a question you always answer yes to protects nothing. What stops a thief with a copy of the disk is that the bridge's calls are only answered on a port that isn't on the internet. It's the sync server that sees to that, so it's no help against somebody who has both. PeetMail shows when the bridge last started and which PC unlocked it.
 
+What it says while it's locked has its version, and what unlocks it never changes. So an app that's newer can still unlock it, and say that it needs updating.
+
 Everything the bridge has to remember for this is in one file, replaced in one go.
 
 ## The log
@@ -124,7 +134,7 @@ Everything the bridge has to remember for this is in one file, replaced in one g
 Each linked account has a log: numbered records that only the bridge adds to. (One uploaded from a PC is a log of its own: [Older WhatsApp history](#older-whatsapp-history).)
 
 - **A record** is `{at, event}` and the hash of the record before it, encrypted to the log key and signed, with the log's id and its number included in the signature. The server can't change, swap or renumber one. And it can't show one PC something else than another: the next record follows on only one of them.
-- **A log belongs to one key.** Its id is made by who writes it, and says which key that is. When the keys are replaced, every account gets a new log, which begins with where the last one ended (`begin`). Nothing after that end is believed any more.
+- **A log belongs to one key.** Its id is made by who writes it, and says which key that is. When the keys are replaced, every account gets a new log, which begins with where the last one ended (`begin`). Nothing after that end is believed any more. A bridge can only end its own logs, and what it said about that counts for nothing once another has been paired.
 - **A `service` event** is what `signal-helper` says today (`message`, `past`, `read`, `removed`, `cleared`, `people`, `group`, `same`, `newKeys`, `unreadable`), unchanged. WhatsApp gets its own set in stage 5.
 - **One message per record**, also from the phone's history. The bridge splits a `past` part, and PCs join neighbouring ones again before storing them. Otherwise one deleted message would mean rewriting a record with 200.
 - **What doesn't fit** in a record (256 KB) goes in a file, and the record says where that is (`big`). Anybody can send you a message that long, and a list of all your contacts can be longer. Without this, one such message would hold up everything behind it.
@@ -159,7 +169,7 @@ A message that's deleted or has disappeared must not stay on the server.
 - PCs remember which records a message came in, its edits and reactions included (`bridge_records`, a new table in `chat.db`). The first PC that drops the message has the server remove them and its pictures.
 - In the record's place comes a proof, signed with the command key, that a PC removed it. It has the record's hash, so the server can't use it for another, and the record after it can still be checked. A key from before the log has no say in it.
 - The record saying that it was deleted stays, for PCs that were off. It names the message but holds none of it.
-- The server turns on `secure_delete`, so the text leaves the file too.
+- The server overwrites it, so it leaves the database's files too.
 
 Two limits, which the help has to mention. A disappearing message stays on the server, encrypted, until a PC runs after its time is up. And backups of the server keep what was in them.
 
@@ -177,46 +187,48 @@ A PC encrypts a command to the bridge's session key, signs it and posts it. The 
 
 ## Sync server
 
-Off unless `BRIDGE_PORT` is set. `/v1/health` then lists the feature `"bridge"`.
+Off unless `BRIDGE_PORT` is set. `/v1/health` then lists the feature `"bridge"`. What it does is in `server/src/lib/server/bridging.ts`, and there's an example of every request and answer in `server/protocol-fixtures/examples.json`.
 
 ```
-devices   + kind                    "pc" (default) or "bridge"
-bridges   (id, user_id, device_id, keys, version, created_at)   keys: the chat keys, encrypted
-logs      (id, user_id, bridge_id, hello, head, created_at)
-records   (log_id, seq, blob, removed, created_at)              PRIMARY KEY (log_id, seq)
-files     (id, user_id, log_id, size, expires_at, created_at)   log_id for stored pictures, expires_at for the rest
-pieces    (file_id, n, data)                                    PRIMARY KEY (file_id, n)
+devices   + bridge_id, next_token_hash                            bridge_id: the bridge a container is, or null for a PC
+bridges   (id, user_id, keys, version, created_at)                keys: the chat keys, encrypted
+logs      (n, id, user_id, bridge_id, writer, hello, head, created_at)      UNIQUE (user_id, id)
+records   (log, seq, removed, blob, created_at)                   PRIMARY KEY (log, seq)
+files     (n, id, user_id, log, expires_at, created_at)           log for stored pictures, expires_at for the rest
+pieces    (file, n, data)                                         PRIMARY KEY (file, n)
 ```
 
 For PCs, on the public port:
 
 | Call | Does |
 |---|---|
-| `POST /v1/bridges` | Creates a bridge: its id and first token |
-| `GET /v1/bridges` | The bridges, with the encrypted chat keys, and whether each is connected |
-| `PUT /v1/bridges/:id/keys` | Stores the encrypted chat keys, compare-and-swap like an item |
-| `DELETE /v1/bridges/:id` | Removes it. `?logs=true` removes its messages as well |
-| `GET /v1/logs/:id?since=<seq>&limit=<n>` | Records after `since`, oldest first |
+| `POST /v1/bridges` | Creates a bridge: its id, and a device and token for the container |
+| `GET /v1/bridges` | The bridges, with the encrypted chat keys, and which of their containers are connected |
+| `POST /v1/bridges/:id/containers` | A token for another container, to pair the bridge again. The one before goes on until a PC signs it out (`DELETE /v1/devices/:id`) |
+| `PUT /v1/bridges/:id/keys` | Stores the encrypted chat keys, if they were made from the version that's there |
+| `DELETE /v1/bridges/:id` | Removes it with its logs, which nobody could read without its keys. To keep the history, sign out its container instead |
+| `GET /v1/logs` | The logs: id, bridge, writer, hello and how far each goes |
+| `GET /v1/logs/:id?since=<seq>&limit=<n>` | Records after `since`, oldest first, about 3 MB at most |
+| `PUT /v1/logs/:id` | Adds to a log of a PC's own, for older history |
 | `POST /v1/logs/:id/remove` | Puts the proofs that up to 1000 records were removed in their place, and deletes the files that go with them |
-| `GET /v1/logs` | The logs: id, bridge, hello and how far each goes |
-| `PUT /v1/logs/:id` | A PC's own log, for older history |
-| `POST /v1/bridges/:id/say` | Passes a command on. `503 bridge_away` if it isn't connected |
-| `PUT`, `GET /v1/files/:id/:n` | Files: stored pictures, and others on their way |
+| `POST /v1/bridges/:id/say` | Passes something on to the bridge. `503 bridge_away` if it isn't connected |
+| `PUT`, `GET /v1/files/:id/:n`, `DELETE /v1/files/:id` | Files: stored pictures (`?log=`), and others on their way |
 
 For the bridge, only on `BRIDGE_PORT`:
 
 | Call | Does |
 |---|---|
 | `POST /v1/bridge/token` | Gets another token. The one it used goes on working until the other is used |
-| `PUT /v1/bridge/logs/:id` | Adds records from a given number on, and starts the log with the first. Sending the same ones again is fine |
-| `POST /v1/bridge/say` | Passes an answer or its status to one PC, or all |
+| `PUT /v1/bridge/logs/:id` | Adds records from a given number on, and starts the log with the first. Sending the same ones again is fine, also when they've been removed since. `409 behind` says how far the server has it; with `gap` the bridge goes on after what's lost |
+| `POST /v1/bridge/say` | Passes something on to one PC, or all |
 | `GET /v1/bridge/live` | Its live stream |
-| `PUT`, `GET /v1/bridge/files/:id/:n` | Files |
+| `PUT`, `GET /v1/bridge/files/:id/:n`, `DELETE /v1/bridge/files/:id` | Files |
 
-- A bridge's token works for these calls and nothing else: not settings, devices or the wrapped master key. `authenticate` has to refuse it everywhere else, and a test goes through every route.
-- Routes tell the ports apart by the socket's own (`platform.req.socket.localPort`), never by a header. Without `BRIDGE_PORT` they don't exist. `node build` listens on one port only, so the server needs a small start script of its own that gives the adapter's `handler` to both.
-- PCs' live stream gets `{type: "log", log, seq}` and `{type: "say", from, blob}`. After a `gap`, a PC reads on from its place in each log. `say` isn't kept for later.
-- `records` has no limit on its number, unlike settings (10,000). A record is at most 256 KB and a request 4 MB.
+- **The bridge's port is a server of its own** (`bridge-port.ts`) inside the same process. Its calls aren't routes of the public one, so no setting or proxy can put them on the internet by mistake.
+- **A bridge's token** works for those calls and nothing else. A test tries it on every public route.
+- **PCs' live stream** gets `log`, `keys` (another PC changed them), `bridge` (a container came or went) and `say`. None of these are kept for a PC that missed them: a history of thousands of records would push out what it has to hear about Teams. So on every connection a PC looks at how far the logs go and asks the bridge how it is.
+- **Removed is gone.** `secure_delete` overwrites what's deleted in the database file, and the server then empties the WAL, where it would otherwise stay for a while.
+- There's no limit on the number of records, unlike settings (10,000). A record is at most 256 KB and a request 4 MB.
 
 ## Running it on futura
 
@@ -243,7 +255,7 @@ bridge:
 No `ports`, and no domain for 3001. That connection is plain HTTP, but everything that matters in it is encrypted or signed, and it stays on the machine.
 
 - **Never restore the bridge's volume from a backup,** and leave it out of them. An old copy of a link's encryption state is out of step with the other side: messages can't be read, and keys get used twice. The same goes for taking the whole VM back to a checkpoint. If it happens or the volume is lost, unlink the bridge on the phone, pair it again and link again. The history is safe in the log.
-- **Back up the sync server** as now. If an older copy is put back, the bridge finds it behind its own number, adds a signed record saying which are missing, and carries on. PCs that had them keep them. An older copy of the chat keys does no harm either, as the PCs merge theirs.
+- **Back up the sync server** as now. If an older copy is put back, the bridge finds it behind its own number, adds a signed record saying which are missing, and carries on. If the log's `begin` is among them, it writes that again, as that's how PCs know where the one before ended. PCs that had them keep them. An older copy of the chat keys does no harm either, as the PCs merge theirs.
 - **Keep it up to date.** Signal turns old clients away, so a new `signal-helper` means a new bridge image, for the one place instead of every PC. A bridge that speaks another protocol version than the app says so, and the app says which of the two to update.
 - **Logs:** what happened and what went wrong, without names, numbers, ids or text, as `scrubbed` does now.
 - **Noticing trouble.** When the bridge is down, chat is down everywhere. The chat window says whether it's away, locked, unlinked or refused, and PeetMail notifies after a day without it. Left for long enough, the link itself goes: after 30 days on WhatsApp, 45 on Signal.
@@ -282,7 +294,7 @@ Each ships on its own and leaves `pnpm verify` green.
 | Stage | What |
 |---|---|
 | 1 (done) | `bridge/protocol`: encryption, records, commands, pairing, unlocking and replacing keys, tested without a network |
-| 2 | Sync server: tables, calls, `BRIDGE_PORT` |
+| 2 (done) | Sync server: tables, calls, `BRIDGE_PORT` |
 | 3 | The bridge with Signal, and the app reading from it: pairing, linking, messages, sending, pictures and files, removal. Its Docker image. Help pages and a changelog line |
 | 4 | Changing over an account that's already linked. Then **a few weeks of real use** before going on |
 | 5 | WhatsApp, and uploading older history |
@@ -299,8 +311,8 @@ The button for replacing the chat keys comes before stage 4, as that's when real
 
 `bridge/protocol/tests/v1.json` holds something of every kind as version 1 wrote it, and has to open for as long as there are logs. Never write it anew.
 
-- **Encryption:** every kind of tampering by the server is caught (changed, swapped, renumbered, left out, repeated, forked, from another log). What a lost PC and an old disk can still do. And several PCs and a bridge doing everything at random, with crashes, lost messages and a server that puts back old copies: in the end nobody may be locked out, and every record has to be readable.
-- **Server:** two PCs and a bridge through the real handlers. A bridge's token gets nowhere else, and bridge calls on the public port are refused.
+- **Encryption:** every kind of tampering by the server is caught (changed, swapped, renumbered, left out, repeated, forked, from another log). What a lost PC and an old disk can still do. And several PCs and a bridge doing everything at random, with crashes, lost messages, wrong clocks and a server that puts back old copies: in the end nobody may be locked out, every record has to be readable, and somebody with a lost PC's keys and the server must get nowhere.
+- **Server:** two PCs, a bridge and somebody else's, through the real handlers and the bridge's real port. What everybody may write, what's left of a removed record in the database's files, and a bridge's token on every public route.
 - **Bridge**, against `tests/harness/fake-signal.ts`: no `ack` before the server has the record. Killed at each step of receiving and sending, it loses nothing and sends nothing twice. A command that's too old is dropped.
 - **E2E**, two PCs, the real server and the real bridge with the fake phone:
   - a message reaches both, once
