@@ -27,10 +27,12 @@ vi.mock("./api", () => ({
     recentOpens: () => Promise.resolve([]),
     recordOpen: () => Promise.resolve(),
     clearServerSearch: () => Promise.resolve(),
-    // Who answers go to is the core's to say (ops/compose.rs); here it's always the sender.
+    // Which is answered, and who that goes to, is the core's to say (ops/compose.rs); here it's
+    // the newest unless a test says another, and the sender.
     getThread: (_a: number, id: string) => {
-      const answered = (threads[id] ?? []).findLast((m) => m.fromAddress !== ME);
-      return Promise.resolve((threads[id] ?? []).map((m) => ({ ...m, answerThis: m === answered })));
+      const all = threads[id] ?? [];
+      const answered = all.find((m) => m.answerThis) ?? all.at(-1);
+      return Promise.resolve(all.map((m) => ({ ...m, answerThis: m === answered })));
     },
     unsubscribeWay: () => Promise.resolve(null),
     mailRules: () => Promise.resolve({ blocked: [], blockedIn: [], images: ["news@x.com"], muted: [] }),
@@ -104,6 +106,14 @@ describe("which message is meant", () => {
       await mail.respond(kind);
       expect(mail.composer).toMatchObject({ kind, referenceMessageId: 2, conversationId: "a", bcc: "", body: "", ...filledIn });
     }
+  });
+
+  it("the message answered is the one the core picks", async () => {
+    threads.a = [{ ...message(1, "alice@x.com"), answerThis: true, reply: { to: "list@x.com", cc: "", subject: "RE: Hi" } }, message(2, "bob@x.com")];
+    await start();
+    await mail.open();
+    await mail.respond("reply");
+    expect(mail.composer).toMatchObject({ referenceMessageId: 1, to: "list@x.com" });
   });
 
   it("in the reader the reply opens at once: what you type next is for it", async () => {

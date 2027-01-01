@@ -31,12 +31,10 @@ pub fn changed(core: &Core, accounts: impl IntoIterator<Item = i64>) {
     }
 }
 
-/// Makes one undo step of what was done to these conversations, and tells everyone.
+/// Makes one undo step of what was done to these conversations.
 fn done(core: &Core, label: String, entries: Vec<UndoEntry>) -> ActionOutcome {
     let changed = entries.len();
-    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     push_undo(core.state(), UndoGroup { label: label.clone(), entries, rules: vec![] });
-    self::changed(core, accounts);
     ActionOutcome { label: Some(label), changed }
 }
 
@@ -49,7 +47,10 @@ pub fn apply(core: &Core, targets: &[Target], action: Action, folder_id: Option<
     // Named after what was done to mail, if some of them only lost a reminder.
     let Some(first) = entries.iter().find(|e| !e.before.is_empty()).or(entries.first()) else { return Ok(NOTHING) };
     let label = actions::batch_label(&first.label, entries.len());
-    Ok(done(core, label, entries))
+    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
+    let out = done(core, label, entries);
+    changed(core, accounts);
+    Ok(out)
 }
 
 /// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or
@@ -58,7 +59,10 @@ pub fn move_to(core: &Core, targets: &[Target], folder_id: i64, from: Option<Mai
     let (name, entries) = core.state().db.with(|c| actions::move_many(c, targets, folder_id, from))?;
     let Some(first) = entries.first() else { return Ok(NOTHING) };
     let label = if entries.len() == 1 { first.label.clone() } else { format!("Moved {} conversations to {name}", entries.len()) };
-    Ok(done(core, label, entries))
+    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
+    let out = done(core, label, entries);
+    changed(core, accounts);
+    Ok(out)
 }
 
 /// Snoozes conversations until `until`, as one undo step. `in_snoozed`: they were picked in the
@@ -67,13 +71,11 @@ pub fn snooze(core: &Core, targets: &[Target], until: chrono::DateTime<chrono::U
     let entries = core.state().db.with(|c| {
         if in_snoozed { actions::snooze_again(c, targets, until) } else { actions::snooze_many(c, targets, until, folder_id) }
     })?;
-    if entries.is_empty() {
-        // Not there any more, and the list showed it still.
-        changed(core, targets.iter().map(|t| t.0));
-        return Ok(NOTHING);
-    }
     let label = actions::batch_label("Snoozed", entries.len());
-    Ok(done(core, label, entries))
+    let out = if entries.is_empty() { NOTHING } else { done(core, label, entries) };
+    // All of them: one that couldn't be snoozed has gone, and the list showed it still.
+    changed(core, targets.iter().map(|t| t.0));
+    Ok(out)
 }
 
 /// Brings a snoozed conversation, or one waiting for a reply, back to the inbox now.
@@ -124,6 +126,14 @@ mod tests {
         core.state().db.with(|c| Ok(db::list_threads(c, m.scope(), &crate::query::compile(""), None, 10)?.len())).unwrap()
     }
 
+    /// What was told since last asked: the accounts whose mail changed, and whether the outbox
+    /// was started and its status sent.
+    fn told(core: &Core) -> (Vec<i64>, bool, bool) {
+        let told = core.told();
+        let accounts = told.iter().filter(|t| t.0 == mail::EVENT_MAIL_CHANGED).map(|t| t.1["accountId"].as_i64().unwrap()).collect();
+        (accounts, told.iter().any(|t| t.0 == "kick"), told.iter().any(|t| t.0 == outbox::EVENT_OUTBOX))
+    }
+
     fn targets(a: i64, ids: &[&str]) -> Vec<Target> {
         ids.iter().map(|id| (a, id.to_string())).collect()
     }
@@ -160,11 +170,33 @@ mod tests {
     }
 
     #[test]
+    fn the_window_and_the_outbox_hear_of_every_change() {
+        let (core, a) = mailbox();
+        let later = chrono::Utc::now() + chrono::Duration::hours(3);
+        let b = core.state().db.with(|c| Ok(db::upsert_account(c, "microsoft", "b2@x.com", None, b"t")?.id)).unwrap();
+        // One of each account; the other account's has gone.
+        let both = vec![(a, "c1".to_string()), (a, "c2".to_string()), (b, "gone".to_string())];
+        apply(&core, &both, Action::Archive, None).unwrap();
+        assert_eq!(told(&core), (vec![a], true, true), "once for each account");
+        undo(&core).unwrap();
+        assert_eq!(told(&core), (vec![a], true, true));
+        snooze(&core, &both, later, None, false).unwrap();
+        assert_eq!(told(&core), (vec![a, b], true, true), "the list still showed the one that's gone");
+        unsnooze(&core, a, "c1").unwrap();
+        assert_eq!(told(&core), (vec![a], true, true));
+        snooze(&core, &both[2..], later, None, false).unwrap();
+        assert_eq!(told(&core), (vec![b], true, true));
+        apply(&core, &both[2..], Action::Archive, None).unwrap();
+        assert_eq!(told(&core), (vec![], false, false));
+    }
+
+    #[test]
     fn moving_says_where_to() {
         let (core, a) = mailbox();
         let folder = core.state().db.with(|c| Ok(c.query_row("INSERT INTO folders (account_id, remote_id, name) VALUES (?1, 'F', 'Travel') RETURNING id", [a], |r| r.get::<_, i64>(0))?)).unwrap();
         let moved = |ids: &[&str]| move_to(&core, &targets(a, ids), folder, None).unwrap().label.unwrap();
         assert_eq!(moved(&["c1", "c2"]), "Moved 2 conversations to Travel");
+        assert_eq!(told(&core), (vec![a], true, true));
         assert_eq!(moved(&["c3"]), "Moved to Travel");
         assert_eq!(count(&core, Mailbox::Inbox), 0);
         undo(&core).unwrap();

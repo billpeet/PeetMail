@@ -502,12 +502,13 @@ pub fn triage_waiting(conn: &Connection, account_id: i64) -> Result<bool> {
 }
 
 /// Starts draining the queue unless a drain is already running. In unit tests nothing drains by
-/// itself: it would be another test's turn that's taken, as the lock is the process's.
+/// itself, only noted (`Core::told`): it would be another test's turn that's taken, as the lock is
+/// the process's.
 pub fn kick(app: impl Into<Core>) {
-    if cfg!(test) {
-        return;
-    }
     let app = app.into();
+    #[cfg(test)]
+    app.note("kick", serde_json::Value::Null);
+    #[cfg(not(test))]
     tauri::async_runtime::spawn(async move { drain_now(&app).await });
 }
 

@@ -1,5 +1,6 @@
 //! Writing and sending mail: who a reply goes to, drafts, and handing a message to the outbox.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -39,16 +40,18 @@ pub struct Answerable {
 
 /// A conversation's messages (`db::get_thread`), ready to answer.
 pub fn thread(core: &Core, account_id: i64, conversation_id: &str, from: Option<Mailbox>) -> Result<Vec<Answerable>> {
-    core.state().db.with(|c| {
+    let (me, messages) = core.state().db.with(|c| {
         let me: Option<String> = c.query_row("SELECT email FROM accounts WHERE id = ?1", [account_id], |r| r.get(0)).optional()?;
-        let Some(me) = me else { return Ok(vec![]) }; // signed out just now
-        Ok(answerable(&me, db::get_thread(c, account_id, conversation_id, from)?))
-    })
+        Ok((me, db::get_thread(c, account_id, conversation_id, from)?))
+    })?;
+    // With the database free again. No address: the account was removed just now.
+    Ok(me.map(|me| answerable(&me, messages)).unwrap_or_default())
 }
 
 fn answerable(me: &str, messages: Vec<MessageRow>) -> Vec<Answerable> {
+    let me = &me.to_lowercase();
     // The newest somebody else sent, or the newest if it's all yours.
-    let answered = messages.iter().rposition(|m| !m.from_address.as_deref().is_some_and(|a| same(a, me))).or(messages.len().checked_sub(1));
+    let answered = messages.iter().rposition(|m| m.from_address.as_deref().is_none_or(|a| a.to_lowercase() != *me)).or(messages.len().checked_sub(1));
     messages
         .into_iter()
         .enumerate()
@@ -62,14 +65,10 @@ fn answerable(me: &str, messages: Vec<MessageRow>) -> Vec<Answerable> {
         .collect()
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
-}
-
-/// How answering `m` from the address `me` starts.
+/// How answering `m` from the address `me` (lowercase) starts.
 fn start(me: &str, m: &MessageRow, kind: DraftKind) -> Start {
-    static PREFIXES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^((re|fw|fwd):\s*)+").expect("regex"));
-    let not_me = |a: &&str| !a.is_empty() && !same(a, me);
+    static PREFIXES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^((re|fw|fwd):[\s\x{feff}]*)+").expect("regex"));
+    let not_me = |a: &&str| !a.is_empty() && a.to_lowercase() != me;
     let addresses = |v: &serde_json::Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(|r| r["address"].as_str()).filter(not_me).map(String::from).collect()
     };
@@ -78,12 +77,8 @@ fn start(me: &str, m: &MessageRow, kind: DraftKind) -> Start {
         // Following up on your own message goes to who that went to.
         DraftKind::Reply => (sender.map_or_else(|| addresses(&m.to), |s| vec![s]), vec![]),
         DraftKind::ReplyAll => {
-            let mut to: Vec<String> = Vec::new();
-            for a in sender.into_iter().chain(addresses(&m.to)) {
-                if !to.contains(&a) {
-                    to.push(a);
-                }
-            }
+            let mut seen = HashSet::new();
+            let to = sender.into_iter().chain(addresses(&m.to)).filter(|a| seen.insert(a.clone())).collect();
             (to, addresses(&m.cc))
         }
         DraftKind::Forward | DraftKind::New => (vec![], vec![]),
@@ -329,7 +324,7 @@ mod tests {
     use crate::drafts::DraftDoc;
     use crate::state::AppState;
 
-    const ME: &str = "Boris@Peetmail.test";
+    const ME: &str = "boris@peetmail.test";
 
     fn message(from: Option<&str>, to: &[&str], cc: &[&str], subject: &str) -> MessageRow {
         let people = |v: &[&str]| serde_json::json!(v.iter().map(|a| serde_json::json!({ "name": null, "address": a })).collect::<Vec<_>>());
@@ -365,7 +360,7 @@ mod tests {
 
     #[test]
     fn answering_your_own_message_goes_to_who_it_went_to() {
-        for from in [Some(ME), Some(""), None] {
+        for from in [Some("Boris@Peetmail.test"), Some(""), None] {
             let mut m = message(from, &["ana@x.com", "lee@x.com"], &["kim@x.com"], "Plan");
             m.to.as_array_mut().unwrap().push(serde_json::json!({ "name": "A list with no address", "address": null }));
             assert_eq!(start(ME, &m, DraftKind::Reply).to, "ana@x.com, lee@x.com", "{from:?}");
@@ -376,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_subject_has_one_prefix() {
-        for (subject, bare) in [("Plan", "Plan"), ("Re: fwd:FW:  Plan", "Plan"), ("Regarding: Plan", "Regarding: Plan"), ("Plan re: B", "Plan re: B"), ("", "")] {
+        for (subject, bare) in [("Plan", "Plan"), ("Re: fwd:FW:  Plan", "Plan"), ("Re:\u{feff}FW: Plan", "Plan"), ("Regarding: Plan", "Regarding: Plan"), ("Plan re: B", "Plan re: B"), ("", "")] {
             let m = message(Some("sam@x.com"), &[], &[], subject);
             for (kind, prefix) in [(DraftKind::Reply, "RE: "), (DraftKind::ReplyAll, "RE: "), (DraftKind::Forward, "FW: ")] {
                 assert_eq!(start(ME, &m, kind).subject, format!("{prefix}{bare}"));
@@ -387,7 +382,7 @@ mod tests {
     #[test]
     fn the_newest_message_from_somebody_else_is_answered_or_else_your_newest() {
         let answered = |from: &[Option<&str>]| {
-            let all = answerable(ME, from.iter().map(|f| message(*f, &[], &[], "Plan")).collect());
+            let all = answerable("Boris@Peetmail.test", from.iter().map(|f| message(*f, &[], &[], "Plan")).collect());
             all.iter().enumerate().filter(|(_, m)| m.answer_this).map(|(i, _)| i).collect::<Vec<_>>()
         };
         assert_eq!(answered(&[Some("sam@x.com"), Some("ana@x.com"), Some("boris@peetmail.test")]), [1]);
@@ -438,16 +433,20 @@ mod tests {
     #[test]
     fn a_draft_sent_and_taken_back_is_in_drafts_again() {
         let (core, a, _) = mailbox();
+        let told = || core.told().into_iter().map(|t| t.0).collect::<Vec<_>>();
         let drafts = || core.state().db.with(|c| drafts::list(c)).unwrap();
         let id = save_draft(&core, None, a, DraftDoc { to: "p@x.com".into(), subject: "Hi".into(), body: "Hel".into(), ..Default::default() }, None).unwrap();
         let out = send(&core, SendInput { draft_id: Some(id), ..message_to(a, &[" p@x.com ", ""]) }).unwrap();
         assert_eq!((waiting(&core), drafts().len(), out.scheduled), (1, 0, false));
+        assert_eq!(told(), ["kick", outbox::EVENT_OUTBOX, "kick", EVENT_SCHEDULED], "the draft goes up, then the message waits");
         let back = cancel_send(&core, out.id).unwrap().unwrap();
         assert_eq!((back.draft.to.as_slice(), back.draft.draft_id), (&["p@x.com".to_string()][..], Some(id)));
         assert_eq!((waiting(&core), drafts()[0].draft.body.as_str()), (0, "Hello"), "as it was sent");
+        assert_eq!(told(), [outbox::EVENT_OUTBOX, "kick", EVENT_SCHEDULED]);
         assert!(cancel_send(&core, out.id).unwrap().is_none(), "only once");
         assert!(delete_draft(&core, id, false, None).unwrap());
         assert!(drafts().is_empty());
+        assert_eq!(told(), [outbox::EVENT_OUTBOX, "kick", EVENT_SCHEDULED, "kick"], "asked again, and the draft thrown away");
     }
 
     #[test]
