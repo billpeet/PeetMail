@@ -174,7 +174,7 @@ mod tests {
         let (core, a) = mailbox();
         let later = chrono::Utc::now() + chrono::Duration::hours(3);
         let b = core.state().db.with(|c| Ok(db::upsert_account(c, "microsoft", "b2@x.com", None, b"t")?.id)).unwrap();
-        // One of each account; the other account's has gone.
+        // Two of one account, and one of the other that has gone.
         let both = vec![(a, "c1".to_string()), (a, "c2".to_string()), (b, "gone".to_string())];
         apply(&core, &both, Action::Archive, None).unwrap();
         assert_eq!(told(&core), (vec![a], true, true), "once for each account");

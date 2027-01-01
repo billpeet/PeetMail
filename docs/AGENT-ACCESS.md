@@ -24,7 +24,7 @@ An email is text from a stranger, and an agent reading it can be talked into thi
 
 | Danger | What happens |
 |---|---|
-| A message talks an agent into sending something | You see a card with who it goes to and what it says. Without your approval it stays here. |
+| A message talks an agent into sending something | You see a card with who it goes to and what it says. Without your approval PeetMail doesn't send it. Its draft still goes to your Drafts at Outlook or Gmail. |
 | An agent misunderstands you and archives too much, or overwrites a draft | Undo, as one step. |
 | An agent looks at an account it shouldn't | `peetmail-cli` answers as if that account didn't exist. |
 | An agent reads mail and passes it on some other way, such as the web | **Not stopped.** PeetMail can't see what an agent does with what it read. Tick only accounts whose mail you'd show it. |
@@ -127,6 +127,8 @@ Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, s
 - **Mail is named by message.** Each command takes the id of a conversation's newest message, as the agent saw it. If something newer has come since, PeetMail refuses with `changed`. So nobody archives a reply you haven't seen. The check is in the same transaction as the change, for all of them before any is changed, or a reply could come in between. `search` finds older messages too, so its answers give the newest one's id as well.
 - **Several at once** are one undo step. At most 200 in one command.
 - **Undo is the agent's own step.** Today there's one undo stack, and `z` takes back whatever came last. With agents on it, `z` after your own archive could bring back an agent's forty. So each step gets an id. The toast and `undo` take back the step they name, and `z` only what you did yourself. Agents' steps are kept apart, so that they don't push yours off the end of the stack.
+- **Undo leaves later changes alone.** Taking back the newest step is always safe, and any other may not be. If an agent archives something and you then move it to Travel, its undo would put it back in the inbox. If you flagged it instead, the flag would go too, as `db::restore_state` puts back everything at once. So mail and drafts that have changed since the step are left as they are, and the answer says which.
+- **You can always undo what an agent did.** A toast is gone after five seconds, and you may not be at your PC. So Settings → Agents lists agents' steps, each with Undo, from the first stage where they can change anything.
 - **Drafts and chats need an undo first.** Editing or deleting a draft, or putting a chat in Done, adds no undo step today, and a deleted draft goes from the server too. Before agents can do these, each keeps what was there before: for a draft, its text and its files. A draft that's open in the composer or on its way out is refused.
 - **Drafts do leave this PC.** They go to your Drafts at Outlook or Gmail, as yours do. In a shared mailbox, others can read them there. The help and the Settings page say so.
 - **`search` looks at the mail on this PC,** usually the last 90 days, and its answer says how far back that goes. The search on the server (`server_search`) clears the results of the one you have open, so it can't be used as it is.
@@ -149,8 +151,8 @@ Settings → Agents has a switch, and a list of mail and chat accounts to tick. 
 
 - Both settings stay on this PC (`LOCAL` in `sync/mod.rs`).
 - While it's off there is no socket.
-- **One place decides.** Everything an agent names is looked up through `agent::Access`: a conversation, a message it answers, a draft, a file, a folder, a chat, an event. `ops/` takes plain ids, which anyone could make up. So `agent/` passes them on in types that only `Access` can create, and an operation that forgot to check wouldn't compile. A draft has to be in the account it's saved to, or saving it would move it out of an account the agent can't see.
-- **It's checked every time,** for each operation and again when you approve. Unticking an account withdraws the requests waiting for it, and turning agent access off ends every connection.
+- **One place decides.** Everything an agent names is looked up through `agent::Access`: a conversation, a message it answers, a draft, a file, a folder, a chat, an event. `ops/` takes plain ids, which anyone could make up. So the ids in a `Request` are of a type that can't be read, and only `Access` can turn one into a plain id. An operation that forgot to check has nothing to pass on, and doesn't compile. A draft has to be in the account it's saved to, or saving it would move it out of an account the agent can't see.
+- **It's checked every time,** for each operation and again when you approve. Unticking an account withdraws the requests waiting for it. Turning agent access off withdraws all of them and ends every connection.
 - Searching, counting and suggesting people must leave the other accounts out as well. `db::suggest_contacts` looks at all of them today and needs a filter.
 
 ## Approvals
@@ -167,7 +169,7 @@ The rules:
 - **The card never opens by itself.** You could be finishing a message of your own and press `Ctrl+Enter` just as it appears.
 - **What you saw is what goes.** The request holds a copy of the draft. If the draft has changed since, here or in Outlook, the card shows the new one and you approve again.
 - **Nothing is filled in after you approve.** Sending does that today: a reply without recipients goes to whoever Outlook or Gmail picks, a reply's subject can be Outlook's own, and a forward fetches the original's attachments as it goes. The card has to show the message with all of that worked out. If what's about to go is different from what you approved, it doesn't go and asks again. An agent's reply always names its recipients.
-- **Agents write plain text,** and PeetMail adds your signature. So nothing can hide in formatting, unless the draft has been edited elsewhere.
+- **Agents write plain text,** and PeetMail adds your signature. So nothing can hide in formatting, unless the draft has been edited elsewhere. The card shows invisible characters, ones that turn the direction of text around, and long runs of empty lines.
 - **Edit takes it over.** The draft opens in the composer, and the agent hears that you're finishing it yourself.
 - **Agents can't approve.** There's no operation for it on the socket, and a test checks that none of them gets there.
 - **One request per draft**, and the same chat message isn't asked for twice while it waits. At most 10 wait at once.
@@ -225,9 +227,9 @@ Each leaves `pnpm verify` green, and help pages and a changelog line go with wha
 | 1a | `ops/` for triage, drafts, sending and replies. Nothing changes for the user. |
 | 1b | `cli/`, the socket, access, and reading mail and chats. Off, with no setting for it outside debug builds. |
 | 1c | Settings → Agents, installing, updating, both installers. `docs/user/agents.md` and `privacy.md`. |
-| 2 | Undo for drafts, chats and agents' steps. Then what can be undone, drafts, and the skill. Useful from here: the agent sorts and writes, and you send. |
+| 2 | Undo for drafts, chats and agents' steps, and the list of those steps in Settings. Then what can be undone, drafts, and the skill. Useful from here: the agent sorts and writes, and you send. |
 | 3 | The card, then sending by email, Signal, WhatsApp and Teams. |
-| 4 | Calendar, attachments in and out, `peetmail-cli mcp`, and a list under Settings of what agents did. |
+| 4 | Calendar, attachments in and out, `peetmail-cli mcp`, and what agents read and sent in the list under Settings. |
 
 Before stage 3, use stage 2 for a while. It shows how often agents get things wrong while they can't send anything.
 
@@ -235,7 +237,7 @@ Before stage 3, use stage 2 for a while. It shows how often agents get things wr
 
 - **Operations** (Rust, in memory): what `ops/` does is the same from a command and from `peetmail-cli`.
 - **Access:** two accounts, one not ticked, its mail and chats full of a marker word. Every operation runs, and the marker is in no answer, error or count. Operations are taken from the enum, so a new one is covered.
-- **Undo:** for every `Undoable` operation, doing it and undoing it leaves everything as it was. Yours and an agent's in turn, each takes back its own.
+- **Undo:** for every `Undoable` operation but `undo`, doing it and undoing it leaves everything as it was. Yours and an agent's in turn, each takes back its own. Both on the same message or draft, the later change stays.
 - **Approvals:** nothing is sent on the fake servers before the user approves. What goes is what the card showed, for a reply and a forward, by Outlook and by Gmail. Unticking the account withdraws the request. A draft that changes needs approving again. Declining, withdrawing and quitting send nothing. `Ctrl+Enter` in the composer as a request arrives sends the composer's message only.
 - **Reading is quiet:** no request to Teams, and nothing told to WhatsApp or Signal (`phone.of("read")`). Mail stays unread.
 - **The socket:** another user and another PC are refused, off means no socket, two data folders don't meet, and the app starts in the tray when it has to.
