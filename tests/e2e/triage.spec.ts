@@ -91,7 +91,8 @@ for (const [choice, what] of [["previous", "the one before"], ["list", "the list
     await page.keyboard.press("e");
     if (choice === "previous") {
       await expect(page.getByTestId("toast")).toContainText("Archived");
-      await expect(page.getByTestId("reader")).toBeVisible();
+      // It says so before it has moved on, and leaving then would stay where it was.
+      await expect(page.getByTestId("reader")).toHaveAttribute("data-conversation-id", ids[1]);
       await page.keyboard.press("Escape");
       await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", ids[1]);
       // From the first there's nothing before it: back to the list.
