@@ -12,16 +12,23 @@ pub fn has(path: &str, folder: &str) -> bool {
     path.split(';').any(|p| same(p, folder))
 }
 
-/// `PATH` with the folder at its end, or without it. None: that's how it is.
+/// Whether it can be on `PATH` as it is. One with a `;` in its name is two to most programs.
+pub fn fits(folder: &str) -> bool {
+    !folder.contains([';', '%', '"'])
+}
+
+/// `PATH` with the folder at its end, or without it. None: that's how it is. Taking it out again
+/// gives what was there, to the letter.
 pub fn changed(path: &str, folder: &str, on: bool) -> Option<String> {
     if has(path, folder) == on {
         return None;
     }
-    Some(if on {
-        let path = path.trim_end_matches(';');
-        if path.is_empty() { folder.into() } else { format!("{path};{folder}") }
-    } else {
+    Some(if !on {
         path.split(';').filter(|p| !same(p, folder)).collect::<Vec<_>>().join(";")
+    } else if path.is_empty() {
+        folder.into()
+    } else {
+        format!("{path};{folder}")
     })
 }
 
@@ -63,6 +70,10 @@ mod registry {
             return Err(Error::from_raw_os_error(e as i32));
         }
         let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+        // Something after its end would be lost.
+        if text[end..].iter().any(|c| *c != 0) {
+            return Err(Error::other("PATH can't be read"));
+        }
         let text = String::from_utf16(&text[..end]).map_err(|_| Error::other("PATH can't be read"))?;
         Ok((text, kind))
     }
@@ -97,6 +108,9 @@ pub fn is_set(key: &str, folder: &str) -> std::io::Result<bool> {
 /// Adds the folder, or takes it out. Whether anything had to change.
 #[cfg(windows)]
 pub fn set(key: &str, folder: &str, on: bool) -> std::io::Result<bool> {
+    if on && !fits(folder) {
+        return Err(std::io::Error::other("PeetMail's folder has a name that can't be on PATH"));
+    }
     let (path, kind) = registry::read(key)?;
     let Some(new) = changed(&path, folder, on) else { return Ok(false) };
     registry::write(key, &new, kind)?;
@@ -110,7 +124,7 @@ pub fn set(key: &str, folder: &str, on: bool) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
-    const BIN: &str = r"C:\Users\Ana\AppData\Local\PeetMail\bin";
+    const BIN: &str = r"C:\Users\Ana\AppData\Local\PeetMail\peetmail-cli";
 
     #[test]
     fn the_folder_is_added_once_and_taken_out_without_touching_the_rest() {
@@ -121,7 +135,10 @@ mod tests {
         assert_eq!(changed(&with, BIN, false).unwrap(), path);
         assert_eq!(changed(path, BIN, false), None);
         assert_eq!(changed("", BIN, true).unwrap(), BIN);
-        assert_eq!(changed(r"C:\Tools;", BIN, true).unwrap(), format!(r"C:\Tools;{BIN}"));
+        for path in ["", r"C:\Tools;", r"C:\Tools;;", ";", r#""D:\a;b";C:\Tools"#] {
+            assert_eq!(changed(&changed(path, BIN, true).unwrap(), BIN, false).unwrap(), path);
+        }
+        assert!(fits(BIN) && !fits(r"D:\Work;Apps\PeetMail") && !fits(r"D:\100%\PeetMail"));
         assert!(has(&format!("C:\\Tools;\"{}\\\"", BIN.to_uppercase()), BIN));
         assert!(!has(&format!(r"{BIN}2"), BIN));
     }

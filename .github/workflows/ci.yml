@@ -275,22 +275,35 @@ jobs:
           # The program that talks to Signal is there, and runs on this Windows.
           $signal = & (Join-Path $env:LOCALAPPDATA 'PeetMail/peetmail-signal.exe') --check
           if ($LASTEXITCODE -or $signal -notmatch '^OK') { throw "The Signal program doesn't run: $signal" }
-          # And the one for agents. What turning that on makes goes with an uninstall, and nothing else does.
+          # And the one for agents. PeetMail puts a copy on PATH as it starts, when it's turned on.
           $home_ = Split-Path $exe
           $cli = Join-Path $home_ 'peetmail-cli.exe'
           $says = & $cli --version
           if ($LASTEXITCODE -or $says -ne "peetmail-cli $version") { throw "peetmail-cli doesn't run: $says" }
-          $bin = Join-Path $home_ 'bin'
-          New-Item -ItemType Directory $bin | Out-Null
-          Copy-Item $cli $bin
-          $before = (Get-Item HKCU:/Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-          Set-ItemProperty HKCU:/Environment Path "$before;$bin" -Type ExpandString
+          $path = { (Get-Item HKCU:/Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+          $before = & $path
+          $bin = Join-Path $home_ 'peetmail-cli'
+          $with = if ($before) { "$before;$bin" } else { $bin }
+          $copy = Join-Path $bin 'peetmail-cli.exe'
+          Stop-Process -InputObject $app
+          $app.WaitForExit()
+          python -c "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('INSERT INTO settings VALUES (\'agent_access\', \'1\')'); c.commit()" (Join-Path $env:PEETMAIL_DATA_DIR 'peetmail.db')
+          if ($LASTEXITCODE) { throw "Agents couldn't be turned on" }
+          $env:PEETMAIL_BIN_DIR = 'installed'
+          $app = Start-Process $exe -PassThru
+          for ($i = 0; $i -lt 60 -and !((Test-Path $copy) -and (& $path) -eq $with); $i++) { Start-Sleep -Seconds 1 }
+          if (!(Test-Path $copy) -or (& $path) -ne $with) { throw "peetmail-cli wasn't put on PATH: $(& $path)" }
+          $says = & $copy accounts
+          if ($LASTEXITCODE -or $says -notmatch 'No accounts are ticked') { throw "Agents can't reach PeetMail: $says" }
+          # Uninstalling takes that away, and nothing else.
+          $theirs = @((Join-Path $home_ 'bin/theirs.txt'), (Join-Path $bin 'theirs.txt'))
+          $theirs | ForEach-Object { New-Item -Force $_ | Out-Null }
           Stop-Process -InputObject $app
           Start-Process (Join-Path $home_ 'uninstall.exe') '/S'
-          for ($i = 0; $i -lt 60 -and ((Test-Path $exe) -or (Test-Path $bin)); $i++) { Start-Sleep -Seconds 1 }
-          if ((Test-Path $exe) -or (Test-Path $bin)) { throw "Uninstalling left something behind" }
-          $after = (Get-Item HKCU:/Environment).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-          if ($after.TrimEnd(';') -ne $before.TrimEnd(';')) { throw "Uninstalling left PATH as: $after" }
+          for ($i = 0; $i -lt 60 -and ((Test-Path $exe) -or (Test-Path $copy)); $i++) { Start-Sleep -Seconds 1 }
+          if ((Test-Path $exe) -or (Test-Path $copy)) { throw "Uninstalling left something behind" }
+          if ($theirs | Where-Object { !(Test-Path $_) }) { throw "Uninstalling took somebody else's file" }
+          if ((& $path) -ne $before) { throw "Uninstalling left PATH as: $(& $path)" }
 
   linux:
     name: Linux (clippy, Rust tests, AppImage smoke test)

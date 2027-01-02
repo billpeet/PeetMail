@@ -1,21 +1,27 @@
 //! Putting `peetmail-cli` where agents find it, while agent access is on: a copy in
 //! `~/.local/bin`, as an AppImage's own is only there while it runs. On Windows in a folder of
 //! its own beside PeetMail, which goes on the user's `PATH`. PeetMail's own folder would bring
-//! `uninstall.exe` along.
+//! `uninstall.exe` along. The uninstaller takes that folder away (installer/hooks.nsh).
 
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::access::Access;
 use crate::db;
 use crate::state::AppState;
 
 /// A digest of the copy PeetMail made, to know it by. Anything else of that name isn't ours to
-/// touch.
+/// touch. While it's being replaced, those of the old one and the new one.
 const KEY_AGENT_PROGRAM: &str = "agent_program";
 const NAME: &str = if cfg!(windows) { "peetmail-cli.exe" } else { "peetmail-cli" };
+/// Beside PeetMail on Windows. Not `bin`: PeetMail can be in a folder that has one.
+const FOLDER: &str = "peetmail-cli";
+/// What's only there while the copy is being replaced: this, something random, and `.new` or `.old`.
+const HALFWAY: &str = ".peetmail-cli-";
 
 /// For Settings: whether agents can run it, and how.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -24,6 +30,8 @@ pub struct Program {
     pub state: State,
     /// Where it is, or what's in its way.
     pub path: String,
+    /// What to run: its name where a terminal finds it by that, else the whole path.
+    pub command: String,
     /// A terminal finds it by its name.
     pub on_path: bool,
     pub problem: Option<String>,
@@ -42,8 +50,16 @@ pub enum State {
 /// Where the copy goes.
 struct Place {
     folder: PathBuf,
-    /// Whether the folder has to be put on `PATH` for it.
-    path: bool,
+    /// The folder is PeetMail's own, and has to be put on `PATH`.
+    own: bool,
+}
+
+/// One at a time: PeetMail starting and Settings can both be at it, and turning it off must
+/// not be undone by either.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The one that came with this PeetMail.
@@ -53,117 +69,247 @@ fn ours() -> Option<PathBuf> {
 
 /// None: a dev build, whose program is used from where it was built.
 fn place() -> Option<Place> {
-    if let Some(folder) = crate::testenv::get("PEETMAIL_BIN_DIR") {
-        return Some(Place { folder: folder.into(), path: false });
+    let test = crate::testenv::get("PEETMAIL_BIN_DIR");
+    match test {
+        // CI's own installed PeetMail does all of it.
+        Some(folder) if folder == "installed" => {}
+        Some(folder) => return Some(Place { folder: folder.into(), own: false }),
+        None if tauri::is_dev() || crate::testenv::get("PEETMAIL_DATA_DIR").is_some() => return None,
+        None => {}
     }
-    if tauri::is_dev() || crate::testenv::get("PEETMAIL_DATA_DIR").is_some() {
-        return None;
-    }
-    if cfg!(windows) { Some(Place { folder: std::env::current_exe().ok()?.with_file_name("bin"), path: true }) } else { Some(Place { folder: std::env::home_dir()?.join(".local/bin"), path: false }) }
+    if cfg!(windows) { Some(Place { folder: std::env::current_exe().ok()?.with_file_name(FOLDER), own: true }) } else { Some(Place { folder: std::env::home_dir()?.join(".local/bin"), own: false }) }
 }
 
 fn digest(file: &Path) -> Result<String> {
     Ok(Sha256::digest(std::fs::read(file)?).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Puts it there, or the newer one in place of the one PeetMail put there before.
-pub fn put(state: &AppState) -> Program {
-    let failed = |path: String, e: &dyn std::fmt::Display| Program { state: State::Failed, path, on_path: false, problem: Some(e.to_string()) };
-    let Some(ours) = ours() else { return failed(NAME.into(), &"This copy of PeetMail came without it. Install PeetMail again to get it.") };
-    let Some(place) = place() else { return Program { state: State::Ready, path: shown(&ours), on_path: false, problem: None } };
+/// Makes it as the setting says: there, and the newest, or gone. None: it's off.
+pub fn settle(state: &AppState) -> Option<Program> {
+    let _turn = turn();
+    // Only now: it can have changed while this waited.
+    match state.db.with(|c| Access::is_on(c)) {
+        Ok(true) => Some(put(state)),
+        Ok(false) => {
+            take_away(state);
+            None
+        }
+        Err(e) => Some(Program { state: State::Failed, path: NAME.into(), command: String::new(), on_path: false, problem: Some(e.to_string()) }),
+    }
+}
+
+/// PeetMail is being removed, whatever the setting says.
+#[cfg(target_os = "linux")]
+pub fn remove(state: &AppState) {
+    let _turn = turn();
+    take_away(state);
+}
+
+fn put(state: &AppState) -> Program {
+    let program = |state, path: &Path, on_path, problem| Program { state, path: path.to_string_lossy().into(), command: command(path, on_path), on_path, problem };
+    let Some(ours) = ours() else {
+        return program(State::Failed, Path::new(NAME), false, Some("This copy of PeetMail came without it. Install PeetMail again to get it.".into()));
+    };
+    let Some(place) = place() else {
+        // A dev build's data isn't where the program looks first.
+        let mut p = program(State::Ready, &ours, false, None);
+        if let Some(data) = state.db.path().and_then(|p| p.parent()) {
+            p.command += &format!(" --data {}", quoted(data));
+        }
+        return p;
+    };
     let copy = place.folder.join(NAME);
-    match put_in(state, &ours, &copy).and_then(|()| if place.path { set_path(&place.folder, true) } else { Ok(()) }) {
-        Ok(()) => Program { state: State::Ready, path: shown(&copy), on_path: is_on_path(&place), problem: None },
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Program { state: State::InTheWay, path: shown(&copy), on_path: false, problem: None },
+    match put_in(state, &ours, &copy) {
+        Ok(()) => {
+            // Without it, agents still get there with the whole path.
+            let on_path = if place.own { set_path(&place.folder, true) } else { is_on_path(&place.folder) };
+            program(State::Ready, &copy, on_path, None)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => program(State::InTheWay, &copy, false, None),
         Err(e) => {
             log::warn!("agents: putting peetmail-cli in place: {e}");
-            failed(shown(&copy), &e)
+            program(State::Failed, &copy, false, Some(e.to_string()))
         }
     }
 }
 
-/// Takes it away again, if PeetMail put it there.
-pub fn take_away(state: &AppState) {
+/// If PeetMail put it there. One that can't go now goes the next time PeetMail starts.
+fn take_away(state: &AppState) {
     let Some(place) = place() else { return };
-    let copy = place.folder.join(NAME);
-    if let Err(e) = take_from(state, &copy).and_then(|()| if place.path { set_path(&place.folder, false) } else { Ok(()) }) {
+    if let Err(e) = take_from(state, &place.folder.join(NAME)) {
         log::warn!("agents: taking peetmail-cli away: {e}");
     }
+    if place.own {
+        set_path(&place.folder, false);
+        // If there's nothing else in it.
+        let _ = std::fs::remove_dir(&place.folder);
+    }
 }
 
-fn shown(path: &Path) -> String {
-    path.to_string_lossy().into()
+fn command(path: &Path, on_path: bool) -> String {
+    if on_path { "peetmail-cli".into() } else { quoted(path) }
 }
 
-fn known(state: &AppState) -> Result<Option<String>> {
-    state.db.with(|c| db::get_setting(c, KEY_AGENT_PROGRAM)).map_err(Error::other)
+fn quoted(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path.into() }
 }
 
+fn known(state: &AppState) -> Result<Vec<String>> {
+    let known = state.db.with(|c| db::get_setting(c, KEY_AGENT_PROGRAM)).map_err(Error::other)?;
+    Ok(known.unwrap_or_default().split_whitespace().map(String::from).collect())
+}
+
+fn remember(state: &AppState, digests: &[&str]) -> Result<()> {
+    let all = digests.join(" ");
+    state.db.with(|c| if all.is_empty() { db::delete_setting(c, KEY_AGENT_PROGRAM) } else { db::set_setting(c, KEY_AGENT_PROGRAM, &all) }).map_err(Error::other)
+}
+
+/// The digest of what has the program's name. None: nothing. A folder or a link is somebody's.
+fn there(copy: &Path) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(copy) {
+        Ok(m) if m.is_file() => digest(copy).map(Some),
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// `AlreadyExists`: something that isn't PeetMail's has its name.
 fn put_in(state: &AppState, ours: &Path, copy: &Path) -> Result<()> {
-    let new = digest(ours)?;
-    if let Ok(there) = std::fs::symlink_metadata(copy) {
-        let is = if there.is_file() { Some(digest(copy)?) } else { None };
-        if is.as_ref() != Some(&new) && (is.is_none() || is != known(state)?) {
+    let (new, old) = (digest(ours)?, there(copy)?);
+    let known = known(state)?;
+    if let Some(old) = &old {
+        let is_ours = known.contains(old);
+        if *old == new {
+            // The user's own, of this very version, does as well. It stays theirs.
+            return if is_ours {
+                runnable(copy)?;
+                remember(state, &[&new])
+            } else if can_run(copy)? {
+                Ok(())
+            } else {
+                Err(ErrorKind::AlreadyExists.into())
+            };
+        }
+        if !is_ours {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        if is.as_ref() == Some(&new) {
-            return remember(state, &new);
-        }
     }
-    std::fs::create_dir_all(copy.parent().unwrap_or(copy))?;
-    let (fresh, old) = (copy.with_extension("new"), copy.with_extension("old"));
-    std::fs::copy(ours, &fresh)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&fresh, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    // First, so that it's still known if this stops halfway: then it's the old one or this one.
-    let before = known(state)?;
-    remember(state, &new)?;
-    // Windows doesn't replace a program that's running, but lets it be moved out of the way.
-    let _ = std::fs::remove_file(&old);
-    if cfg!(windows) && copy.exists() {
-        std::fs::rename(copy, &old)?;
-    }
-    if let Err(e) = std::fs::rename(&fresh, copy) {
-        let _ = std::fs::rename(&old, copy);
+    let folder = copy.parent().unwrap_or(copy);
+    std::fs::create_dir_all(folder)?;
+    tidy(folder);
+    let fresh = halfway(folder, "new")?;
+    let replaced = replace(state, ours, &fresh, copy, &new, old.as_deref());
+    if replaced.is_err() {
         let _ = std::fs::remove_file(&fresh);
-        if let Some(before) = before {
-            remember(state, &before)?;
+        // As it was before. Should that fail as well, both are known.
+        let _ = remember(state, &old.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    tidy(folder);
+    replaced
+}
+
+fn replace(state: &AppState, ours: &Path, fresh: &Path, copy: &Path, new: &str, old: Option<&str>) -> Result<()> {
+    // Never through a link, or over a file that's there.
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(fresh)?;
+    std::io::copy(&mut std::fs::File::open(ours)?, &mut out)?;
+    drop(out);
+    runnable(fresh)?;
+    // First, so that it's known whenever this stops.
+    remember(state, &old.into_iter().chain([new]).collect::<Vec<_>>())?;
+    // Windows doesn't replace a program that's running, but lets it be moved out of the way.
+    let away = if cfg!(windows) && old.is_some() { Some(halfway(copy.parent().unwrap_or(copy), "old")?) } else { None };
+    if let Some(away) = &away {
+        std::fs::rename(copy, away)?;
+    }
+    if let Err(e) = std::fs::rename(fresh, copy) {
+        if let Some(away) = &away {
+            let _ = std::fs::rename(away, copy);
         }
         return Err(e);
     }
-    let _ = std::fs::remove_file(&old);
-    Ok(())
-}
-
-fn remember(state: &AppState, digest: &str) -> Result<()> {
-    state.db.with(|c| db::set_setting(c, KEY_AGENT_PROGRAM, digest)).map_err(Error::other)
+    remember(state, &[new])
 }
 
 fn take_from(state: &AppState, copy: &Path) -> Result<()> {
-    let is_ours = std::fs::symlink_metadata(copy).is_ok_and(|m| m.is_file()) && known(state)? == Some(digest(copy)?);
-    if is_ours {
-        let old = copy.with_extension("old");
-        // One that's running can only be moved on Windows. It goes the next time.
-        std::fs::remove_file(copy).or_else(|_| std::fs::rename(copy, &old))?;
-        let _ = std::fs::remove_file(&old);
+    let known = known(state)?;
+    let folder = copy.parent().unwrap_or(copy);
+    if known.is_empty() {
+        tidy(folder);
+        return Ok(());
     }
-    state.db.with(|c| db::delete_setting(c, KEY_AGENT_PROGRAM)).map_err(Error::other)
+    if matches!(there(copy), Ok(Some(d)) if known.contains(&d)) {
+        // One that's running can only be moved on Windows. It goes the next time.
+        std::fs::remove_file(copy).or_else(|_| std::fs::rename(copy, halfway(folder, "old")?))?;
+    }
+    tidy(folder);
+    remember(state, &[])
 }
 
-#[cfg(windows)]
-fn set_path(folder: &Path, on: bool) -> Result<()> {
-    use peetmail_cli::path::{set, KEY};
-    set(KEY, &folder.to_string_lossy(), on).map(drop)
+/// A name nobody else has.
+fn halfway(folder: &Path, end: &str) -> Result<PathBuf> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(Error::other)?;
+    Ok(folder.join(format!("{HALFWAY}{:016x}.{end}", u64::from_le_bytes(random))))
 }
 
-#[cfg(not(windows))]
-fn set_path(_: &Path, _: bool) -> Result<()> {
+/// Removes what an interrupted change left, and what was still running the last time.
+fn tidy(folder: &Path) {
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = file.file_name();
+        let is_ours = name.to_str().and_then(|n| n.strip_prefix(HALFWAY)?.split_once('.')).is_some_and(|(random, end)| {
+            random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit()) && (end == "new" || end == "old")
+        });
+        if is_ours {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn can_run(file: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(file)?.permissions().mode() & 0o100 != 0)
+}
+
+#[cfg(unix)]
+fn runnable(file: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata(file)?.permissions().mode() & 0o777 == 0o755 { Ok(()) } else { std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)) }
+}
+
+#[cfg(not(unix))]
+fn can_run(_: &Path) -> Result<bool> {
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn runnable(_: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_on_path(place: &Place) -> bool {
-    // As this was started with. A terminal can have more on it.
-    place.path || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|p| p == place.folder))
+/// Whether the folder is on it now.
+#[cfg(windows)]
+fn set_path(folder: &Path, on: bool) -> bool {
+    use peetmail_cli::path::{set, KEY};
+    match set(KEY, &folder.to_string_lossy(), on) {
+        Ok(_) => on,
+        Err(e) => {
+            log::warn!("agents: changing PATH: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_path(_: &Path, _: bool) -> bool {
+    false
+}
+
+/// As PeetMail was started with. A terminal can have more on it.
+fn is_on_path(folder: &Path) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|p| p == folder))
 }
 
 #[cfg(test)]
@@ -171,47 +317,163 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
+    struct Folder {
+        state: AppState,
+        dir: PathBuf,
+        ours: PathBuf,
+        copy: PathBuf,
+    }
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("peetmail-program-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("bin")).unwrap();
+            let (ours, copy) = (dir.join("ours"), dir.join("bin").join(NAME));
+            std::fs::write(&ours, "one").unwrap();
+            Self { state: AppState::new(Db::open_in_memory().unwrap()), dir, ours, copy }
+        }
+        fn put(&self) -> Result<()> {
+            put_in(&self.state, &self.ours, &self.copy)
+        }
+        fn take(&self) {
+            take_from(&self.state, &self.copy).unwrap();
+        }
+        fn is_in_the_way(&self) -> bool {
+            self.put().is_err_and(|e| e.kind() == ErrorKind::AlreadyExists)
+        }
+        fn says(&self) -> String {
+            std::fs::read_to_string(&self.copy).unwrap()
+        }
+        fn files(&self) -> Vec<String> {
+            let mut all: Vec<String> = std::fs::read_dir(self.dir.join("bin")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+            all.sort();
+            all
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     #[test]
     fn the_copy_is_kept_up_to_date_and_somebody_elses_is_left_alone() {
-        let state = AppState::new(Db::open_in_memory().unwrap());
-        let dir = std::env::temp_dir().join(format!("peetmail-program-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (ours, copy) = (dir.join("ours"), dir.join("bin").join(NAME));
-        let says = || std::fs::read_to_string(&copy).unwrap();
-        std::fs::write(&ours, "one").unwrap();
-        put_in(&state, &ours, &copy).unwrap();
-        assert_eq!(says(), "one");
-        #[cfg(unix)]
-        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&copy).unwrap().permissions()) & 0o777, 0o755);
-        // An update, and the same again.
-        std::fs::write(&ours, "two").unwrap();
-        put_in(&state, &ours, &copy).unwrap();
-        put_in(&state, &ours, &copy).unwrap();
-        assert_eq!(says(), "two");
-        assert_eq!(std::fs::read_dir(dir.join("bin")).unwrap().count(), 1, "nothing is left over");
-        // One that was there, or that somebody changed.
-        std::fs::write(&copy, "theirs").unwrap();
-        assert_eq!(put_in(&state, &ours, &copy).unwrap_err().kind(), ErrorKind::AlreadyExists);
-        take_from(&state, &copy).unwrap();
-        assert_eq!(says(), "theirs");
-        assert_eq!(put_in(&state, &ours, &copy).unwrap_err().kind(), ErrorKind::AlreadyExists);
-        std::fs::remove_file(&copy).unwrap();
-        // A folder or a link isn't ours either.
-        std::fs::create_dir(&copy).unwrap();
-        assert_eq!(put_in(&state, &ours, &copy).unwrap_err().kind(), ErrorKind::AlreadyExists);
-        std::fs::remove_dir(&copy).unwrap();
+        let f = Folder::new("kept");
+        f.put().unwrap();
+        assert_eq!(f.says(), "one");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&ours, &copy).unwrap();
-            assert_eq!(put_in(&state, &ours, &copy).unwrap_err().kind(), ErrorKind::AlreadyExists);
-            std::fs::remove_file(&copy).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = || std::fs::metadata(&f.copy).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(), 0o755);
+            std::fs::set_permissions(&f.copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+            f.put().unwrap();
+            assert_eq!(mode(), 0o755, "one that can't be run is put right");
         }
-        put_in(&state, &ours, &copy).unwrap();
-        take_from(&state, &copy).unwrap();
-        assert!(!copy.exists() && known(&state).unwrap().is_none());
+        // An update, and the same again.
+        std::fs::write(&f.ours, "two").unwrap();
+        f.put().unwrap();
+        f.put().unwrap();
+        assert_eq!(f.says(), "two");
+        assert_eq!(f.files(), [NAME], "nothing is left over");
+        // One that was there, or that somebody changed.
+        std::fs::write(&f.copy, "theirs").unwrap();
+        assert!(f.is_in_the_way());
+        f.take();
+        assert_eq!(f.says(), "theirs");
+        assert!(f.is_in_the_way());
+        std::fs::remove_file(&f.copy).unwrap();
+        // A folder or a link isn't ours either.
+        std::fs::create_dir(&f.copy).unwrap();
+        assert!(f.is_in_the_way());
+        std::fs::remove_dir(&f.copy).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&f.ours, &f.copy).unwrap();
+            assert!(f.is_in_the_way());
+            std::fs::remove_file(&f.copy).unwrap();
+        }
+        f.put().unwrap();
+        f.take();
+        assert!(!f.copy.exists() && known(&f.state).unwrap().is_empty());
         // Nothing there, nothing to do.
-        take_from(&state, &copy).unwrap();
-        let _ = std::fs::remove_dir_all(dir);
+        f.take();
+    }
+
+    #[test]
+    fn the_same_program_put_there_by_the_user_is_used_and_stays() {
+        let f = Folder::new("same");
+        std::fs::copy(&f.ours, &f.copy).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(f.is_in_the_way(), "it can't be run");
+            runnable(&f.copy).unwrap();
+        }
+        f.put().unwrap();
+        f.take();
+        assert_eq!(f.says(), "one");
+    }
+
+    #[test]
+    fn other_files_in_the_folder_are_left_alone() {
+        let f = Folder::new("others");
+        let others = [".peetmail-cli-notes.old", "peetmail-cli.new", "peetmail-cli.old", "zoxide"];
+        for name in others {
+            std::fs::write(f.copy.with_file_name(name), "theirs").unwrap();
+        }
+        f.put().unwrap();
+        std::fs::write(&f.ours, "two").unwrap();
+        f.put().unwrap();
+        f.take();
+        assert_eq!(f.files(), others);
+        assert!(others.iter().all(|name| std::fs::read_to_string(f.copy.with_file_name(name)).unwrap() == "theirs"));
+    }
+
+    #[test]
+    fn a_change_that_stopped_halfway_is_finished_the_next_time() {
+        let f = Folder::new("halfway");
+        f.put().unwrap();
+        let (one, _) = (digest(&f.ours).unwrap(), std::fs::write(&f.ours, "two").unwrap());
+        let two = digest(&f.ours).unwrap();
+        // Before the new one was in place: the old one is there, and the new one beside it.
+        let stopped = || {
+            remember(&f.state, &[&one, &two]).unwrap();
+            std::fs::write(halfway(f.copy.parent().unwrap(), "new").unwrap(), "tw").unwrap();
+        };
+        stopped();
+        f.put().unwrap();
+        assert_eq!((f.says().as_str(), f.files()), ("two", vec![NAME.to_string()]));
+        assert_eq!(known(&f.state).unwrap(), std::slice::from_ref(&two));
+        // On Windows, between moving the old one away and the new one in.
+        stopped();
+        std::fs::rename(&f.copy, halfway(f.copy.parent().unwrap(), "old").unwrap()).unwrap();
+        f.put().unwrap();
+        assert_eq!((f.says().as_str(), f.files()), ("two", vec![NAME.to_string()]));
+        // Or it's turned off then.
+        std::fs::write(&f.copy, "one").unwrap();
+        stopped();
+        f.take();
+        assert!(f.files().is_empty() && known(&f.state).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn one_that_cant_be_replaced_is_still_known() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Folder::new("cant");
+        f.put().unwrap();
+        std::fs::write(&f.ours, "two").unwrap();
+        let bin = f.copy.parent().unwrap();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let tried = f.put();
+        std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Root may write there all the same.
+        if tried.is_err() {
+            assert_eq!(f.says(), "one");
+            f.put().unwrap();
+        }
+        assert_eq!(f.says(), "two");
     }
 }

@@ -151,6 +151,7 @@ Windows Sandbox (built into Windows 11 Pro: *Turn Windows features on or off →
 - [ ] Help (**F1**) opens; What's new lists this version's changes.
 - [ ] Help → Report a problem: **Send** reaches Sentry's User Feedback with the diagnostics attached, **Write an email** is addressed to the feedback address, and **Export** saves a zip with no addresses or subjects in it.
 - [ ] Close to tray, reopen from the tray, quit with `Ctrl+Q`.
+- [ ] Settings → Agents: turn it on and tick an account. `peetmail-cli accounts` in a new terminal shows it. It still does after an update, with one left running in a loop meanwhile. Turned off, the command is gone.
 - [ ] Uninstall from *Settings → Apps*. Data in `%APPDATA%\com.peetsoftware.peetmail` stays unless you tick the option to delete app data.
 
 ### Linux

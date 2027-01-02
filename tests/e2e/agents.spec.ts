@@ -63,6 +63,8 @@ test("somebody else's peetmail-cli is left alone, and Settings says so", async (
   await openSettings(page, "agents");
   await page.getByTestId("agents-on").check();
   await expect(page.getByTestId("agents-program")).toContainText("Another peetmail-cli is in the way");
+  // They're let in all the same, as it says.
+  expect((await agentCli(app, "accounts")).answer.mail).toEqual([]);
   await page.getByTestId("agents-on").uncheck();
   await expect(page.getByTestId("agents")).toHaveAttribute("data-on", "false");
   expect(await readFile(copy, "utf8")).toBe("theirs");

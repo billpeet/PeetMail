@@ -6,7 +6,7 @@ PeetMail keeps a copy of your recent mail and calendar on your PC, so it's fast 
 
 Your sign-ins are stored encrypted. On Windows that's done by Windows itself (DPAPI), so only your Windows account on this PC can use them. On Linux the key is kept in your desktop's keyring (GNOME Keyring, KWallet or KeePassXC), which unlocks when you log in; on a desktop without one, the key is in a file in PeetMail's data folder that only your user can read. PeetMail never sees your password: you sign in on Microsoft's or Google's own page.
 
-On Windows, uninstalling keeps your data unless you tick **Delete the application data** in the uninstaller. On Linux, deleting the AppImage leaves your data; delete the folder above to remove it.
+On Windows, uninstalling keeps your data unless you tick **Delete the application data** in the uninstaller. On Linux, deleting the AppImage leaves your data; delete the folder above to remove it. If you let [agents](agents.md) in, turn that off first, or delete `~/.local/bin/peetmail-cli` too.
 
 ## What it asks Microsoft and Google for
 
@@ -21,7 +21,7 @@ PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and
 
 ## Agents
 
-Coding agents on your PC can read mail and chats through PeetMail if you turn that on under **Settings → Agents**, and only in the accounts you tick there. It's off at first. What an agent reads goes to whoever runs its model, such as Anthropic or OpenAI, and what happens to it there is between you and them. PeetMail sends them nothing itself. See [Agents](agents.md).
+Coding agents on your PC can read mail, saved contacts and chats through PeetMail if you turn that on under **Settings → Agents**, and only in the accounts you tick there. It's off at first. What an agent reads goes to whoever runs its model, such as Anthropic or OpenAI, and what happens to it there is between you and them. PeetMail sends them nothing itself. See [Agents](agents.md).
 
 ## What it sends to help fix problems
 

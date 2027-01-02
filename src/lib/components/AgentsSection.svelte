@@ -11,6 +11,12 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
+  /** A box shows what counts, also when changing it failed. */
+  async function flip(box: HTMLInputElement, ask: (on: boolean) => Promise<Agents>, counts: () => boolean) {
+    await act(() => ask(box.checked));
+    box.checked = counts();
+  }
+
   async function act(ask: () => Promise<Agents>) {
     busy = true;
     error = null;
@@ -18,7 +24,6 @@
       agents = await ask();
     } catch (e) {
       error = String(e);
-      // A box that was ticked in vain goes back.
       agents = await agentsApi.status().catch(() => agents);
     } finally {
       busy = false;
@@ -26,11 +31,11 @@
   }
   act(agentsApi.status);
 
-  const KINDS = { mail: "Mail and drafts", teams: "Teams chats", whatsapp: "WhatsApp chats", signal: "Signal chats" };
+  const hint = (a: Agents["accounts"][number]) =>
+    !a.connected ? `${KINDS[a.kind]} on this PC, from before it was disconnected` : a.shared ? "Mail and drafts in a shared mailbox" : KINDS[a.kind];
+  const KINDS = { mail: "Mail, drafts and contacts", teams: "Teams chats", whatsapp: "WhatsApp chats", signal: "Signal chats" };
   const program = $derived(agents?.program ?? null);
-  /** What to run: its name where a terminal knows it, else where it is. */
-  const command = $derived(!program ? "" : program.onPath ? "peetmail-cli" : /\s/.test(program.path) ? `"${program.path}"` : program.path);
-  const tell = $derived(`Use ${command} to read my mail. Run it with --help first.`);
+  const tell = $derived(`Use ${program?.command} to read my mail. Run it with --help first.`);
 
   let copied = $state(false);
   async function copy() {
@@ -48,9 +53,12 @@
     <p data-testid="agents-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{error}</p>
   {/if}
   {#if agents}
+    {#if agents.problem}
+      <p data-testid="agents-problem" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">Agents can't reach PeetMail: {agents.problem}</p>
+    {/if}
     <SettingsCard>
       <SettingRow label="Let agents use PeetMail" hint="Programs on this PC that run as you can then ask PeetMail for the mail and chats you tick. They can read, and not change or send anything.">
-        <input type="checkbox" aria-label="Let agents use PeetMail" data-testid="agents-on" checked={agents.on} disabled={busy} onchange={(e) => act(() => agentsApi.set(e.currentTarget.checked))} class={box} />
+        <input type="checkbox" aria-label="Let agents use PeetMail" data-testid="agents-on" checked={agents.on} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.set, () => !!agents?.on)} class={box} />
       </SettingRow>
       <SettingRow label="How it works" hint="What to tell your agent, and what this doesn't protect you from.">
         <button type="button" data-testid="agents-help" onclick={() => mail.openHelp("agents")} class={button}>Read more</button>
@@ -63,8 +71,8 @@
         description="Whatever an agent reads also goes to the company that runs its model, such as Anthropic or OpenAI. Tick only what you'd show them. For a work account or a shared mailbox, that may not be yours alone to decide."
       >
         {#each agents.accounts as a (a.id)}
-          <SettingRow label={a.name} hint={a.shared ? "Mail and drafts in a shared mailbox" : KINDS[a.kind]}>
-            <input type="checkbox" aria-label="{a.name}: {KINDS[a.kind]}" data-testid="agents-account" data-id={a.id} checked={a.ticked} disabled={busy} onchange={(e) => act(() => agentsApi.tick(a.id, e.currentTarget.checked))} class={box} />
+          <SettingRow label={a.name} hint={hint(a)}>
+            <input type="checkbox" aria-label="{a.name}: {KINDS[a.kind]}" data-testid="agents-account" data-id={a.id} checked={a.ticked} disabled={busy} onchange={(e) => flip(e.currentTarget, (on) => agentsApi.tick(a.id, on), () => !!agents?.accounts.some((b) => b.id === a.id && b.ticked))} class={box} />
           </SettingRow>
         {:else}
           <SettingRow label="Add an account first." />
@@ -84,7 +92,7 @@
                 : `The program agents use. It's at ${program.path}`}
             />
           {:else if program.state === "inTheWay"}
-            <SettingRow label="Another peetmail-cli is in the way" hint="PeetMail didn't put it there, so it's left alone, and agents can't use PeetMail. Move it, then turn agents off and on again. It's at {program.path}" />
+            <SettingRow label="Another peetmail-cli is in the way" hint="PeetMail didn't put it there, so it's left alone. Agents that have PeetMail's own program can still read what's ticked. The others can once you move this one away, and turn agents off and on again. It's at {program.path}" />
           {:else}
             <SettingRow label="peetmail-cli couldn't be put in place" hint="{program.problem} ({program.path})">
               <button type="button" data-testid="agents-retry" disabled={busy} onclick={() => act(agentsApi.status)} class={button}>Try again</button>

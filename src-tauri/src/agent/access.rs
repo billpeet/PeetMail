@@ -56,10 +56,13 @@ fn number(id: &str, kind: &str) -> Option<i64> {
 impl Access {
     /// As the user has it now. None: it's off. Asked for each request, never kept.
     pub fn load(state: &AppState) -> Result<Option<Self>> {
-        let (on, ticked, accounts) = state.db.with(|c| Ok((Self::is_on(c)?, Self::ticked(c)?, db::list_accounts(c)?)))?;
-        if !on {
-            return Ok(None);
-        }
+        if state.db.with(|c| Self::is_on(c))? { Self::granted(state).map(Some) } else { Ok(None) }
+    }
+
+    /// What agents may use while it's on. Settings shows its boxes by this too, so that they
+    /// can't say something else.
+    pub fn granted(state: &AppState) -> Result<Self> {
+        let (ticked, accounts) = state.db.with(|c| Ok((Self::ticked(c)?, db::list_accounts(c)?)))?;
         let is_ticked = |id: &str, acct: Option<&str>| ticked.iter().any(|(t, a)| t == id && a.as_deref() == acct);
         let mail = accounts.iter().map(|a| a.id).filter(|id| is_ticked(&format!("mail:{id}"), None)).collect();
         let teams = accounts.iter().filter(|a| a.provider == "microsoft" && a.shared_via.is_none()).map(|a| AccountId::teams(a.id));
@@ -68,7 +71,7 @@ impl Access {
             .filter_map(|id| Some(ChatAccount { id, acct: id.key(state).ok()? }))
             .filter(|a| is_ticked(&a.id.to_string(), Some(&a.acct)))
             .collect();
-        Ok(Some(Self { mail, chats }))
+        Ok(Self { mail, chats })
     }
 
     pub fn is_on(c: &Connection) -> Result<bool> {
@@ -77,7 +80,7 @@ impl Access {
 
     /// The accounts that are ticked, whether they're still here or not: as agents name them, and
     /// for chats as the store knew them.
-    pub fn ticked(c: &Connection) -> Result<Vec<(String, Option<String>)>> {
+    fn ticked(c: &Connection) -> Result<Vec<(String, Option<String>)>> {
         let mail = db::settings_with_prefix(c, MAIL)?.into_iter().map(|(id, _)| (format!("mail:{id}"), None));
         let chats = db::settings_with_prefix(c, CHAT)?.into_iter().map(|(id, acct)| (id, Some(acct)));
         Ok(mail.chain(chats).collect())

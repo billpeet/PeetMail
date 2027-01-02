@@ -784,9 +784,11 @@ export type ElsewhereAccount = { provider: Provider | "shared"; email: string; o
 /** Settings → Agents: who may read what through `peetmail-cli`. */
 export type Agents = {
   on: boolean;
-  accounts: { id: string; kind: "mail" | "teams" | "whatsapp" | "signal"; name: string; shared: boolean; ticked: boolean }[];
+  accounts: { id: string; kind: "mail" | "teams" | "whatsapp" | "signal"; name: string; shared: boolean; ticked: boolean; connected: boolean }[];
   /** Null while it's off. */
-  program: { state: "ready" | "inTheWay" | "failed"; path: string; onPath: boolean; problem: string | null } | null;
+  program: { state: "ready" | "inTheWay" | "failed"; path: string; command: string; onPath: boolean; problem: string | null } | null;
+  /** It's on, but agents can't get in. */
+  problem: string | null;
 };
 
 export const agentsApi = {

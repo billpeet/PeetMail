@@ -20,22 +20,25 @@ Agents use a program called `peetmail-cli`, which PeetMail puts on your computer
 
 - Tick only what you need, and untick it when you're done.
 - Keep an eye on what your agent does after it has read your mail, as you would with a web page it opened.
-- PeetMail leaves out text that's hidden in a message, and tells the agent so. That catches the usual tricks, not all of them.
+- PeetMail leaves out text that's hidden in a message, and tells the agent so. That catches the usual tricks, not all of them. In a list of search results, the line shown from a message that isn't on this PC yet comes from Microsoft or Google as it is.
 
 **It isn't a lock.** Every program you run as yourself could also read PeetMail's files. Ticking decides what well-behaved agents see.
 
 ## What an agent sees
 
-- Mail on this PC, as far back as **Settings → Storage** says, with drafts and the people you write with. An account you haven't ticked isn't mentioned at all.
+- Mail on this PC, as far back as **Settings → Storage** says, with drafts.
+- The names and addresses of people you write with, and the contacts saved in that account if PeetMail may see those.
+- An account you haven't ticked isn't mentioned at all.
 - Chats as PeetMail last had them. Reading them doesn't ask Teams for anything new.
 - Nothing is marked as read, and nobody is told. Pictures on the web aren't loaded.
 
 ## Turning it off
 
-Untick an account, or turn the whole thing off. It counts from that moment, for an agent that's busy reading too. Turning it off also removes `peetmail-cli`. What an agent has already read stays with it.
+Untick an account, or turn the whole thing off. It counts from that moment, for an agent that's busy reading too. Turning it off also removes `peetmail-cli`, if PeetMail put it there. What an agent has already read stays with it.
 
 ## If it doesn't work
 
 - **The agent can't find `peetmail-cli`:** close its terminal and open a new one. If that doesn't help, give it the whole path, which is under **Settings → Agents**.
-- **Another `peetmail-cli` is in the way:** a file of that name was there already, and PeetMail leaves it alone. Move it, then turn agents off and on again.
+- **Another `peetmail-cli` is in the way:** a file of that name was there already, and PeetMail leaves it alone. Agents are still let in, if they have PeetMail's own program. To have it put in place, move the other one away, then turn agents off and on again.
+- **An account says it was disconnected:** you ticked it before it was signed out. What's on this PC can still be read until you untick it.
 - **The agent runs in a container or a sandbox:** it may not be allowed to reach PeetMail. That's for you to allow in the agent's own settings.

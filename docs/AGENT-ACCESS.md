@@ -208,13 +208,20 @@ Agents run a copy of it (`agent/program.rs`):
 
 | | Linux | Windows |
 |---|---|---|
-| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | copies it to a `bin` folder beside PeetMail, and adds that to your `PATH` |
+| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | copies it to a `peetmail-cli` folder beside PeetMail, and adds that to your `PATH` |
 | Updates | PeetMail replaces the copy when it starts | the same, as the copy isn't a file the installer has to replace |
-| Turning it off, or uninstalling | removes it | removes it, and takes the folder out of `PATH` |
+| Turning it off | removes it | removes it, and takes the folder out of `PATH` |
+| Uninstalling | **Remove and quit** removes it. Deleting the AppImage by hand doesn't. | removes it, and takes the folder out of `PATH` |
 
 PeetMail's own folder isn't put on the `PATH`, as that would make `uninstall` a command in every terminal. NSIS cuts off a long `PATH`, so the uninstaller has `peetmail-cli --uninstall` take the folder out.
 
-PeetMail keeps a digest of the copy it made. A `peetmail-cli` that's something else is left alone, and Settings says so.
+The folder isn't called `bin`, as PeetMail can be installed in a folder that has one. The uninstaller deletes its own files in there by name, never the folder with what's in it.
+
+PeetMail keeps a digest of the copy it made, and of the next one while that's being put in place. A `peetmail-cli` that's something else is left alone, and Settings says so. Agents are let in all the same: it's the switch that decides that, not the file.
+
+A folder with a `;` or a `%` in its name can't be put on `PATH`. Agents are then told the whole path.
+
+While an update is being installed, `agents.json` doesn't say where PeetMail is, so that no agent starts it while its file is being replaced. An installer that's started by hand doesn't have that.
 
 ## The skill
 
@@ -254,7 +261,7 @@ Before stage 3, use stage 2 for a while. It shows how often agents get things wr
 - **The socket:** another user and another PC are refused, off means no socket, two data folders don't meet, and the app starts in the tray when it has to.
 - **Hidden text**, one sample for each way of hiding it.
 - **Leaks:** the canary tests get an agent session. Logs and telemetry have the operation's name and how it went, and nothing else.
-- **Installers:** CI runs `peetmail-cli --version` from both.
+- **Installers:** CI runs `peetmail-cli --version` from both. On Windows it starts the installed PeetMail with agents on, checks the copy and `PATH`, and that uninstalling takes only those away.
 
 The E2E suite drives WebView2, so it's Windows only. Most of this needs no window, so it can run on Linux as well.
 

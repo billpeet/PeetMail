@@ -76,25 +76,31 @@ impl From<AppError> for Failure {
 static OPEN: LazyLock<Mutex<HashMap<PathBuf, socket::Open>>> = LazyLock::new(Default::default);
 
 /// Opens the socket or closes it, whichever the settings say. Closing ends every connection.
-/// Called as PeetMail starts, and whenever the setting changes.
+/// Called as PeetMail starts, whenever the setting changes, and when somebody looks at it.
 pub fn refresh(core: &Core) -> Result<()> {
     let Some(data) = core.state().db.path().and_then(|p| p.parent()).map(PathBuf::from) else { return Ok(()) };
-    let on = Access::load(core.state())?.is_some();
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    // Only now: it can have changed while this waited.
+    let on = core.state().db.with(|c| Access::is_on(c))?;
+    let left = Left { on, address: socket::address(&data), program: program() };
     // What an earlier run said stays when it ends, so it has to be set right as well.
-    if on == open.contains_key(&data) && (on || Left::read(&data).is_none_or(|l| !l.on)) {
+    let said = Left::read(&data);
+    if on == open.contains_key(&data) && (said.as_ref() == Some(&left) || (!on && said.is_none_or(|l| !l.on))) {
         return Ok(());
     }
-    let address = socket::address(&data);
-    if on {
-        // First, so that nobody is told of a socket that isn't there.
-        open.insert(data.clone(), socket::Open::new(core.clone(), &address)?);
-        log::info!("agents: listening");
-    } else {
+    if !on {
         open.remove(&data);
         log::info!("agents: off");
+    } else if !open.contains_key(&data) {
+        // First, so that nobody is told of a socket that isn't there.
+        open.insert(data.clone(), socket::Open::new(core.clone(), &left.address)?);
+        log::info!("agents: listening");
     }
-    Left { on, address, program: program() }.write(&data)?;
+    if let Err(e) = left.write(&data) {
+        // Nobody can find it.
+        open.remove(&data);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -105,11 +111,18 @@ pub fn start(core: &Core) {
     }
     // After an update the program has to be replaced too. Reading it takes a moment.
     let core = core.clone();
-    std::thread::spawn(move || {
-        if matches!(core.state().db.with(|c| Access::is_on(c)), Ok(true)) {
-            program::put(core.state());
-        }
-    });
+    std::thread::spawn(move || program::settle(core.state()));
+}
+
+/// An update is about to replace PeetMail. An agent mustn't start it again meanwhile, when its
+/// file would be in use. `refresh` puts that right, here or in the PeetMail that starts next.
+pub fn updating(core: &Core) {
+    let Some(data) = core.state().db.path().and_then(|p| p.parent()) else { return };
+    if let Some(left) = Left::read(data).filter(|l| l.on)
+        && let Err(e) = (Left { program: None, ..left }).write(data)
+    {
+        log::warn!("agents: saying that PeetMail is being updated: {e}");
+    }
 }
 
 /// PeetMail is quitting.
@@ -166,7 +179,7 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
             }
             Ok(all)
         }
-        Request::Search(r) => mail::search(state, access, r),
+        Request::Search(r) => mail::search(state, access, r).await,
         Request::Thread(r) => mail::thread(core, access, r).await,
         Request::Drafts(r) => mail::drafts(state, access, r),
         Request::People(r) => mail::people(state, access, r),
