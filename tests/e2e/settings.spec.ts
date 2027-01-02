@@ -1,6 +1,6 @@
 import { test, expect, openSettings, showSettingsPage } from "./fixtures";
 
-const PAGES = ["accounts", "mail", "calendar", "appearance", "notifications", "storage", "updates", "privacy", "apps"];
+const PAGES = ["accounts", "mail", "calendar", "appearance", "notifications", "storage", "updates", "privacy", "agents", "apps"];
 
 test("every settings page is a click away, and each says what it's for", async ({ inbox: page }) => {
   await page.keyboard.press("Control+,");

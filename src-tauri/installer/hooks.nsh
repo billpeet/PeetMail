@@ -11,11 +11,14 @@
 !macroend
 
 ; The program that talks to Signal ends when PeetMail does, but not always before its file is
-; replaced. It can be stopped at any time: what PeetMail hasn't stored Signal still has.
+; replaced. It can be stopped at any time: what PeetMail hasn't stored Signal still has. And an
+; agent can be running peetmail-cli, which only asks PeetMail things.
 ; PeetMail itself has to be closed first, or it starts it again. Tauri's template does that
 ; right after this, too late.
-!macro PEET_STOP_SIGNAL
+!macro PEET_STOP_PROGRAMS
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  nsis_tauri_utils::KillProcessCurrentUser "peetmail-cli.exe"
+  Pop $R0
   nsis_tauri_utils::KillProcessCurrentUser "peetmail-signal.exe"
   Pop $R0
   ${If} $R0 = 0
@@ -24,11 +27,17 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro PEET_STOP_SIGNAL
+  !insertmacro PEET_STOP_PROGRAMS
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro PEET_STOP_SIGNAL
+  !insertmacro PEET_STOP_PROGRAMS
+  ; What turning agent access on made (agent/program.rs). It takes its folder out of PATH itself.
+  ${If} $UpdateMode <> 1
+    nsExec::Exec '"$INSTDIR\peetmail-cli.exe" --uninstall'
+    Pop $R0
+    RMDir /r "$INSTDIR\bin"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

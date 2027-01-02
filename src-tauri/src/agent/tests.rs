@@ -16,6 +16,13 @@ const SECRET: &str = "zanzibar";
 const MINE: &str = "ana@mine.example";
 const HERS: &str = "ana@zanzibar.example";
 
+/// Turns it on, with these accounts ticked.
+fn ticked(c: &rusqlite::Connection, mail: &[i64], chats: &[(AccountId, &str)]) -> crate::error::Result<()> {
+    Access::switch(c, true)?;
+    mail.iter().try_for_each(|id| Access::tick_mail(c, *id, true))?;
+    chats.iter().try_for_each(|(id, acct)| Access::tick_chat(c, *id, Some(acct)))
+}
+
 struct Mailboxes {
     core: Core,
     mine: i64,
@@ -87,7 +94,7 @@ fn in_memory() -> Mailboxes {
 
 impl Mailboxes {
     fn tick_mine(&self) -> &Self {
-        self.core.state().db.with(|c| Access::tick(c, &[self.mine], &[(AccountId::teams(self.mine), MINE)])).unwrap();
+        self.core.state().db.with(|c| ticked(c, &[self.mine], &[(AccountId::teams(self.mine), MINE)])).unwrap();
         self
     }
 
@@ -273,10 +280,10 @@ fn a_tick_is_for_one_account_and_goes_with_it() {
     let state = m.core.state();
     let load = || Access::load(state).unwrap();
     assert_eq!(load(), None, "off until it's turned on");
-    state.db.with(|c| Access::tick(c, &[], &[])).unwrap();
+    state.db.with(|c| ticked(c, &[], &[])).unwrap();
     assert!(load().unwrap().is_empty(), "and then nothing is ticked");
     // A chat account's number that has become another's.
-    state.db.with(|c| Access::tick(c, &[m.mine, m.hers], &[(AccountId::teams(m.mine), HERS), (AccountId::teams(m.hers), HERS)])).unwrap();
+    state.db.with(|c| ticked(c, &[m.mine, m.hers], &[(AccountId::teams(m.mine), HERS), (AccountId::teams(m.hers), HERS)])).unwrap();
     let access = load().unwrap();
     assert!(access.allows_mail(m.mine) && access.chats(None).unwrap().iter().all(|a| a.acct == HERS));
     state.db.with(|c| db::delete_account(c, m.hers)).unwrap();
@@ -415,7 +422,7 @@ async fn an_answer_never_gets_too_long_to_read() {
 #[tokio::test]
 async fn every_chat_and_every_hit_is_found_in_the_end_whoever_has_them() {
     let m = in_memory();
-    m.core.state().db.with(|c| Access::tick(c, &[], &[(AccountId::teams(m.mine), MINE), (AccountId::teams(m.hers), HERS)])).unwrap();
+    m.core.state().db.with(|c| ticked(c, &[], &[(AccountId::teams(m.mine), MINE), (AccountId::teams(m.hers), HERS)])).unwrap();
     for acct in [MINE, HERS] {
         for n in 0..40 {
             // Two of each are of the same moment, and so are the two accounts'.
@@ -583,7 +590,7 @@ fn peetmail_cli_gets_its_answers_over_the_socket_while_its_on() {
 fn two_data_folders_dont_meet() {
     let (a, b) = (Running::new("one"), Running::new("two"));
     a.m.tick_mine();
-    b.m.core.state().db.with(|c| Access::tick(c, &[b.m.hers], &[])).unwrap();
+    b.m.core.state().db.with(|c| ticked(c, &[b.m.hers], &[])).unwrap();
     refresh(&a.m.core).unwrap();
     refresh(&b.m.core).unwrap();
     let address = |p: &Running| p.ask(&Request::Accounts).unwrap()["mail"][0]["address"].clone();

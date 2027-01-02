@@ -30,6 +30,13 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    // PeetMail's uninstaller does this (src-tauri/installer/hooks.nsh), from the folder it's in.
+    #[cfg(windows)]
+    if std::env::args().skip(1).eq(["--uninstall"]) {
+        let folder = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("bin")));
+        let done = folder.is_some_and(|f| peetmail_cli::path::set(peetmail_cli::path::KEY, &f.to_string_lossy(), false).is_ok());
+        return ExitCode::from(u8::from(!done));
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         // Asked for, not gone wrong.

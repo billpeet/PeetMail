@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod ids;
+pub mod path;
 #[cfg(windows)]
 pub mod windows;
 

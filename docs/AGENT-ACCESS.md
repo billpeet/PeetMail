@@ -2,13 +2,13 @@
 
 Coding agents such as Claude Code can use PeetMail for you. They search and read your mail and chats, archive, snooze and write drafts. They can ask to send, and you approve each message in PeetMail.
 
-They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stages 1a and 1b are built: reading works, in debug builds only.
+They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stage 1 is built: agents can read. The help for it is [`docs/user/agents.md`](user/agents.md).
 
-To try it, start a debug build with `PEETMAIL_AGENTS=mail:1,teams:1` (or `all`), then:
+To try it with `pnpm tauri dev`, build the program first, so that it's beside the app. Then turn it on under Settings → Agents, which shows where it is:
 
 ```sh
 cargo build --manifest-path src-tauri/Cargo.toml -p peetmail-cli --features cli
-src-tauri/target/debug/peetmail-cli --data .peetmail-dev accounts   # the data folder of `pnpm tauri dev`
+src-tauri/target/debug/peetmail-cli --data .peetmail-dev accounts
 ```
 
 ## Decisions
@@ -156,7 +156,7 @@ Text that other people wrote is in fields of its own, and the skill says it's ne
 
 Settings → Agents has a switch, and a list of mail and chat accounts to tick. None is ticked at first. An account added later isn't either.
 
-- Both settings stay on this PC (`LOCAL` in `sync/mod.rs`).
+- Both settings stay on this PC (`LOCAL` in `sync/mod.rs`). Turning it off keeps the ticks, for when it's turned on again.
 - While it's off there is no socket.
 - **One place decides.** Everything an agent names is looked up through `agent::Access`: a conversation, a message it answers, a draft, a file, a folder, a chat, an event. `ops/` takes plain ids, which anyone could make up. So the ids in a `Request` are of a type that can't be read, and only `Access` can turn one into a plain id. An operation that forgot to check has nothing to pass on, and doesn't compile. A draft has to be in the account it's saved to, or saving it would move it out of an account the agent can't see.
 - **It's checked every time,** for each operation, again before an answer that took a while is given, and again when you approve. Unticking an account withdraws the requests waiting for it. Turning agent access off withdraws all of them and ends every connection.
@@ -202,15 +202,19 @@ Agents in a container or a sandbox that blocks local sockets can't reach it. Tha
 
 ## Installing `peetmail-cli`
 
-It's built and signed with the app and put beside it, like `peetmail-signal`. The app itself can't do it: on Windows it has no console, and an AppImage has to be mounted for each command. The name isn't `peet`, which PeetConnect has.
+It's built and signed with the app and put beside it, like `peetmail-signal` (`scripts/cli.ts`, `tauri.programs.conf.json`). The app itself can't do it: on Windows it has no console, and an AppImage has to be mounted for each command. The name isn't `peet`, which PeetConnect has.
+
+Agents run a copy of it (`agent/program.rs`):
 
 | | Linux | Windows |
 |---|---|---|
-| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | adds PeetMail's folder to your `PATH` |
-| Updates | PeetMail replaces the copy when it starts | the installer stops a running `peetmail-cli.exe` first, as `hooks.nsh` does for Signal |
-| Turning it off | removes it | takes the folder out of `PATH` |
+| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | copies it to a `bin` folder beside PeetMail, and adds that to your `PATH` |
+| Updates | PeetMail replaces the copy when it starts | the same, as the copy isn't a file the installer has to replace |
+| Turning it off, or uninstalling | removes it | removes it, and takes the folder out of `PATH` |
 
-A `peetmail-cli` in `~/.local/bin` that isn't ours is left alone, and Settings says so.
+PeetMail's own folder isn't put on the `PATH`, as that would make `uninstall` a command in every terminal. NSIS cuts off a long `PATH`, so the uninstaller has `peetmail-cli --uninstall` take the folder out.
+
+PeetMail keeps a digest of the copy it made. A `peetmail-cli` that's something else is left alone, and Settings says so.
 
 ## The skill
 

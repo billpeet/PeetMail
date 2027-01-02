@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- Coding agents on your PC, such as Claude Code, can read your mail and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do, and they can't change or send anything. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
 - On Hyprland, Sway and other tiling desktops, PeetMail fits its tile instead of looking squashed when the tile is narrow or short.
 - Signal in the chat window: link your phone with a code, bring your messages along, and read, answer and search your chats beside Teams and WhatsApp. Signal doesn't officially support other apps, so read about the risk under **Help → Chat** first. It's an early version.
 - WhatsApp in the chat window: link your phone with a code, and read, answer and search your chats beside Teams. WhatsApp doesn't officially allow other apps to connect, so read about the risk under **Help → Chat** first. It's an early version.

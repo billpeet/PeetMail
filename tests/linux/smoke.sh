@@ -30,6 +30,9 @@ chmod +x "$app"
 # The program that talks to Signal is in there, and runs.
 (cd "$home" && "$app" --appimage-extract usr/bin/peetmail-signal >/dev/null && squashfs-root/usr/bin/peetmail-signal --check) ||
   { echo "smoke: the Signal program is missing or doesn't run" >&2; exit 1; }
+# And the one for agents.
+(cd "$home" && "$app" --appimage-extract usr/bin/peetmail-cli >/dev/null && squashfs-root/usr/bin/peetmail-cli --version) ||
+  { echo "smoke: peetmail-cli is missing or doesn't run" >&2; exit 1; }
 logs="$home/.local/share/com.peetsoftware.peetmail/logs"
 
 offline=""

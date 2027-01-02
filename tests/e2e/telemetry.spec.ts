@@ -1,4 +1,4 @@
-import { test, expect, waitForSyncIdle, openSettings } from "./fixtures";
+import { letAgentsIn, test, expect, waitForSyncIdle, openSettings } from "./fixtures";
 import { hostname, userInfo } from "node:os";
 import type { Page } from "@playwright/test";
 import { agentCli } from "../harness/app.ts";
@@ -45,7 +45,7 @@ async function flushed(page: Page, telemetry: FakeOtlp, pred: () => boolean) {
 }
 
 test.describe("with a telemetry collector", () => {
-  test.use({ withTelemetry: true, undoSendSecs: 0, appEnv: { PEETMAIL_AGENTS: "all" } });
+  test.use({ withTelemetry: true, undoSendSecs: 0 });
 
   test("a session is traced end to end, and nothing personal leaves the PC", async ({ inbox: page, app, telemetry }) => {
     // Open a conversation and go back.
@@ -81,6 +81,7 @@ test.describe("with a telemetry collector", () => {
     await expect(page.getByTestId("composer")).toHaveCount(0);
 
     // An agent reads.
+    await letAgentsIn(page, "mail:1");
     const { answer } = await agentCli(app, "search", "beetroot from:hannah");
     expect(answer.conversations.length).toBeGreaterThan(0);
     expect((await agentCli(app, "thread", answer.conversations[0].message)).answer.messages[0].from.address).toContain("hannah");

@@ -2,7 +2,7 @@
   // Settings: one page per area, chosen in the sidebar. Most settings apply as soon as
   // they change; the offline cache has a Save button, because widening it resyncs.
   import { onMount } from "svelte";
-  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Palette, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
+  import { Bell, Bot, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Palette, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
@@ -15,6 +15,7 @@
   import { updates, updateText } from "#lib/updates.svelte.js";
   import { android, checkNotifications, reminderHint } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
+  import AgentsSection from "./AgentsSection.svelte";
   import AppearanceSection from "./AppearanceSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
@@ -42,6 +43,8 @@
     { id: "updates", label: "Updates", icon: RefreshCw },
     { id: "privacy", label: "Privacy", icon: ShieldCheck },
     { id: "sync", label: "Sync", icon: Cloud },
+    // They run on the same computer.
+    ...(isDesktop() ? [{ id: "agents", label: "Agents", icon: Bot }] : []),
     { id: "apps", label: builtinAny ? "Advanced" : "Sign-in apps", icon: KeyRound, separatorBefore: true },
   ]);
 
@@ -444,6 +447,9 @@
     {:else if page === "sync"}
       {@render heading("Sync", "Your settings, the same on every PC you use.")}
       <SyncSection />
+    {:else if page === "agents"}
+      {@render heading("Agents", "Let coding agents on this PC, such as Claude Code, read your mail and chats.")}
+      <AgentsSection />
     {:else if page === "apps"}
       <div data-testid="advanced-apps" class="space-y-7">
         {#if builtinAny}

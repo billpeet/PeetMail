@@ -169,6 +169,8 @@ export function testEnv({
     PEETMAIL_NOTIFY_LOG: join(dataDir, "notifications.jsonl"),
     PEETMAIL_FAKE_AUTOSTART: "1",
     PEETMAIL_FAKE_DEFAULT_MAIL: "1",
+    // `peetmail-cli` is put here when agents are turned on, and the PATH stays as it is.
+    PEETMAIL_BIN_DIR: join(dataDir, "bin"),
     // Links the app opens are written here instead of opening a browser on this machine.
     PEETMAIL_OPEN_LOG: join(dataDir, "opened.txt"),
     PEETMAIL_DOWNLOAD_DIR: join(dataDir, "downloads"),
@@ -309,10 +311,10 @@ async function killAndWait(proc: ReturnType<typeof spawnType>, timeoutMs = 10_00
 
 /**
  * Runs `peetmail-cli` as an agent's shell would, against this app's data (docs/AGENT-ACCESS.md).
- * The app needs PEETMAIL_AGENTS. Waits for its output to close, as agents do.
+ * Agents have to be on (Settings → Agents, or `letAgentsIn`). Waits for its output to close, as agents do.
  */
-export async function agentCli(app: Pick<LaunchedApp, "env">, ...args: string[]): Promise<{ status: number | null; answer: any }> {
-  const proc = spawn(CLI, args, { env: app.env, stdio: ["ignore", "pipe", "pipe"] });
+export async function agentCli(app: Pick<LaunchedApp, "env"> & { cli?: string }, ...args: string[]): Promise<{ status: number | null; answer: any }> {
+  const proc = spawn(app.cli ?? CLI, args, { env: app.env, stdio: ["ignore", "pipe", "pipe"] });
   let [out, err] = ["", ""];
   proc.stdout.on("data", (d) => (out += d));
   proc.stderr.on("data", (d) => (err += d));

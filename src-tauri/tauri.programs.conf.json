@@ -1,6 +1,6 @@
 {
   "bundle": {
-    "externalBin": ["../signal-helper/out/peetmail-signal"],
+    "externalBin": ["../signal-helper/out/peetmail-signal", "../cli/out/peetmail-cli"],
     "resources": { "../signal-helper/LICENSE": "peetmail-signal-LICENSE.txt" }
   }
 }

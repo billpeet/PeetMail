@@ -757,6 +757,20 @@ export type SyncIdentity = { id: number; provider: "microsoft" | "google"; email
 /** An account or shared mailbox another PC syncs that this one doesn't have. `via`: the account that opens the mailbox. */
 export type ElsewhereAccount = { provider: Provider | "shared"; email: string; oauthApp: OAuthApp; displayName: string | null; via: string | null };
 
+/** Settings → Agents: who may read what through `peetmail-cli`. */
+export type Agents = {
+  on: boolean;
+  accounts: { id: string; kind: "mail" | "teams" | "whatsapp" | "signal"; name: string; shared: boolean; ticked: boolean }[];
+  /** Null while it's off. */
+  program: { state: "ready" | "inTheWay" | "failed"; path: string; onPath: boolean; problem: string | null } | null;
+};
+
+export const agentsApi = {
+  status: () => invoke<Agents>("agents"),
+  set: (on: boolean) => invoke<Agents>("set_agents", { on }),
+  tick: (id: string, on: boolean) => invoke<Agents>("tick_agents", { id, on }),
+};
+
 export const settingsSyncApi = {
   status: () => invoke<SettingsSyncStatus>("settings_sync_status"),
   /** Accounts on other PCs that sync, not on this one (none while sync is off). */

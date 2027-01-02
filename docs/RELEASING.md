@@ -159,6 +159,7 @@ CI already starts the release AppImage on Ubuntu 22.04 (`tests/linux/smoke.sh`).
 
 - [ ] `chmod +x` the AppImage and double-click it. It starts without root. (Ubuntu 24.04 needs `libfuse2t64` for AppImages.)
 - [ ] Choose **Keep portable**, then install from Settings → Updates. Check the launcher opens the installed copy after deleting the download. Test **Remove and quit** on a disposable profile and confirm the mailbox is preserved.
+- [ ] Settings → Agents: turn it on, tick an account, and `~/.local/bin/peetmail-cli accounts` shows it. Turned off, the file is gone.
 - [ ] Sign in, sync, send to yourself. Your keyring holds an item "PeetMail: key for saved sign-ins" and `~/.local/share/com.peetsoftware.peetmail/` has `token.key.keyring`, not `token.key`. Quit and start again: still signed in.
 - [ ] The tray icon shows (on plain GNOME, only with the AppIndicator extension) and its menu works; a notification appears for new mail while PeetMail isn't focused.
 - [ ] Update from the previous release: run the previous AppImage, restart to update. The same file is replaced, PeetMail comes back on the new version, still signed in.

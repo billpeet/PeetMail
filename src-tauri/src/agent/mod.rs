@@ -1,12 +1,12 @@
 //! Coding agents on this PC using PeetMail, through `peetmail-cli` (docs/AGENT-ACCESS.md).
 //! They ask over a local socket (socket.rs) for what's in `peetmail_cli::Request`, and only
-//! about the accounts the user ticked for them (access.rs).
-//!
-//! Debug builds only, for now: there's no setting for it yet.
+//! about the accounts the user ticked for them (access.rs) under Settings → Agents (settings.rs).
 
 mod access;
 mod chats;
 mod mail;
+pub mod program;
+pub mod settings;
 mod socket;
 mod text;
 
@@ -78,9 +78,6 @@ static OPEN: LazyLock<Mutex<HashMap<PathBuf, socket::Open>>> = LazyLock::new(Def
 /// Opens the socket or closes it, whichever the settings say. Closing ends every connection.
 /// Called as PeetMail starts, and whenever the setting changes.
 pub fn refresh(core: &Core) -> Result<()> {
-    if !cfg!(debug_assertions) {
-        return Ok(());
-    }
     let Some(data) = core.state().db.path().and_then(|p| p.parent()).map(PathBuf::from) else { return Ok(()) };
     let on = Access::load(core.state())?.is_some();
     let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,6 +96,20 @@ pub fn refresh(core: &Core) -> Result<()> {
     }
     Left { on, address, program: program() }.write(&data)?;
     Ok(())
+}
+
+/// PeetMail is starting.
+pub fn start(core: &Core) {
+    if let Err(e) = refresh(core) {
+        log::error!("agents can't reach PeetMail: {e}");
+    }
+    // After an update the program has to be replaced too. Reading it takes a moment.
+    let core = core.clone();
+    std::thread::spawn(move || {
+        if matches!(core.state().db.with(|c| Access::is_on(c)), Ok(true)) {
+            program::put(core.state());
+        }
+    });
 }
 
 /// PeetMail is quitting.

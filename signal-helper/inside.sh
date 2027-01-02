@@ -8,7 +8,7 @@ export PATH=/usr/local/cargo/bin:$PATH GOFLAGS="-buildvcs=false -p=$JOBS" CGO_EN
 w=x86_64-w64-mingw32
 if [ "$os" = windows ]; then target=x86_64-pc-windows-gnu; else target=x86_64-unknown-linux-gnu; fi
 lib=/cache/lib/$commit/$target
-# The names Tauri looks for (tauri.signal.conf.json): it says msvc for any Windows.
+# The names Tauri looks for (tauri.programs.conf.json): it says msvc for any Windows.
 if [ ! -s $lib/done ]; then
   ls=/cache/libsignal
   if [ ! -d $ls/.git ]; then

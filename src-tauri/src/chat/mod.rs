@@ -40,6 +40,8 @@ pub use model::Chat;
 pub use model::{millis, Message};
 use model::{Edited, Outgoing, Person};
 pub use provider::AccountId;
+#[cfg(desktop)]
+pub use provider::accounts;
 use provider::ChatAccount;
 use store::{Before, Hit, Start, Window};
 

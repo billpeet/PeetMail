@@ -56,27 +56,47 @@ fn number(id: &str, kind: &str) -> Option<i64> {
 impl Access {
     /// As the user has it now. None: it's off. Asked for each request, never kept.
     pub fn load(state: &AppState) -> Result<Option<Self>> {
-        // Debug builds have no setting for it yet: "mail:1,teams:1", or "all".
-        let given = crate::testenv::get("PEETMAIL_AGENTS");
-        let (on, ticked, accounts) = state.db.with(|c| {
-            let ticked = [MAIL, CHAT].map(|p| db::settings_with_prefix(c, p));
-            let [mail, chats] = ticked;
-            Ok((db::get_setting(c, KEY_AGENT_ACCESS)?.as_deref() == Some("1"), (mail?, chats?), db::list_accounts(c)?))
-        })?;
-        if !on && given.is_none() {
+        let (on, ticked, accounts) = state.db.with(|c| Ok((Self::is_on(c)?, Self::ticked(c)?, db::list_accounts(c)?)))?;
+        if !on {
             return Ok(None);
         }
-        let given: Option<Vec<&str>> = given.as_deref().map(|g| g.split(',').map(str::trim).collect());
-        let named = |name: &str| given.as_ref().map(|g| g.iter().any(|g| *g == "all" || *g == name));
-
-        let mail = accounts.iter().map(|a| a.id).filter(|id| named(&format!("mail:{id}")).unwrap_or_else(|| ticked.0.iter().any(|(k, v)| *k == id.to_string() && v == "1"))).collect();
+        let is_ticked = |id: &str, acct: Option<&str>| ticked.iter().any(|(t, a)| t == id && a.as_deref() == acct);
+        let mail = accounts.iter().map(|a| a.id).filter(|id| is_ticked(&format!("mail:{id}"), None)).collect();
         let teams = accounts.iter().filter(|a| a.provider == "microsoft" && a.shared_via.is_none()).map(|a| AccountId::teams(a.id));
         let chats = teams
             .chain(crate::chat::linked(state)?)
             .filter_map(|id| Some(ChatAccount { id, acct: id.key(state).ok()? }))
-            .filter(|a| named(&a.id.to_string()).unwrap_or_else(|| ticked.1.iter().any(|(k, v)| *k == a.id.to_string() && *v == a.acct)))
+            .filter(|a| is_ticked(&a.id.to_string(), Some(&a.acct)))
             .collect();
         Ok(Some(Self { mail, chats }))
+    }
+
+    pub fn is_on(c: &Connection) -> Result<bool> {
+        Ok(db::get_setting(c, KEY_AGENT_ACCESS)?.as_deref() == Some("1"))
+    }
+
+    /// The accounts that are ticked, whether they're still here or not: as agents name them, and
+    /// for chats as the store knew them.
+    pub fn ticked(c: &Connection) -> Result<Vec<(String, Option<String>)>> {
+        let mail = db::settings_with_prefix(c, MAIL)?.into_iter().map(|(id, _)| (format!("mail:{id}"), None));
+        let chats = db::settings_with_prefix(c, CHAT)?.into_iter().map(|(id, acct)| (id, Some(acct)));
+        Ok(mail.chain(chats).collect())
+    }
+
+    /// Turns it on or off. What's ticked stays ticked.
+    pub fn switch(c: &Connection, on: bool) -> Result<()> {
+        if on { db::set_setting(c, KEY_AGENT_ACCESS, "1") } else { db::delete_setting(c, KEY_AGENT_ACCESS) }
+    }
+
+    pub fn tick_mail(c: &Connection, id: i64, on: bool) -> Result<()> {
+        let key = format!("{MAIL}{id}");
+        if on { db::set_setting(c, &key, "1") } else { db::delete_setting(c, &key) }
+    }
+
+    /// `acct`: as the store knows it. None: not any more.
+    pub fn tick_chat(c: &Connection, id: AccountId, acct: Option<&str>) -> Result<()> {
+        let key = format!("{CHAT}{id}");
+        if let Some(acct) = acct { db::set_setting(c, &key, acct) } else { db::delete_setting(c, &key) }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -133,18 +153,5 @@ impl Access {
     /// A message of a chat that `chat` opened.
     pub fn in_chat<'a>(&self, id: &'a ids::ChatMessage) -> &'a str {
         id.open(self)
-    }
-
-    /// Ticks an account, as Settings will.
-    #[cfg(test)]
-    pub fn tick(c: &Connection, mail: &[i64], chats: &[(AccountId, &str)]) -> Result<()> {
-        db::set_setting(c, KEY_AGENT_ACCESS, "1")?;
-        for id in mail {
-            db::set_setting(c, &format!("{MAIL}{id}"), "1")?;
-        }
-        for (id, acct) in chats {
-            db::set_setting(c, &format!("{CHAT}{id}"), acct)?;
-        }
-        Ok(())
     }
 }
