@@ -832,10 +832,13 @@ export const agentsApi = {
   tick: (id: string, on: boolean) => invoke<Agents>("tick_agents", { id, on }),
 };
 
-/** An email an agent asks you to send. */
-export type AgentWaiting = { id: string; to: string[]; subject: string };
-/** All of it, as it would go. */
-export type AgentCard = {
+/** Something an agent asks you to send, or do in a chat. */
+export type AgentWaiting = { id: string } & ({ what: "mail"; to: string[]; subject: string } | { what: "chat"; chat: string; act: AgentChatAct; text: string });
+export type AgentChatAct = "send" | "react" | "read";
+export type AgentCard = AgentMailCard | AgentChatCard;
+/** All of an email, as it would go. */
+export type AgentMailCard = {
+  what: "mail";
   id: string;
   draft: number;
   kind: DraftKind;
@@ -861,10 +864,47 @@ export type AgentCard = {
   /** Stands for all of this. */
   token: string;
 };
+/** What would be done in a chat. */
+export type AgentChatCard = {
+  what: "chat";
+  id: string;
+  askedAt: string;
+  act: AgentChatAct;
+  /** `whatsapp:1`. */
+  accountId: string;
+  /** What you know the account by. */
+  account: string;
+  chat: string;
+  group: boolean;
+  /** Everybody else in it, or the first of them. */
+  people: { name: string; address: string | null }[];
+  peopleCount: number;
+  /** Nothing of yours is in it, as far as this PC has it. */
+  neverWritten: boolean;
+  text: string | null;
+  emoji: string | null;
+  /** Put on, and not taken off. */
+  on: boolean;
+  /** The reaction of yours it replaces. */
+  insteadOf: string | null;
+  /** The message that's answered or reacted to. */
+  about: AgentChatLine | null;
+  /** How the chat ends. That it goes on is no reason to look at the card again. */
+  recent: AgentChatLine[];
+  /** There's more that's new before those. */
+  moreUnread: boolean;
+  /** Somebody wrote in it since the agent read it. */
+  writtenSince: boolean;
+  problem: string | null;
+  token: string;
+};
+export type AgentChatLine = { from: string; mine: boolean; at: string; text: string; event: boolean; unread: boolean };
 /** `neverWritten`: nothing you sent them is on this PC. `added`: they aren't on the message it answers. */
 export type AgentRecipient = { address: string; neverWritten: boolean; added: boolean };
 
 export const onAgentRequests = (cb: () => void): Promise<UnlistenFn> => listen("agent-requests", cb);
+/** Something came in a chat, or one changed. */
+export const onChatsArrived = (cb: () => void): Promise<UnlistenFn> => listen("chat-live", cb);
 
 /** The card (agentRequests.svelte.ts). Only the main window may decide. */
 export const requestsApi = {
@@ -872,8 +912,11 @@ export const requestsApi = {
   card: (id: string) => invoke<AgentCard | null>("agent_request", { id }),
   /** Sends it, if `token` is still what it says. */
   approve: (id: string, token: string) => invoke<SendOutcome>("approve_agent_request", { id, token }),
+  /** The same, in a chat. Returns why a reaction or marking it read didn't work, if it didn't. */
+  approveInChat: (id: string, token: string) => invoke<string | null>("approve_agent_request_in_chat", { id, token }),
   decline: (id: string) => invoke<void>("decline_agent_request", { id }),
-  takeOver: (id: string) => invoke<number>("take_over_agent_request", { id }),
+  /** An email's draft, for the composer. A chat message goes to the chat window by itself. */
+  takeOver: (id: string) => invoke<number | null>("take_over_agent_request", { id }),
 };
 
 export const settingsSyncApi = {

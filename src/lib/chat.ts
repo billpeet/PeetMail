@@ -214,6 +214,11 @@ export type ChatListing = { chats: AccountChat[]; next: string | null };
 /** How a send went (Rust's `chat-sent` event). */
 export type Sent = { accountId: AccountId; chatId: string; id: string; message?: ChatMessage; error?: string };
 
+/** One that waits to go and wasn't typed here: an agent's, that you approved (Rust's `chat-queued` event). */
+export type Queued = { accountId: AccountId; pending: AccountPending };
+/** An agent's message for you to finish here. */
+export type Handed = { accountId: AccountId; chatId: string; text: string; quote: Quote | null };
+
 /** Whether messages arrive by themselves (Rust's `chat-live-status` event). */
 export type LiveStatus = { state: "off" | "connecting" | "live" | "problem" | "leaving"; detail: string | null };
 /** How linking a phone goes (Rust's `chat-link` event). The code is one SVG path, `size` wide and high. */
@@ -258,6 +263,8 @@ export const chatApi = {
   file: (accountId: AccountId, chatId: string, messageId: string, n: number) => invoke<void>("chat_file", { accountId, chatId, messageId, n }),
   /** The account a notification was clicked for, once. */
   wanted: () => invoke<AccountId | null>("chat_wanted"),
+  /** The messages you said you'd finish here, once. */
+  handed: () => invoke<Handed[]>("chat_handed"),
   /** The services a phone can be linked for. */
   linkable: () => invoke<Provider[]>("chat_linkable"),
   /** Links a phone; `chat-link` events with the returned id say how it goes. */

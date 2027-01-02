@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { bridgeApi, fromKey, olderCount, REACTIONS, serviceOf, SERVICES, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Older, type Provider, type Sent } from "#lib/chat.js";
+  import { bridgeApi, fromKey, olderCount, REACTIONS, serviceOf, SERVICES, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Older, type Provider, type Queued, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -40,6 +40,10 @@
 
   const write = () => requestAnimationFrame(() => chat.overlay === null && input?.focus());
 
+  $effect(() => {
+    if (chat.handed) write();
+  });
+
   let runnable = $state.raw<Binding[]>([]);
   function jump() {
     runnable = keymap.active();
@@ -58,6 +62,8 @@
     // Listening first: a message still going out from before may land while this loads.
     const listening = Promise.all([
       listen<Sent>("chat-sent", (e) => chat.sent(e.payload)),
+      listen<Queued>("chat-queued", (e) => chat.queued(e.payload)),
+      listen("chat-handed", () => void chat.takeHanded()),
       listen<LiveChange>("chat-live", (e) => chat.arrived(e.payload)),
       listen<LiveStatus & { accountId: AccountId }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
       listen<LinkEvent>("chat-link", (e) => chat.linked(e.payload)),

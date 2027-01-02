@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { chatVisibility } from "./accounts.svelte";
-import { chatApi, dotOf, fromKey, keyOf, labelOf, type AccountChat, type AccountId, type ChatAccount, type ChatMessage, type Hit, type LiveStatus } from "./chat";
+import { chatApi, dotOf, fromKey, keyOf, labelOf, type AccountChat, type AccountId, type ChatAccount, type ChatMessage, type Hit, type LiveStatus, type Quote } from "./chat";
 import { chat } from "./chat.svelte.js";
 import { PeopleSearch } from "./chatPeople.svelte.js";
 
@@ -490,4 +490,38 @@ it("word of an earlier link that beats this one's number neither ends nor cancel
   chat.overlay = null;
   chat.cancelLink();
   expect(cancelled.mock.calls).toEqual([[7]]);
+});
+
+it("an agent's message you approved shows in its chat as it goes", async () => {
+  await both([at("a", "2026-12-01T00:00:00Z")], [unread("b")]);
+  await chat.openChat("teams:1/a");
+  const out = { text: "Friday  works", mentions: [], images: [], quote: null };
+  const pending = { id: "x", chatId: "a", at: Date.parse("2026-12-01T00:05:00Z"), state: "queued" as const, error: null, out };
+  chat.queued({ accountId: "teams:1", pending });
+  chat.queued({ accountId: "teams:1", pending });
+  expect(chat.messages.map((m) => [m.id, m.pending?.state])).toEqual([["m", undefined], ["x", "sending"]]);
+  // It can be tried again there.
+  chat.sent({ accountId: "teams:1", chatId: "a", id: "x", error: "No connection" });
+  expect(chat.messages.at(-1)?.pending).toMatchObject({ state: "failed", error: "No connection" });
+  chat.sent({ accountId: "teams:1", chatId: "a", id: "x", message: { id: "n", createdAt: "2026-12-01T00:05:00Z" } as ChatMessage });
+  expect([chat.messages.map((m) => m.id), chat.chats[0].preview]).toEqual([["m", "n"], "Friday works"]);
+});
+
+it("an agent's message you finish yourself goes in its chat's box, after what you've typed", async () => {
+  const message = (chatId: string, text: string, quote: Quote | null = null) => ({ accountId: "whatsapp:1" as AccountId, chatId, text, quote });
+  const handed = vi.spyOn(chatApi, "handed").mockResolvedValueOnce([message("b", "Friday")]);
+  vi.spyOn(chatApi, "draft").mockResolvedValue();
+  // The window opens for it, with that account hidden.
+  chatVisibility.set(["whatsapp:1"]);
+  const before = chat.handed;
+  await both([unread("a")], [unread("b"), unread("c")]);
+  expect([chat.openKey, chat.draft("whatsapp:1/b").text, chat.handed]).toEqual(["whatsapp:1/b", "Friday", before + 1]);
+  expect(chatVisibility.isHidden("whatsapp:1")).toBe(false);
+
+  const quote = { messageId: "m", from: "Sam", preview: "When?" };
+  chat.setDraft("whatsapp:1/c", { text: "Half a ", quote });
+  handed.mockResolvedValueOnce([message("c", "Friday"), message("gone", "Hi")]);
+  await chat.takeHanded();
+  expect([chat.openKey, chat.draft("whatsapp:1/c")]).toEqual(["whatsapp:1/c", { text: "Half a\n\nFriday", mentions: [], images: [], quote }]);
+  expect(chat.toast?.error).toBe(true);
 });

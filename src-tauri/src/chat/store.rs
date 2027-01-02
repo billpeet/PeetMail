@@ -896,6 +896,16 @@ impl Store {
 
     /// Queues a message; the draft it was is gone in the same step.
     pub fn queue(&self, acct: &str, chat_id: &str, id: &str, out: &Outgoing, now: i64) -> Result<()> {
+        self.put_in_outbox(acct, chat_id, id, out, now, true)
+    }
+
+    /// The same, for one that wasn't typed there: what was, stays.
+    #[cfg(desktop)]
+    pub fn queue_beside(&self, acct: &str, chat_id: &str, id: &str, out: &Outgoing, now: i64) -> Result<()> {
+        self.put_in_outbox(acct, chat_id, id, out, now, false)
+    }
+
+    fn put_in_outbox(&self, acct: &str, chat_id: &str, id: &str, out: &Outgoing, now: i64, was_draft: bool) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
             // `?2` is the account.
@@ -903,10 +913,18 @@ impl Store {
             if tx.execute(&format!("INSERT INTO outbox (id, acct, chat_id, at, json, state) SELECT ?1, ?2, ?3, ?4, ?5, 'queued' WHERE {here}"), params![id, acct, chat_id, now, serde_json::to_string(out)?])? == 0 {
                 return Err(AppError::Other("that account isn't here any more".into()));
             }
-            tx.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?;
+            if was_draft {
+                tx.execute("DELETE FROM drafts WHERE acct = ?1 AND chat_id = ?2", [acct, chat_id])?;
+            }
             tx.commit()?;
             Ok(())
         })
+    }
+
+    /// Whether I've written in a chat, as far as its messages here go.
+    #[cfg(desktop)]
+    pub fn wrote_in(&self, acct: &str, chat_id: &str) -> Result<bool> {
+        self.with(|c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2 AND json_extract(json, '$.mine'))", [acct, chat_id], |r| r.get(0))?))
     }
 
     /// Takes the next queued message to send, oldest first.

@@ -140,7 +140,7 @@ async fn nothing_goes_unless_its_approved() {
         match how {
             "decline" => requests::decline(&m.core, &id).unwrap(),
             "withdraw" => assert_eq!(m.ask(Request::Withdraw(requested(&id))).await.unwrap()["state"], "withdrawn"),
-            "edit" => assert_eq!(requests::take_over(&m.core, &id).unwrap(), number(&draft)),
+            "edit" => assert_eq!(requests::take_over(&m.core, &id).unwrap(), Some(number(&draft))),
             "discard" => assert!(compose::delete_draft(&m.core, number(&draft), false, None).unwrap()),
             "move" => {
                 let doc = m.db(|c| drafts::get(c, number(&draft))).unwrap().doc;

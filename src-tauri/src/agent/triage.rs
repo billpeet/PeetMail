@@ -182,7 +182,7 @@ pub fn tell_undone(core: &Core, undone: &steps::Undone) {
     triage::changed(core, undone.accounts.iter().copied());
     let _ = core.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
     for (account, chat) in &undone.chats {
-        super::chats::tell(core, account, chat);
+        super::chats::tell(core, account, chat, false);
     }
     steps::tell(core, None);
 }

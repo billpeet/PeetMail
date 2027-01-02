@@ -32,15 +32,20 @@ use std::sync::{Arc, LazyLock};
 use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
+use crate::context::Core;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
 pub use model::Chat;
 #[cfg(desktop)]
-pub use model::{millis, Message};
-use model::{Edited, Outgoing, Person};
+pub use content::concealed;
+#[cfg(desktop)]
+pub use model::{millis, Message, Outgoing, Quote};
+#[cfg(mobile)]
+use model::Outgoing;
+use model::{Edited, Person};
 pub use provider::AccountId;
 #[cfg(desktop)]
 pub use provider::accounts;
@@ -211,7 +216,7 @@ pub async fn chat_send(app: AppHandle, state: State<'_, AppState>, account_id: A
     account_id.check(&message)?;
     let acct = account_id.key(&state)?;
     state.chats.queue(&acct, &account_id.now(&state, &acct, &chat_id)?, &id, &message, now())?;
-    tauri::async_runtime::spawn(drain(app, account_id));
+    send_queued(&app, account_id);
     Ok(())
 }
 
@@ -219,13 +224,20 @@ pub async fn chat_send(app: AppHandle, state: State<'_, AppState>, account_id: A
 #[tauri::command]
 pub async fn chat_retry(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, id: String) -> Result<bool> {
     let found = state.chats.retry(&account_id.key(&state)?, &id)?;
-    tauri::async_runtime::spawn(drain(app, account_id));
+    #[cfg(desktop)]
+    state.requests.went(&Core::from(&app), id.as_str(), crate::agent::requests::Went::Waiting);
+    send_queued(&app, account_id);
     Ok(found)
 }
 
 #[tauri::command]
-pub async fn chat_discard(state: State<'_, AppState>, account_id: AccountId, id: String) -> Result<()> {
-    state.chats.discard(&account_id.key(&state)?, &id)
+pub async fn chat_discard(app: AppHandle, state: State<'_, AppState>, account_id: AccountId, id: String) -> Result<()> {
+    state.chats.discard(&account_id.key(&state)?, &id)?;
+    #[cfg(desktop)]
+    state.requests.went(&Core::from(&app), id.as_str(), crate::agent::requests::Went::TakenBack);
+    #[cfg(mobile)]
+    let _ = app;
+    Ok(())
 }
 
 #[tauri::command]
@@ -242,12 +254,21 @@ pub(crate) fn sending(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
     SENDING.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id).or_default().clone()
 }
 
+/// Starts sending what's queued. In the desktop's unit tests that's only noted (`Core::told`).
+pub fn send_queued(app: impl Into<Core>, account_id: AccountId) {
+    let core = app.into();
+    #[cfg(all(test, desktop))]
+    core.note("chat-kick", json!(account_id));
+    #[cfg(not(all(test, desktop)))]
+    tauri::async_runtime::spawn(async move { drain(&core, account_id).await });
+}
+
 /// Sends what's queued, one at a time so messages arrive in the order they were written.
-async fn drain(app: AppHandle, account_id: AccountId) {
+pub(crate) async fn drain(core: &Core, account_id: AccountId) {
     let turn = sending(account_id);
     let _turn = turn.lock().await;
-    let state = app.state::<AppState>();
-    let Ok(acct) = account_id.key(&state) else { return };
+    let state = core.state();
+    let Ok(acct) = account_id.key(state) else { return };
     loop {
         let p = match state.chats.take_queued(&acct) {
             Ok(Some(p)) => p,
@@ -255,16 +276,21 @@ async fn drain(app: AppHandle, account_id: AccountId) {
             Err(e) => return log::error!("chat outbox: {e}"),
         };
         let mut said = json!({ "accountId": account_id, "chatId": p.chat_id, "id": p.id });
-        let sent = match account_id.post(&state, &p.chat_id, &p.id, &p.out).await {
+        let sent = match account_id.post(state, &p.chat_id, &p.id, &p.out).await {
             // It has gone, whatever the store says next.
-            Ok(m) => state.chats.sent(&acct, &account_id.now(&state, &acct, &p.chat_id).unwrap_or_else(|_| p.chat_id.clone()), &p.id, &m, &model::sent_preview(&p.out.text)).map(|_| m),
+            Ok(m) => state.chats.sent(&acct, &account_id.now(state, &acct, &p.chat_id).unwrap_or_else(|_| p.chat_id.clone()), &p.id, &m, &model::sent_preview(&p.out.text)).map(|_| m),
             Err(e) => state.chats.failed(&p.id, &e.to_string()).and(Err(e)),
         };
+        #[cfg(desktop)]
+        {
+            use crate::agent::requests::Went;
+            state.requests.went(core, p.id.as_str(), sent.as_ref().map_or_else(|e| Went::Failed(e.to_string()), |_| Went::Sent));
+        }
         match sent {
             Ok(m) => said["message"] = serde_json::to_value(m).unwrap_or_default(),
             Err(e) => said["error"] = e.to_string().into(),
         }
-        let _ = app.emit(EVENT_SENT, said);
+        let _ = core.emit(EVENT_SENT, said);
     }
 }
 
@@ -291,18 +317,27 @@ pub async fn chat_delete(state: State<'_, AppState>, account_id: AccountId, chat
 
 #[tauri::command]
 pub async fn chat_react(state: State<'_, AppState>, account_id: AccountId, chat_id: String, message_id: String, emoji: String, on: bool) -> Result<()> {
-    let acct = account_id.key(&state)?;
-    account_id.react(&state, &chat_id, &message_id, &emoji, on).await?;
-    state.chats.edit_message(&acct, &chat_id, &message_id, |m| model::react(&mut m.reactions, &emoji, on))
+    react(&state, account_id, &chat_id, &message_id, &emoji, on).await
+}
+
+/// Puts one of my reactions on a message or takes it off, at the service and here.
+pub async fn react(state: &AppState, account_id: AccountId, chat_id: &str, message_id: &str, emoji: &str, on: bool) -> Result<()> {
+    let acct = account_id.key(state)?;
+    account_id.react(state, chat_id, message_id, emoji, on).await?;
+    state.chats.edit_message(&acct, chat_id, message_id, |m| model::react(&mut m.reactions, emoji, on))
 }
 
 /// Marks a chat read or unread, here and at the service.
 #[tauri::command]
 pub async fn chat_mark(state: State<'_, AppState>, account_id: AccountId, chat_id: String, unread: bool) -> Result<()> {
-    let (acct, chat_id) = here(&state, account_id, &chat_id)?;
+    mark(&state, account_id, &chat_id, unread).await
+}
+
+pub async fn mark(state: &AppState, account_id: AccountId, chat_id: &str, unread: bool) -> Result<()> {
+    let (acct, chat_id) = here(state, account_id, chat_id)?;
     // Here first, so a list on its way from the service doesn't undo it.
     state.chats.set_unread(&acct, &chat_id, unread)?;
-    if let Err(e) = account_id.mark(&state, &chat_id, unread).await {
+    if let Err(e) = account_id.mark(state, &chat_id, unread).await {
         state.chats.set_unread(&acct, &chat_id, !unread)?;
         return Err(e);
     }

@@ -32,6 +32,7 @@ import {
   type ChatListing,
   type ChatMessage,
   type Draft,
+  type Handed,
   type Hit,
   type LinkEvent,
   type LiveChange,
@@ -41,6 +42,7 @@ import {
   type Outgoing,
   type Pending,
   type Person,
+  type Queued,
   type Quote,
   type Sent,
   type View,
@@ -106,6 +108,8 @@ class ChatStore {
   /** The highlighted chat (j/k), and the open one. */
   cursorKey = $state<ChatKey | null>(null);
   openKey = $state<ChatKey | null>(null);
+  /** Goes up when there's an agent's message in the box to finish. */
+  handed = $state(0);
   /** Goes up when another chat opens, and not when the open one gets another id. */
   opened = $state(0);
   loaded = $state.raw<Record<ChatKey, Loaded>>({});
@@ -123,6 +127,8 @@ class ChatStore {
   /** What z takes back: the last thing done, whether or not its message still shows. */
   undoable = $state.raw<(() => void) | null>(null);
 
+  /** What was on disk as the window opened is here. */
+  #ready = false;
   /** The link being made: null before its number is known. */
   #linking: number | null = null;
   /** Which attempt at linking this is, and what was heard before its number was known. */
@@ -202,6 +208,8 @@ class ChatStore {
     const wanted = await chatApi.wanted().catch(() => null);
     if (wanted) this.#unhide(wanted);
     await this.#reload();
+    this.#ready = true;
+    await this.takeHanded();
   }
 
   /** The accounts as they are now: what's gone is forgotten, and what's new shows. */
@@ -942,6 +950,31 @@ class ChatStore {
     const p: Pending = { id: crypto.randomUUID(), chat: key, at: Date.now(), state: "queued", error: null, out };
     this.outbox = [...this.outbox, p];
     this.#queueing = this.#queueing.then(() => chatApi.send(accountId, chatId, p.id, out)).catch((e) => this.sent({ accountId, chatId, id: p.id, error: String(e) }));
+  }
+
+  /** One is on its way that wasn't typed here. */
+  queued({ accountId, pending: { chatId, ...p } }: Queued) {
+    if (!this.feeds[accountId] || this.outbox.some((x) => x.id === p.id)) return;
+    // A start that's being read may not have it yet.
+    this.outbox = [...this.outbox, { ...p, chat: keyOf(accountId, chatId) }];
+  }
+
+  /** Puts an agent's message in its chat's box, for you to finish. What's in there already stays. */
+  async takeHanded() {
+    // Not before the chats are here: `init` does it then.
+    if (!this.#ready) return;
+    for (const h of await chatApi.handed().catch((): Handed[] => [])) {
+      const key = keyOf(h.accountId, h.chatId);
+      if (!this.chats.some((c) => c.key === key)) {
+        this.#fail("That chat isn't here any more");
+        continue;
+      }
+      this.#unhide(h.accountId);
+      const { text, quote } = this.draft(key);
+      this.setDraft(key, { text: text.trim() ? `${text.trimEnd()}\n\n${h.text}` : h.text, quote: h.quote ?? quote });
+      await this.goTo(key);
+      this.handed++;
+    }
   }
 
   /** The service took a message, or didn't. */

@@ -169,6 +169,14 @@ impl Access {
         self.mail.contains(&account)
     }
 
+    pub fn allows(&self, whose: &Whose) -> bool {
+        match whose {
+            Whose::Mail(account) => self.allows_mail(*account),
+            // Its key too: a number can be another account's by now.
+            Whose::Chat(account) => self.chats.contains(account),
+        }
+    }
+
     /// Every mail account, or the one that's named.
     pub fn mail(&self, one: Option<&ids::Mail>) -> Opened<Vec<i64>> {
         let Some(one) = one else { return Ok(self.mail.clone()) };
@@ -200,12 +208,7 @@ impl Access {
     pub fn step(&self, c: &Connection, id: &ids::Step) -> Opened<i64> {
         let Some(id) = number(id.open(self), "step") else { return Err(not_found("step")) };
         let accounts = super::steps::accounts_of(c, id)?;
-        let allowed = |w: &Whose| match w {
-            Whose::Mail(account) => self.allows_mail(*account),
-            // Its key too: a number can be another account's by now.
-            Whose::Chat(account) => self.chats.contains(account),
-        };
-        if accounts.is_empty() || !accounts.iter().all(allowed) {
+        if accounts.is_empty() || !accounts.iter().all(|w| self.allows(w)) {
             return Err(not_found("step"));
         }
         Ok(id)
@@ -217,10 +220,10 @@ impl Access {
         found.filter(|d| self.allows_mail(d.account_id) && !d.hidden).map(|d| d.id).ok_or_else(|| not_found("draft"))
     }
 
-    /// Something the user was asked to send, from an account agents may still use.
+    /// Something the user was asked, in an account agents may still use.
     pub fn request(&self, state: &AppState, id: &ids::Asked) -> Opened<String> {
         let id = id.open(self);
-        state.requests.account(id, self).filter(|a| self.allows_mail(*a)).map(|_| id.to_string()).ok_or_else(|| not_found("request"))
+        state.requests.whose(id, self).filter(|a| self.allows(a)).map(|_| id.to_string()).ok_or_else(|| not_found("request"))
     }
 
     /// Every chat account, or the one that's named.

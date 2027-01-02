@@ -796,6 +796,7 @@ pub fn run() {
             chat::chat_snooze,
             chat::live::chat_live,
             chat::live::chat_wanted,
+            chat::live::chat_handed,
             chat::live::chat_mute,
             chat::chat_search,
             chat::chat_people,
@@ -820,6 +821,8 @@ pub fn run() {
             agent::requests::agent_request,
             #[cfg(desktop)]
             agent::requests::approve_agent_request,
+            #[cfg(desktop)]
+            agent::requests::approve_agent_request_in_chat,
             #[cfg(desktop)]
             agent::requests::decline_agent_request,
             #[cfg(desktop)]

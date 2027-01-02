@@ -1,6 +1,6 @@
 # Agents
 
-Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". If you let them, they can sort your mail and write drafts too: "archive the newsletters", "draft a reply saying Tuesday works". It's off until you turn it on. Nothing an agent writes is sent unless you approve it.
+Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". If you let them, they can sort your mail and write drafts too: "archive the newsletters", "draft a reply saying Tuesday works". They can also ask you to send an email or a chat message. It's off until you turn it on. Nothing is sent unless you approve it.
 
 This works on Windows and Linux, for agents that run on the same computer as PeetMail.
 
@@ -31,7 +31,7 @@ Agents use a program called `peetmail-cli`, which PeetMail puts on your computer
 - The names and addresses of people you write with, and the contacts saved in that account if PeetMail may see those.
 - An account you haven't ticked isn't mentioned at all.
 - Chats as PeetMail last had them. Reading them doesn't ask Teams for anything new.
-- Reading marks nothing as read, and nobody is told. Pictures on the web aren't loaded.
+- Reading marks nothing as read, and nobody is told. To mark a chat as read, an agent has to ask you. Pictures on the web aren't loaded.
 
 ## What an agent can change
 
@@ -52,7 +52,7 @@ PeetMail doesn't ask you first, so tell your agent if you want it to. What it do
 
 ## When an agent wants to send something
 
-With that switch on, an agent can also ask you to send a draft. A bar at the top of PeetMail says so, and a notification if you're doing something else. Press `g` then `r`, or click **Look at it**, to see the whole message: who it goes to, the text, the files, and the message it answers or passes on.
+With that switch on, an agent can also ask you to send a draft, or something in a chat. A bar at the top of PeetMail says so, and a notification if you're doing something else. Press `g` then `r`, or click **Look at it**, to see all of it. For an email that's who it goes to, the text, the files, and the message it answers or passes on.
 
 - **Send** (`Ctrl+Enter`) sends it. You can still take it back for as long as **Undo** shows, like any other message.
 - **Edit** (`e`) opens it as a draft, for you to finish and send yourself.
@@ -65,9 +65,21 @@ What you see is exactly what goes. If the draft changes while you look at it, **
 - people in a reply who weren't on the message it answers
 - characters that don't show or turn text around, text that's hidden, and long gaps that could keep you from scrolling on
 
+### In a chat
+
+An agent can ask you to:
+
+- **send a message** in a Teams, WhatsApp or Signal chat. You see the chat, who's in it, the text, the message it answers, and the last few messages. **Send** sends it at once: there's no **Undo** for it. **Edit** puts it in the chat's text box, after anything you were typing there.
+- **put a reaction on a message**, or take yours off.
+- **mark a chat as read**. PeetMail asks because the people who wrote can see that you've read it. You see what's new in the chat first. For putting a chat in Done nobody is told, so an agent can do that without asking.
+
+If a message doesn't get through, PeetMail tells you, and it stays in the chat for you to send again or discard.
+
+### Good to know
+
 An agent can't approve its own messages. Like everything here, that isn't a lock: a program that runs as you could click for you.
 
-At most 10 messages wait at once. If you untick the account, turn agents off or quit PeetMail, they don't wait any more, and the drafts stay. An agent can't send a chat message or ask you to.
+At most 10 things wait at once. If you untick the account, turn agents off or quit PeetMail, they don't wait any more, and an email's draft stays. A chat message has no draft, so then it's gone.
 
 ## Turning it off
 

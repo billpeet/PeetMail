@@ -3,6 +3,7 @@
 //! about the accounts the user ticked for them (access.rs) under Settings → Agents (settings.rs).
 
 mod access;
+mod chat_cards;
 mod chats;
 mod drafts;
 mod mail;
@@ -216,7 +217,7 @@ fn kind(request: &Request) -> Kind {
         | Request::ChatSnooze(_)
         | Request::ChatInbox(_)
         | Request::Undo(_) => Kind::Undoable,
-        Request::Send(_) => Kind::Sends,
+        Request::Send(_) | Request::ChatSend(_) | Request::ChatReact(_) | Request::ChatMarkRead(_) => Kind::Sends,
         Request::Request(_) | Request::Wait(_) | Request::Withdraw(_) => Kind::Asked,
     }
 }
@@ -306,6 +307,9 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
         Request::ChatDone(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Done),
         Request::ChatSnooze(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Until(a_time(&r.until)?)),
         Request::ChatInbox(r) => chats::put(core, access, &r.chat, None, chats::Put::Inbox),
+        Request::ChatSend(r) => requests::in_chat(core, access, chat_cards::send(state, access, r)?).await,
+        Request::ChatReact(r) => requests::in_chat(core, access, chat_cards::react(state, access, r)?).await,
+        Request::ChatMarkRead(r) => requests::in_chat(core, access, chat_cards::read(state, access, r)?).await,
         Request::Undo(r) => triage::undo(core, access, &r.step),
         Request::Chats(r) => chats::list(state, access, r),
         Request::Chat(r) => chats::read(state, access, r),
@@ -313,6 +317,8 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
     }
 }
 
+#[cfg(test)]
+mod chat_requests_tests;
 #[cfg(test)]
 mod requests_tests;
 #[cfg(test)]

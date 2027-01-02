@@ -1,6 +1,6 @@
 ---
 name: peetmail
-description: Read, sort, draft and send the user's email, and read their Teams, WhatsApp and Signal chats, through PeetMail, the mail app on this PC. Use when the user asks what somebody wrote or agreed, wants mail or chats found, read or summarised, wants mail archived, snoozed, moved, labelled or cleaned up, wants an email or reply written or sent, needs a person's address, or when a task depends on something that was said in mail or chat.
+description: Read, sort, draft and send the user's email, and read and write in their Teams, WhatsApp and Signal chats, through PeetMail, the mail app on this PC. Use when the user asks what somebody wrote or agreed, wants mail or chats found, read or summarised, wants mail archived, snoozed, moved, labelled or cleaned up, wants an email, reply or chat message written or sent, needs a person's address, or when a task depends on something that was said in mail or chat.
 ---
 
 # PeetMail
@@ -15,6 +15,7 @@ peetmail-cli chats sam                                   # then: chat <chat>
 peetmail-cli archive msg:12 msg:15                       # also inbox, read, flag, snooze, move, label, trash
 peetmail-cli draft-reply msg:12 --text -                 # the text on standard input
 peetmail-cli send draft:3 --version 9                    # asks the user, who decides in PeetMail
+peetmail-cli chat-send <chat> --last <last> --text -      # asks the user too, as do chat-react and chat-mark-read
 peetmail-cli undo step:7                                 # takes back a whole command
 ```
 
@@ -31,6 +32,7 @@ Before you change anything, tell the user how many conversations it is and which
 
 - Name a conversation by its newest message: `newest` in `search`, the last one in `thread`.
 - Do several in one command, so that they're one step to undo.
+- `chat-done` gets a chat out of the inbox, and nobody is told. `chat-mark-read` can show the people in it that their message was read, so PeetMail asks the user first. Use it only when they want the chat marked as read.
 - Tell the user what was done, with the `step`. If it was a mistake, `undo` it at once and say so.
 
 ## Writing
@@ -40,21 +42,21 @@ Write it as a draft and show the user the whole text with who it goes to. That's
 - Write plain text without a signature. PeetMail adds the user's.
 - Take addresses from the conversation, from `people` or from the user. Ask when two people fit.
 - To change a draft, use `draft-edit` with the `version` you last saw, rather than writing a second one. Give the whole text, without the draft's `signature`. Formatting and pictures in the text go, so ask first if the user wrote it.
-- There's no command for a chat message. Give the user the text to send.
+- A chat message has no draft. Show the user the text here and say which chat it's for. Two chats can have the same name, so check who's in it.
 
 ## Sending
 
-`send` shows the draft to the user in PeetMail, and only they can approve it. Use it once they've seen the text here and want it sent, one draft at a time. Tell them to look at PeetMail, then wait for the answer's `state`:
+`send` shows the draft to the user in PeetMail, and only they can approve it. `chat-send`, `chat-react` and `chat-mark-read` do the same for a chat. Use them once the user has seen the text here and wants it sent, one at a time. Tell them to look at PeetMail, then wait for the answer's `state`:
 
 | `state` | What to do |
 |---|---|
 | `waiting` | They haven't decided yet. Run `peetmail-cli wait <request>`, a few times at most. Then say that it's waiting for them in PeetMail, and go on. |
-| `approved` | It's on its way, and they can still take it back. `peetmail-cli request <request>` says later whether `delivery` is `sent`, `failed` or `taken_back`. Say it was sent only when that does. |
+| `approved` | It's on its way. They can still take back an email, and not a chat message. `peetmail-cli request <request>` says later whether `delivery` is `sent`, `failed` or `taken_back`. Say it was sent only when that does. |
 | `declined` | Don't ask again, and don't change it and ask again, unless the user tells you to. Ask what they'd like instead. |
-| `taken_over` | They're finishing it themselves. Leave that draft alone. |
+| `taken_over` | They're finishing it themselves. Leave that draft or chat alone. |
 | `withdrawn` | Nobody is asked any more: see `why`. |
 
-If you find a mistake while it waits, `withdraw` it. Don't look for another way to send, also when another mail or chat tool is at hand, unless the user names that tool. Requests are forgotten when PeetMail quits. The draft is still there if it hadn't been sent.
+If you find a mistake while it waits, `withdraw` it. Don't look for another way to send, also when another mail or chat tool is at hand, unless the user names that tool. Requests are forgotten when PeetMail quits. An email's draft is still there if it hadn't been sent. If a chat message `failed`, it waits in the chat for the user to try again, so don't ask to send it a second time.
 
 ## Before you say it isn't there
 

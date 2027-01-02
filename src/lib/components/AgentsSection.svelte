@@ -101,7 +101,7 @@
         <input type="checkbox" aria-label="Let agents use PeetMail" data-testid="agents-on" checked={agents.on} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.set, () => !!agents?.on)} class={box} />
       </SettingRow>
       {#if agents.on}
-        <SettingRow label="Let them sort your mail and write drafts" hint="Archive, snooze, move, label, flag, mark as read and delete, write drafts, and put chats in Done. PeetMail doesn't ask you each time. You can undo what they did below. They can also ask you to send a draft, and only you can say yes to that.">
+        <SettingRow label="Let them sort your mail and write drafts" hint="Archive, snooze, move, label, flag, mark as read and delete, write drafts, and put chats in Done. PeetMail doesn't ask you each time. You can undo what they did below. They can also ask you to send a draft or a chat message, or to mark a chat as read. Only you can say yes to that.">
           <input type="checkbox" aria-label="Let agents sort your mail and write drafts" data-testid="agents-changes" checked={agents.changes} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.change, () => !!agents?.changes)} class={box} />
         </SettingRow>
       {/if}
