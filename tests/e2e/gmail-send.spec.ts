@@ -191,6 +191,8 @@ test("drafts written here go to Gmail, a reply's in its thread", async ({ inbox:
   expect(created.headers["subject"]).toBe("Gmail draft");
   await page.keyboard.press("Control+Shift+D");
   await expect.poll(() => gmail.state.drafts.size, { timeout: 10_000 }).toBe(0);
+  // Its row leaves the list a moment later. Until then, j can step past the conversation below it.
+  await expect(page.locator("[data-testid=thread-row][data-draft=true]")).toHaveCount(0);
 
   await selectWithKeys(page, "g-thread-trip");
   await page.keyboard.press("r");
