@@ -254,12 +254,12 @@ pub(crate) fn sending(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
     SENDING.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id).or_default().clone()
 }
 
-/// Starts sending what's queued. In unit tests that's only noted (`Core::told`).
+/// Starts sending what's queued. In the desktop's unit tests that's only noted (`Core::told`).
 pub fn send_queued(app: impl Into<Core>, account_id: AccountId) {
     let core = app.into();
-    #[cfg(test)]
+    #[cfg(all(test, desktop))]
     core.note("chat-kick", json!(account_id));
-    #[cfg(not(test))]
+    #[cfg(not(all(test, desktop)))]
     tauri::async_runtime::spawn(async move { drain(&core, account_id).await });
 }
 
