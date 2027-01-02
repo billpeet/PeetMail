@@ -293,6 +293,15 @@ export type CalendarEvent = {
   seriesMasterId: string | null;
 };
 
+export type Availability = {
+  /** `known` false: their calendar can't be seen, so they may be busy. */
+  people: { address: string; known: boolean; busy: { start: string; end: string; status: "tentative" | "busy" | "oof" }[] }[];
+  /** The permission to ask for first. */
+  needs: string | null;
+  /** This kind of account can't see when others are free. */
+  unsupported: boolean;
+};
+
 /** What the event popup shows beyond the cached row; fetched when it opens. */
 export type EventDetail = {
   bodyHtml: string;
@@ -418,6 +427,8 @@ export const api = {
   /** Fetches the days of a range outside the synced calendar. Resolves with the accounts that couldn't be asked. */
   fetchEvents: (from: string, to: string, fromDate: string, toDate: string) => invoke<string[]>("fetch_events", { from, to, fromDate, toDate }),
   inviteEvent: (messageId: number) => invoke<Invite | null>("invite_event", { messageId }),
+  /** When people and rooms are busy in `[from, to)` (UTC instants), as this account may see it. */
+  availability: (accountId: number, addresses: string[], from: string, to: string) => invoke<Availability>("availability", { accountId, addresses, from, to }),
   listRooms: (accountId: number) => invoke<RoomList>("list_rooms", { accountId }),
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */
   meetingProvider: (accountId: number) => invoke<string | null>("meeting_provider", { accountId }),

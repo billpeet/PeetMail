@@ -1628,6 +1628,12 @@ pub async fn meeting_provider(state: State<'_, AppState>, account_id: i64) -> Re
     crate::event_edit::meeting_provider(&state, account_id).await
 }
 
+/// When people and rooms are busy in `[from, to)` (UTC), as this account may see it.
+#[tauri::command]
+pub async fn availability(state: State<'_, AppState>, account_id: i64, addresses: Vec<String>, from: String, to: String) -> Result<crate::availability::Availability> {
+    crate::availability::lookup(&state, account_id, &addresses, &from, &to).await
+}
+
 /// Meeting rooms of a Microsoft 365 account (location suggestions); none for others.
 #[tauri::command]
 pub async fn list_rooms(state: State<'_, AppState>, account_id: i64) -> Result<crate::rooms::RoomList> {

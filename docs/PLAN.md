@@ -124,6 +124,7 @@ Implemented bindings are marked ✓; numbers are the phase that adds them. They 
 | `Ctrl+P` | Print the open messages, or save them as PDF | ✓ |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Larger / smaller messages / their own size | ✓ |
 | `W` | Open the message in Outlook or Gmail on the web | ✓ |
+| `E` | A meeting with the people of the conversation | ✓ |
 | `U` | Unsubscribe from the mailing list the conversation is from | ✓ |
 | `\` | Show / hide the right pane (Recent Opens) | ✓ |
 | `v` | Toggle the reading pane (list only, or list + preview) | ✓ |
@@ -314,9 +315,9 @@ Without these, people go back to Outlook or Gmail for routine tasks.
 - Searching events.
 - Month view, and a full-screen day view alongside the week view.
 - Google calendars beyond the primary one, and turning individual calendars on and off.
-- Free/busy when inviting people (Graph `getSchedule`, Google `freeBusy`).
+- [x] **Free/busy when inviting people** (`availability.rs`, `availability.svelte.ts`, `freeTimes.ts`, `GuestTimes.svelte`): under the guests in the editor, the day with when you, they and the room are busy, and the next times that suit everyone (weekdays 9 to 5, on the half hour, the next fortnight; `Ctrl+Shift+F`). Graph's `getSchedule` needs no permission PeetMail lacks, but not on personal accounts; Google's `freeBusy` needs `calendar.events.freebusy`, asked for the first time, which PeetMail's own Google project has to list. Whoever can't be seen says so and never counts as free. Your own time comes from every calendar here, hidden ones too. Not done: guests' working hours and time zones (Graph gives them out), your own working hours as a setting, showing which rooms are free in the room suggestions.
 - Event time zones, and a second time-zone column.
-- "Schedule a meeting" from a conversation, with its people as guests and its subject as the title.
+- [x] **"Schedule a meeting" from a conversation** (`E`, `meeting.ts`): the people of the message you're on, else the newest from someone else, are the guests (Cc as optional) and its subject the title. A shared mailbox's goes in the calendar of the account that opens it.
 
 ### General
 

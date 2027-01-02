@@ -373,6 +373,12 @@ pub async fn event_detail(state: &AppState, account_id: i64, remote_id: &str) ->
     })
 }
 
+/// When these people are busy (availability.rs).
+pub async fn free_busy(state: &AppState, account_id: i64, addresses: &[String], from: &str, to: &str) -> Result<Value> {
+    let items: Vec<Value> = addresses.iter().map(|a| json!({ "id": a })).collect();
+    call(state, account_id, Method::POST, &format!("{}/freeBusy", *BASE), Some(&json!({ "timeMin": from, "timeMax": to, "items": items }))).await
+}
+
 /// Google Meet, if the primary calendar allows it (`conferenceProperties`): some Workspace
 /// domains turn conferencing off, and asking for it there fails the whole save.
 pub async fn meeting_solution(state: &AppState, account_id: i64) -> Result<Option<String>> {

@@ -291,6 +291,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       trashedMeanwhile: null as { id: string; when: "busy" | "between" } | null,
       /** The primary calendar's conferenceProperties.allowedConferenceSolutionTypes. */
       conferenceTypes: ["hangoutsMeet"] as string[],
+      /** freeBusy: when people are busy. Whoever isn't here can't be seen. */
+      freeBusy: {} as Record<string, { start: string; end: string }[]>,
       /** The primary calendar's own reminders, on every events list. */
       defaultReminders: [] as { method: string; minutes: number }[],
     },
@@ -645,6 +647,13 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     const method = req.method ?? "GET";
     if (url.pathname === "/calendar/v3/calendars/primary" && method === "GET") {
       return reply(200, { kind: "calendar#calendar", id: "primary", conferenceProperties: { allowedConferenceSolutionTypes: state.config.conferenceTypes } });
+    }
+    if (url.pathname === "/calendar/v3/freeBusy" && method === "POST") {
+      const scope = "calendar.events.freebusy";
+      if (!state.scopes.some((s) => s.endsWith(`/auth/${scope}`)) || state.config.unticked.includes(scope)) return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", status: "PERMISSION_DENIED" } });
+      const b = await readBody(req);
+      const calendars = b.items.map(({ id }: { id: string }) => [id, state.config.freeBusy[id] ? { busy: state.config.freeBusy[id] } : { errors: [{ domain: "global", reason: "notFound" }], busy: [] }]);
+      return reply(200, { kind: "calendar#freeBusy", timeMin: b.timeMin, timeMax: b.timeMax, calendars: Object.fromEntries(calendars) });
     }
     const rest = url.pathname.slice("/calendar/v3/calendars/primary/events".length);
     const q = url.searchParams;

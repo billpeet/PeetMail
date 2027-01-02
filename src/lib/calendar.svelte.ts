@@ -1,6 +1,6 @@
 // Calendar state for the day view (right pane) and, later, the week view.
 import { visibility } from "./accounts.svelte";
-import { api, type CalendarEvent } from "./api";
+import { api, type CalendarEvent, type EditAttendee } from "./api";
 
 const DAY = 86_400_000;
 
@@ -39,6 +39,13 @@ export async function fetchEvents(from: Date, to: Date): Promise<CalendarEvent[]
   return events.filter((e) => !visibility.isHidden(e.accountId));
 }
 
+/** Asks for the days of `[from, to)` that the synced calendar doesn't cover, if there are any. */
+export async function fetchBeyond(from: Date, to: Date): Promise<string[]> {
+  const today = startOfDay(new Date());
+  if (from >= addDays(today, -NEAR.back) && to <= addDays(today, NEAR.ahead)) return [];
+  return api.fetchEvents(from.toISOString(), to.toISOString(), localDate(from), localDate(to)).catch(() => ["your accounts"]);
+}
+
 /** First day of the week containing `d` (local midnight). `weekStartsOn`: 0 = Sunday ... 6 = Saturday. */
 export function startOfWeek(d: Date, weekStartsOn = 1): Date {
   const day = startOfDay(d);
@@ -54,6 +61,8 @@ export type EditRequest =
       prefill?: { subject: string; start: Date; end: Date; allDay: boolean; location: string | null };
       /** Where the cursor starts: past what quick add already filled in. */
       focus?: "title" | "location";
+      /** A meeting with the people of a conversation (E). */
+      meeting?: { subject: string; guests: EditAttendee[] };
     }
   | { mode: "edit"; event: CalendarEvent; series: boolean };
 

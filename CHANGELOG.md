@@ -37,6 +37,8 @@ Unreleased into that version's section when cutting a stable release.
 - Save all of a message's attachments at once with `D`, or **Save all** beside them.
 - Print a conversation or save it as a PDF with **Ctrl+P**: the messages you have open, without PeetMail around them.
 - Make messages larger or smaller with **Ctrl+=** and **Ctrl+-**, or Ctrl and the mouse wheel. **Ctrl+0** puts them back.
+- Make a meeting out of a conversation with `E`: its people are the guests and its subject is the title.
+- See when guests and rooms are free while you plan a meeting, beside your own calendar, and jump to the next time that suits everyone with **Ctrl+Shift+F**. For Outlook work accounts and Google Calendar, for people whose calendar you may see; Google asks for permission the first time.
 - Open a message in Outlook or Gmail on the web with `W`, or copy its link from **More actions**.
 - Shared mailboxes (Microsoft 365): add `support@` or `sales@` under **Settings → Accounts → Add shared mailbox** and read, answer, file and search its mail like your own. It can have its own inbox tab, and what you send from it goes out from its address.
 - Address people you haven't emailed before: as you type a name in a message or an invitation, PeetMail can also suggest your saved Outlook or Google contacts and people in your organisation. It offers when nobody in your mail has that name, and asks for permission once; **Settings → Mail → Address suggestions** has it too.
