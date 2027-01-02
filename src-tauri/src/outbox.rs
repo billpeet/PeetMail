@@ -35,6 +35,8 @@ pub const EVENT_OUTBOX: &str = "outbox-changed";
 pub enum Op {
     SetRead { value: bool },
     SetFlag { value: bool },
+    /// Puts Gmail labels (by their ids) on a message and takes others off (labels.rs).
+    Label { add: Vec<String>, remove: Vec<String> },
     /// `destination` is a Graph well-known folder name (inbox, archive, deleteditems) or folder id.
     /// `snoozed_until`: it's leaving Snoozed, where it was due back then.
     Move {
@@ -477,7 +479,7 @@ fn take_due(conn: &Connection) -> Result<Option<Row>> {
         )
         .optional()
     };
-    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move')")? {
+    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move', 'label')")? {
         Some(row) => Some(row),
         None => next("")?,
     };
@@ -504,7 +506,7 @@ fn next_due_in(conn: &Connection) -> Result<Option<Duration>> {
 /// Whether mail of this account still has to be moved or marked on the server.
 pub fn triage_waiting(conn: &Connection, account_id: i64) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'inflight') AND json_extract(op, '$.type') IN ('move', 'setRead', 'setFlag'))",
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'inflight') AND json_extract(op, '$.type') IN ('move', 'setRead', 'setFlag', 'label'))",
         [account_id],
         |r| r.get(0),
     )?)
@@ -645,6 +647,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                         c.execute("UPDATE calendar_sync SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                         c.execute("UPDATE calendars SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                     }
+                    if let Some(id) = row.remote_id.as_deref() {
+                        crate::labels::take_back(c, row.account_id, id, &row.op)?;
+                    }
                     c.execute(
                         "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
                         params![row.id, if uncertain { format!("a message may have been sent: look in Sent before you send it again ({e})") } else { e.to_string() }],
@@ -673,6 +678,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
+        }
+        if result.as_ref().is_ok_and(|r| r[crate::gcal::WITHOUT_MEET] == true) {
+            let _ = app.emit(crate::gcal::EVENT_WITHOUT_MEET, ());
         }
         emit_status(app, state);
         if result.as_ref().is_err_and(|e| !is_permanent(e)) {
@@ -740,6 +748,7 @@ impl Op {
         match self {
             Op::SetRead { .. } => "set_read",
             Op::SetFlag { .. } => "set_flag",
+            Op::Label { .. } => "label",
             Op::Move { .. } => "move",
             Op::Send(_) => "send",
             Op::Respond { .. } => "respond",
@@ -875,6 +884,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
         ),
         Op::DeleteEvent { cancel: false, .. } => (Method::DELETE, format!("{base}/me/events/{}", rid()?), Value::Null),
         Op::PushDraft { .. } | Op::DeleteDraft => return Err(AppError::Other("draft ops are handled by draft_sync".into())),
+        Op::Label { .. } => return Err(AppError::Graph { status: 400, message: "only Gmail has labels".into() }),
     };
     let prefer: &[&str] = if matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. }) {
         &[PREFER_IMMUTABLE, r#"outlook.timezone="UTC""#]

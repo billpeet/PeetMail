@@ -44,6 +44,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0032_saved_contacts.sql"),
     include_str!("../migrations/0033_shared_mailboxes.sql"),
     include_str!("../migrations/0034_google_calendars.sql"),
+    include_str!("../migrations/0035_gmail_labels.sql"),
 ];
 
 pub struct Db {
@@ -279,6 +280,9 @@ pub struct ThreadRow {
     /// Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_to: Option<String>,
+    /// The Gmail labels its mail has (labels.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,6 +305,9 @@ pub struct MessageRow {
     pub message_type: String,
     /// meetingRequest | meetingCancelled | meetingAccepted | meetingTenativelyAccepted | meetingDeclined
     pub meeting_message_type: Option<String>,
+    /// Its Gmail labels (labels.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<i64>,
 }
 
 /// Fields from one Graph message. `None` means "not in this delta page",
@@ -323,6 +330,8 @@ pub struct MessageUpsert {
     pub inference: Option<String>,
     pub message_type: Option<String>,
     pub meeting_message_type: Option<String>,
+    /// Gmail: the ids of the user's labels on it.
+    pub labels: Option<Vec<String>>,
 }
 
 // ---------- accounts ----------
@@ -626,8 +635,9 @@ pub fn set_seen_counts(conn: &Connection, folder_id: i64, total: i64, unread: i6
     Ok(())
 }
 
-/// A folder mail can be moved to, or opened: the custom ones, and Inbox and Archive (Done).
-#[derive(Debug, Serialize)]
+/// A folder mail can be moved to, or opened: the custom ones, and Inbox and Archive (Done). Or
+/// a Gmail label (labels.rs), which has ids of its own.
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailFolder {
     pub id: i64,
@@ -639,6 +649,11 @@ pub struct MailFolder {
     pub role: Option<String>,
     /// Conversations with unread mail in it.
     pub unread: i64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub label: bool,
+    /// A label's, as in Gmail (#rrggbb).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// Every signed-in account's folders to move mail to, Inbox and Archive first, then by name.
@@ -652,7 +667,7 @@ pub fn mail_folders(conn: &Connection) -> Result<Vec<MailFolder>> {
                   CASE f.parent_path WHEN '' THEN f.name ELSE f.parent_path || ' / ' || f.name END COLLATE NOCASE, f.id",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok(MailFolder { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, parent_path: r.get(3)?, role: r.get(4)?, unread: r.get(5)? })
+        Ok(MailFolder { id: r.get(0)?, account_id: r.get(1)?, name: r.get(2)?, parent_path: r.get(3)?, role: r.get(4)?, unread: r.get(5)?, label: false, color: None })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -793,6 +808,9 @@ pub fn upsert_message(conn: &Connection, account_id: i64, folder_id: i64, m: &Me
              WHERE added = 1 AND message_id = (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)",
             params![account_id, m.remote_id],
         )?;
+    }
+    if let Some(labels) = &m.labels {
+        crate::labels::set(conn, account_id, &m.remote_id, labels)?;
     }
     Ok(())
 }
@@ -1061,6 +1079,8 @@ pub enum Scope {
     Done,
     /// Every signed-in account's cached folders except Deleted Items and Junk (search, All mail).
     AllMail,
+    /// Conversations in which some mail has this Gmail label, whole: as in Gmail.
+    Label(i64),
 }
 
 /// The mail views the sidebar lists, across accounts.
@@ -1157,6 +1177,18 @@ impl Scope {
                 "m.folder_id NOT IN (SELECT f.id FROM folders f WHERE {HIDDEN_ROLES})
                  AND m.account_id IN (SELECT id FROM signed_in)"
             ),
+            Scope::Label(id) => {
+                params.push(rusqlite::types::Value::Integer(*id));
+                // CROSS JOIN: from the label to its mail, not through all mail.
+                format!(
+                    "m.folder_id NOT IN (SELECT f.id FROM folders f WHERE {HIDDEN_ROLES})
+                     AND (m.account_id, m.conversation_id) IN (
+                       SELECT x.account_id, x.conversation_id FROM labels l CROSS JOIN message_labels ml ON ml.label = l.remote_id
+                       CROSS JOIN messages x ON x.id = ml.message_id AND x.account_id = l.account_id
+                       CROSS JOIN folders f ON f.id = x.folder_id
+                       WHERE l.id = ? AND NOT {HIDDEN_ROLES})"
+                )
+            }
         })
     }
 }
@@ -1173,6 +1205,7 @@ pub fn list_threads(
     use rusqlite::types::Value as V;
     let mut params: Vec<V> = Vec::new();
     let sent = matches!(scope, Scope::Role("sentitems"));
+    let shown = if let Scope::Role(role) = scope { Some(role) } else { None };
     let scope_sql = scope.sql(conn, &mut params)?;
     params.extend(filter.params.iter().cloned());
     let cursor_sql = match cursor {
@@ -1223,11 +1256,17 @@ pub fn list_threads(
             no_reply: r.get(13)?,
             // In Sent, who it went to: from is always you.
             sent_to: sent.then(|| r.get::<_, Option<String>>(14)).transpose()?.map(|to| to.as_deref().and_then(crate::followups::names).unwrap_or_else(|| "undisclosed recipients".into())),
+            labels: vec![],
         })
     })?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<ThreadRow>>>()?;
     for t in rows.iter_mut().filter(|t| t.no_reply) {
         t.sent_to = crate::followups::waiting_on(conn, t.account_id, &t.conversation_id)?;
+    }
+    if conn.query_row("SELECT EXISTS (SELECT 1 FROM labels)", [], |r| r.get(0))? {
+        for t in rows.iter_mut() {
+            t.labels = crate::labels::of_conversation(conn, t.account_id, &t.conversation_id, shown)?;
+        }
     }
     Ok(rows)
 }
@@ -1281,7 +1320,9 @@ pub fn unread_messages(conn: &Connection, scope: Scope, filter: &crate::query::F
 pub fn get_thread(conn: &Connection, account_id: i64, conversation_id: &str, from: Option<Mailbox>) -> Result<Vec<MessageRow>> {
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT m.id, m.subject, m.from_name, m.from_address, m.to_json, m.cc_json, m.received_at, m.preview,
-                m.is_read, m.has_attachments, m.is_flagged, COALESCE(f.role, ''), m.message_type, m.meeting_message_type
+                m.is_read, m.has_attachments, m.is_flagged, COALESCE(f.role, ''), m.message_type, m.meeting_message_type,
+                (SELECT group_concat(l.id) FROM message_labels ml JOIN labels l ON l.account_id = m.account_id AND l.remote_id = ml.label
+                 WHERE ml.message_id = m.id)
          FROM messages m JOIN folders f ON f.id = m.folder_id
          WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND (f.role IS ?3 OR NOT {HIDDEN_ROLES})
          ORDER BY m.received_at ASC, m.id ASC"
@@ -1305,6 +1346,7 @@ pub fn get_thread(conn: &Connection, account_id: i64, conversation_id: &str, fro
             folder_role: r.get(11)?,
             message_type: r.get(12)?,
             meeting_message_type: r.get(13)?,
+            labels: r.get::<_, Option<String>>(14)?.iter().flat_map(|l| l.split(',')).filter_map(|id| id.parse().ok()).collect(),
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1506,6 +1548,7 @@ pub fn recent_opens(conn: &Connection, limit: i64) -> Result<Vec<RecentOpen>> {
                 sort_at: r.get(13)?,
                 no_reply: r.get(14)?,
                 sent_to: None,
+                labels: vec![],
             },
             opened_at: r.get(12)?,
         })
@@ -1543,6 +1586,7 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
                 sort_at: r.get(12)?,
                 no_reply: r.get(13)?,
                 sent_to: None,
+                labels: vec![],
             })
         })
         .optional()?;

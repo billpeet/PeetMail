@@ -60,8 +60,8 @@ const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
 export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind" | "attachment";
-/** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder (`Mail.folderId`). */
-export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
+/** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder or Gmail label (`Mail.folderId`). */
+export type MailView = Mailbox | "scheduled" | "drafts" | "folder" | "label";
 
 /** Actions that take a conversation out of the list it's in. */
 const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
@@ -290,12 +290,12 @@ class MailStore {
   #fetchedConversations = new Set<string>();
   /** What the list shows (the sidebar, g i / g e / g t / g h / g s / g a / g #). */
   mailbox = $state<MailView>("inbox");
-  /** The custom folder showing, when `mailbox` is "folder". */
+  /** The custom folder showing, when `mailbox` is "folder", or the label when it's "label". */
   folderId = $state<number | null>(null);
-  /** Folders to open or move mail to, in every signed-in account. */
+  /** Folders to open or move mail to, and Gmail labels, in every signed-in account. */
   folders = $state.raw<MailFolder[]>([]);
-  /** The folder showing, if one is. */
-  shownFolder = $derived(this.mailbox === "folder" ? (this.folders.find((f) => f.id === this.folderId) ?? null) : null);
+  /** The folder or label showing, if one is. */
+  shownFolder = $derived(this.#inFolder ? (this.folders.find((f) => f.id === this.folderId && !!f.label === (this.mailbox === "label")) ?? null) : null);
   /** The conversations the move picker acts on (one, or a selection). */
   moveTargets = $state.raw<ThreadRow[]>([]);
 
@@ -542,10 +542,11 @@ class MailStore {
   }
 
   /** Query and scope behind the current list. */
-  get listQuery(): { mailbox: Mailbox | null; query: string; split: number | null; folderId?: number | null } {
+  get listQuery(): { mailbox: Mailbox | null; query: string; split: number | null; folderId?: number | null; labelId?: number | null } {
     // Search covers all mail.
     if (this.search !== null) return { mailbox: null, query: this.search, split: null };
     if (this.mailbox === "folder") return { mailbox: null, query: "", split: null, folderId: this.folderId };
+    if (this.mailbox === "label") return { mailbox: null, query: "", split: null, labelId: this.folderId };
     // The unified inbox of every signed-in account, by split tab.
     if (this.mailbox === "inbox") return { mailbox: "inbox", query: "", split: this.splitIndex };
     return { mailbox: this.mailbox === "scheduled" || this.mailbox === "drafts" ? null : this.mailbox, query: "", split: null };
@@ -567,7 +568,8 @@ class MailStore {
 
   /** What the list is called, for headers. */
   get title(): string {
-    return this.mailbox === "folder" ? (this.shownFolder?.name ?? "Folder") : MAILBOX_TITLES[this.mailbox];
+    if (this.mailbox === "folder" || this.mailbox === "label") return this.shownFolder?.name ?? (this.mailbox === "label" ? "Label" : "Folder");
+    return MAILBOX_TITLES[this.mailbox];
   }
 
   /** Conversations in the list (not the drafts shown among them). */
@@ -598,13 +600,13 @@ class MailStore {
       this.snoozed = all;
       return all.filter((t) => !this.hiddenIds.includes(t.accountId));
     }
-    const { mailbox, query, split, folderId } = this.listQuery;
+    const { mailbox, query, split, folderId, labelId } = this.listQuery;
     // One query returns at most LIST_MAX rows; a list loaded further (Ctrl+A) reloads in chunks.
     const out: ThreadRow[] = [];
     let cursor: { sortAt: string; messageId: number } | null = null;
     while (out.length < count) {
       const n = Math.min(LIST_MAX, count - out.length);
-      const rows = await api.listThreads(mailbox, query, split, cursor, n, this.hiddenIds, this.#withServer, folderId);
+      const rows = await api.listThreads(mailbox, query, split, cursor, n, this.hiddenIds, this.#withServer, folderId, labelId);
       out.push(...rows);
       const last = rows.at(-1);
       if (rows.length < n || !last) break;
@@ -848,8 +850,8 @@ class MailStore {
       const last = this.threads.findLast((t) => t.draftId === undefined);
       if (this.#exhausted || !last) return;
       const seq = this.#listSeq;
-      const { mailbox, query, split, folderId } = this.listQuery;
-      const rows = await api.listThreads(mailbox, query, split, { sortAt: last.sortAt, messageId: last.messageId }, PAGE, this.hiddenIds, this.#withServer, folderId);
+      const { mailbox, query, split, folderId, labelId } = this.listQuery;
+      const rows = await api.listThreads(mailbox, query, split, { sortAt: last.sortAt, messageId: last.messageId }, PAGE, this.hiddenIds, this.#withServer, folderId, labelId);
       if (seq !== this.#listSeq) return; // the list was reloaded meanwhile
       this.#exhausted = rows.length < PAGE;
       this.threads = this.#mergeDrafts([...this.threads, ...rows], this.#exhausted);
@@ -1072,8 +1074,8 @@ class MailStore {
 
   // ---------- splits and search ----------
 
-  /** Shows a mailbox (Inbox opens on the tab you were on), or the custom folder `folderId`. */
-  async goTo(mailbox: MailView, folderId = mailbox === "folder" ? this.folderId : null) {
+  /** Shows a mailbox (Inbox opens on the tab you were on), or the custom folder or label `folderId`. */
+  async goTo(mailbox: MailView, folderId = mailbox === "folder" || mailbox === "label" ? this.folderId : null) {
     this.#leaveView();
     this.clearChecked();
     this.search = null;
@@ -1278,9 +1280,9 @@ class MailStore {
   /** ctrl+u: marks everything in the view as read, however much of it is loaded. */
   async markViewRead() {
     if (!this.#viewShown) return; // it would be about mail that isn't on screen
-    const { mailbox, query, split, folderId } = this.listQuery;
+    const { mailbox, query, split, folderId, labelId } = this.listQuery;
     try {
-      const out = await api.markViewRead(mailbox, query, split, this.hiddenIds, this.#withServer, folderId ?? null);
+      const out = await api.markViewRead(mailbox, query, split, this.hiddenIds, this.#withServer, folderId ?? null, labelId ?? null);
       this.showToast(out.label ? { text: out.label, undo: true } : { text: "Everything here is read" });
       if (out.changed) await this.refresh();
     } catch (e) {
@@ -1505,10 +1507,25 @@ class MailStore {
     else if (!open && this.focusedId === id) this.focusedId = null;
   }
 
-  // ---------- folders ----------
+  // ---------- folders and labels ----------
 
-  /** Whether there are any custom folders (the sidebar only offers them then). */
-  hasFolders = $derived(this.folders.some((f) => f.role === null));
+  /** What the sidebar calls the custom folders and labels there are; null when there are none. */
+  foldersName = $derived.by(() => {
+    const folders = this.folders.some((f) => f.role === null && !f.label);
+    const labels = this.folders.some((f) => f.label);
+    return folders && labels ? "Folders and labels" : labels ? "Labels" : folders ? "Folders" : null;
+  });
+
+  get #inFolder(): boolean {
+    return this.mailbox === "folder" || this.mailbox === "label";
+  }
+
+  /** The labels among these ids, by name. Not the one whose mail is showing: it's on all of it. */
+  labelsOf(ids: number[] | undefined, { withShown = false } = {}): MailFolder[] {
+    if (!ids?.length) return [];
+    const shown = !withShown && this.mailbox === "label" && this.search === null ? this.folderId : null;
+    return this.folders.filter((f) => f.label && f.id !== shown && ids.includes(f.id));
+  }
 
   async refreshFolders() {
     try {
@@ -1516,8 +1533,8 @@ class MailStore {
     } catch {
       return;
     }
-    // Deleted in Outlook while it was open, or behind the calendar, which stays.
-    if (this.mailbox === "folder" && !this.shownFolder) {
+    // Deleted in Outlook or Gmail while it was open, or behind the calendar, which stays.
+    if (this.#inFolder && !this.shownFolder) {
       const { view } = this;
       const switched = this.switchSplit(0);
       if (view === "calendar") this.view = view;
@@ -1525,50 +1542,56 @@ class MailStore {
     }
   }
 
-  /** The folders `g l` lists: custom ones, of the accounts showing. */
+  /** What `g l` lists: custom folders and labels, of the accounts showing. */
   get openChoices(): MailFolder[] {
     return this.folders.filter((f) => f.role === null && !this.hiddenIds.includes(f.accountId));
   }
 
-  /** Where the picked conversations can go: their account's folders, but not where they are. */
+  /** Where the picked conversations can go: their account's folders, but not where they are.
+   * For Gmail its labels, which they can have several of, and Inbox and Done after those. */
   get moveChoices(): MailFolder[] {
     const account = this.moveTargets[0]?.accountId;
     // A pinned conversation (from Recent Opens) isn't in the list behind it.
     const here = this.search === null && !this.pinned ? this.mailbox : null;
-    return this.folders.filter(
+    const all = this.folders.filter(
       (f) =>
         f.accountId === account &&
         !(f.role === "inbox" && here === "inbox") &&
         !(f.role === "archive" && here === "done") &&
-        !(here === "folder" && f.id === this.folderId),
+        !(here === "folder" && !f.label && f.id === this.folderId),
     );
+    return this.labelling ? [...all.filter((f) => f.label), ...all.filter((f) => !f.label)] : all;
   }
 
-  /** g l: picks a folder to open. */
+  /** The conversations picked are in Gmail, so `l` is about labels. */
+  get labelling(): boolean {
+    const account = this.moveTargets[0]?.accountId;
+    return account !== undefined && this.accountOf(account)?.provider === "google";
+  }
+
+  /** g l: picks a folder or label to open. */
   pickFolder() {
     this.overlay = "folders";
   }
 
   async openFolder(f: MailFolder) {
     this.overlay = null;
-    await this.goTo("folder", f.id);
+    await this.goTo(f.label ? "label" : "folder", f.id);
   }
 
-  /** l: picks a folder to move the selection, or the current conversation, to. */
+  /** l: picks a folder to move the selection, or the current conversation, to; for Gmail, a label. */
   startMove() {
     const targets = this.batching ? this.batch : this.current ? [this.current] : [];
     if (!targets.length) return;
     if (targets.length === 1 && targets[0].draftId !== undefined) return this.showToast({ text: "That's a draft: Enter opens it, # discards it" });
     // A folder belongs to one account.
-    if (targets.some((t) => t.accountId !== targets[0].accountId)) return this.showToast({ text: "Select conversations from one account to move them" });
+    if (targets.some((t) => t.accountId !== targets[0].accountId)) return this.showToast({ text: "Select conversations from one account to move or label them" });
     this.moveTargets = targets;
     this.overlay = "move";
   }
 
   async moveTo(f: MailFolder) {
-    const targets = this.moveTargets;
-    if (this.overlay === "move") this.overlay = null;
-    this.moveTargets = [];
+    const targets = this.#takePicked();
     if (!targets.length) return;
     const cur = this.current;
     const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
@@ -1580,6 +1603,55 @@ class MailStore {
       if (!out.changed) return;
       await this.refresh();
       if (wasCurrent) await this.#afterRemoval(place);
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** How many of the conversations picked have each label: [label, how many]. */
+  labelsPicked(): Promise<[number, number][]> {
+    return api.labelsOn(this.moveTargets.map(ref), this.#openedFrom);
+  }
+
+  /** Puts a label on the picked conversations, or takes it off. `archive`: a move, out of the inbox. */
+  async labelPicked(l: MailFolder, on: boolean, archive = false) {
+    const targets = this.#takePicked();
+    if (targets.length) await this.#label(targets, l.id, on, archive);
+  }
+
+  /** Makes a label in Gmail and puts it on the picked conversations. */
+  async labelNew(name: string, archive = false) {
+    const targets = this.#takePicked();
+    if (!targets.length) return;
+    try {
+      const id = await api.createLabel(targets[0].accountId, name);
+      await this.refreshFolders();
+      await this.#label(targets, id, true, archive);
+    } catch (e) {
+      this.showToast({ text: `Couldn't make the label ${name}: ${e}`, error: true });
+    }
+  }
+
+  #takePicked(): ThreadRow[] {
+    const targets = this.moveTargets;
+    if (this.overlay === "move") this.overlay = null;
+    this.moveTargets = [];
+    return targets;
+  }
+
+  async #label(targets: ThreadRow[], id: number, on: boolean, archive: boolean) {
+    const cur = this.current;
+    const wasCurrent = !!cur && targets.some((t) => same(t, cur));
+    const place = this.#place();
+    try {
+      const out = await api.labelThreads(targets.map(ref), id, on, archive, this.#openedFrom);
+      // A selection stays for the next label, as it does for u and s, unless it has left.
+      if (archive) this.clearChecked();
+      this.showToast(out.label ? { text: out.label, undo: true } : { text: "Nothing to change" });
+      if (!out.changed) return;
+      await this.refresh();
+      // Taken off in the label's own view, it has left that too.
+      if (wasCurrent && (archive || this.#indexOf(place.current) < 0)) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }

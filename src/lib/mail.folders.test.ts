@@ -4,7 +4,7 @@ import type { MailFolder, ThreadRow } from "./api";
 const folder = (id: number, accountId: number, name: string, role: string | null = null): MailFolder => ({ id, accountId, name, parentPath: "", role, unread: 0 });
 const thread = (id: number, accountId: number) => ({ accountId, conversationId: `c${id}`, messageId: id, sortAt: `2026-10-0${id}T10:00:00.000Z`, unreadCount: 0, isFlagged: false }) as ThreadRow;
 
-const h = vi.hoisted(() => ({ folders: [] as unknown[], moves: [] as unknown[][], lists: [] as unknown[][] }));
+const h = vi.hoisted(() => ({ folders: [] as unknown[], moves: [] as unknown[][], labelled: [] as unknown[][], made: [] as unknown[][], lists: [] as unknown[][] }));
 vi.mock("./api", () => ({
   api: {
     listSplits: () => Promise.resolve([{ name: "Inbox", query: "", builtin: true, count: 0, unread: 0 }]),
@@ -12,6 +12,8 @@ vi.mock("./api", () => ({
     listDrafts: () => Promise.resolve([]),
     listMailFolders: () => Promise.resolve(h.folders),
     listThreads: (...args: unknown[]) => (h.lists.push(args), Promise.resolve([])),
+    labelThreads: (...args: unknown[]) => (h.labelled.push(args), Promise.resolve({ label: "Added Acme", changed: 1 })),
+    createLabel: (...args: unknown[]) => (h.made.push(args), Promise.resolve(77)),
     moveThreads: (...args: unknown[]) => (h.moves.push(args), Promise.resolve({ label: "Moved to Clients", changed: 1 })),
   },
 }));
@@ -25,7 +27,7 @@ const names = (list: MailFolder[]) => list.map((f) => f.name);
 beforeEach(async () => {
   mail.boot = { accounts: [{ id: 1, provider: "microsoft", email: "a@b.c", signedIn: true }, { id: 2, provider: "microsoft", email: "d@e.f", signedIn: true }], preferences: {} } as never;
   h.folders = [folder(1, 1, "Inbox", "inbox"), folder(2, 1, "Archive", "archive"), folder(3, 1, "Clients"), folder(4, 1, "Old"), folder(5, 2, "Theirs")];
-  h.moves.length = h.lists.length = 0;
+  h.moves.length = h.lists.length = h.labelled.length = h.made.length = 0;
   mail.overlay = null;
   mail.clearChecked();
   await mail.goTo("inbox");
@@ -75,6 +77,61 @@ describe("moving to a folder", () => {
   });
 });
 
+describe("Gmail labels", () => {
+  // The same ids as folders 3 and 4: each kind has its own.
+  const label = (id: number, name: string, accountId = 3): MailFolder => ({ ...folder(id, accountId, name), label: true });
+  beforeEach(async () => {
+    mail.boot!.accounts.push({ id: 3, provider: "google", email: "g@h.i", signedIn: true } as never);
+    h.folders = [...h.folders, folder(6, 3, "Inbox", "inbox"), folder(7, 3, "All Mail", "archive"), label(3, "Acme"), label(4, "To do")];
+    await mail.refreshFolders();
+    mail.threads = [{ ...thread(1, 3), labels: [4, 3] }, thread(2, 3), thread(3, 1)];
+  });
+
+  it("come before Inbox and Done when labelling, and stay out of it for Outlook", () => {
+    mail.startMove();
+    expect(mail.labelling).toBe(true);
+    expect(names(mail.moveChoices)).toEqual(["Acme", "To do", "All Mail"]);
+    mail.selected = 2;
+    mail.startMove();
+    expect(mail.labelling).toBe(false);
+    expect(names(mail.moveChoices)).toEqual(["Archive", "Clients", "Old"]);
+  });
+
+  it("open as a view of their own, without that label on every row", async () => {
+    expect(mail.labelsOf([4, 3]).map((l) => l.name)).toEqual(["Acme", "To do"]);
+    await mail.openFolder(mail.folders.find((f) => f.label && f.id === 3)!);
+    expect([mail.mailbox, mail.title]).toEqual(["label", "Acme"]);
+    expect(h.lists.at(-1)?.slice(-2)).toEqual([undefined, 3]);
+    expect(mail.labelsOf([4, 3]).map((l) => l.name)).toEqual(["To do"]);
+    // The label goes; the folder that has its number doesn't stand in for it.
+    h.folders = h.folders.filter((f) => !((f as MailFolder).label && (f as MailFolder).id === 3));
+    await mail.refreshFolders();
+    expect(mail.mailbox).toBe("inbox");
+  });
+
+  it("keep the selection for the next one, unless it was archived", async () => {
+    mail.checkRangeTo(1);
+    mail.startMove();
+    await mail.labelPicked(mail.moveChoices[0], true);
+    expect(h.labelled).toEqual([[[{ accountId: 3, conversationId: "c1" }, { accountId: 3, conversationId: "c2" }], 3, true, false, null]]);
+    expect(mail.overlay).toBeNull();
+  });
+
+  it("are made in Gmail, then put on", async () => {
+    mail.startMove();
+    await mail.labelNew("Clients/New", true);
+    expect(h.made).toEqual([[3, "Clients/New"]]);
+    expect(h.labelled).toEqual([[[{ accountId: 3, conversationId: "c1" }], 77, true, true, null]]);
+  });
+
+  it("name the sidebar's button after what there is", async () => {
+    expect(mail.foldersName).toBe("Folders and labels");
+    h.folders = h.folders.filter((f) => (f as MailFolder).label);
+    await mail.refreshFolders();
+    expect(mail.foldersName).toBe("Labels");
+  });
+});
+
 describe("an event over a message being written", () => {
   it("has the keyboard, so Ctrl+Enter can't send what's underneath", () => {
     mail.compose({ subject: "Unfinished" });
@@ -93,7 +150,7 @@ describe("an open folder", () => {
   it("lists just that folder, under its name, and nothing else once left", async () => {
     await mail.openFolder(mail.folders[2]);
     expect(mail.title).toBe("Clients");
-    expect(h.lists.at(-1)?.at(-1)).toBe(3);
+    expect(h.lists.at(-1)?.slice(-2)).toEqual([3, undefined]);
     await mail.goTo("sent");
     expect(mail.title).toBe("Sent");
     expect(h.lists.at(-1)?.[0]).toBe("sent");

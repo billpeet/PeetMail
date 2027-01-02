@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MailFolder } from "./api";
-import { folderLabel, matchFolders } from "./folders";
+import { folderLabel, matchFolders, newLabelName } from "./folders";
 import { score as fuzzyScore } from "./fuzzy";
 
 const folder = (id: number, name: string, parentPath = "", role: string | null = null): MailFolder => ({ id, accountId: 1, name, parentPath, role, unread: 0 });
@@ -23,6 +23,20 @@ describe("matchFolders", () => {
   it("knows Inbox and Done by the names PeetMail uses, whatever the server calls them", () => {
     expect(names(matchFolders(all, "done"))).toEqual(["Done"]);
     expect(names(matchFolders(all, "inbox"))[0]).toBe("Inbox");
+  });
+});
+
+describe("labels", () => {
+  const labels = [folder(1, "Acme", "Clients"), folder(2, "To do")].map((l) => ({ ...l, label: true }));
+
+  it("are found as Gmail writes them", () => {
+    expect(names(matchFolders(labels, "clients/acme"))).toEqual(["Acme"]);
+  });
+
+  it("can be made from what's typed, unless there's one of that name", () => {
+    expect(newLabelName(labels, " Clients / Big Co ")).toBe("Clients/Big Co");
+    expect(newLabelName(labels, "acme")).toBe("acme"); // another than the one in Clients
+    for (const taken of ["to DO", "clients / acme", " / ", ""]) expect(newLabelName(labels, taken)).toBeNull();
   });
 });
 

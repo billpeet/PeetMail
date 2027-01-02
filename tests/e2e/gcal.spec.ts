@@ -258,7 +258,7 @@ test("editing and deleting Google events: PATCH with only the changes; a guest r
   ]);
 });
 
-test("a Google event can get a Meet link, and a calendar without Meet offers none", async ({ inbox: page, gmail }) => {
+test("a Google event can get a Meet link, and one without Meet still gets the event", async ({ inbox: page, gmail }) => {
   await addGmail(page);
   await showCalendarPane(page);
   await expect.poll(async () => (await gEvents(page)).length, { timeout: 15_000 }).toBeGreaterThan(0);
@@ -276,17 +276,28 @@ test("a Google event can get a Meet link, and a calendar without Meet offers non
   expect(sent.body.conferenceData.createRequest.conferenceSolutionKey).toEqual({ type: "hangoutsMeet" });
   await expect(page.getByTestId("event-editor")).toHaveCount(0); // it closes once the save returns, and takes keys until then
 
-  // A Workspace calendar with Meet turned off: no toggle, once Google has said so.
+  // A Workspace account with Meet turned off: Google won't say until it's asked for.
   await gmail.control("config", { conferenceTypes: [] });
-  const asked = () => gmail.state.requests.filter((r) => r.path === "/calendar/v3/calendars/primary").length;
-  const before = asked();
-  await page.keyboard.press("Shift+C");
-  await page.getByTestId("quick-add-input").fill("Stand-up tomorrow 9am");
-  await page.keyboard.press("Control+Tab");
-  await expect(page.getByTestId("quick-add-account")).toContainText("Google Calendar");
-  await page.keyboard.press("Tab");
-  await expect(page.getByTestId("event-editor")).toBeVisible();
-  await expect.poll(asked).toBeGreaterThan(before);
+  const plan = async (text: string) => {
+    await page.keyboard.press("Shift+C");
+    await page.getByTestId("quick-add-input").fill(text);
+    await page.keyboard.press("Control+Tab");
+    await expect(page.getByTestId("quick-add-account")).toContainText("Google Calendar");
+    await page.keyboard.press("Tab");
+    await expect(page.getByTestId("event-editor")).toBeVisible();
+  };
+  await plan("Stand-up tomorrow 9am");
+  await expect(page.getByTestId("editor-online")).toContainText("Google Meet");
+  await page.keyboard.press("Control+m");
+  await page.keyboard.press("Control+Enter");
+  await closed(page, "event-editor");
+  // The event isn't lost with its link, and PeetMail says so.
+  await expect(page.getByTestId("toast")).toContainText("Saved without a Meet link", { timeout: 10_000 });
+  const made = gmail.state.sent.find((s) => s.kind === "create-event")!;
+  expect(made.body.summary).toBe("Stand-up");
+  expect(made.body.conferenceData).toBeUndefined();
+  // It isn't offered again.
+  await plan("Retro tomorrow 3pm");
   await page.waitForTimeout(300);
   await expect(page.getByTestId("editor-online-meeting")).toHaveCount(0);
 });

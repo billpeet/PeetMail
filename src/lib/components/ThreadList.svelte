@@ -5,6 +5,8 @@
   import { formatSendAt, listDate, senderName } from "#lib/format.js";
   import type { ThreadRow } from "#lib/api.js";
   import { keyOf } from "#lib/selection.js";
+  import { fullName } from "#lib/folders.js";
+  import LabelChip from "./LabelChip.svelte";
 
   /** In Snoozed, rows show when they come back instead of when they arrived. */
   const until = (t: ThreadRow): string | null => ("until" in t && typeof t.until === "string" ? t.until : null);
@@ -153,6 +155,15 @@
   {:else if t.reminder}<span data-testid="thread-reminder" class="shrink-0 text-xs text-accent" title="Back from a snooze">Reminder</span>{/if}
 {/snippet}
 
+<!-- Gmail labels: a few, as the subject needs the room. -->
+{#snippet labels(t: ThreadRow, most: number)}
+  {@const all = mail.labelsOf(t.labels)}
+  {#if all.length}<span class="flex shrink-0 items-center gap-1 self-center">
+    {#each all.slice(0, most) as l (l.id)}<LabelChip label={l} />{/each}
+    {#if all.length > most}<span data-testid="thread-labels-more" title={all.slice(most).map(fullName).join(", ")} class="text-xs text-ink-500">+{all.length - most}</span>{/if}
+  </span>{/if}
+{/snippet}
+
 <!-- Under search results once they've all loaded: search the server for older mail. -->
 {#snippet serverSearch()}
   {#if mail.search?.trim() && mail.listComplete}
@@ -180,7 +191,7 @@
     <div data-testid="thread-list-empty" class="grid h-full place-content-center justify-items-center gap-2 text-sm text-ink-500">
       {#if mail.search !== null}No matches.{@render serverSearch()}
       {:else if mail.sync.state === "syncing"}Syncing your mail…
-      {:else}{({ inbox: "Inbox zero.", done: "Nothing archived yet.", sent: "Nothing sent yet.", snoozed: "Nothing snoozed. Press h on a conversation to snooze it.", scheduled: "", drafts: "", all: "No mail.", trash: "Trash is empty.", junk: "No junk.", folder: `No mail in this folder from the last ${mail.boot?.cacheLimits.cacheDays ?? 90} days.` })[mail.mailbox]}
+      {:else}{({ inbox: "Inbox zero.", done: "Nothing archived yet.", sent: "Nothing sent yet.", snoozed: "Nothing snoozed. Press h on a conversation to snooze it.", scheduled: "", drafts: "", all: "No mail.", trash: "Trash is empty.", junk: "No junk.", folder: `No mail in this folder from the last ${mail.boot?.cacheLimits.cacheDays ?? 90} days.`, label: `No mail with this label from the last ${mail.boot?.cacheLimits.cacheDays ?? 90} days.` })[mail.mailbox]}
       {/if}
     </div>
   {:else}
@@ -240,6 +251,7 @@
                   {#if checked}<span data-testid="row-checked" title="Selected" class="mr-1.5 inline-block align-[-2px] text-accent"><Check size={14} strokeWidth={3} /></span>{/if}{#if mail.accounts.length > 1}<span data-testid="row-account" title={mail.accountOf(t.accountId)?.email} class={["mr-2 inline-block size-2 rounded-full align-middle", mail.accountColor(t.accountId)]}></span>{/if}{@render who(t)}
                   {#if t.messageCount > 1}<span class="ml-1 text-xs font-normal text-ink-500">{t.messageCount}</span>{/if}
                 </span>
+                {@render labels(t, 1)}
                 {@render why(t)}
                 {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={13} /></span>{/if}
                 {#if t.isFlagged}<span class="text-warning" title="Flagged"><Flag size={13} fill="currentColor" /></span>{/if}
@@ -261,6 +273,7 @@
               <span class={unread ? "font-semibold text-ink-100" : "text-ink-300"}>{#if hasDraft(t)}<span data-testid="thread-draft-badge" class="mr-1.5 font-normal text-danger">Draft</span>{/if}{t.subject || "(no subject)"}</span>
               <span class="ml-2 text-ink-500">{t.preview}</span>
             </span>
+            {@render labels(t, 2)}
             {@render why(t)}
             {#if t.hasAttachments}<span class="text-ink-500" title="Has attachments"><Paperclip size={14} /></span>{/if}
             {#if t.isFlagged}<span class="text-warning" title="Flagged"><Flag size={14} fill="currentColor" /></span>{/if}

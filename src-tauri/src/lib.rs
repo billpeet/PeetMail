@@ -34,6 +34,7 @@ mod health;
 #[cfg(target_os = "linux")]
 mod integration;
 mod items;
+mod labels;
 mod lifecycle;
 mod logging;
 mod mail;
@@ -688,6 +689,9 @@ pub fn run() {
             commands::snooze_threads,
             commands::move_threads,
             commands::list_mail_folders,
+            commands::label_threads,
+            commands::labels_on,
+            commands::create_label,
             commands::unsnooze_thread,
             commands::remind_threads,
             commands::list_snoozed,

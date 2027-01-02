@@ -9,7 +9,8 @@
   import FindBar from "./FindBar.svelte";
   import { untrack } from "svelte";
   import { find } from "#lib/find.svelte.js";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, CalendarPlus, ChevronDown, ChevronUp, Ellipsis, Flag, ExternalLink, FolderInput, Forward, Image, ImageOff, Inbox, Link, Mail, Maximize2, Printer, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, CalendarPlus, ChevronDown, ChevronUp, Ellipsis, Flag, ExternalLink, FolderInput, Forward, Image, ImageOff, Inbox, Link, Mail, Maximize2, Printer, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, Tag, TextQuote, Trash2 } from "@lucide/svelte";
+  import LabelChip from "./LabelChip.svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
   import { isForward } from "#lib/quotes.js";
@@ -28,6 +29,10 @@
   const archiveBack = $derived(archiveAction === "moveToInbox" || archiveAction === "notSpam");
   const trashBack = $derived(mail.triageFor("trash") === "moveToInbox");
   const notSpam = $derived(mail.triageFor("spam") === "notSpam");
+
+  const gmail = $derived(!!mail.current && mail.accountOf(mail.current.accountId)?.provider === "google");
+  /** The labels on any message shown. */
+  const labels = $derived(mail.labelsOf(mail.thread.flatMap((m) => m.labels ?? []), { withShown: true }));
 
   /** Label for meeting messages: invitations, updates, and how people answered. */
   function meetingLabel(m: MessageRow): { text: string; tone: string } | null {
@@ -199,7 +204,7 @@
     {:else}
       {@render action("reader-spam", "Spam (!)", () => mail.act("spam"), ShieldAlert)}
     {/if}
-    {@render action("reader-move", "Move to folder (L)", () => mail.startMove(), FolderInput)}
+    {@render action("reader-move", gmail ? "Label or move (L)" : "Move to folder (L)", () => mail.startMove(), gmail ? Tag : FolderInput)}
     {@render action("reader-unread", "Mark as unread (U)", () => mail.act("markUnread"), Mail)}
     {@render action("reader-flag", flagged ? "Unflag (S)" : "Flag (S)", () => mail.toggleFlag(), Flag, flagged ? "text-warning" : "")}
     <span class="mx-1 h-5 w-px bg-ink-700"></span>
@@ -231,6 +236,11 @@
 <div bind:this={readerEl} data-testid="reader" data-conversation-id={mail.threadFor} ontouchstart={touchStart} ontouchend={touchEnd} role="document" class="min-h-0 flex-1 overflow-y-auto">
   <div class={["mx-auto max-w-4xl", layout.compact ? "px-2 py-4" : "px-8 py-6"]}>
     <h1 class={["font-semibold text-ink-100 select-text", layout.compact ? "mb-4 px-2 text-lg leading-snug" : "mb-5 text-xl"]}>{mail.current?.subject || "(no subject)"}</h1>
+    {#if labels.length}
+      <p data-testid="reader-labels" class={["-mt-2 mb-4 flex flex-wrap items-center gap-1.5", layout.compact && "px-2"]}>
+        {#each labels as l (l.id)}<LabelChip label={l} onopen={() => mail.openFolder(l)} />{/each}
+      </p>
+    {/if}
     {#if mail.reminder || mail.current?.noReply}
       <p data-testid="reader-reminder" class={["-mt-3 mb-4 flex flex-wrap items-center gap-x-1.5 text-xs text-ink-500", layout.compact && "px-2"]}>
         <BellRing size={13} class="text-accent" />
@@ -345,7 +355,7 @@
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
           {@render menuItem("reader-meeting", "Schedule a meeting", () => mail.startMeeting(), CalendarPlus)}
           {@render menuItem("reader-remind", "Remind me if no reply", () => mail.startRemind(), BellRing)}
-          {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
+          {@render menuItem("reader-move", gmail ? "Label or move" : "Move to folder", () => mail.startMove(), gmail ? Tag : FolderInput)}
           {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-warning" : "")}
           {@render menuItem("reader-unread", "Mark as unread", () => mail.act("markUnread"), Mail)}
           {#if notSpam}

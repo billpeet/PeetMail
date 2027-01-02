@@ -34,7 +34,10 @@ export type Folder = {
   lastSyncedAt: string | null;
 };
 
-/** A folder mail can be opened from or moved to: custom Outlook ones, and Inbox and Archive. */
+/**
+ * A folder mail can be opened from or moved to: custom Outlook ones, and Inbox and Archive. Or a
+ * Gmail label, which has ids of its own: a label and a folder can have the same.
+ */
 export type MailFolder = {
   id: number;
   accountId: number;
@@ -45,6 +48,9 @@ export type MailFolder = {
   role: string | null;
   /** Conversations with unread mail in it. */
   unread: number;
+  label?: boolean;
+  /** A label's, as in Gmail (#rrggbb). */
+  color?: string;
 };
 
 export type ThreadRow = {
@@ -69,6 +75,8 @@ export type ThreadRow = {
   noReply: boolean;
   /** Who your mail in it went to ("Priya Nair +2"): in Sent, and when nobody has replied yet. */
   sentTo?: string;
+  /** Its Gmail labels, by id. */
+  labels?: number[];
   /** A new-message draft shown in the Inbox among the conversations (its local id). */
   draftId?: number;
   /** For a draft row: who it's to. */
@@ -101,6 +109,8 @@ export type MessageRow = {
   messageType: string;
   /** meetingRequest | meetingCancelled | meetingAccepted | meetingTenativelyAccepted (Graph's spelling) | meetingDeclined */
   meetingMessageType: string | null;
+  /** Its Gmail labels, by id. */
+  labels?: number[];
   /** The one of its conversation that R, A and F answer unless you're on another. */
   answerThis: boolean;
   /** What each way of answering it starts with. */
@@ -413,15 +423,22 @@ export const api = {
   /** Folders to open or move mail to, in every signed-in account. */
   listMailFolders: () => invoke<MailFolder[]>("list_mail_folders"),
   /** Moves conversations to one of their account's folders, as one undo step. `from`: Trash or Junk, when picked there. */
+  /** How many of these conversations have each Gmail label any of them has: [label, how many]. */
+  labelsOn: (targets: ThreadRef[], from: Mailbox | null = null) => invoke<[number, number][]>("labels_on", { targets, from }),
+  /** Puts a Gmail label on conversations (`on`) or takes it off, as one undo step. `archive`: they leave the inbox too. */
+  labelThreads: (targets: ThreadRef[], labelId: number, on: boolean, archive: boolean, from: Mailbox | null = null) =>
+    invoke<ActionOutcome>("label_threads", { targets, labelId, on, archive, from }),
+  /** Makes a label in Gmail (or finds the one of this name) and gives its id. */
+  createLabel: (accountId: number, name: string) => invoke<number>("create_label", { accountId, name }),
   moveThreads: (targets: ThreadRef[], folderId: number, from: Mailbox | null = null) => invoke<ActionOutcome>("move_threads", { targets, folderId, from }),
   /**
    * Conversations in `mailbox` (null: all mail, for search). `split` picks a split-inbox tab
    * (0 = Inbox) and wins over both; `query` uses the query language (src-tauri/src/query.rs).
-   * `hidden`: accounts toggled off in the footer legend. `folderId`: just that folder. `withServer`: a search also lists
+   * `hidden`: accounts toggled off in the footer legend. `folderId`, `labelId`: just that folder or label. `withServer`: a search also lists
    * what the server search (`searchServer`) found.
    */
-  listThreads: (mailbox: Mailbox | null, query: string, split: number | null, cursor: Cursor | null, limit: number, hidden: number[] = [], withServer = false, folderId: number | null = null) =>
-    invoke<ThreadRow[]>("list_threads", { mailbox, query, split, cursor, limit, hidden, withServer, folderId }),
+  listThreads: (mailbox: Mailbox | null, query: string, split: number | null, cursor: Cursor | null, limit: number, hidden: number[] = [], withServer = false, folderId: number | null = null, labelId: number | null = null) =>
+    invoke<ThreadRow[]>("list_threads", { mailbox, query, split, cursor, limit, hidden, withServer, folderId, labelId }),
   /** Searches the server for mail outside the cache window; results join the search's list until `clearServerSearch`. */
   searchServer: (query: string, hidden: number[] = []) => invoke<ServerSearchOutcome>("search_server", { query, hidden }),
   /** Fetches the rest of a conversation opened from server results; true when anything came. */
@@ -511,8 +528,8 @@ export const api = {
   /** Acts on several conversations (a selection) as one undo step. */
   threadsAction: (targets: ThreadRef[], action: Action, folderId: number | null = null) => invoke<ActionOutcome>("threads_action", { targets, action, folderId }),
   /** Marks every conversation in a view (what `listThreads` lists for the same arguments) as read, as one undo step. */
-  markViewRead: (mailbox: Mailbox | null, query: string, split: number | null, hidden: number[], withServer: boolean, folderId: number | null = null) =>
-    invoke<ActionOutcome>("mark_view_read", { mailbox, query, split, hidden, withServer, folderId }),
+  markViewRead: (mailbox: Mailbox | null, query: string, split: number | null, hidden: number[], withServer: boolean, folderId: number | null = null, labelId: number | null = null) =>
+    invoke<ActionOutcome>("mark_view_read", { mailbox, query, split, hidden, withServer, folderId, labelId }),
   /** Blocked senders, muted conversations, and senders whose pictures always load. */
   mailRules: () => invoke<MailRules>("mail_rules"),
   /** Mutes conversations (archiving them) or unmutes them, as one undo step. */
@@ -614,6 +631,8 @@ export const onMailChanged = (cb: (p: { accountId: number; folderId: number }) =
 
 /** Something was handed to PeetMail from outside: `api.takePending` has it. */
 export const onHandoff = (cb: () => void): Promise<UnlistenFn> => listen("handoff", () => cb());
+/** An event was saved without the Google Meet it asked for: the account can't add one. */
+export const onSavedWithoutMeet = (cb: () => void): Promise<UnlistenFn> => listen("saved-without-meet", () => cb());
 export const onOutbox = (cb: (s: OutboxStatus) => void): Promise<UnlistenFn> =>
   listen<OutboxStatus>("outbox-changed", (e) => cb(e.payload));
 

@@ -384,6 +384,7 @@ pub fn list_folders(state: State<'_, AppState>, account_id: i64) -> Result<Vec<F
 /// What a list shows: see `list_threads`, which takes the same.
 struct View {
     folder_id: Option<i64>,
+    label_id: Option<i64>,
     mailbox: Option<db::Mailbox>,
     query: Option<String>,
     split: Option<usize>,
@@ -404,6 +405,7 @@ impl View {
         // Accounts toggled off in the footer.
         let filter = query::exclude_accounts(filter, self.hidden.as_deref().unwrap_or_default());
         let scope = match (self.folder_id, self.split, self.mailbox) {
+            _ if self.label_id.is_some() => Scope::Label(self.label_id.unwrap_or_default()),
             (Some(f), _, _) => Scope::Folder(f),
             (None, Some(_), _) => Mailbox::Inbox.scope(),
             (None, None, Some(m)) => m.scope(),
@@ -413,7 +415,7 @@ impl View {
     }
 }
 
-/// Threads in one folder, a mailbox (Done, Sent... across accounts) or, with neither, all
+/// Threads in one folder or with one Gmail label, a mailbox (Done, Sent... across accounts) or, with neither, all
 /// mail (search). `split` selects a tab of the split inbox (0 = Inbox, see `list_splits`)
 /// and takes precedence over `mailbox` and `query`, which uses the query language in query.rs.
 #[tauri::command]
@@ -421,6 +423,7 @@ impl View {
 pub fn list_threads(
     state: State<'_, AppState>,
     folder_id: Option<i64>,
+    label_id: Option<i64>,
     mailbox: Option<db::Mailbox>,
     query: Option<String>,
     split: Option<usize>,
@@ -433,7 +436,7 @@ pub fn list_threads(
     let started = std::time::Instant::now();
     let searching = split.is_none() && query.as_deref().is_some_and(|q| !q.trim().is_empty());
     let shape = query.as_deref().map(query::shape).unwrap_or_default();
-    let view = View { folder_id, mailbox, query, split, hidden, with_server };
+    let view = View { folder_id, label_id, mailbox, query, split, hidden, with_server };
     let (scope, filter) = view.resolve(&state)?;
     let rows = state.db.with(|c| db::list_threads(c, scope, &filter, cursor.as_ref(), limit))?;
     // Searches only (not every list load), and only their shape: never the words.
@@ -559,13 +562,14 @@ pub fn mark_view_read(
     app: AppHandle,
     state: State<'_, AppState>,
     folder_id: Option<i64>,
+    label_id: Option<i64>,
     mailbox: Option<db::Mailbox>,
     query: Option<String>,
     split: Option<usize>,
     hidden: Option<Vec<i64>>,
     with_server: Option<bool>,
 ) -> Result<ActionOutcome> {
-    let (scope, filter) = View { folder_id, mailbox, query, split, hidden, with_server }.resolve(&state)?;
+    let (scope, filter) = View { folder_id, label_id, mailbox, query, split, hidden, with_server }.resolve(&state)?;
     let entries = state.db.with(|c| {
         let unread = db::unread_messages(c, scope, &filter)?;
         actions::mark_read(c, unread)
@@ -626,7 +630,28 @@ pub fn always_load_images(state: State<'_, AppState>, address: String, on: bool)
 /// Folders mail can be moved to or opened, of every signed-in account.
 #[tauri::command]
 pub fn list_mail_folders(state: State<'_, AppState>) -> Result<Vec<db::MailFolder>> {
-    state.db.with(|c| db::mail_folders(c))
+    state.db.with(|c| Ok([db::mail_folders(c)?, crate::labels::list(c)?].concat()))
+}
+
+/// How many of these conversations have each Gmail label any of them has: (label, how many).
+#[tauri::command]
+pub fn labels_on(state: State<'_, AppState>, targets: Vec<ThreadRef>, from: Option<Mailbox>) -> Result<Vec<(i64, usize)>> {
+    state.db.with(|c| crate::labels::counts(c, &thread_refs(targets), from))
+}
+
+/// Puts a Gmail label on conversations (`on`) or takes it off, as one undo step. `archive`:
+/// they leave the inbox too. `from`: Trash or Junk, when that's where they were picked.
+#[tauri::command]
+pub fn label_threads(app: AppHandle, targets: Vec<ThreadRef>, label_id: i64, on: bool, archive: bool, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    ops::triage::label(&Core::from(&app), &thread_refs(targets), label_id, on, archive, from)
+}
+
+/// Makes a label in Gmail (or finds the one of this name) and gives its id.
+#[tauri::command]
+pub async fn create_label(app: AppHandle, state: State<'_, AppState>, account_id: i64, name: String) -> Result<i64> {
+    let id = crate::labels::create(&state, account_id, &name).await?;
+    let _ = app.emit(crate::mail::EVENT_MAIL_CHANGED, serde_json::json!({ "accountId": account_id, "folderId": null }));
+    Ok(id)
 }
 
 /// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or

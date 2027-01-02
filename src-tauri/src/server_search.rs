@@ -63,7 +63,7 @@ pub async fn search(app: &AppHandle, state: &AppState, input: &str, hidden: &[i6
     let mut refused = false;
     for a in &accounts {
         let result = if a.provider == "google" {
-            let Some(q) = query::gmail_search(input) else { continue };
+            let Some(q) = state.db.with(|c| Ok(query::gmail_search(input, |name| crate::labels::named(c, a.id, name).unwrap_or_default())))? else { continue };
             gmail::search_server(&app.into(), state, a.id, &q, LIMIT, generation).await
         } else {
             let Some(kql) = query::graph_search(input) else { continue };

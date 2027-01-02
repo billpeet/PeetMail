@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { api, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSettingsChanged, onSyncStatus } from "#lib/api.js";
+  import { api, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSavedWithoutMeet, onSettingsChanged, onSyncStatus } from "#lib/api.js";
   import { settingsSync } from "#lib/settingsSync.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
   import { calendars } from "#lib/calendars.svelte.js";
@@ -202,6 +202,7 @@
       onDraftsChanged(() => mail.refreshDrafts()),
       settingsSync.init(),
       onSettingsChanged((keys) => mail.reloadSettings(keys)),
+      onSavedWithoutMeet(() => mail.showToast({ text: "Saved without a Meet link: Google Meet is turned off for this account" })),
       onOutbox((s) => {
         if (s.failed > mail.outbox.failed && s.lastError) mail.showToast({ text: `Couldn't sync a change: ${s.lastError}`, error: true });
         mail.setOutbox(s);
@@ -235,7 +236,7 @@
       { id: "go.snoozed", keys: "g h", label: "Snoozed", group: "Go to", when: base, run: () => mail.goTo("snoozed") },
       { id: "go.scheduled", keys: "g s", label: "Scheduled messages", group: "Go to", when: base, run: () => mail.goTo("scheduled") },
       { id: "go.drafts", keys: "g d", label: "Drafts", group: "Go to", when: base, run: () => mail.goTo("drafts") },
-      { id: "go.folder", keys: "g l", label: "Open folder", group: "Go to", when: base, run: () => mail.pickFolder() },
+      { id: "go.folder", keys: "g l", label: "Open folder or label", group: "Go to", when: base, run: () => mail.pickFolder() },
       { id: "go.calendar", keys: "g c", label: "Go to calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
@@ -275,7 +276,7 @@
       { id: "triage.remind", keys: "H", label: "Remind me if nobody replies", group: "Triage", when: hasThread, run: () => mail.startRemind() },
       { id: "triage.mute", keys: "M", label: "Mute or unmute conversation", group: "Triage", when: hasThread, run: () => mail.toggleMute() },
       { id: "triage.block", keys: "B", label: "Block or unblock sender", group: "Triage", when: hasOne, run: () => mail.toggleBlock() },
-      { id: "triage.move", keys: "l", label: "Move to folder", group: "Triage", when: hasThread, run: () => mail.startMove() },
+      { id: "triage.move", keys: "l", label: "Move to folder, or label (Gmail)", group: "Triage", when: hasThread, run: () => mail.startMove() },
       { id: "triage.unsubscribe", keys: "U", label: "Unsubscribe from mailing list", group: "Triage", when: hasOne, run: () => mail.startUnsubscribe() },
       { id: "triage.undo", keys: "z", label: "Undo", group: "Triage", when: ready, run: () => mail.undo() },
 

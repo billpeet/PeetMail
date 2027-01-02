@@ -343,6 +343,7 @@ mod tests {
             folder_role: "inbox".into(),
             message_type: "message".into(),
             meeting_message_type: None,
+            labels: vec![],
         }
     }
 
