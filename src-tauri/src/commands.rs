@@ -1257,7 +1257,7 @@ pub fn scheduled_sends(state: State<'_, AppState>) -> Result<Vec<outbox::QueuedS
 
 #[tauri::command]
 pub fn suggest_contacts(state: State<'_, AppState>, prefix: String) -> Result<Vec<Contact>> {
-    state.db.with(|c| db::suggest_contacts(c, prefix.trim(), 8))
+    state.db.with(|c| db::suggest_contacts(c, prefix.trim(), 8, None))
 }
 
 // ---------- splits ----------

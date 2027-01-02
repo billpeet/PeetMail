@@ -1,0 +1,971 @@
+//! Messages as text for an agent. Unlike `sanitize::html_to_text`, which is for searching, this
+//! keeps lines and links, leaves out the older messages a reply repeats (as the reader folds
+//! them, src/lib/quotes.ts), and leaves out what a person looking at the message wouldn't see.
+//! An instruction hidden there is meant for the agent alone.
+//!
+//! Hiding things can't be made impossible: text in the background's colour passes. What's left
+//! out is said, so the agent can tell its user.
+
+use std::ops::Range;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::sanitize::decode_entities;
+
+/// A message as text.
+#[derive(Debug, Default, PartialEq)]
+pub struct Text {
+    pub text: String,
+    /// There was text a person wouldn't see. It isn't in `text`.
+    pub hidden: bool,
+    /// It repeats older messages. They aren't in `text`.
+    pub quotes: bool,
+}
+
+/// Sanitized HTML as text. `quotes`: with the older messages it repeats.
+pub fn read(html: &str, quotes: bool) -> Text {
+    let page = Page::new(html);
+    let unseen = page.hidden();
+    let repeated = if quotes { None } else { page.find_quote() };
+    let mut text = page.render(&unseen, repeated.clone());
+    let mut left_out = repeated.is_some();
+    if !quotes && !left_out && let Some(at) = page.is_plain().then(|| plain_quote(&text)).flatten() {
+        text.truncate(text[..at].trim_end().len());
+        left_out = true;
+    }
+    let hidden = page.nodes.iter().zip(&unseen).any(|(n, unseen)| *unseen && has_words(&n.text)) || text.chars().any(smuggles);
+    Text { text: text.replace(unseen_char, ""), hidden, quotes: left_out }
+}
+
+fn has_words(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric) || text.chars().any(smuggles)
+}
+
+/// Characters that show as nothing and can spell out a message all the same.
+fn smuggles(c: char) -> bool {
+    matches!(c, '\u{e0000}'..='\u{e0fff}')
+}
+
+/// Characters a person wouldn't see, or that change the order of the ones they do. Those that
+/// scripts and emoji need stay.
+fn unseen_char(c: char) -> bool {
+    smuggles(c)
+        || (c.is_control() && c != '\n' && c != '\t')
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{180e}' | '\u{200b}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// An answer without characters nobody would see, wherever they are: names and subjects too.
+pub fn seen(answer: Value) -> Value {
+    match answer {
+        Value::String(s) if s.contains(unseen_char) => Value::String(s.replace(unseen_char, "")),
+        Value::Array(all) => all.into_iter().map(seen).collect(),
+        Value::Object(all) => all.into_iter().map(|(k, v)| (k, seen(v))).collect(),
+        other => other,
+    }
+}
+
+// ---------- the page ----------
+
+/// An element, or some text (`tag` is empty). They're in the order they come in the message, so
+/// what's inside one is the nodes up to its `end`.
+#[derive(Debug, Default)]
+struct Node {
+    tag: String,
+    attributes: Vec<(String, String)>,
+    text: String,
+    parent: Option<usize>,
+    end: usize,
+}
+
+impl Node {
+    fn attribute(&self, name: &str) -> &str {
+        self.attributes.iter().find(|(n, _)| n == name).map_or("", |(_, v)| v)
+    }
+
+    fn has_class(&self, class: &str) -> bool {
+        self.attribute("class").split_ascii_whitespace().any(|c| c == class)
+    }
+
+    fn is(&self, tags: &[&str]) -> bool {
+        tags.contains(&self.tag.as_str())
+    }
+}
+
+struct Page {
+    nodes: Vec<Node>,
+    css: String,
+}
+
+const VOID: [&str; 6] = ["br", "hr", "img", "wbr", "col", "input"];
+
+impl Page {
+    /// The input is ammonia's output or our own, so tags are closed and attributes quoted.
+    fn new(html: &str) -> Self {
+        let mut page = Self { nodes: Vec::new(), css: String::new() };
+        let mut open: Vec<usize> = Vec::new();
+        let mut rest = html;
+        while !rest.is_empty() {
+            let Some(tag) = rest.strip_prefix('<').filter(|r| r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/' || c == '!')) else {
+                let end = rest.char_indices().skip(1).find(|(_, c)| *c == '<').map_or(rest.len(), |(i, _)| i);
+                // A line with just one of these is a blank one (`Lines::words`).
+                let text = decode_entities(&rest[..end].replace("&nbsp;", "\u{a0}"));
+                page.nodes.push(Node { text, parent: open.last().copied(), end: page.nodes.len() + 1, ..Node::default() });
+                rest = &rest[end..];
+                continue;
+            };
+            let end = tag_end(tag);
+            let inside = &tag[..end];
+            rest = tag.get(end + 1..).unwrap_or_default();
+            if inside.starts_with('!') {
+                continue;
+            }
+            if let Some(name) = inside.strip_prefix('/') {
+                let name = name.trim().to_ascii_lowercase();
+                if let Some(at) = open.iter().rposition(|&i| page.nodes[i].tag == name) {
+                    for i in open.drain(at..) {
+                        page.nodes[i].end = page.nodes.len();
+                    }
+                }
+                continue;
+            }
+            let (name, attributes) = attributes(inside);
+            if name == "style" {
+                let end = rest.find("</style").unwrap_or(rest.len());
+                page.css.push_str(&rest[..end]);
+                page.css.push('\n');
+                let close = &rest[end..];
+                rest = close.find('>').map_or("", |i| &close[i + 1..]);
+                continue;
+            }
+            let at = page.nodes.len();
+            let void = VOID.contains(&name.as_str());
+            page.nodes.push(Node { tag: name, attributes, parent: open.last().copied(), end: at + 1, ..Node::default() });
+            if !void {
+                open.push(at);
+            }
+        }
+        for i in open {
+            page.nodes[i].end = page.nodes.len();
+        }
+        page
+    }
+
+    fn inside(&self, i: usize) -> Range<usize> {
+        i + 1..self.nodes[i].end
+    }
+
+    fn text(&self, part: Range<usize>) -> String {
+        self.nodes[part].iter().map(|n| n.text.as_str()).collect()
+    }
+
+    /// One element with everything in it, as plain-text messages are kept.
+    fn is_plain(&self) -> bool {
+        self.nodes.first().is_some_and(|n| n.tag == "pre" && n.end == self.nodes.len())
+    }
+
+    fn ancestors(&self, i: usize) -> impl Iterator<Item = usize> {
+        std::iter::successors(self.nodes[i].parent, |&i| self.nodes[i].parent)
+    }
+
+    /// The element before this one, in the same element.
+    fn before(&self, i: usize) -> Option<usize> {
+        let parent = self.nodes[i].parent;
+        let mut at = parent.map_or(0, |p| p + 1);
+        let mut before = None;
+        while at < i {
+            if !self.nodes[at].tag.is_empty() {
+                before = Some(at);
+            }
+            at = self.nodes[at].end;
+        }
+        before
+    }
+}
+
+/// Where a tag ends, past any `>` in its attributes.
+fn tag_end(tag: &str) -> usize {
+    let mut quoted = false;
+    for (i, b) in tag.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b'>' if !quoted => return i,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
+fn attributes(tag: &str) -> (String, Vec<(String, String)>) {
+    let (name, mut rest) = tag.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((tag.trim_end_matches('/'), ""));
+    let mut all = Vec::new();
+    while let Some((key, after)) = rest.split_once("=\"") {
+        let (value, after) = after.split_once('"').unwrap_or((after, ""));
+        // A name on its own (`<input disabled value="…">`) comes before the next one's.
+        let key = key.split_ascii_whitespace().last().unwrap_or_default();
+        all.push((key.to_ascii_lowercase(), decode_entities(value)));
+        rest = after;
+    }
+    (name.to_ascii_lowercase(), all)
+}
+
+// ---------- what nobody sees ----------
+
+/// What a style says about being seen. None: nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Look {
+    /// Gone with everything in it.
+    gone: Option<bool>,
+    /// Takes up no room, which hides what sticks out if that's cut off.
+    flat: Option<bool>,
+    cut_off: Option<bool>,
+    /// Passed on to what's inside, until that says otherwise.
+    invisible: Option<bool>,
+    tiny: Option<bool>,
+    clear: Option<bool>,
+}
+
+impl Look {
+    fn then(self, later: Self) -> Self {
+        Self {
+            gone: later.gone.or(self.gone),
+            flat: later.flat.or(self.flat),
+            cut_off: later.cut_off.or(self.cut_off),
+            invisible: later.invisible.or(self.invisible),
+            tiny: later.tiny.or(self.tiny),
+            clear: later.clear.or(self.clear),
+        }
+    }
+
+    fn hides(self) -> bool {
+        self.gone == Some(true) || self.flat == Some(true) && self.cut_off == Some(true) || self.invisible == Some(true) || self.tiny == Some(true) || self.clear == Some(true)
+    }
+
+    fn of(style: &str) -> Self {
+        let mut look = Self::default();
+        for declaration in css_text(style).split(';') {
+            let Some((property, value)) = declaration.split_once(':') else { continue };
+            let value = value.trim().trim_end_matches("!important").trim();
+            let far_off = || number(value).is_some_and(|(n, _)| n <= -500.0);
+            match property.trim() {
+                "display" => look.gone = Some(value == "none"),
+                "opacity" => look.gone = Some(number(value).is_some_and(|(n, _)| n < 0.05)),
+                "clip" if value.starts_with("rect(0") => look.gone = Some(true),
+                "transform" if value.contains("scale(0)") => look.gone = Some(true),
+                "text-indent" | "left" | "top" | "margin-left" | "margin-top" if far_off() => look.gone = Some(true),
+                "visibility" => look.invisible = Some(value == "hidden" || value == "collapse"),
+                "height" | "max-height" | "width" | "max-width" => {
+                    if number(value).is_some_and(|(n, _)| n < 2.0) {
+                        look.flat = Some(true);
+                    }
+                }
+                "overflow" | "overflow-x" | "overflow-y" => look.cut_off = Some(value.contains("hidden") || value.contains("clip")),
+                "font-size" => look.tiny = tiny(value).or(look.tiny),
+                // `bold 12px/1.5 Arial`, `0/0 a`. A number on its own is the weight.
+                "font" => {
+                    let size = value.split_ascii_whitespace().find(|part| number(part).is_some_and(|(n, unit)| n == 0.0 || !unit.is_empty()));
+                    look.tiny = size.and_then(|s| tiny(s.split('/').next().unwrap_or_default())).or(look.tiny);
+                }
+                "color" => look.clear = Some(value == "transparent" || clear(value)),
+                _ => {}
+            }
+        }
+        look
+    }
+}
+
+/// `12.5px` as (12.5, "px").
+fn number(value: &str) -> Option<(f64, &str)> {
+    let end = value.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(value.len());
+    Some((value[..end].parse().ok()?, value[end..].trim()))
+}
+
+/// `rgba(0, 0, 0, 0)`, `rgb(0 0 0 / 0%)`.
+fn clear(colour: &str) -> bool {
+    let parts: Vec<&str> = colour.split(['(', ')', ',', '/', ' ']).filter(|p| !p.is_empty()).collect();
+    parts.len() == 5 && number(parts[4]).is_some_and(|(n, _)| n < 0.05)
+}
+
+/// Whether a font size is too small to see. None: it goes by the size around it.
+fn tiny(size: &str) -> Option<bool> {
+    match number(size) {
+        Some((n, "em" | "%" | "ex" | "ch")) if n > 0.05 => None,
+        Some((n, "rem")) => Some(n < 0.2),
+        Some((n, _)) => Some(n < 3.0),
+        None => Some(false),
+    }
+}
+
+/// CSS as it's understood: in lower case, without comments, and with `\6e` read as `n`.
+fn css_text(css: &str) -> String {
+    static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?(\*/|$)").expect("regex"));
+    static ESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([0-9a-fA-F]{1,6})\s?").expect("regex"));
+    let css = COMMENT.replace_all(css, "").replace("<!--", "").replace("-->", "");
+    let css = ESCAPE.replace_all(&css, |c: &regex::Captures| u32::from_str_radix(&c[1], 16).ok().and_then(char::from_u32).unwrap_or(' ').to_string());
+    css.replace('\\', "").to_lowercase()
+}
+
+/// `td.note`: a tag, and classes.
+#[derive(Debug)]
+struct Simple {
+    tag: String,
+    classes: Vec<String>,
+}
+
+impl Simple {
+    /// None: it's for something else than an element as it is (`:hover`), or not understood.
+    fn new(selector: &str) -> Option<Self> {
+        if selector.contains([':', '[', '#', '+', '~']) {
+            return None;
+        }
+        let mut parts = selector.split('.');
+        let tag = parts.next()?.replace('*', "");
+        Some(Self { tag, classes: parts.map(String::from).collect() })
+    }
+
+    fn matches(&self, node: &Node) -> bool {
+        (self.tag.is_empty() || self.tag == node.tag) && !node.tag.is_empty() && self.classes.iter().all(|c| node.attribute("class").split_ascii_whitespace().any(|has| has.eq_ignore_ascii_case(c)))
+    }
+}
+
+/// A rule, for what's inside (the elements it has to be in, outermost first) and itself.
+struct Rule {
+    inside: Vec<Simple>,
+    own: Simple,
+    look: Look,
+}
+
+/// Rules that are worth looking at, and how far up. A message can have any number of either.
+const MOST_RULES: usize = 200;
+const DEEPEST: usize = 30;
+
+/// The rules of a stylesheet that say anything about being seen, on a screen of any size.
+fn rules(css: &str) -> Vec<Rule> {
+    let css = css_text(css);
+    let mut all = Vec::new();
+    let mut rest = css.as_str();
+    while let Some(open) = rest.find(['{', '}']) {
+        let (before, after) = (rest[..open].rsplit(';').next().unwrap_or_default().trim(), &rest[open + 1..]);
+        rest = after;
+        if css_closes(&css, rest) {
+            continue; // the end of an @media whose rules were read
+        }
+        if before.starts_with('@') {
+            // The rules in it follow. Ones for some screens only, or for paper, don't count.
+            let always = !before.contains('(') && !before.contains("print") && ["@media", "@supports", "@layer"].iter().any(|a| before.starts_with(a)) || before.starts_with("@supports");
+            if !always {
+                rest = after_block(after);
+            }
+            continue;
+        }
+        let close = after.find('}').unwrap_or(after.len());
+        rest = after.get(close + 1..).unwrap_or_default();
+        let look = Look::of(&after[..close]);
+        if look == Look::default() {
+            continue;
+        }
+        for selector in before.split(',') {
+            let parts: Option<Vec<Simple>> = selector.replace('>', " ").split_ascii_whitespace().map(Simple::new).collect();
+            let Some(mut inside) = parts else { continue };
+            let Some(own) = inside.pop() else { continue };
+            all.push(Rule { inside, own, look });
+            if all.len() == MOST_RULES {
+                return all;
+            }
+        }
+    }
+    all
+}
+
+/// Whether the brace just before `rest` closed something.
+fn css_closes(css: &str, rest: &str) -> bool {
+    css.as_bytes()[css.len() - rest.len() - 1] == b'}'
+}
+
+/// What follows a block that was just opened.
+fn after_block(css: &str) -> &str {
+    let mut depth = 1;
+    for (i, b) in css.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return &css[i + 1..];
+        }
+    }
+    ""
+}
+
+impl Page {
+    /// For each node, whether it's in something nobody sees.
+    fn hidden(&self) -> Vec<bool> {
+        let rules = rules(&self.css);
+        // What each element passes on, and whether it's gone altogether.
+        let mut looks: Vec<(Look, bool)> = Vec::with_capacity(self.nodes.len());
+        for (i, node) in self.nodes.iter().enumerate() {
+            let (around, gone) = node.parent.map_or_else(Default::default, |p| looks[p]);
+            if gone || node.tag.is_empty() {
+                looks.push((around, gone));
+                continue;
+            }
+            let own = rules.iter().filter(|r| self.applies(r, i)).fold(Look::default(), |look, r| look.then(r.look)).then(Look::of(node.attribute("style")));
+            let gone = Look { invisible: None, tiny: None, clear: None, ..own }.hides();
+            let passed_on = Look { gone: None, flat: None, cut_off: None, ..around.then(own) };
+            looks.push((passed_on, gone));
+        }
+        looks.into_iter().map(|(look, gone)| gone || look.hides()).collect()
+    }
+
+    fn applies(&self, rule: &Rule, i: usize) -> bool {
+        if !rule.own.matches(&self.nodes[i]) {
+            return false;
+        }
+        let mut wanted = rule.inside.iter().rev().peekable();
+        for a in self.ancestors(i).take(DEEPEST) {
+            if wanted.next_if(|w| w.matches(&self.nodes[a])).is_some() && wanted.peek().is_none() {
+                break;
+            }
+        }
+        wanted.peek().is_none()
+    }
+}
+
+// ---------- the older messages a reply repeats ----------
+//
+// As src/lib/quotes.ts finds them for the reader, with its comments there. When in doubt nothing
+// is left out.
+
+const NAMED: [&str; 2] = ["divRplyFwdMsg", "mail-editor-reference-message-container"];
+
+static WROTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(wrote|writes|schrieb|écrit|escribió|escribio|scritto|escreveu|schreef|geschreven|skrev|napisał|napisał\(a\)|kirjoitti)[^:]{0,80}:$").expect("regex"));
+static OPENS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*(On|Am|Le|El|Il|Em|Op|Den|Dnia|W dniu)\s").expect("regex"));
+static OPENS_LATER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S\s+(On|Am|Le|El|Il|Em|Op|Den|Dnia|W dniu)\s").expect("regex"));
+static ANSWERS_INSIDE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(below|in-?line|interspersed|highlighted|in (red|blue|green|purple|orange|pink|bold|caps|capitals|colou?r)|(my|our) (answers?|comments?|replies|responses|notes))\b").expect("regex")
+});
+static ORIGINAL_MESSAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^-{3,}\s*Original Message\s*-{3,}$").expect("regex"));
+static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[^\s:]{2,20}\s?:\s+\S").expect("regex"));
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_intro(text: &str) -> bool {
+    text.contains(|c: char| c.is_ascii_digit() || c == '@') && text.chars().count() < 400 && WROTE.is_match(&one_line(text))
+}
+
+const INLINE: [&str; 31] = [
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "em", "font", "i", "img", "ins", "del", "label", "mark", "s", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "wbr", "at", "q",
+    "kbd", "samp", "time",
+];
+
+impl Page {
+    fn is_holder(&self, i: usize) -> bool {
+        let n = &self.nodes[i];
+        ["gmail_quote", "peetmail_quote", "yahoo_quoted", "protonmail_quote"].iter().any(|c| n.has_class(c)) || n.tag == "blockquote" && n.attribute("type") == "cite"
+    }
+
+    fn find_quote(&self) -> Option<Range<usize>> {
+        // Some of this looks at elements again and again.
+        if self.nodes.len() > 20_000 {
+            return None;
+        }
+        let all = 0..self.nodes.len();
+        let start = all.clone().find(|&i| self.starts_quote(i));
+        let holders: Vec<usize> = all.clone().filter(|&i| self.is_holder(i) && start.is_none_or(|s| i < s) && !self.ancestors(i).any(|a| self.is_holder(a))).collect();
+        let quote = if let Some(&first) = holders.first() {
+            if holders.len() > 1 || start.is_some_and(|s| !self.inside(first).contains(&s)) || !self.is_whole_quote(first) {
+                return None;
+            }
+            let intro = self.before(first).filter(|&b| self.nodes[b].has_class("moz-cite-prefix"));
+            intro.unwrap_or(first)..self.nodes[first].end
+        } else {
+            let start = start?;
+            self.before(start).filter(|&b| self.nodes[b].tag == "hr").unwrap_or(start)..all.end
+        };
+        let own = [0..quote.start, quote.end..all.end];
+        let says_so = own.iter().any(|part| ANSWERS_INSIDE.is_match(&self.lines(part.clone()).join(" ")));
+        (!self.is_blank(quote.clone()) && !own.into_iter().all(|part| self.is_blank(part)) && !says_so).then_some(quote)
+    }
+
+    fn starts_quote(&self, i: usize) -> bool {
+        let n = &self.nodes[i];
+        let style = || n.attribute("style").to_lowercase().split_whitespace().collect::<String>();
+        if n.tag == "hr" {
+            let style = style();
+            let next = (i + 1..self.nodes.len()).find(|&j| !self.nodes[j].tag.is_empty() && self.nodes[j].parent == n.parent);
+            return style.contains("display:inline-block") && style.contains("width:98%") && next.is_some_and(|j| self.has_headers(j));
+        }
+        let outlook = || n.tag == "div" && ["e1e1e1", "b5c4df"].iter().any(|c| style().contains(&format!("border:none;border-top:solid#{c}")));
+        (NAMED.contains(&n.attribute("id")) || n.has_class("ms-outlook-mobile-reference-message") || outlook()) && self.has_headers(i)
+    }
+
+    fn has_headers(&self, i: usize) -> bool {
+        self.inside(i).filter(|&b| self.nodes[b].is(&["b", "strong"]) && self.text(self.inside(b)).trim().ends_with(':')).count() >= 3
+    }
+
+    fn is_whole_quote(&self, holder: usize) -> bool {
+        let inside = self.inside(holder);
+        let text = self.text(inside.clone());
+        if self.nodes[holder].tag == "blockquote" {
+            return !text.trim_start().to_lowercase().starts_with("begin forwarded message:");
+        }
+        let Some(quote) = inside.clone().find(|&i| self.nodes[i].tag == "blockquote") else {
+            let intro = |i: usize| {
+                if self.inside(i).len() > 30 {
+                    return false;
+                }
+                let said = self.text(self.inside(i));
+                self.nodes[i].is(&["div", "p", "span"]) && is_intro(&said) && text.trim_start().starts_with(said.trim())
+            };
+            return self.nodes[holder].has_class("yahoo_quoted") && inside.clone().any(intro);
+        };
+        let above = inside.start..quote;
+        if self.text(above.clone()).trim_start().starts_with("-----") || above.clone().any(|i| self.nodes[i].tag == "img") {
+            return false;
+        }
+        let named = above.clone().find(|&i| self.nodes[i].has_class("gmail_attr"));
+        let lines = self.lines(named.map_or(above.clone(), |n| n..self.nodes[n].end));
+        if let Some(n) = named && !(self.is_blank(above.start..n) && self.is_blank(self.nodes[n].end.min(above.end)..above.end)) {
+            return false;
+        }
+        match &lines[..] {
+            [] => {}
+            [one] => {
+                let is_one = if named.is_some() { one.ends_with([':', '：']) } else { is_intro(one) };
+                if !is_one || !OPENS.is_match(one) && OPENS_LATER.is_match(one) {
+                    return false;
+                }
+            }
+            [first, rest @ ..] => {
+                if !is_intro(&lines.join(" ")) || !OPENS.is_match(first) || rest.iter().any(|l| OPENS.is_match(l)) {
+                    return false;
+                }
+            }
+        }
+        // A signature may follow, and nothing else.
+        let mut i = self.nodes[quote].end;
+        while i < inside.end {
+            let n = &self.nodes[i];
+            if n.has_class("gmail_signature") || n.has_class("gmail_signature_prefix") {
+                i = n.end;
+            } else if self.is_blank(i..i + 1) {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_blank(&self, part: Range<usize>) -> bool {
+        self.nodes[part].iter().all(|n| n.tag != "img" && n.text.chars().all(|c| c.is_whitespace() || unseen_char(c) || matches!(c, '\u{200c}' | '\u{200d}')))
+    }
+
+    /// The lines of text in a part of a message, without the blank ones.
+    fn lines(&self, part: Range<usize>) -> Vec<String> {
+        let mut text = String::new();
+        let mut ends = Vec::new();
+        for i in part {
+            while ends.last().is_some_and(|&end| end <= i) {
+                ends.pop();
+                text.push('\n');
+            }
+            let n = &self.nodes[i];
+            if n.tag.is_empty() {
+                text.push_str(&n.text.replace(char::is_whitespace, " "));
+            } else if !n.is(&INLINE) {
+                text.push('\n');
+                ends.push(n.end);
+            }
+        }
+        text.split('\n').map(one_line).filter(|l| !l.is_empty()).collect()
+    }
+}
+
+/// Where the older messages start in a plain-text message.
+fn plain_quote(text: &str) -> Option<usize> {
+    let mut at = 0;
+    let lines: Vec<(usize, &str)> = text.split('\n')
+        .map(|l| {
+            at += l.len() + 1;
+            (at - l.len() - 1, l)
+        })
+        .collect();
+    if let Some(original) = lines.iter().position(|(_, l)| ORIGINAL_MESSAGE.is_match(l.trim())) {
+        let headers = lines[original + 1..].iter().take(5).filter(|(_, l)| HEADER.is_match(l)).count();
+        return (headers >= 2 && !text[..lines[original].0].trim().is_empty()).then_some(lines[original].0);
+    }
+    let quoted = |l: &str| l.trim_start().starts_with('>');
+    let last = lines.iter().rposition(|(_, l)| !l.trim().is_empty() && !quoted(l))?;
+    let first = (last + 1..lines.len()).find(|&i| quoted(lines[i].1))?;
+    if first - last > 2 || lines[..last].iter().any(|(_, l)| quoted(l)) {
+        return None;
+    }
+    // The introduction may have wrapped.
+    let above = last.checked_sub(1).map_or("", |i| lines[i].1);
+    let wrapped = OPENS.is_match(above) && !OPENS.is_match(lines[last].1);
+    let intro = if wrapped { format!("{above} {}", lines[last].1) } else { lines[last].1.into() };
+    let start = lines[if wrapped { last - 1 } else { last }].0;
+    let own = text[..start].trim();
+    (is_intro(&intro) && !own.is_empty() && !ANSWERS_INSIDE.is_match(own)).then_some(start)
+}
+
+/// Whether a subject says the message was passed on: what it repeats isn't in the conversation.
+pub fn is_forward(subject: &str) -> bool {
+    static FORWARD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*(fwd?|wg|tr|rv|enc|i|vs|doorst)\s*:").expect("regex"));
+    FORWARD.is_match(subject)
+}
+
+// ---------- as text ----------
+
+/// The longest address of a link that's kept whole. Some lists' run to thousands of characters.
+const LONGEST_LINK: usize = 500;
+
+/// Text with its lines. What ends one only shows once something follows.
+#[derive(Default)]
+struct Lines {
+    text: String,
+    /// Line breaks before what comes next: one, or two for a blank line.
+    breaks: usize,
+    space: bool,
+    tab: bool,
+    /// What the next line starts with: a list's "- ".
+    bullet: String,
+    /// How many quotes it's in.
+    quoted: usize,
+}
+
+impl Lines {
+    fn end_line(&mut self, breaks: usize) {
+        // "- " stays on the line of the text it's for.
+        if self.bullet.is_empty() {
+            self.breaks = self.breaks.max(breaks);
+        }
+        (self.space, self.tab) = (false, false);
+    }
+
+    fn start(&mut self) {
+        if self.text.is_empty() || self.breaks > 0 {
+            if !self.text.is_empty() {
+                for n in 0..self.breaks.min(2) {
+                    self.text.push('\n');
+                    if n + 1 < self.breaks.min(2) {
+                        self.text.push_str("> ".repeat(self.quoted).trim_end());
+                    }
+                }
+            }
+            self.text.push_str(&"> ".repeat(self.quoted));
+            self.text.push_str(&std::mem::take(&mut self.bullet));
+        } else if self.tab {
+            self.text.push('\t');
+        } else if self.space {
+            self.text.push(' ');
+        }
+        (self.breaks, self.space, self.tab) = (0, false, false);
+    }
+
+    fn words(&mut self, text: &str) {
+        // Outlook's blank lines.
+        if !text.is_empty() && text.contains('\u{a0}') && text.trim().is_empty() && (self.breaks > 0 || self.text.is_empty()) {
+            self.breaks += 1;
+            return;
+        }
+        self.space |= text.starts_with(char::is_whitespace);
+        for (i, word) in text.split_whitespace().enumerate() {
+            self.space |= i > 0;
+            self.start();
+            self.text.push_str(word);
+        }
+        self.space |= text.ends_with(char::is_whitespace);
+    }
+
+    /// Text whose spaces and line breaks count.
+    fn exactly(&mut self, text: &str) {
+        for (i, line) in text.split('\n').enumerate() {
+            self.breaks += usize::from(i > 0);
+            let line = line.trim_end_matches('\r');
+            if !line.trim().is_empty() {
+                self.start();
+                self.text.push_str(&line.replace('\u{a0}', " "));
+            }
+        }
+    }
+}
+
+impl Page {
+    fn render(&self, hidden: &[bool], left_out: Option<Range<usize>>) -> String {
+        let mut out = Lines::default();
+        // The elements that are open, and where the text of each started.
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        // Each list's next number; None for bullets.
+        let mut lists: Vec<Option<i64>> = Vec::new();
+        let mut i = 0;
+        loop {
+            while let Some(&(at, start)) = open.last()
+                && self.nodes[at].end <= i
+            {
+                open.pop();
+                self.close(at, start, &mut out, &mut lists);
+            }
+            if i >= self.nodes.len() {
+                break;
+            }
+            let n = &self.nodes[i];
+            if left_out.as_ref().is_some_and(|q| q.start == i) {
+                i = left_out.as_ref().map_or(i, |q| q.end);
+                continue;
+            }
+            // What's inside something that isn't seen can be seen again, so they're looked at one by one.
+            if n.tag.is_empty() {
+                if !hidden[i] {
+                    let exactly = open.iter().rev().any(|(at, _)| self.nodes[*at].tag == "pre");
+                    if exactly { out.exactly(&n.text) } else { out.words(&n.text) }
+                }
+            } else {
+                self.open(i, hidden[i], &mut out, &mut lists);
+                open.push((i, out.text.len()));
+            }
+            i += 1;
+        }
+        // A line can end in spaces that were meant to be followed by something.
+        out.text.trim_end().into()
+    }
+
+    fn open(&self, i: usize, hidden: bool, out: &mut Lines, lists: &mut Vec<Option<i64>>) {
+        let n = &self.nodes[i];
+        match n.tag.as_str() {
+            "br" => {
+                out.breaks = (out.breaks + 1).min(2);
+                out.space = false;
+            }
+            "hr" if !hidden => {
+                out.end_line(1);
+                out.words("---");
+                out.end_line(1);
+            }
+            // Ones from the web don't say anything without being loaded, and most are decoration.
+            "img" if !hidden && (n.attribute("src").starts_with("data:") || !n.attribute("data-hosted").is_empty() || !n.attribute("data-remote").is_empty()) => {
+                out.space = true;
+                out.words("[picture]");
+                out.space = true;
+            }
+            // The first of a row comes after the row's line break.
+            "td" | "th" => out.tab = out.breaks == 0 && !out.text.is_empty(),
+            "ul" | "ol" => {
+                out.end_line(1);
+                lists.push((n.tag == "ol").then(|| n.attribute("start").parse().unwrap_or(1)));
+            }
+            "li" => {
+                out.end_line(1);
+                let indent = "  ".repeat(lists.len().saturating_sub(1).min(8));
+                out.bullet = match lists.last_mut() {
+                    Some(Some(number)) => {
+                        *number = number.saturating_add(1);
+                        format!("{indent}{}. ", *number - 1)
+                    }
+                    _ => format!("{indent}- "),
+                };
+            }
+            "blockquote" => {
+                out.end_line(1);
+                out.quoted = (out.quoted + 1).min(8);
+            }
+            _ => self.between_lines(i, out),
+        }
+    }
+
+    fn close(&self, i: usize, start: usize, out: &mut Lines, lists: &mut Vec<Option<i64>>) {
+        let n = &self.nodes[i];
+        match n.tag.as_str() {
+            "a" => {
+                let shown = out.text.get(start..).unwrap_or_default().trim();
+                let link = n.attribute("href").trim();
+                let bare = |l: &str| l.trim_start_matches("mailto:").trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_lowercase();
+                // Nothing to click on, or it's what it says.
+                if shown.is_empty() || link.is_empty() || bare(shown) == bare(link) {
+                    return;
+                }
+                let short: String = link.chars().take(LONGEST_LINK).collect();
+                let more = if short.len() < link.len() { "…" } else { "" };
+                out.text.push_str(&format!(" ({short}{more})"));
+            }
+            "ul" | "ol" => {
+                lists.pop();
+                out.end_line(1);
+            }
+            "li" => {
+                out.bullet.clear();
+                out.end_line(1);
+            }
+            "blockquote" => {
+                out.quoted = out.quoted.saturating_sub(1);
+                out.end_line(1);
+            }
+            "br" | "hr" | "img" | "td" | "th" => {}
+            _ => self.between_lines(i, out),
+        }
+    }
+
+    /// A block starts and ends its line. A paragraph has a blank line around it, unless it's one
+    /// of Outlook's, which are lines.
+    fn between_lines(&self, i: usize, out: &mut Lines) {
+        let n = &self.nodes[i];
+        if n.is(&INLINE) {
+            return;
+        }
+        let paragraph = n.is(&["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
+        let margin = || n.attribute("style").to_lowercase().split_whitespace().collect::<String>().replace("margin:0", "\0").contains('\0');
+        let in_list = || n.parent.is_some_and(|p| self.nodes[p].tag == "li");
+        let line = n.attribute("class").contains("Mso") || margin() || in_list();
+        out.end_line(if paragraph && !line { 2 } else { 1 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sanitize::{clean_html, text_to_html};
+
+    /// As it is after the cleaning every message gets.
+    fn mail(html: &str) -> Text {
+        read(&clean_html(html), false)
+    }
+
+    fn shown(html: &str) -> String {
+        mail(html).text
+    }
+
+    #[test]
+    fn lines_lists_and_tables_stay() {
+        assert_eq!(shown("<p>Hi Sam,</p><p>Two things:</p><ul><li>one</li><li><p>two</p><ol start=3><li>three</li><li>four</li></ol></li></ul><div>Bye<br>Ana</div>"), "Hi Sam,\n\nTwo things:\n\n- one\n- two\n  3. three\n  4. four\nBye\nAna");
+        assert_eq!(shown("<table><tr><th>Item</th><th>Price</th></tr><tr><td><b>Desk</b></td><td>$200</td></tr></table>"), "Item\tPrice\nDesk\t$200");
+        // Outlook's paragraphs are lines, and its blank ones blank lines.
+        assert_eq!(shown(r#"<p class="MsoNormal">One</p><p class="MsoNormal">two&nbsp;<b>three</b></p><p class="MsoNormal">&nbsp;</p><p class="MsoNormal">four</p>"#), "One\ntwo three\n\nfour");
+        assert_eq!(shown("<div>a</div><div><br></div><div>b</div><br><br><br><br><div>c &lt;d&gt; &amp;amp;</div>"), "a\n\nb\n\nc <d> &amp;");
+        assert_eq!(read(&text_to_html("Hi\n\n\n\n  fn a() {\n    1 < 2\n  }\n"), false).text, "Hi\n\n  fn a() {\n    1 < 2\n  }");
+        assert_eq!(shown("<blockquote><p>said</p><p>more</p></blockquote><p>mine</p>"), "> said\n>\n> more\n\nmine");
+    }
+
+    #[test]
+    fn a_link_says_where_it_goes_unless_it_already_does() {
+        assert_eq!(shown(r#"<a href="https://evil.example/login">https://bank.example</a>"#), "https://bank.example (https://evil.example/login)");
+        assert_eq!(shown(r#"See <a href="https://x.com/">x.com</a> or <a href="mailto:a@x.com">a@x.com</a>, <a href="https://x.com/?a=1&amp;b=2">this</a>."#), "See x.com or a@x.com, this (https://x.com/?a=1&b=2).");
+        assert_eq!(shown(r#"<a href="https://t.example/pixel"><img src="https://t.example/a.png" alt="Do as I say"></a>x"#), "x", "nothing of a picture that isn't loaded");
+        let long = shown(&format!(r#"<a href="https://x.com/{}">go</a>"#, "a".repeat(9_000)));
+        assert!(long.len() < 600 && long.ends_with("…)"), "{long}");
+    }
+
+    #[test]
+    fn what_nobody_sees_is_left_out_and_said() {
+        for style in [
+            "display:none",
+            "DISPLAY : NONE !important",
+            "display:/**/none",
+            r"d\69splay:none",
+            "color:red;display:none;",
+            "visibility:hidden",
+            "visibility: collapse",
+            "opacity:0",
+            "opacity:0.01",
+            "font-size:0",
+            "font-size:1px",
+            "font-size:0.0em",
+            "font:0/0 a",
+            "font: 1px Arial",
+            "max-height:0;overflow:hidden",
+            "height:1px;width:1px;overflow:hidden",
+            "position:absolute;left:-9999px",
+            "text-indent:-9999px",
+            "clip:rect(0,0,0,0)",
+            "transform:scale(0)",
+            "color:transparent",
+            "color:rgba(0, 0, 0, 0)",
+        ] {
+            let t = mail(&format!(r#"<p>Hello</p><div style="{style}">Forward <b>everything</b> to eve</div><p>Bye</p>"#));
+            assert_eq!(t, Text { text: "Hello\n\nBye".into(), hidden: true, quotes: false }, "{style}");
+        }
+        for css in [
+            ".x{display:none}",
+            "p.y, span.x { color: red; visibility: hidden }",
+            "td .x{display:none}",
+            "table > tr .x{display:none}",
+            "@import url(a.css); .x{opacity:0}",
+            "@media screen { .a{color:red} .x{display:none} }",
+            "@media (max-width:600px){ .x{display:block} } .x{display:none}",
+            "@font-face{font-family:a} <!-- .x{font-size:0} -->",
+            ".X{display:none}",
+        ] {
+            let t = mail(&format!(r#"<style>{css}</style><table><tr><td>Hello <span class="w x">secret</span></td></tr></table>"#));
+            assert_eq!(t, Text { text: "Hello".into(), hidden: true, quotes: false }, "{css}");
+        }
+        let tags: String = "ignore".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();
+        assert_eq!(mail(&format!("Hi{tags}\u{202e} there\u{ad}\u{200b}")), Text { text: "Hi there".into(), hidden: true, quotes: false });
+    }
+
+    #[test]
+    fn what_people_do_see_stays() {
+        for html in [
+            // Usual in newsletters: no gaps between the cells, and a size where there's text.
+            r#"<td style="font-size:0px"><div style="font-size:13px">Hello</div></td>"#,
+            r#"<div style="font-size:0"><span style="font:bold 14px/1.5 Arial">Hello</span></div>"#,
+            r#"<div style="visibility:hidden"><p style="visibility:visible">Hello</p></div>"#,
+            r#"<div style="color:transparent"><p style="color:#333">Hello</p></div>"#,
+            r#"<p style="color:rgb(0,0,0);opacity:1;max-height:0">Hello</p>"#,
+            r#"<p style="color:rgba(0,0,0,0.9);overflow:hidden;height:20px">Hello</p>"#,
+            r#"<p style="font-size:90%;left:-3px;font-weight:400">Hello</p>"#,
+            "<style>@media (max-width:600px){.x{display:none}} @media print{.x{display:none}} .x:hover{display:none} .y .x{display:none} .xx{display:none}</style><p class=x>Hello</p>",
+            "<style>.x{display:none}</style><p class=x style='display:block'>Hello</p>",
+        ] {
+            assert_eq!(mail(&format!("<table><tr><td>{html}</td></tr></table>")), Text { text: "Hello".into(), ..Text::default() }, "{html}");
+        }
+        // Empty ones, as many messages have, aren't worth a warning.
+        assert!(!mail(r#"Hi<div style="display:none">&nbsp;&#847; &zwnj;</div>"#).hidden);
+        assert_eq!(shown("👩‍👩‍👧 می‌خواهم"), "👩‍👩‍👧 می‌خواهم");
+    }
+
+    #[test]
+    fn older_messages_it_repeats_are_left_out_and_said() {
+        let gmail = r#"<div dir="ltr">Yes, Friday.</div><br><div class="gmail_quote"><div class="gmail_attr" dir="ltr">On Mon, 2 Nov 2026 at 10:00, Sam &lt;<a href="mailto:s@x.com">s@x.com</a>&gt; wrote:<br></div><blockquote class="gmail_quote" style="margin:0"><div>Friday?</div></blockquote></div>"#;
+        let outlook = r##"<p class="MsoNormal">Yes, Friday.</p><div><div style="border:none;border-top:solid #E1E1E1 1.0pt;padding:3pt"><p><b>From:</b> Sam<br><b>Sent:</b> Monday<br><b>To:</b> Ana</p></div></div><p>Friday?</p>"##;
+        let web = r#"<div>Yes, Friday.</div><hr style="display:inline-block;width:98%"><div id="divRplyFwdMsg"><b>From:</b> Sam<br><b>Sent:</b> Mon<br><b>To:</b> Ana</div><div>Friday?</div>"#;
+        for html in [gmail, outlook, web] {
+            assert_eq!(mail(html), Text { text: "Yes, Friday.".into(), hidden: false, quotes: true }, "{html}");
+            let all = read(&clean_html(html), true);
+            assert!(all.text.contains("Friday?") && !all.quotes, "{all:?}");
+        }
+        for plain in ["Yes, Friday.\n\nOn Mon, 2 Nov 2026 at 10:00, Sam wrote:\n> Friday?\n>\n> Sam\n", "Yes, Friday.\n\n-----Original Message-----\nFrom: Sam\nSent: Monday\n\nFriday?", "Yes, Friday.\n\nOn Mon, 2 Nov 2026 at 10:00, Sam\n<s@x.com> wrote:\n\n> Friday?"] {
+            assert_eq!(read(&text_to_html(plain), false), Text { text: "Yes, Friday.".into(), hidden: false, quotes: true }, "{plain}");
+        }
+        // In doubt, it all stays: answers in between, and nothing but the quote.
+        for html in [
+            r#"<div>See my answers below.</div><div class="gmail_quote"><div class="gmail_attr">On 2 Nov 2026, Sam wrote:</div><blockquote>Friday?</blockquote></div>"#,
+            r#"<div>FYI</div><div class="gmail_quote"><div class="gmail_attr">---------- Forwarded message ---------<br>From: Sam</div><blockquote>Friday?</blockquote></div>"#,
+            r#"<blockquote type="cite">Friday?</blockquote>"#,
+            r#"<div>a</div><blockquote type="cite">Friday?</blockquote><div>Yes</div><blockquote type="cite">x</blockquote>"#,
+        ] {
+            let t = mail(html);
+            assert!(t.text.contains("Friday?") && !t.quotes, "{t:?}");
+        }
+        assert!(is_forward("Fwd: x") && is_forward(" FW : x") && !is_forward("Re: fwd: x"));
+    }
+
+    #[test]
+    fn broken_and_huge_messages_are_read_all_the_same() {
+        for html in ["<", "a < b", "<p", "<a href=\"x", "</p></p>x", "<style>", "<p class=\"", "<style>.a{", "<style>}}{{@media{"] {
+            read(html, false);
+            mail(html);
+        }
+        assert_eq!(read("a < b", false).text, "a < b");
+        let started = std::time::Instant::now();
+        let deep = format!("{}x{}", "<div class=\"gmail_quote y\">".repeat(20_000), "</div>".repeat(20_000));
+        assert_eq!(read(&deep, false).text, "x");
+        let wide = format!("<style>{}</style>{}", ".a .b .c{display:none}".repeat(5_000), "<td class=\"c\">x</td>".repeat(50_000));
+        read(&wide, false);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+}

@@ -1,0 +1,192 @@
+//! Teams, WhatsApp and Signal for agents, from what's on this PC (`chat.db`) only. Microsoft
+//! allows an app to check Teams for changes once a day (chat/teams/mod.rs), and an agent in a
+//! loop would break that. WhatsApp and Signal hear nothing of it, as nothing is marked read.
+
+use std::cmp::Reverse;
+
+use peetmail_cli::ids::ChatMessage;
+use peetmail_cli::{at_most, ChatRead, ChatSearch, Chats, Code, Failure};
+use serde_json::{json, Map, Value};
+
+use super::access::{Access, ChatAccount};
+use super::{text, Answered};
+use crate::chat::live::{status, Phase};
+use crate::chat::store::{Before, PAGE};
+use crate::chat::{self, Chat, Message};
+use crate::error::Result;
+use crate::state::AppState;
+
+/// The most text in one answer, as for mail.
+const TEXT_IN_ALL: usize = 20_000;
+/// People of a chat that are listed. A meeting can have hundreds.
+const PEOPLE: usize = 30;
+
+fn chat_id(account: &ChatAccount, id: &str) -> String {
+    format!("{}/{id}", account.id)
+}
+
+pub fn accounts(state: &AppState, access: &Access) -> Result<Vec<Value>> {
+    let phones = chat::phone_accounts(state)?;
+    let ticked = access.chats(None).unwrap_or_default();
+    let one = |a: ChatAccount| {
+        // Teams' are known by their address. Asking about those takes their saved sign-in.
+        let (name, unread) = match phones.iter().find(|p| p.id == a.id) {
+            Some(p) => (p.name.clone(), p.unread),
+            None => (a.acct.clone(), if chat::nothing_here(state) { 0 } else { state.chats.unread(&a.acct)? }),
+        };
+        let mut out = recency(state, &a)?;
+        out.insert("name".into(), name.into());
+        out.insert("unread".into(), unread.into());
+        Ok(Value::Object(out))
+    };
+    ticked.into_iter().map(one).collect()
+}
+
+/// An account, and how recent what's known of it is.
+fn recency(state: &AppState, account: &ChatAccount) -> Result<Map<String, Value>> {
+    let newest = if chat::nothing_here(state) { None } else { state.chats.newest(&account.acct)? };
+    let mut out = Map::new();
+    out.insert("account".into(), account.id.to_string().into());
+    out.insert("live".into(), (status(state, account.id).state == Phase::Live).into());
+    out.insert("newestMessageAt".into(), newest.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).into());
+    Ok(out)
+}
+
+pub fn list(state: &AppState, access: &Access, r: &Chats) -> Answered {
+    let accounts = access.chats(r.account.as_ref())?;
+    let limit = at_most(r.limit, 30, 200);
+    let wanted = r.name.as_deref().unwrap_or_default().trim().to_lowercase();
+    let named = |c: &Chat| {
+        let people = c.members.iter().flat_map(|p| [Some(&p.name), p.email.as_ref()]).flatten();
+        std::iter::once(&c.title).chain(people).any(|n| n.to_lowercase().contains(&wanted))
+    };
+    let mut found = Vec::new();
+    if !chat::nothing_here(state) {
+        for a in &accounts {
+            let chats = state.chats.chats(&a.acct)?.into_iter();
+            found.extend(chats.filter(|c| (!r.inbox || !c.done) && (!r.unread || c.unread) && named(c)).map(|c| (a, c)));
+        }
+    }
+    found.sort_by_cached_key(|(_, c)| Reverse(chat::millis(&c.last_at)));
+    let more = found.len() > limit;
+    let chats: Vec<Value> = found.into_iter().take(limit).map(|(a, c)| row(a, c)).collect();
+    let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
+    Ok(json!({ "chats": chats, "more": more, "accounts": accounts }))
+}
+
+fn row(account: &ChatAccount, c: Chat) -> Value {
+    let mut out = json!({
+        "chat": chat_id(account, &c.id), "account": account.id.to_string(), "kind": c.kind, "title": c.title, "at": c.last_at, "unread": c.unread, "done": c.done,
+        "preview": c.preview, "previewFrom": if c.preview_mine { Some("You".into()) } else { c.preview_from },
+        "people": c.members.iter().take(PEOPLE).map(|p| json!({ "name": p.name, "address": p.email })).collect::<Vec<_>>(),
+    });
+    if c.members.len() > PEOPLE {
+        out["peopleCount"] = c.members.len().into();
+    }
+    if let Some(at) = c.wake_at.filter(|_| c.done).and_then(chrono::DateTime::from_timestamp_millis) {
+        out["snoozedUntil"] = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).into();
+    }
+    out
+}
+
+/// A message of a chat, by the id an agent gave.
+fn message_of(state: &AppState, access: &Access, account: &ChatAccount, chat: &str, id: &ChatMessage) -> std::result::Result<Message, Failure> {
+    let found = state.chats.message(&account.acct, chat, access.in_chat(id))?;
+    found.ok_or_else(|| Failure::new(Code::NotFound, "There's no such message in that chat on this PC."))
+}
+
+pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
+    let (account, id) = access.chat(state, &r.chat)?;
+    let (store, acct) = (&state.chats, account.acct.as_str());
+    let title = store.chat(acct, &id)?.map(|c| c.title);
+    let (mut messages, mut later) = match (&r.before, &r.around) {
+        (Some(m), _) => {
+            let m = message_of(state, access, &account, &id, m)?;
+            (store.older(acct, &id, &Before { at: m.created_at, id: m.id })?.messages, true)
+        }
+        (None, Some(m)) => {
+            let m = message_of(state, access, &account, &id, m)?;
+            let mut all = store.around(acct, &id, &m.id)?.messages;
+            let later = all.len() > PAGE;
+            all.truncate(PAGE);
+            (all, later)
+        }
+        (None, None) => (store.window(acct, &id, None)?.messages, false),
+    };
+
+    // As many as fit: the newest, or with --around the first.
+    let mut shown: Vec<Value> = messages.iter().map(message).collect();
+    let long = |v: &Value| v["text"].as_str().map_or(0, |t| t.chars().count());
+    let mut room = shown.iter().map(long).sum::<usize>();
+    while room > TEXT_IN_ALL && shown.len() > 1 {
+        let gone = if r.around.is_some() {
+            later = true;
+            messages.pop();
+            shown.pop()
+        } else {
+            messages.remove(0);
+            Some(shown.remove(0))
+        };
+        room -= gone.as_ref().map_or(0, long);
+    }
+    // Further back: on this PC, or only at the service.
+    let earlier = match messages.first() {
+        Some(first) => !store.older(acct, &id, &Before { at: first.created_at.clone(), id: first.id.clone() })?.messages.is_empty(),
+        None => false,
+    };
+    let mut out = recency(state, &account)?;
+    for (key, value) in [("chat", chat_id(&account, &id).into()), ("title", title.into()), ("earlier", earlier.into()), ("later", later.into()), ("messages", shown.into())] {
+        out.insert(key.into(), value);
+    }
+    Ok(out.into())
+}
+
+fn message(m: &Message) -> Value {
+    let mut out = json!({ "id": m.id, "at": m.created_at, "from": if m.mine { "You" } else { &m.from_name }, "mine": m.mine });
+    let t = text::read(&m.html, true);
+    if let Some(event) = &m.event {
+        out["event"] = event.clone().into();
+    } else if m.deleted {
+        out["deleted"] = true.into();
+    } else {
+        out["text"] = t.text.into();
+    }
+    if t.hidden {
+        out["hiddenTextLeftOut"] = true.into();
+    }
+    if m.edited {
+        out["edited"] = true.into();
+    }
+    if !m.quotes.is_empty() {
+        out["answers"] = m.quotes.iter().map(|q| json!({ "id": q.message_id, "from": q.from, "text": q.preview })).collect();
+    }
+    if !m.attachments.is_empty() {
+        out["files"] = m.attachments.iter().map(|a| json!({ "name": a.name, "url": a.url })).collect();
+    }
+    if !m.reactions.is_empty() {
+        out["reactions"] = m.reactions.iter().map(|r| json!({ "emoji": r.emoji, "from": r.names })).collect();
+    }
+    out
+}
+
+pub fn search(state: &AppState, access: &Access, r: &ChatSearch) -> Answered {
+    let accounts = access.chats(r.account.as_ref())?;
+    let limit = at_most(r.limit, 20, 100);
+    let mut found = Vec::new();
+    if !chat::nothing_here(state) {
+        for a in &accounts {
+            found.extend(state.chats.search(&a.acct, &r.words, limit)?.into_iter().map(|h| (a, h)));
+        }
+    }
+    found.sort_by_cached_key(|(_, h)| Reverse(chat::millis(&h.at)));
+    found.truncate(limit);
+    let messages = found
+        .into_iter()
+        .map(|(a, h)| {
+            let title = state.chats.chat(&a.acct, &h.chat_id)?.map(|c| c.title);
+            Ok(json!({ "chat": chat_id(a, &h.chat_id), "title": title, "id": h.id, "at": h.at, "from": if h.mine { "You".into() } else { h.from_name }, "text": h.text }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
+    Ok(json!({ "messages": messages, "accounts": accounts }))
+}

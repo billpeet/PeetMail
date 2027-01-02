@@ -2,6 +2,8 @@
 #![recursion_limit = "512"]
 
 mod actions;
+#[cfg(desktop)]
+mod agent;
 #[cfg(target_os = "android")]
 mod android;
 mod auth;
@@ -583,6 +585,11 @@ pub fn run() {
                 chat::signal::start(app.handle());
             }
 
+            #[cfg(desktop)]
+            if let Err(e) = agent::refresh(&context::Core::from(app.handle())) {
+                log::error!("agents can't reach PeetMail: {e}");
+            }
+
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -783,7 +790,10 @@ pub fn run() {
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
                 #[cfg(desktop)]
-                chat::whatsapp::quit();
+                {
+                    agent::quit();
+                    chat::whatsapp::quit();
+                }
                 telemetry::shutdown();
                 crash::flush();
             }

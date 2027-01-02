@@ -42,6 +42,8 @@ export type LaunchedApp = {
   dataDir: string;
   cdpPort: number;
   logPath: string;
+  /** What it was started with. */
+  env: NodeJS.ProcessEnv;
   /** Ends it as a crash would and waits until it's gone. Its data dir stays. */
   kill(): Promise<void>;
   /** `kill`, then deletes the data dir if `launchApp` made it. */
@@ -55,6 +57,7 @@ export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
  */
 const TARGET_DIR = join(ROOT, "src-tauri/target-harness");
 export const EXE = join(TARGET_DIR, "debug/peetmail.exe");
+const CLI = join(TARGET_DIR, "debug/peetmail-cli.exe");
 /**
  * Written after a successful `tauri build --debug`. A plain `cargo build` produces an
  * exe that loads the Vite dev server instead of the embedded frontend, so an exe newer
@@ -85,12 +88,12 @@ function newestMtime(dir: string): number {
 
 /** True when the debug exe is missing or older than any frontend/Rust source. */
 export function needsBuild(): boolean {
-  if (!existsSync(EXE) || !existsSync(STAMP)) return true;
+  if (!existsSync(EXE) || !existsSync(CLI) || !existsSync(STAMP)) return true;
   const built = statSync(STAMP).mtimeMs;
   if (statSync(EXE).mtimeMs > built + 1000) return true;
-  const sources = ["src", "src-tauri/src", "src-tauri/migrations", "src-tauri/icons", "docs/user", "static"].map((d) => join(ROOT, d)).filter(existsSync);
+  const sources = ["src", "src-tauri/src", "src-tauri/migrations", "src-tauri/icons", "cli/src", "docs/user", "static"].map((d) => join(ROOT, d)).filter(existsSync);
   // CHANGELOG.md is compiled into the app (What's new).
-  const files = ["src-tauri/tauri.conf.json", "src-tauri/data-format-version", HARNESS_CONFIG, "CHANGELOG.md", "src-tauri/Cargo.toml", "package.json", "vite.config.js"].map((f) => join(ROOT, f));
+  const files = ["src-tauri/tauri.conf.json", "src-tauri/data-format-version", HARNESS_CONFIG, "CHANGELOG.md", "src-tauri/Cargo.toml", "cli/Cargo.toml", "package.json", "vite.config.js"].map((f) => join(ROOT, f));
   return Math.max(...sources.map(newestMtime), ...files.filter(existsSync).map((f) => statSync(f).mtimeMs)) > built;
 }
 
@@ -112,6 +115,8 @@ export function ensureBuilt({ force = false, log = console.log }: { force?: bool
     env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR },
   });
   if (r.status !== 0) throw new Error("debug build failed");
+  const cli = spawnSync("cargo build --manifest-path src-tauri/Cargo.toml -p peetmail-cli --features cli --locked", { cwd: ROOT, stdio: "inherit", shell: true, env: { ...process.env, CARGO_TARGET_DIR: TARGET_DIR } });
+  if (cli.status !== 0) throw new Error("building peetmail-cli failed");
   writeFileSync(STAMP, new Date().toISOString());
 }
 
@@ -303,6 +308,23 @@ async function killAndWait(proc: ReturnType<typeof spawnType>, timeoutMs = 10_00
 }
 
 /**
+ * Runs `peetmail-cli` as an agent's shell would, against this app's data (docs/AGENT-ACCESS.md).
+ * The app needs PEETMAIL_AGENTS. Waits for its output to close, as agents do.
+ */
+export async function agentCli(app: Pick<LaunchedApp, "env">, ...args: string[]): Promise<{ status: number | null; answer: any }> {
+  const proc = spawn(CLI, args, { env: app.env, stdio: ["ignore", "pipe", "pipe"] });
+  let [out, err] = ["", ""];
+  proc.stdout.on("data", (d) => (out += d));
+  proc.stderr.on("data", (d) => (err += d));
+  const status = await new Promise<number | null>((done, failed) => proc.on("error", failed).on("close", done));
+  try {
+    return { status, answer: JSON.parse(out) };
+  } catch {
+    throw new Error(`peetmail-cli ${args.join(" ")} ended with ${status} and no JSON: ${out}${err}`);
+  }
+}
+
+/**
  * Starts the app. Returns { page, browser, proc, dataDir, cdpPort, logPath, kill, close }.
  * `dev: true` runs `pnpm tauri dev` (hot reload) instead of the prebuilt exe.
  */
@@ -440,6 +462,7 @@ export async function launchApp({ fake, dataDir, cdpPort, syncIntervalSecs, undo
     dataDir,
     cdpPort,
     logPath,
+    env,
     kill,
     async close() {
       await kill();

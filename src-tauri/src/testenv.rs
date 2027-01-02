@@ -37,6 +37,7 @@
 //! | PEETMAIL_WEBVIEW2_ARGS        | WebView2 browser arguments, replacing Tauri's (DevTools port) |
 //! | PEETMAIL_WINDOW_SIZE          | Window size `412x915`, below the usual minimum: the phone layout (`pnpm drive start --phone`) |
 //! | PEETMAIL_BUILTIN_MS_CLIENT_ID | Act as if this Microsoft app were built in                |
+//! | PEETMAIL_AGENTS               | Agent access is on, for these accounts: `mail:1,teams:1`, or `all` (docs/AGENT-ACCESS.md) |
 //! | PEETMAIL_BUILTIN_GOOGLE_CLIENT_ID / _SECRET | Act as if this Google client were built in  |
 
 pub fn get(name: &str) -> Option<String> {

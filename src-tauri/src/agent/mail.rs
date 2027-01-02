@@ -1,0 +1,283 @@
+//! Mail for agents: finding it, and reading it as text. Nothing here changes any.
+
+use std::time::Duration;
+
+use peetmail_cli::{at_most, Code, Drafts, Failure, Mailbox, People, Search, Thread};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+use tokio::task::JoinSet;
+
+use super::access::{Access, Message};
+use super::{text, Answered};
+use crate::context::Core;
+use crate::db::{self, Cursor, MessageRow, Scope};
+use crate::drafts::{self, DraftDoc, SavedDraft};
+use crate::error::Result;
+use crate::query;
+use crate::state::AppState;
+
+/// The most of a message's text in one answer, and when it's the only one.
+const TEXT: usize = 8_000;
+const TEXT_ALONE: usize = 20_000;
+/// The most text in one answer. Agents' shells cut off what's longer than some 30,000.
+const TEXT_IN_ALL: usize = 20_000;
+/// Messages in one answer, at most.
+const MESSAGES: usize = 10;
+/// Drafts in one answer.
+const DRAFTS: usize = 30;
+/// Recipients that are listed.
+const RECIPIENTS: usize = 50;
+/// How long fetching messages that aren't on this PC yet may take, altogether.
+const FETCH: Duration = Duration::from_secs(45);
+
+fn message_id(id: i64) -> String {
+    format!("msg:{id}")
+}
+
+fn account_id(id: i64) -> String {
+    format!("mail:{id}")
+}
+
+/// The mail on this PC goes back to this day.
+fn since(state: &AppState) -> Result<String> {
+    Ok((chrono::Local::now() - chrono::Duration::days(state.cache_limits()?.cache_days)).format("%Y-%m-%d").to_string())
+}
+
+/// The accounts, and how far back their mail goes.
+pub fn accounts(state: &AppState, access: &Access) -> Result<(Vec<Value>, String)> {
+    let all = state.db.with(|c| {
+        let mut all = Vec::new();
+        for a in db::list_accounts(c)?.into_iter().filter(|a| access.allows_mail(a.id)) {
+            let (_, unread) = db::count_threads(c, Scope::Inbox, &query::only_accounts(query::compile(""), &[a.id]))?;
+            let checked: Option<String> = c.query_row("SELECT mail_checked_at FROM accounts WHERE id = ?1", [a.id], |r| r.get(0)).optional()?.flatten();
+            all.push(json!({
+                "account": account_id(a.id), "address": a.email, "name": a.display_name, "signedIn": a.signed_in, "shared": a.shared_via.is_some(),
+                "unreadInInbox": unread, "checkedAt": checked,
+            }));
+        }
+        Ok(all)
+    })?;
+    Ok((all, since(state)?))
+}
+
+fn mailbox(m: Mailbox) -> db::Mailbox {
+    match m {
+        Mailbox::Inbox => db::Mailbox::Inbox,
+        Mailbox::Done => db::Mailbox::Done,
+        Mailbox::Sent => db::Mailbox::Sent,
+        Mailbox::Snoozed => db::Mailbox::Snoozed,
+        Mailbox::All => db::Mailbox::All,
+        Mailbox::Trash => db::Mailbox::Trash,
+        Mailbox::Junk => db::Mailbox::Junk,
+    }
+}
+
+pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
+    let accounts = access.mail(r.account.as_ref())?;
+    let limit = at_most(r.limit, 20, 100);
+    let cursor = match &r.cursor {
+        None => None,
+        Some(c) => Some(c.split_once('|').and_then(|(at, id)| Some(Cursor { sort_at: at.into(), message_id: id.parse().ok()? })).ok_or_else(|| Failure::new(Code::Usage, "That cursor isn't one from an earlier answer's `next`."))?),
+    };
+    let mailbox = mailbox(r.mailbox);
+    let filter = query::only_accounts(query::compile(&r.query), &accounts);
+    let (found, next) = state.db.with(|c| {
+        // One more, to see whether there is.
+        let mut rows = db::list_threads(c, mailbox.scope(), &filter, cursor.as_ref(), limit as i64 + 1)?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = rows.last().filter(|_| more).map(|t| format!("{}|{}", t.sort_at, t.message_id));
+        let found = rows.into_iter().map(|t| {
+            let newest = db::newest_message(c, t.account_id, &t.conversation_id, Some(mailbox))?.unwrap_or(t.message_id);
+            let mut row = json!({
+                "message": message_id(t.message_id), "newest": message_id(newest), "account": account_id(t.account_id), "subject": t.subject,
+                "from": person(t.from_name, t.from_address), "at": t.received_at, "preview": t.preview,
+                "unread": t.unread_count > 0, "flagged": t.is_flagged, "attachments": t.has_attachments,
+            });
+            if let Some(to) = t.sent_to {
+                row["to"] = to.into();
+            }
+            if t.no_reply {
+                row["nobodyReplied"] = true.into();
+            }
+            Ok(row)
+        });
+        Ok((found.collect::<Result<Vec<_>>>()?, next))
+    })?;
+    Ok(json!({ "conversations": found, "next": next, "since": since(state)? }))
+}
+
+fn person(name: Option<String>, address: Option<String>) -> Value {
+    json!({ "name": name, "address": address })
+}
+
+pub async fn thread(core: &Core, access: &Access, r: &Thread) -> Answered {
+    let state = core.state();
+    let (at, mut messages, newest) = state.db.with(|c| Ok(conversation(c, access, r)))??;
+    let last = messages.last().map(|m| m.subject.clone()).unwrap_or_default();
+    let mut earlier = messages.len() > MESSAGES;
+    messages.drain(..messages.len().saturating_sub(MESSAGES));
+    let ids = messages.iter().map(|m| m.id).collect();
+    let mut bodies = bodies(core, ids).await;
+
+    // The newest first, for as long as there's room.
+    let (mut shown, mut room) = (Vec::new(), TEXT_IN_ALL);
+    while let Some(m) = messages.pop() {
+        let most = if r.only { TEXT_ALONE } else { TEXT };
+        let body = bodies.iter().position(|(id, _)| *id == m.id).map(|i| bodies.swap_remove(i).1);
+        let message = message(m, body, r, most);
+        let long = message.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count());
+        if long > room && !shown.is_empty() {
+            earlier = true;
+            break;
+        }
+        room = room.saturating_sub(long);
+        shown.push(Value::Object(message));
+    }
+    shown.reverse();
+    Ok(json!({ "account": account_id(at.account), "subject": last, "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
+}
+
+/// The messages a request is about, oldest first, and the newest one of the conversation.
+fn conversation(c: &Connection, access: &Access, r: &Thread) -> std::result::Result<(Message, Vec<MessageRow>, i64), Failure> {
+    let at = access.message(c, &r.message)?;
+    // As the view it's in shows it: with what's in Trash or Junk, if that's where it is.
+    let from = match at.folder.as_deref() {
+        Some("deleteditems") => Some(db::Mailbox::Trash),
+        Some(db::JUNK_ROLE) => Some(db::Mailbox::Junk),
+        _ => None,
+    };
+    let mut messages = db::get_thread(c, at.account, &at.conversation, from)?;
+    let newest = messages.last().map_or(at.id, |m| m.id);
+    if r.only {
+        messages.retain(|m| m.id == at.id);
+    } else if let Some(before) = &r.before {
+        let before = access.message(c, before)?.id;
+        let end = messages.iter().position(|m| m.id == before).ok_or_else(|| Failure::new(Code::NotFound, "The message given with --before isn't in that conversation."))?;
+        messages.truncate(end);
+    }
+    Ok((at, messages, newest))
+}
+
+type Body = (i64, Result<String>);
+
+/// The messages' text, from this PC or their server. Fetching it there doesn't mark them read,
+/// and pictures on the web aren't loaded.
+async fn bodies(core: &Core, ids: Vec<i64>) -> Vec<Body> {
+    let mut fetching = JoinSet::new();
+    for id in ids {
+        let core = core.clone();
+        fetching.spawn(async move { (id, crate::mail::message_body(core.state(), id).await) });
+    }
+    let mut all = Vec::new();
+    // What isn't here by then is left out, and says so.
+    let _ = tokio::time::timeout(FETCH, async {
+        while let Some(done) = fetching.join_next().await {
+            all.extend(done);
+        }
+    })
+    .await;
+    all
+}
+
+fn message(m: MessageRow, body: Option<Result<String>>, r: &Thread, most: usize) -> Map<String, Value> {
+    let mut out = Map::new();
+    let mut put = |key: &str, value: Value| out.insert(key.into(), value);
+    put("message", message_id(m.id).into());
+    put("at", m.received_at.into());
+    put("from", person(m.from_name, m.from_address));
+    for (key, people) in [("to", m.to), ("cc", m.cc)] {
+        let all = people.as_array().cloned().unwrap_or_default();
+        if all.len() > RECIPIENTS {
+            put(&format!("{key}Count"), all.len().into());
+        }
+        if key == "to" || !all.is_empty() {
+            put(key, all.into_iter().take(RECIPIENTS).collect());
+        }
+    }
+    let forward = text::is_forward(&m.subject);
+    put("subject", m.subject.into());
+    put("in", (if m.folder_role.is_empty() { "folder" } else { &m.folder_role }).into());
+    put("unread", (!m.is_read).into());
+    put("flagged", m.is_flagged.into());
+    put("attachments", m.has_attachments.into());
+    match body {
+        Some(Ok(html)) => put_text(&mut out, text::read(&html, r.quotes || forward), if r.only { r.offset } else { 0 }, most),
+        other => {
+            let why = other.map_or_else(|| "it took too long".into(), |e| e.err().map_or_else(String::new, |e| e.to_string()));
+            put("preview", m.preview.into());
+            put("problem", format!("Its text couldn't be fetched: {why}").into());
+        }
+    }
+    out
+}
+
+/// A part of a text, where the next one starts, and what was left out.
+fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32, most: usize) {
+    let long = t.text.chars().count();
+    let end = (offset as usize).saturating_add(most);
+    out.insert("text".into(), t.text.chars().skip(offset as usize).take(most).collect::<String>().into());
+    if end < long {
+        out.insert("nextOffset".into(), end.into());
+        out.insert("length".into(), long.into());
+    }
+    if t.quotes {
+        out.insert("quotesLeftOut".into(), true.into());
+    }
+    if t.hidden {
+        out.insert("hiddenTextLeftOut".into(), true.into());
+    }
+}
+
+pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
+    let accounts = access.mail(r.account.as_ref())?;
+    let (found, more) = state.db.with(|c| {
+        let one = match &r.draft {
+            None => None,
+            Some(id) => match access.draft(c, id) {
+                Ok(id) => Some(id),
+                Err(e) => return Ok(Err(e)),
+            },
+        };
+        let mut all = drafts::list(c)?;
+        all.retain(|d| accounts.contains(&d.account_id) && one.is_none_or(|one| d.id == one));
+        let more = all.len() > DRAFTS;
+        all.truncate(DRAFTS);
+        all.into_iter().map(|d| draft(c, access, d, one.map(|_| r.offset))).collect::<Result<Vec<_>>>().map(|d| Ok((d, more)))
+    })??;
+    Ok(json!({ "drafts": found, "more": more }))
+}
+
+/// `alone`: it's the only one, from this far into its text.
+fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> Result<Value> {
+    let DraftDoc { kind, reference_message_id, to, cc, bcc, subject, body, html, attachments, .. } = d.draft;
+    // The one it answers can be in another account, when its From was changed.
+    let answers = reference_message_id.and_then(|id| db::message_remote(c, id).transpose()).transpose()?.filter(|(account, _)| access.allows_mail(*account)).and(reference_message_id);
+    let mut out = Map::new();
+    let files: Vec<Value> = attachments.into_iter().map(|f| json!({ "name": f.name, "size": f.size })).collect();
+    for (key, value) in [
+        ("draft", format!("draft:{}", d.id).into()),
+        ("account", account_id(d.account_id).into()),
+        ("kind", serde_json::to_value(kind)?),
+        ("answers", answers.map(message_id).into()),
+        ("savedAt", d.updated_at.into()),
+        ("to", to.into()),
+        ("cc", cc.into()),
+        ("bcc", bcc.into()),
+        ("subject", subject.into()),
+        ("files", files.into()),
+    ] {
+        out.insert(key.into(), value);
+    }
+    let text = if html.is_empty() { text::Text { text: body, ..text::Text::default() } } else { text::read(&html, true) };
+    let most = if alone.is_some() { TEXT_ALONE } else { TEXT_IN_ALL / DRAFTS };
+    put_text(&mut out, text, alone.unwrap_or(0), most);
+    Ok(out.into())
+}
+
+pub fn people(state: &AppState, access: &Access, r: &People) -> Answered {
+    let accounts = access.mail(None)?;
+    let found = state.db.with(|c| db::suggest_contacts(c, r.text.trim(), 20, Some(&accounts)))?;
+    let found: Vec<Value> = found.into_iter().map(|p| json!({ "name": p.name, "address": p.address, "from": p.source })).collect();
+    Ok(json!({ "people": found }))
+}

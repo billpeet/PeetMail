@@ -1,0 +1,129 @@
+//! Coding agents on this PC using PeetMail, through `peetmail-cli` (docs/AGENT-ACCESS.md).
+//! They ask over a local socket (socket.rs) for what's in `peetmail_cli::Request`, and only
+//! about the accounts the user ticked for them (access.rs).
+//!
+//! Debug builds only, for now: there's no setting for it yet.
+
+mod access;
+mod chats;
+mod mail;
+mod socket;
+mod text;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+use peetmail_cli::client::Left;
+use peetmail_cli::{Code, Failure, Request};
+use serde_json::{json, Value};
+
+use crate::context::Core;
+use crate::error::{AppError, Result};
+use crate::telemetry::{attr, count, Key};
+use access::Access;
+
+type Answered = std::result::Result<Value, Failure>;
+
+impl From<AppError> for Failure {
+    fn from(e: AppError) -> Self {
+        Self::new(Code::Failed, e.to_string())
+    }
+}
+
+/// Open sockets, by data folder (PeetMail has one; tests each have their own).
+static OPEN: LazyLock<Mutex<HashMap<PathBuf, socket::Open>>> = LazyLock::new(Default::default);
+
+/// Opens the socket or closes it, whichever the settings say. Closing ends every connection.
+/// Called as PeetMail starts, and whenever the setting changes.
+pub fn refresh(core: &Core) -> Result<()> {
+    if !cfg!(debug_assertions) {
+        return Ok(());
+    }
+    let Some(data) = core.state().db.path().and_then(|p| p.parent()).map(PathBuf::from) else { return Ok(()) };
+    let on = Access::load(core.state())?.is_some();
+    let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    // What an earlier run said stays when it ends, so it has to be set right as well.
+    if on == open.contains_key(&data) && (on || Left::read(&data).is_none_or(|l| !l.on)) {
+        return Ok(());
+    }
+    let address = socket::address(&data);
+    if on {
+        // First, so that nobody is told of a socket that isn't there.
+        open.insert(data.clone(), socket::Open::new(core.clone(), &address)?);
+        log::info!("agents: listening");
+    } else {
+        open.remove(&data);
+        log::info!("agents: off");
+    }
+    Left { on, address, program: program() }.write(&data)?;
+    Ok(())
+}
+
+/// PeetMail is quitting.
+pub fn quit() {
+    OPEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// What starts this PeetMail again. An AppImage runs from a folder that goes when it quits, and
+/// a dev build does nothing without `pnpm tauri dev`.
+fn program() -> Option<PathBuf> {
+    if tauri::is_dev() {
+        return None;
+    }
+    std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
+}
+
+/// Does what an agent asks. The log and telemetry get the operation's name and how it went.
+pub async fn answer(core: &Core, request: &Request) -> Answered {
+    let started = Instant::now();
+    let answered = checked(core, request).await;
+    let outcome = match &answered {
+        Ok(_) => "ok",
+        Err(e) => match e.code {
+            Code::Off => "off",
+            Code::NotFound => "not_found",
+            Code::TryAgain => "try_again",
+            _ => "error",
+        },
+    };
+    log::info!("agents: {} {outcome} in {} ms", request.name(), started.elapsed().as_millis());
+    count("peetmail.agent.requests", 1, &[attr(Key::Op, request.name()), attr(Key::Outcome, outcome)]);
+    answered.map(text::seen)
+}
+
+async fn checked(core: &Core, request: &Request) -> Answered {
+    let allowed = || Access::load(core.state())?.ok_or_else(|| Failure::new(Code::Off, "Agent access was turned off in PeetMail."));
+    let access = allowed()?;
+    let answered = perform(core, &access, request).await;
+    // Fetching a message's text can take a while, and the user can untick its account meanwhile.
+    if allowed()? != access {
+        return Err(Failure::new(Code::TryAgain, "The accounts agents may use have just changed. Ask again."));
+    }
+    answered
+}
+
+async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
+    let state = core.state();
+    match request {
+        Request::Accounts => {
+            let (mail, since) = mail::accounts(state, access)?;
+            let mut all = json!({ "mail": mail, "chat": chats::accounts(state, access)?, "since": since });
+            if access.is_empty() {
+                all["note"] = "No accounts are ticked for agents in PeetMail, under Settings → Agents.".into();
+            }
+            Ok(all)
+        }
+        Request::Search(r) => mail::search(state, access, r),
+        Request::Thread(r) => mail::thread(core, access, r).await,
+        Request::Drafts(r) => mail::drafts(state, access, r),
+        Request::People(r) => mail::people(state, access, r),
+        Request::Chats(r) => chats::list(state, access, r),
+        Request::Chat(r) => chats::read(state, access, r),
+        Request::ChatSearch(r) => chats::search(state, access, r),
+    }
+}
+
+#[cfg(test)]
+mod tests;
