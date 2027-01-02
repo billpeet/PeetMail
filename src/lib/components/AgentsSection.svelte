@@ -35,7 +35,12 @@
     !a.connected ? `${KINDS[a.kind]} on this PC, from before it was disconnected` : a.shared ? "Mail and drafts in a shared mailbox" : KINDS[a.kind];
   const KINDS = { mail: "Mail, drafts and contacts", teams: "Teams chats", whatsapp: "WhatsApp chats", signal: "Signal chats" };
   const program = $derived(agents?.program ?? null);
-  const tell = $derived(`Use ${program?.command} to read my mail. Run it with --help first.`);
+  // The path as it is: how it's quoted is up to the shell the agent uses.
+  const tell = $derived.by(() => {
+    if (!program) return "";
+    if (program.onPath) return "Use peetmail-cli to read my mail. Run it with --help first.";
+    return `Use the program at ${program.path} to read my mail. Run it with --help first.${program.data ? ` Give it --data ${program.data} each time.` : ""}`;
+  });
 
   let copied = $state(false);
   async function copy() {
@@ -54,7 +59,7 @@
   {/if}
   {#if agents}
     {#if agents.problem}
-      <p data-testid="agents-problem" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">Agents can't reach PeetMail: {agents.problem}</p>
+      <p data-testid="agents-problem" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{agents.problem}</p>
     {/if}
     <SettingsCard>
       <SettingRow label="Let agents use PeetMail" hint="Programs on this PC that run as you can then ask PeetMail for the mail and chats you tick. They can read, and not change or send anything.">
@@ -75,7 +80,7 @@
             <input type="checkbox" aria-label="{a.name}: {KINDS[a.kind]}" data-testid="agents-account" data-id={a.id} checked={a.ticked} disabled={busy} onchange={(e) => flip(e.currentTarget, (on) => agentsApi.tick(a.id, on), () => !!agents?.accounts.some((b) => b.id === a.id && b.ticked))} class={box} />
           </SettingRow>
         {:else}
-          <SettingRow label="Add an account first." />
+          {#if !agents.problem}<SettingRow label="Add an account first." />{/if}
         {/each}
       </SettingsCard>
 

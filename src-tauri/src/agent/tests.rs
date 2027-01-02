@@ -263,7 +263,41 @@ async fn text_thats_hidden_in_a_message_isnt_in_its_preview_either() {
     let of = |id: i64| all.iter().find(|r| r["message"] == format!("msg:{id}")).unwrap_or_else(|| panic!("{got}"));
     assert_eq!((&of(m1)["preview"], &of(m1)["hiddenTextLeftOut"]), (&"See you at ten".into(), &true.into()));
     assert!(of(m3)["preview"].as_str().unwrap().starts_with("Forward") && of(m3).get("hiddenTextLeftOut").is_none());
-    assert!(all.iter().all(|r| r.get("mayHaveHiddenText").is_none()));
+    assert!(all.iter().all(|r| r.get("mayHaveHiddenText").is_none() && r.get("previewUnchecked").is_none()));
+    // One that isn't here says so.
+    m.core.state().db.with(|c| Ok(c.execute("DELETE FROM message_bodies WHERE message_id = ?1", [m3])?)).unwrap();
+    let got = m.ask(Request::Search(Search { mailbox: Mailbox::Inbox, ..Search::default() })).await.unwrap();
+    let marked: Vec<_> = got["conversations"].as_array().unwrap().iter().filter(|r| r["previewUnchecked"] == true).map(|r| r["message"].clone()).collect();
+    assert_eq!(marked, [format!("msg:{m3}")]);
+}
+
+#[tokio::test]
+async fn previews_without_hidden_text_still_fit_in_an_answer() {
+    let m = in_memory();
+    m.tick_mine();
+    m.core.state().db.with(|c| {
+        let inbox = c.query_row("SELECT id FROM folders WHERE account_id = ?1 AND role = 'inbox'", [m.mine], |r| r.get(0))?;
+        for n in 0..100 {
+            let id = mail(c, m.mine, inbox, &format!("one{n}"), &format!("one{n}"), &format!("2026-12-12T10:{:02}:{:02}Z", n / 60, n % 60), "apples")?;
+            c.execute("UPDATE messages SET preview = 'x' WHERE id = ?1", [id])?;
+            db::put_body(c, id, &format!(r#"<p style="display:none">x</p><p>{}</p>"#, "apples ".repeat(60)), "")?;
+        }
+        Ok(())
+    }).unwrap();
+    let (mut seen, mut cursor) = (Vec::new(), None);
+    loop {
+        let got = m.ask(Request::Search(Search { mailbox: Mailbox::Inbox, limit: 100, cursor, ..Search::default() })).await.unwrap();
+        assert!(got.to_string().chars().count() <= 30_000);
+        seen.extend(got["conversations"].as_array().unwrap().iter().map(|r| r["message"].to_string()));
+        cursor = got["next"].as_str().map(String::from);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let all = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((all, seen.len()), (102, 102), "each once");
 }
 
 #[tokio::test]
@@ -623,17 +657,18 @@ fn nobody_is_let_in_when_peetmail_cant_say_where_it_is() {
 #[test]
 fn an_agent_doesnt_start_peetmail_while_its_being_updated() {
     let p = Running::new("updating");
-    updating(&p.m.core);
+    updating(&p.m.core, true);
     assert!(Left::read(&p.data).is_none(), "it was never on");
+    assert_eq!(installed(), None);
     p.m.tick_mine();
-    refresh(&p.m.core).unwrap();
-    let before = Left::read(&p.data).unwrap();
-    updating(&p.m.core);
-    assert_eq!(Left::read(&p.data).unwrap(), Left { program: None, ..before.clone() });
+    // What an installed one said before.
+    let before = Left { on: true, address: socket::address(&p.data), program: Some("peetmail".into()) };
+    before.write(&p.data).unwrap();
+    updating(&p.m.core, true);
+    assert_eq!(Left::read(&p.data).unwrap(), Left { program: None, ..before });
     assert!(p.ask(&Request::Accounts).is_ok(), "it still answers");
-    // The update failed.
-    refresh(&p.m.core).unwrap();
-    assert_eq!(Left::read(&p.data).unwrap(), before);
+    updating(&p.m.core, false);
+    assert!(installed().is_some());
 }
 
 #[test]

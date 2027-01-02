@@ -213,15 +213,17 @@ Agents run a copy of it (`agent/program.rs`):
 | Turning it off | removes it | removes it, and takes the folder out of `PATH` |
 | Uninstalling | **Remove and quit** removes it. Deleting the AppImage by hand doesn't. | removes it, and takes the folder out of `PATH` |
 
-PeetMail's own folder isn't put on the `PATH`, as that would make `uninstall` a command in every terminal. NSIS cuts off a long `PATH`, so the uninstaller has `peetmail-cli --uninstall` take the folder out.
+PeetMail's own folder isn't put on the `PATH`, as that would make `uninstall` a command in every terminal. NSIS cuts off a long `PATH`, so `peetmail-cli --uninstall` takes the folder out.
 
-The folder isn't called `bin`, as PeetMail can be installed in a folder that has one. The uninstaller deletes its own files in there by name, never the folder with what's in it.
+The folder isn't called `bin`, as PeetMail can be installed in a folder that has one. The uninstaller has `peetmail-cli --uninstall` take its own copy away, if it's the same program, and the folder if that's empty then.
 
 PeetMail keeps a digest of the copy it made, and of the next one while that's being put in place. A `peetmail-cli` that's something else is left alone, and Settings says so. Agents are let in all the same: it's the switch that decides that, not the file.
 
 A folder with a `;` or a `%` in its name can't be put on `PATH`. Agents are then told the whole path.
 
 While an update is being installed, `agents.json` doesn't say where PeetMail is, so that no agent starts it while its file is being replaced. An installer that's started by hand doesn't have that.
+
+Restoring a backup of the database by hand brings back what was ticked then, as it does every setting.
 
 ## The skill
 

@@ -786,8 +786,8 @@ export type Agents = {
   on: boolean;
   accounts: { id: string; kind: "mail" | "teams" | "whatsapp" | "signal"; name: string; shared: boolean; ticked: boolean; connected: boolean }[];
   /** Null while it's off. */
-  program: { state: "ready" | "inTheWay" | "failed"; path: string; command: string; onPath: boolean; problem: string | null } | null;
-  /** It's on, but agents can't get in. */
+  program: { state: "ready" | "inTheWay" | "failed"; path: string; data: string | null; onPath: boolean; problem: string | null } | null;
+  /** It's on, but agents can't get in. Or the accounts can't be listed. */
   problem: string | null;
 };
 

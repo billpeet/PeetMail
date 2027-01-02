@@ -12,6 +12,7 @@ mod text;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -114,16 +115,16 @@ pub fn start(core: &Core) {
     std::thread::spawn(move || program::settle(core.state()));
 }
 
-/// An update is about to replace PeetMail. An agent mustn't start it again meanwhile, when its
-/// file would be in use. `refresh` puts that right, here or in the PeetMail that starts next.
-pub fn updating(core: &Core) {
-    let Some(data) = core.state().db.path().and_then(|p| p.parent()) else { return };
-    if let Some(left) = Left::read(data).filter(|l| l.on)
-        && let Err(e) = (Left { program: None, ..left }).write(data)
-    {
+/// An update is about to replace PeetMail, or that failed. An agent mustn't start PeetMail
+/// meanwhile, when its file would be in use. The PeetMail that starts next says where it is again.
+pub fn updating(core: &Core, now: bool) {
+    UPDATING.store(now, Ordering::Relaxed);
+    if let Err(e) = refresh(core) {
         log::warn!("agents: saying that PeetMail is being updated: {e}");
     }
 }
+
+static UPDATING: AtomicBool = AtomicBool::new(false);
 
 /// PeetMail is quitting.
 pub fn quit() {
@@ -133,7 +134,11 @@ pub fn quit() {
 /// What starts this PeetMail again. An AppImage runs from a folder that goes when it quits, and
 /// a dev build does nothing without `pnpm tauri dev`.
 fn program() -> Option<PathBuf> {
-    if tauri::is_dev() {
+    if tauri::is_dev() { None } else { installed() }
+}
+
+fn installed() -> Option<PathBuf> {
+    if UPDATING.load(Ordering::Relaxed) {
         return None;
     }
     std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from).or_else(|| std::env::current_exe().ok())

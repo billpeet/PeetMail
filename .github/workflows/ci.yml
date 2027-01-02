@@ -285,18 +285,28 @@ jobs:
           $bin = Join-Path $home_ 'peetmail-cli'
           $with = if ($before) { "$before;$bin" } else { $bin }
           $copy = Join-Path $bin 'peetmail-cli.exe'
+          # The installer starts PeetMail without this job's variables. From here on it's started with them.
           Stop-Process -InputObject $app
           $app.WaitForExit()
-          python -c "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('INSERT INTO settings VALUES (\'agent_access\', \'1\')'); c.commit()" (Join-Path $env:PEETMAIL_DATA_DIR 'peetmail.db')
-          if ($LASTEXITCODE) { throw "Agents couldn't be turned on" }
           $env:PEETMAIL_BIN_DIR = 'installed'
+          $app = Start-Process $exe -PassThru
+          $turnOn = "import pathlib, sqlite3, sys; c = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=rw', uri=True); c.execute('INSERT OR REPLACE INTO settings VALUES (\'agent_access\', \'1\')'); c.commit()"
+          # Until it has made its database.
+          for ($i = 0; $i -lt 60; $i++) {
+            $said = python -c $turnOn (Join-Path $env:PEETMAIL_DATA_DIR 'peetmail.db') 2>&1
+            if (!$LASTEXITCODE) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($LASTEXITCODE) { throw "Agents couldn't be turned on: $said" }
+          Stop-Process -InputObject $app
+          $app.WaitForExit()
           $app = Start-Process $exe -PassThru
           for ($i = 0; $i -lt 60 -and !((Test-Path $copy) -and (& $path) -eq $with); $i++) { Start-Sleep -Seconds 1 }
           if (!(Test-Path $copy) -or (& $path) -ne $with) { throw "peetmail-cli wasn't put on PATH: $(& $path)" }
           $says = & $copy accounts
           if ($LASTEXITCODE -or $says -notmatch 'No accounts are ticked') { throw "Agents can't reach PeetMail: $says" }
           # Uninstalling takes that away, and nothing else.
-          $theirs = @((Join-Path $home_ 'bin/theirs.txt'), (Join-Path $bin 'theirs.txt'))
+          $theirs = @((Join-Path $home_ 'bin/theirs.txt'), (Join-Path $bin '.peetmail-cli-notes.old'))
           $theirs | ForEach-Object { New-Item -Force $_ | Out-Null }
           Stop-Process -InputObject $app
           Start-Process (Join-Path $home_ 'uninstall.exe') '/S'

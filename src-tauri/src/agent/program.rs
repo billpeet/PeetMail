@@ -7,6 +7,7 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use peetmail_cli::copy::{self, tidy, FOLDER, NAME};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -17,11 +18,6 @@ use crate::state::AppState;
 /// A digest of the copy PeetMail made, to know it by. Anything else of that name isn't ours to
 /// touch. While it's being replaced, those of the old one and the new one.
 const KEY_AGENT_PROGRAM: &str = "agent_program";
-const NAME: &str = if cfg!(windows) { "peetmail-cli.exe" } else { "peetmail-cli" };
-/// Beside PeetMail on Windows. Not `bin`: PeetMail can be in a folder that has one.
-const FOLDER: &str = "peetmail-cli";
-/// What's only there while the copy is being replaced: this, something random, and `.new` or `.old`.
-const HALFWAY: &str = ".peetmail-cli-";
 
 /// For Settings: whether agents can run it, and how.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -30,8 +26,8 @@ pub struct Program {
     pub state: State,
     /// Where it is, or what's in its way.
     pub path: String,
-    /// What to run: its name where a terminal finds it by that, else the whole path.
-    pub command: String,
+    /// The data folder it has to be told of, for a dev build: that isn't where it looks.
+    pub data: Option<String>,
     /// A terminal finds it by its name.
     pub on_path: bool,
     pub problem: Option<String>,
@@ -94,7 +90,7 @@ pub fn settle(state: &AppState) -> Option<Program> {
             take_away(state);
             None
         }
-        Err(e) => Some(Program { state: State::Failed, path: NAME.into(), command: String::new(), on_path: false, problem: Some(e.to_string()) }),
+        Err(e) => Some(Program { state: State::Failed, path: NAME.into(), data: None, on_path: false, problem: Some(e.to_string()) }),
     }
 }
 
@@ -106,17 +102,13 @@ pub fn remove(state: &AppState) {
 }
 
 fn put(state: &AppState) -> Program {
-    let program = |state, path: &Path, on_path, problem| Program { state, path: path.to_string_lossy().into(), command: command(path, on_path), on_path, problem };
+    let program = |state, path: &Path, on_path, problem| Program { state, path: path.to_string_lossy().into(), data: None, on_path, problem };
     let Some(ours) = ours() else {
         return program(State::Failed, Path::new(NAME), false, Some("This copy of PeetMail came without it. Install PeetMail again to get it.".into()));
     };
     let Some(place) = place() else {
-        // A dev build's data isn't where the program looks first.
-        let mut p = program(State::Ready, &ours, false, None);
-        if let Some(data) = state.db.path().and_then(|p| p.parent()) {
-            p.command += &format!(" --data {}", quoted(data));
-        }
-        return p;
+        let data = state.db.path().and_then(|p| p.parent()).map(|d| d.to_string_lossy().into());
+        return Program { data, ..program(State::Ready, &ours, false, None) };
     };
     let copy = place.folder.join(NAME);
     match put_in(state, &ours, &copy) {
@@ -144,15 +136,6 @@ fn take_away(state: &AppState) {
         // If there's nothing else in it.
         let _ = std::fs::remove_dir(&place.folder);
     }
-}
-
-fn command(path: &Path, on_path: bool) -> String {
-    if on_path { "peetmail-cli".into() } else { quoted(path) }
-}
-
-fn quoted(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path.into() }
 }
 
 fn known(state: &AppState) -> Result<Vec<String>> {
@@ -184,6 +167,8 @@ fn put_in(state: &AppState, ours: &Path, copy: &Path) -> Result<()> {
         if *old == new {
             // The user's own, of this very version, does as well. It stays theirs.
             return if is_ours {
+                // One that was running when it was replaced can go by now.
+                tidy(copy.parent().unwrap_or(copy));
                 runnable(copy)?;
                 remember(state, &[&new])
             } else if can_run(copy)? {
@@ -203,8 +188,10 @@ fn put_in(state: &AppState, ours: &Path, copy: &Path) -> Result<()> {
     let replaced = replace(state, ours, &fresh, copy, &new, old.as_deref());
     if replaced.is_err() {
         let _ = std::fs::remove_file(&fresh);
-        // As it was before. Should that fail as well, both are known.
-        let _ = remember(state, &old.iter().map(String::as_str).collect::<Vec<_>>());
+        // Both stay known, unless it's certainly as it was before.
+        if there(copy).is_ok_and(|now| now == old) {
+            let _ = remember(state, &old.iter().map(String::as_str).collect::<Vec<_>>());
+        }
     }
     tidy(folder);
     replaced
@@ -218,6 +205,10 @@ fn replace(state: &AppState, ours: &Path, fresh: &Path, copy: &Path, new: &str, 
     runnable(fresh)?;
     // First, so that it's known whenever this stops.
     remember(state, &old.into_iter().chain([new]).collect::<Vec<_>>())?;
+    // Somebody can have put theirs there meanwhile.
+    if there(copy)?.as_deref() != old {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
     // Windows doesn't replace a program that's running, but lets it be moved out of the way.
     let away = if cfg!(windows) && old.is_some() { Some(halfway(copy.parent().unwrap_or(copy), "old")?) } else { None };
     if let Some(away) = &away {
@@ -229,7 +220,11 @@ fn replace(state: &AppState, ours: &Path, fresh: &Path, copy: &Path, new: &str, 
         }
         return Err(e);
     }
-    remember(state, &[new])
+    // It's in place, and known. The old one is forgotten the next time if this fails.
+    if let Err(e) = remember(state, &[new]) {
+        log::warn!("agents: {e}");
+    }
+    Ok(())
 }
 
 fn take_from(state: &AppState, copy: &Path) -> Result<()> {
@@ -239,7 +234,13 @@ fn take_from(state: &AppState, copy: &Path) -> Result<()> {
         tidy(folder);
         return Ok(());
     }
-    if matches!(there(copy), Ok(Some(d)) if known.contains(&d)) {
+    let now = match there(copy) {
+        // A folder or a link: that isn't the copy any more.
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+        // It can't be seen just now, so it stays known for the next time.
+        now => now?,
+    };
+    if now.is_some_and(|d| known.contains(&d)) {
         // One that's running can only be moved on Windows. It goes the next time.
         std::fs::remove_file(copy).or_else(|_| std::fs::rename(copy, halfway(folder, "old")?))?;
     }
@@ -251,20 +252,7 @@ fn take_from(state: &AppState, copy: &Path) -> Result<()> {
 fn halfway(folder: &Path, end: &str) -> Result<PathBuf> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(Error::other)?;
-    Ok(folder.join(format!("{HALFWAY}{:016x}.{end}", u64::from_le_bytes(random))))
-}
-
-/// Removes what an interrupted change left, and what was still running the last time.
-fn tidy(folder: &Path) {
-    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let name = file.file_name();
-        let is_ours = name.to_str().and_then(|n| n.strip_prefix(HALFWAY)?.split_once('.')).is_some_and(|(random, end)| {
-            random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit()) && (end == "new" || end == "old")
-        });
-        if is_ours {
-            let _ = std::fs::remove_file(file.path());
-        }
-    }
+    Ok(copy::halfway(folder, u64::from_le_bytes(random), end))
 }
 
 #[cfg(unix)]
@@ -475,5 +463,55 @@ mod tests {
             f.put().unwrap();
         }
         assert_eq!(f.says(), "two");
+    }
+
+    #[test]
+    fn it_stays_known_when_the_last_thing_goes_wrong() {
+        let f = Folder::new("last");
+        f.put().unwrap();
+        std::fs::write(&f.ours, "two").unwrap();
+        let two = digest(&f.ours).unwrap();
+        // Forgetting the old one fails, and nothing else.
+        let sql = format!("CREATE TRIGGER no BEFORE UPDATE ON settings WHEN new.value = '{two}' BEGIN SELECT RAISE(ABORT, 'no'); END");
+        f.state.db.with(|c| Ok(c.execute_batch(&sql)?)).unwrap();
+        f.put().unwrap();
+        assert!(f.says() == "two" && known(&f.state).unwrap().contains(&two));
+        f.take();
+        assert!(f.files().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn one_that_cant_be_read_just_now_goes_the_next_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Folder::new("unread");
+        f.put().unwrap();
+        std::fs::set_permissions(&f.copy, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it all the same.
+        if take_from(&f.state, &f.copy).is_err() {
+            assert!(!known(&f.state).unwrap().is_empty());
+            std::fs::set_permissions(&f.copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f.take();
+        }
+        assert!(f.files().is_empty());
+    }
+
+    #[test]
+    fn what_somebody_put_there_meanwhile_isnt_overwritten() {
+        let f = Folder::new("meanwhile");
+        let fresh = halfway(f.copy.parent().unwrap(), "new").unwrap();
+        // Nothing was there when it was looked at.
+        std::fs::write(&f.copy, "theirs").unwrap();
+        let e = replace(&f.state, &f.ours, &fresh, &f.copy, &digest(&f.ours).unwrap(), None).unwrap_err();
+        assert_eq!((e.kind(), f.says().as_str()), (ErrorKind::AlreadyExists, "theirs"));
+    }
+
+    #[test]
+    fn what_was_still_running_goes_once_it_can() {
+        let f = Folder::new("running");
+        f.put().unwrap();
+        std::fs::write(halfway(f.copy.parent().unwrap(), "old").unwrap(), "zero").unwrap();
+        f.put().unwrap();
+        assert_eq!(f.files(), [NAME]);
     }
 }

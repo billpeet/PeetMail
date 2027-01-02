@@ -32,15 +32,11 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro PEET_STOP_PROGRAMS
-  ; What turning agent access on made (agent/program.rs), and nothing else that's in there. It
-  ; takes its folder out of PATH itself.
+  ; It takes away what turning agent access on made (agent/program.rs, cli/src/copy.rs): its copy,
+  ; and that one's folder from PATH.
   ${If} $UpdateMode <> 1
     nsExec::Exec '"$INSTDIR\peetmail-cli.exe" --uninstall'
     Pop $R0
-    Delete "$INSTDIR\peetmail-cli\peetmail-cli.exe"
-    Delete "$INSTDIR\peetmail-cli\.peetmail-cli-*.new"
-    Delete "$INSTDIR\peetmail-cli\.peetmail-cli-*.old"
-    RMDir "$INSTDIR\peetmail-cli"
   ${EndIf}
 !macroend
 

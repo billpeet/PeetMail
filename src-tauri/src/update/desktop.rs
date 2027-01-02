@@ -360,11 +360,9 @@ pub fn install(app: &AppHandle) -> Result<()> {
     db.with(|c| db::set_setting(c, KEY_RESTART_TO_UPDATE, &target))?;
     set(app, |s| s.state = "installing");
     let core = crate::context::Core::from(app);
-    crate::agent::updating(&core);
+    crate::agent::updating(&core, true);
     if let Err(e) = update.install(&bytes) {
-        if let Err(e) = crate::agent::refresh(&core) {
-            log::warn!("agents: {e}");
-        }
+        crate::agent::updating(&core, false);
         let _ = db.with(|c| db::set_setting(c, KEY_RESTART_TO_UPDATE, ""));
         set(app, |s| mark_ready(s, update));
         return Err(other(format!("Couldn't start the installer: {e}")));

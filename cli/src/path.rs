@@ -8,8 +8,23 @@ fn same(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
+/// Its folders, as they're written. One in quotes can have a `;` in its name.
+fn folders(path: &str) -> Vec<&str> {
+    let mut quoted = false;
+    path.split(|c| {
+        quoted ^= c == '"';
+        c == ';' && !quoted
+    })
+    .collect()
+}
+
+/// A quote that isn't closed: programs don't agree on what's in it, so it's left as it is.
+pub fn is_odd(path: &str) -> bool {
+    !path.matches('"').count().is_multiple_of(2)
+}
+
 pub fn has(path: &str, folder: &str) -> bool {
-    path.split(';').any(|p| same(p, folder))
+    folders(path).into_iter().any(|p| same(p, folder))
 }
 
 /// Whether it can be on `PATH` as it is. One with a `;` in its name is two to most programs.
@@ -24,7 +39,7 @@ pub fn changed(path: &str, folder: &str, on: bool) -> Option<String> {
         return None;
     }
     Some(if !on {
-        path.split(';').filter(|p| !same(p, folder)).collect::<Vec<_>>().join(";")
+        folders(path).into_iter().filter(|p| !same(p, folder)).collect::<Vec<_>>().join(";")
     } else if path.is_empty() {
         folder.into()
     } else {
@@ -112,6 +127,9 @@ pub fn set(key: &str, folder: &str, on: bool) -> std::io::Result<bool> {
         return Err(std::io::Error::other("PeetMail's folder has a name that can't be on PATH"));
     }
     let (path, kind) = registry::read(key)?;
+    if is_odd(&path) {
+        return Err(std::io::Error::other("PATH has a quote that isn't closed"));
+    }
     let Some(new) = changed(&path, folder, on) else { return Ok(false) };
     registry::write(key, &new, kind)?;
     if key == KEY {
@@ -138,6 +156,10 @@ mod tests {
         for path in ["", r"C:\Tools;", r"C:\Tools;;", ";", r#""D:\a;b";C:\Tools"#] {
             assert_eq!(changed(&changed(path, BIN, true).unwrap(), BIN, false).unwrap(), path);
         }
+        // Another folder that starts with the same letters, in quotes.
+        let path = format!(r#""{BIN};archive";C:\Tools"#);
+        assert!(!has(&path, BIN) && !is_odd(&path) && is_odd(r#""C:\a;C:\b"#));
+        assert_eq!(changed(&changed(&path, BIN, true).unwrap(), BIN, false).unwrap(), path);
         assert!(fits(BIN) && !fits(r"D:\Work;Apps\PeetMail") && !fits(r"D:\100%\PeetMail"));
         assert!(has(&format!("C:\\Tools;\"{}\\\"", BIN.to_uppercase()), BIN));
         assert!(!has(&format!(r"{BIN}2"), BIN));

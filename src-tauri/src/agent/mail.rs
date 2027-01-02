@@ -88,7 +88,7 @@ pub async fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
     };
     let mailbox = mailbox(r.mailbox);
     let filter = query::only_accounts(query::compile(&r.query), &accounts);
-    let (mut found, next, bodies) = state.db.with(|c| {
+    let (mut found, places, more, bodies) = state.db.with(|c| {
         // One more, to see whether there is.
         let mut rows = db::list_threads(c, mailbox.scope(), &filter, cursor.as_ref(), limit as i64 + 1)?;
         let more = rows.len() > limit;
@@ -110,34 +110,36 @@ pub async fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
             }
             Ok(row)
         });
-        let mut found = found.collect::<Result<Vec<_>>>()?;
-        let more = super::fit(&mut found) || more;
-        let next = places.into_iter().nth(found.len().saturating_sub(1)).filter(|_| more);
+        let found = found.collect::<Result<Vec<_>>>()?;
         // Not `get_body`, which keeps what it's asked for longer.
         let mut body = c.prepare_cached("SELECT html FROM message_bodies WHERE message_id = ?1")?;
-        let bodies = ids.iter().take(found.len()).map(|id| Ok(body.query_row([id], |r| r.get::<_, String>(0)).optional()?)).collect::<Result<Vec<_>>>()?;
-        Ok((found, next, bodies))
+        let bodies = ids.iter().map(|id| Ok(body.query_row([id], |r| r.get::<_, String>(0)).optional()?)).collect::<Result<Vec<_>>>()?;
+        Ok((found, places, more, bodies))
     })?;
     check_previews(&mut found, bodies).await;
+    // After that: it can make them longer.
+    let more = super::fit(&mut found) || more;
+    let next = places.into_iter().nth(found.len().saturating_sub(1)).filter(|_| more);
     Ok(json!({ "conversations": found, "next": next, "since": since(state)? }))
 }
 
 /// A preview is Outlook's or Gmail's own, and can have text in it that's hidden in the message.
 /// Where the message is on this PC that's looked into, and the preview made from what shows.
+/// The others say that nobody looked.
 async fn check_previews(found: &mut [Value], bodies: Vec<Option<String>>) {
     let mut reading = JoinSet::new();
     for (i, html) in bodies.into_iter().enumerate() {
+        found[i]["previewUnchecked"] = true.into();
         if let Some(html) = html {
-            found[i]["mayHaveHiddenText"] = true.into();
             reading.spawn_blocking(move || (i, text::read(&html, false)));
         }
     }
-    // One that takes longer than that keeps saying that it may have some.
+    // One that takes longer than that keeps saying so.
     let _ = tokio::time::timeout(CHECK, async {
         while let Some(done) = reading.join_next().await {
             let Ok((i, t)) = done else { continue };
-            if !t.unsure && let Some(row) = found[i].as_object_mut() {
-                row.remove("mayHaveHiddenText");
+            if let Some(row) = found[i].as_object_mut() {
+                row.remove("previewUnchecked");
             }
             if t.hidden || t.unsure {
                 let shows = t.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -145,6 +147,9 @@ async fn check_previews(found: &mut [Value], bodies: Vec<Option<String>>) {
             }
             if t.hidden {
                 found[i]["hiddenTextLeftOut"] = true.into();
+            }
+            if t.unsure {
+                found[i]["mayHaveHiddenText"] = true.into();
             }
         }
     })

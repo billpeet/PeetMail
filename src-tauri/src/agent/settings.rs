@@ -18,7 +18,7 @@ pub struct Agents {
     accounts: Vec<Account>,
     /// None while it's off.
     program: Option<Program>,
-    /// It's on, but agents can't get in.
+    /// It's on, but agents can't get in. Or the accounts can't be listed.
     problem: Option<String>,
 }
 
@@ -61,8 +61,12 @@ pub async fn tick_agents(app: AppHandle, id: String, on: bool) -> Result<Agents>
 
 async fn look(core: &Core) -> Result<Agents> {
     let state = core.state();
-    let problem = super::refresh(core).err().map(|e| e.to_string());
-    let accounts = accounts(state).await?;
+    let mut problem = super::refresh(core).err().map(|e| format!("Agents can't reach PeetMail: {e}"));
+    // Whether it's on is said in any case, as it can have been changed just now.
+    let accounts = accounts(state).await.unwrap_or_else(|e| {
+        problem = Some(format!("Your accounts can't be listed: {e}"));
+        Vec::new()
+    });
     // After those, which can take a while: whether it's on now.
     let program = program::settle(state);
     Ok(Agents { on: state.db.with(|c| Access::is_on(c))?, accounts, program, problem })

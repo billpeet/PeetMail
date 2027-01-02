@@ -20,7 +20,7 @@ Agents use a program called `peetmail-cli`, which PeetMail puts on your computer
 
 - Tick only what you need, and untick it when you're done.
 - Keep an eye on what your agent does after it has read your mail, as you would with a web page it opened.
-- PeetMail leaves out text that's hidden in a message, and tells the agent so. That catches the usual tricks, not all of them. In a list of search results, the line shown from a message that isn't on this PC yet comes from Microsoft or Google as it is.
+- PeetMail leaves out text that's hidden in a message, and tells the agent so. That catches the usual tricks, not all of them. In a list of search results, the line shown from a message that isn't on this PC yet comes from Microsoft or Google as it is, and the agent is told that.
 
 **It isn't a lock.** Every program you run as yourself could also read PeetMail's files. Ticking decides what well-behaved agents see.
 

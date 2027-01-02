@@ -24,7 +24,7 @@ vi.mock("#lib/mail.svelte.js", () => ({ mail: {} }));
 import AgentsSection from "./AgentsSection.svelte";
 
 const account = { id: "mail:1", kind: "mail", name: "ana@x.com", shared: false, ticked: true, connected: true };
-const program = { state: "ready", path: "/x/peetmail-cli", command: "peetmail-cli", onPath: true, problem: null };
+const program = { state: "ready", path: "/x/peetmail-cli", data: null as string | null, onPath: true, problem: null };
 const box = (id: string) => document.querySelector<HTMLInputElement>(`[data-testid=${id}]`)!;
 const text = () => document.body.textContent!.replace(/\s+/g, " ");
 
@@ -66,10 +66,18 @@ test("a box that couldn't be changed shows what still counts", async () => {
 });
 
 test("it says what a tick covers, and when agents can't get in", async () => {
-  await show({ accounts: [account, { ...account, id: "teams:1", kind: "teams", connected: false }], problem: "no room" });
+  await show({ accounts: [account, { ...account, id: "teams:1", kind: "teams", connected: false }], problem: "Agents can't reach PeetMail: no room" });
   expect(text()).toContain("Mail, drafts and contacts");
   expect(text()).toContain("Teams chats on this PC, from before it was disconnected");
   expect(text()).toContain("Agents can't reach PeetMail: no room");
+});
+
+test("the line to paste has the whole path where a terminal doesn't know the program", async () => {
+  await show();
+  expect(text()).toContain("Use peetmail-cli to read my mail.");
+  await unmount(shown!);
+  await show({ program: { ...program, path: "D:\\Work;Apps\\peetmail-cli.exe", data: "D:\\dev", onPath: false } });
+  expect(text()).toContain("Use the program at D:\\Work;Apps\\peetmail-cli.exe to read my mail. Run it with --help first. Give it --data D:\\dev each time.");
 });
 
 test("another program in the way doesn't mean agents are shut out", async () => {
