@@ -65,6 +65,8 @@ const LOCAL: &[&str] = &[
     "restarted_to_update",
     "fake_autostart",
     "fake_default_mail",
+    // Whether agents may use PeetMail is about the PC they run on (agent/access.rs).
+    "agent_access",
     // What the window was last painted with: a copy, for the next start (themes.rs).
     "window_background",
     // Row ids are this database's own (migration 0022).
@@ -88,7 +90,7 @@ const LOCAL: &[&str] = &[
 
 /// Per-account bookkeeping. Account ids are this device's own, so these could never sync.
 /// `db::delete_account` drops an account's.
-pub const LOCAL_PREFIXES: &[&str] = &["gmail_history:", "gmail_snooze_label:", "gmail_all_folders:", "gmail_spam:", "notified_through_id:", "snooze_folder:", "settings_sync_link:", "account_dismissed:"];
+pub const LOCAL_PREFIXES: &[&str] = &["gmail_history:", "gmail_snooze_label:", "gmail_all_folders:", "gmail_spam:", "notified_through_id:", "snooze_folder:", "settings_sync_link:", "account_dismissed:", "agent_mail:", "agent_chat:", "agent_chat:teams:"];
 
 /// Which settings this version syncs. A version that syncs more has to look again at what the
 /// server sent before (store::cursor).

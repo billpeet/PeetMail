@@ -96,7 +96,7 @@ jobs:
         run: node --run lint:rust # no pnpm or node_modules needed here
 
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --features peetmail-cli/cli --locked
 
   windows-app:
     name: Windows app (debug build for E2E)
@@ -142,6 +142,7 @@ jobs:
           path: |
             src-tauri/target-harness/debug/peetmail.exe
             src-tauri/target-harness/debug/peetmail.pdb
+            src-tauri/target-harness/debug/peetmail-cli.exe
             src-tauri/target-harness/debug/.harness-build-stamp
             server/build/
             bridge/target/debug/peetmail-bridge.exe
@@ -321,7 +322,7 @@ jobs:
         run: pnpm lint:rust
 
       - name: Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+        run: cargo test --manifest-path src-tauri/Cargo.toml --workspace --features peetmail-cli/cli --locked
 
       - name: Get the program that talks to Signal
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

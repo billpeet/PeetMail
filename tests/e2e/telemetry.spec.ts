@@ -1,6 +1,7 @@
 import { test, expect, waitForSyncIdle, openSettings } from "./fixtures";
 import { hostname, userInfo } from "node:os";
 import type { Page } from "@playwright/test";
+import { agentCli } from "../harness/app.ts";
 import type { FakeOtlp } from "../harness/fake-otlp.ts";
 
 const invoke = (page: Page, cmd: string, args?: Record<string, unknown>) =>
@@ -44,9 +45,9 @@ async function flushed(page: Page, telemetry: FakeOtlp, pred: () => boolean) {
 }
 
 test.describe("with a telemetry collector", () => {
-  test.use({ withTelemetry: true, undoSendSecs: 0 });
+  test.use({ withTelemetry: true, undoSendSecs: 0, appEnv: { PEETMAIL_AGENTS: "all" } });
 
-  test("a session is traced end to end, and nothing personal leaves the PC", async ({ inbox: page, telemetry }) => {
+  test("a session is traced end to end, and nothing personal leaves the PC", async ({ inbox: page, app, telemetry }) => {
     // Open a conversation and go back.
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("reader")).toBeVisible();
@@ -78,6 +79,12 @@ test.describe("with a telemetry collector", () => {
     await page.getByTestId("compose-body").fill("canary body 9c1e");
     await page.keyboard.press("Control+Enter");
     await expect(page.getByTestId("composer")).toHaveCount(0);
+
+    // An agent reads.
+    const { answer } = await agentCli(app, "search", "beetroot from:hannah");
+    expect(answer.conversations.length).toBeGreaterThan(0);
+    expect((await agentCli(app, "thread", answer.conversations[0].message)).answer.messages[0].from.address).toContain("hannah");
+    expect((await agentCli(app, "thread", "canary body 9c1e")).answer.error.code).toBe("not_found");
 
     // Archive.
     await page.keyboard.press("e");
@@ -120,6 +127,8 @@ test.describe("with a telemetry collector", () => {
     await flushed(page, telemetry, () => telemetry.logs().length > 0 && telemetry.metrics().some((m) => m.name === "http.request.duration"));
     expect(telemetry.metrics().map((m) => m.name)).toEqual(expect.arrayContaining(["peetmail.outbox.depth", "app.startup.duration"]));
     expect(telemetry.logs().some((l) => l.traceId)).toBe(true);
+    // What agents did, by name.
+    await flushed(page, telemetry, () => telemetry.metrics().some((m) => m.name === "peetmail.agent.requests"));
 
     const sent = telemetry.allText();
     for (const c of [...CANARIES, ...machineCanaries()]) expect(sent, `"${c}" must not leave the PC`).not.toContain(c);

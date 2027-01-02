@@ -44,9 +44,16 @@ pub fn started_with(args: &[String]) {
 }
 
 /// PeetMail launched again while it runs: the window comes back, with the link if there is one.
+/// Unless it was to start in the tray, where it already is or doesn't have to go.
 pub fn launched_again(app: &AppHandle, args: &[String]) {
     started_with(args);
-    arrived(app);
+    if shows(args) {
+        arrived(app);
+    }
+}
+
+fn shows(args: &[String]) -> bool {
+    mailto_arg(args).is_some() || !args.iter().any(|a| a == "--minimized")
 }
 
 /// A click on a notification: the window comes back, on the conversation or event it was
@@ -127,6 +134,13 @@ mod tests {
         assert_eq!(mailto_arg(&args(&["peetmail", "--minimized"])), None);
         assert_eq!(mailto_arg(&args(&["peetmail", "https://x.com/mailto:a", "é"])), None);
         assert_eq!(mailto_arg(&args(&["mailto:exe-name"])), None, "the first argument is the program");
+    }
+
+    #[test]
+    fn launched_again_to_wait_in_the_tray_the_window_stays_as_it_is() {
+        assert!(shows(&args(&["peetmail"])));
+        assert!(!shows(&args(&["peetmail", "--minimized"])));
+        assert!(shows(&args(&["peetmail", "--minimized", "mailto:sam@x.com"])));
     }
 
     #[test]

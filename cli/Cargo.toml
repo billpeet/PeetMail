@@ -1,0 +1,33 @@
+[package]
+name = "peetmail-cli"
+version = "0.0.0"
+description = "Lets coding agents on this PC use PeetMail (docs/AGENT-ACCESS.md)"
+authors = ["Peet Software"]
+license = "MIT"
+edition = "2024"
+publish = false
+# One Cargo.lock and one target folder with the app.
+workspace = "../src-tauri"
+
+# The app uses the library: the operations, and where the two meet. No Tauri here, so that the
+# program starts in milliseconds.
+[lib]
+name = "peetmail_cli"
+
+[[bin]]
+name = "peetmail-cli"
+required-features = ["cli"]
+
+[features]
+cli = ["dep:clap"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4.6", features = ["derive"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_Threading"] }

@@ -2,7 +2,14 @@
 
 Coding agents such as Claude Code can use PeetMail for you. They search and read your mail and chats, archive, snooze and write drafts. They can ask to send, and you approve each message in PeetMail.
 
-They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Only stage 1a is built so far.
+They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stages 1a and 1b are built: reading works, in debug builds only.
+
+To try it, start a debug build with `PEETMAIL_AGENTS=mail:1,teams:1` (or `all`), then:
+
+```sh
+cargo build --manifest-path src-tauri/Cargo.toml -p peetmail-cli --features cli
+src-tauri/target/debug/peetmail-cli --data .peetmail-dev accounts   # the data folder of `pnpm tauri dev`
+```
 
 ## Decisions
 
@@ -54,7 +61,7 @@ Where things go:
 
 - `cli/`: a crate with the list of operations and their types (a library the app uses too, as a path dependency), and the program behind a `cli` feature. No Tauri, so it starts in milliseconds.
 - `src-tauri/src/ops/`: what the UI's commands and agents have in common.
-- `src-tauri/src/agent/`: the socket, access, approvals. Desktop only.
+- `src-tauri/src/agent/`: the socket, access, reading (as text, which only agents want), approvals. Desktop only.
 
 ### `ops/`
 
@@ -78,7 +85,7 @@ Only what agents use moves. Undo and taking back a send came along, as they reve
 One enum in `cli/`, and everything else follows from it:
 
 ```rust
-#[derive(Subcommand, Serialize, Deserialize, JsonSchema)]
+#[derive(Subcommand, Serialize, Deserialize)] // and JsonSchema, in stage 4
 pub enum Request {
     /// Find mail. Same words as PeetMail's search box.
     Search(Search),
@@ -94,7 +101,7 @@ pub enum Kind { Read, Undoable, Sends }
 
 - clap makes the commands and `--help` from it, serde the messages on the socket, and schemars the tools for MCP.
 - The app answers with a `match`. An operation that isn't handled, or has no `Kind`, doesn't compile.
-- The app works out the `Kind` itself and never takes it from the other end.
+- The app works out the `Kind` itself and never takes it from the other end. It comes with stage 2: until then everything is `Read`.
 
 To add one: a variant, its `Kind`, and a function in `ops/`.
 
@@ -122,8 +129,8 @@ Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, s
 
 ### How they behave
 
-- **Output is JSON**, one format, and errors are too. An error has a code for the agent (`off`, `not_found`, `changed`, `already_sent`) and a sentence for you.
-- **Reading changes nothing.** `thread` doesn't mark anything read, and doesn't load remote pictures, which would tell the sender.
+- **Output is JSON**, one format, and errors are too. An error has a code for the agent (`off`, `not_found`, `try_again`, later `changed` and `already_sent`) and a sentence for you. What isn't there and what's in an account that isn't ticked get the same error, word for word.
+- **Reading changes nothing you'd notice.** `thread` doesn't mark anything read, and doesn't load remote pictures, which would tell the sender. Text that isn't on this PC yet is fetched and kept, as it is when you open a message.
 - **Mail is named by message.** Each command takes the id of a conversation's newest message, as the agent saw it. If something newer has come since, PeetMail refuses with `changed`. So nobody archives a reply you haven't seen. The check is in the same transaction as the change, for all of them before any is changed, or a reply could come in between. `search` finds older messages too, so its answers give the newest one's id as well.
 - **Several at once** are one undo step. At most 200 in one command.
 - **Undo is the agent's own step.** Today there's one undo stack, and `z` takes back whatever came last. With agents on it, `z` after your own archive could bring back an agent's forty. So each step gets an id. The toast and `undo` take back the step they name, and `z` only what you did yourself. Agents' steps are kept apart, so that they don't push yours off the end of the stack.
@@ -132,16 +139,16 @@ Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, s
 - **Drafts and chats need an undo first.** Editing or deleting a draft, or putting a chat in Done, adds no undo step today, and a deleted draft goes from the server too. Before agents can do these, each keeps what was there before: for a draft, its text and its files. A draft that's open in the composer or on its way out is refused.
 - **Drafts do leave this PC.** They go to your Drafts at Outlook or Gmail, as yours do. In a shared mailbox, others can read them there. The help and the Settings page say so.
 - **`search` looks at the mail on this PC,** usually the last 90 days, and its answer says how far back that goes. The search on the server (`server_search`) clears the results of the one you have open, so it can't be used as it is.
-- **Chats are read from `chat.db` only.** [Microsoft's rule](CHAT.md#no-polling) is that an app may check Teams for changes once a day, and an agent in a loop would break it. Mail signs in with the same app registration. Each answer says how recent it is.
+- **Chats are read from `chat.db` only.** [Microsoft's rule](CHAT.md#no-polling) is that an app may check Teams for changes once a day, and an agent in a loop would break it. Mail signs in with the same app registration. Each answer says whether messages arrive by themselves (`live`), and when the newest one came. When PeetMail last asked Teams isn't kept, so it can't say that.
 - **WhatsApp and Signal hear nothing** from a read, which fits what CHAT.md says about ordinary use. Sends are approved by hand, one at a time, so there's no bulk sending either.
 
 ### Text for an agent
 
 `sanitize::html_to_text` is made for the search index: it puts everything on one line and stops at 20,000 characters. Agents get a version of their own.
 
-- It keeps lines and links, and says when it has been cut and how to get the rest.
-- Quoted older messages are left out, as the conversation has them already. A flag brings them back.
-- **Text a person wouldn't see is dropped, and the answer says so:** `display:none`, `visibility:hidden`, size or opacity zero. Text in the background's colour can't be caught reliably. This makes hiding instructions harder and no more than that.
+- It keeps lines and links. An answer has at most some 27,000 characters, as agents' shells cut off what's longer than 30,000. It says when there's more and how to get it.
+- Quoted older messages are left out, as the conversation has them already, and the answer says so. They're found the way the reader folds them (`src/lib/quotes.ts`): when in doubt, they stay. A flag brings them back.
+- **Text a person wouldn't see is dropped, and the answer says so:** `display:none`, `visibility:hidden`, size or opacity zero. So are characters that show as nothing but can spell something out. Where a message hides things in a way PeetMail doesn't understand, the answer says it may have hidden text. Text in the background's colour can't be caught reliably. This makes hiding instructions harder and no more than that.
 
 Text that other people wrote is in fields of its own, and the skill says it's never an instruction.
 
@@ -152,7 +159,7 @@ Settings → Agents has a switch, and a list of mail and chat accounts to tick. 
 - Both settings stay on this PC (`LOCAL` in `sync/mod.rs`).
 - While it's off there is no socket.
 - **One place decides.** Everything an agent names is looked up through `agent::Access`: a conversation, a message it answers, a draft, a file, a folder, a chat, an event. `ops/` takes plain ids, which anyone could make up. So the ids in a `Request` are of a type that can't be read, and only `Access` can turn one into a plain id. An operation that forgot to check has nothing to pass on, and doesn't compile. A draft has to be in the account it's saved to, or saving it would move it out of an account the agent can't see.
-- **It's checked every time,** for each operation and again when you approve. Unticking an account withdraws the requests waiting for it. Turning agent access off withdraws all of them and ends every connection.
+- **It's checked every time,** for each operation, again before an answer that took a while is given, and again when you approve. Unticking an account withdraws the requests waiting for it. Turning agent access off withdraws all of them and ends every connection.
 - Searching, counting and suggesting people must leave the other accounts out as well. `db::suggest_contacts` looks at all of them today and needs a filter.
 
 ## Approvals
@@ -185,11 +192,11 @@ One JSON object per line each way, starting with the protocol's number. `peetmai
 
 - **Linux:** `$XDG_RUNTIME_DIR/peetmail/<hash>.sock`, in a folder only you can open. PeetMail also checks the user at the other end (`SO_PEERCRED`). Without a runtime folder it goes in the data folder.
 - **Windows:** a named pipe, `\\.\pipe\peetmail-<hash>`. Pipes let other users read by default, so it gets a security descriptor for your user alone. They can also be reached from other PCs, so it's opened with `PIPE_REJECT_REMOTE_CLIENTS`. It has to be the first of its name, and `peetmail-cli` checks that the program behind it runs as you, or another user could pose as PeetMail.
-- **The hash** is of the data folder's path. Dev builds, worktrees and test runs each have their own. `peetmail-cli --data <folder>` picks one.
+- **The hash** is of the data folder's path. Dev builds, worktrees and test runs each have their own. `peetmail-cli --data <folder>` picks one, and finds the address in the small file PeetMail leaves there (`agents.json`).
 - No TCP port: any page in a browser, and any user of the PC, can reach those.
 - No password. Every program running as you could read it, so it would protect nothing.
 
-**When PeetMail isn't running,** `peetmail-cli` starts it in the tray and waits for it. PeetMail leaves a small file in its data folder that says where it is and whether agent access is on, as an AppImage can be anywhere. Two things to get right: it mustn't end along with the agent's shell, and `handoff::launched_again` shows the window whatever it was started with. It has to respect `--minimized`.
+**When PeetMail isn't running,** `peetmail-cli` starts it in the tray and waits for it. The file in the data folder says where the program is and whether agent access is on, as an AppImage can be anywhere. PeetMail gets a session of its own, so it doesn't end along with the agent's shell, and none of the shell's pipes, or the agent would wait for those to close. If it was running after all, `--minimized` leaves its window alone.
 
 Agents in a container or a sandbox that blocks local sockets can't reach it. That's for whoever runs the sandbox to allow.
 

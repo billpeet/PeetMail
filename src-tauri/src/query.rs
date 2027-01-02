@@ -59,6 +59,15 @@ pub fn exclude_accounts(f: Filter, ids: &[i64]) -> Filter {
     Filter { sql: format!("({}) AND m.account_id NOT IN ({marks})", f.sql), params }
 }
 
+/// Adds "only these accounts" (the ones agents may use). None of them: nothing.
+#[cfg(desktop)]
+pub fn only_accounts(f: Filter, ids: &[i64]) -> Filter {
+    let marks = vec!["?"; ids.len()].join(", ");
+    let mut params = f.params;
+    params.extend(ids.iter().map(|&i| SqlValue::Integer(i)));
+    Filter { sql: format!("({}) AND m.account_id IN ({marks})", f.sql), params }
+}
+
 fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();

@@ -1560,26 +1560,27 @@ pub struct Contact {
 }
 
 /// People you've exchanged mail with, best match first: senders (not of junk) plus
-/// recipients of mail you sent. Then those only in your saved contacts.
-pub fn suggest_contacts(conn: &Connection, prefix: &str, limit: i64) -> Result<Vec<Contact>> {
+/// recipients of mail you sent. Then those only in your saved contacts. `accounts`: only what
+/// these have (agents may not use them all).
+pub fn suggest_contacts(conn: &Connection, prefix: &str, limit: i64, accounts: Option<&[i64]>) -> Result<Vec<Contact>> {
     let like = format!("%{}%", prefix.to_lowercase());
     let mut stmt = conn.prepare_cached(
         "WITH people AS (
            SELECT m.from_name AS name, lower(m.from_address) AS address, 1 AS mail
            FROM messages m JOIN folders f ON f.id = m.folder_id
-           WHERE m.from_address IS NOT NULL AND COALESCE(f.role, '') <> 'junkemail'
+           WHERE m.from_address IS NOT NULL AND COALESCE(f.role, '') <> 'junkemail' AND (?3 IS NULL OR m.account_id IN (SELECT value FROM json_each(?3)))
            UNION ALL
            SELECT json_extract(j.value, '$.name'), lower(json_extract(j.value, '$.address')), 1
            FROM messages m JOIN folders f ON f.id = m.folder_id, json_each(m.to_json) j
-           WHERE f.role = 'sentitems'
+           WHERE f.role = 'sentitems' AND (?3 IS NULL OR m.account_id IN (SELECT value FROM json_each(?3)))
            UNION ALL
-           SELECT name, address, 0 FROM saved_contacts
+           SELECT name, address, 0 FROM saved_contacts WHERE ?3 IS NULL OR account_id IN (SELECT value FROM json_each(?3))
          )
          SELECT COALESCE(MAX(CASE WHEN mail THEN name END), MAX(name)), address, SUM(mail) AS n FROM people
          WHERE address IS NOT NULL AND (address LIKE ?1 OR lower(name) LIKE ?1)
          GROUP BY address ORDER BY n DESC, lower(COALESCE(MAX(name), address)) LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![like, limit], |r| {
+    let rows = stmt.query_map(params![like, limit, accounts.map(serde_json::to_string).transpose()?], |r| {
         Ok(Contact { name: r.get(0)?, address: r.get(1)?, source: if r.get::<_, i64>(2)? > 0 { "mail" } else { "contacts" } })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1620,6 +1621,17 @@ pub fn has_conversation(conn: &Connection, account_id: i64, conversation_id: &st
         params![account_id, conversation_id],
         |r| r.get(0),
     )?)
+}
+
+/// The newest message a conversation shows when it's opened from `from` (`get_thread`).
+#[cfg(desktop)]
+pub fn newest_message(conn: &Connection, account_id: i64, conversation_id: &str, from: Option<Mailbox>) -> Result<Option<i64>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND (f.role IS ?3 OR NOT {HIDDEN_ROLES})
+         ORDER BY m.received_at DESC, m.id DESC LIMIT 1"
+    ))?;
+    Ok(stmt.query_row(params![account_id, conversation_id, from.and_then(Mailbox::hidden_role)], |r| r.get(0)).optional()?)
 }
 
 /// The server id of the message a reply or forward answers. None if it's gone, or if the id
@@ -2693,7 +2705,7 @@ mod tests {
             for i in 0..3 {
                 upsert_message(c, a, junk, &from(&format!("j{i}"), "sales@scam.example"))?;
             }
-            let found = |p: &str| suggest_contacts(c, p, 8).unwrap().into_iter().map(|x| x.address).collect::<Vec<_>>();
+            let found = |p: &str| suggest_contacts(c, p, 8, None).unwrap().into_iter().map(|x| x.address).collect::<Vec<_>>();
             assert_eq!(found("sam"), ["sam@contoso.com"]);
             assert!(found("scam").is_empty());
             Ok(())
@@ -2709,7 +2721,7 @@ mod tests {
             upsert_message(c, a, inbox, &from)?;
             let saved = |list: &[(&str, Option<&str>)]| replace_saved_contacts(c, a, &list.iter().map(|(x, n)| (x.to_string(), n.map(String::from))).collect::<Vec<_>>());
             saved(&[("abby@home.com", Some("Abby Samson")), ("sam@contoso.com", Some("Sammy from work")), ("abby@home.com", None)])?;
-            let found = |p: &str| suggest_contacts(c, p, 8).unwrap().into_iter().map(|x| (x.name.unwrap(), x.address, x.source)).collect::<Vec<_>>();
+            let found = |p: &str| suggest_contacts(c, p, 8, None).unwrap().into_iter().map(|x| (x.name.unwrap(), x.address, x.source)).collect::<Vec<_>>();
             assert_eq!(found("sam"), [("Sam Carter".into(), "sam@contoso.com".into(), "mail"), ("Abby Samson".into(), "abby@home.com".into(), "contacts")]);
             // By the name you saved them under, too.
             assert_eq!(found("from work"), [("Sammy from work".into(), "sam@contoso.com".into(), "contacts")]);
