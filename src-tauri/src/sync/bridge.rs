@@ -107,14 +107,21 @@ impl Client<'_> {
         serde_json::from_str(&text).map_err(|e| CallError::Other(e.into()))
     }
 
+    /// Adds records to a log of this PC's own, and starts it with the first. `bridge`: whose keys it's for.
+    pub async fn append<E: Serialize>(&self, log: &str, bridge: &str, entries: &[E]) -> CallResult<()> {
+        let body = serde_json::to_vec(&json!({ "bridge": bridge, "entries": entries })).map_err(|e| CallError::Other(e.into()))?;
+        let req = self.http.put(self.url(&format!("v1/logs/{log}"))).header("content-type", "application/json").body(body).timeout(LARGE);
+        self.send(req).await.map(drop)
+    }
+
     /// Puts proofs in the place of records, and deletes the files that go with them.
     pub async fn remove_records(&self, log: &str, entries: &[Value], files: &[String]) -> CallResult<()> {
         self.call(Method::POST, &format!("v1/logs/{log}/remove"), &[], Some(&json!({ "entries": entries, "files": files }))).await
     }
 
-    /// A piece of a file on its way to the bridge.
-    pub async fn put_piece(&self, file: &str, n: u64, data: Vec<u8>) -> CallResult<()> {
-        let req = self.http.put(self.url(&format!("v1/files/{file}/{n}"))).header("content-type", "application/octet-stream").body(data).timeout(LARGE);
+    /// A piece of a file: on its way to the bridge, or for good if it belongs to a log of this PC's.
+    pub async fn put_piece(&self, file: &str, n: u64, data: Vec<u8>, log: Option<&str>) -> CallResult<()> {
+        let req = self.http.put(self.url(&format!("v1/files/{file}/{n}"))).query(&log.map(|l| [("log", l)]).unwrap_or_default()).header("content-type", "application/octet-stream").body(data).timeout(LARGE);
         self.send(req).await.map(drop)
     }
 

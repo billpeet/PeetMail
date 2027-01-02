@@ -24,6 +24,17 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 
 **If a PC is already linked itself,** it stays that way until you choose **Use your chat bridge**, under your number in its chat list. It keeps the messages it has, and your phone stops listing it. If the bridge isn't linked to your phone yet, you scan a code for it first, which takes one more place among your linked devices for a moment. WhatsApp allows four, so if they're all taken, unlink one PC on your phone first. That PC goes on through the bridge by itself once that's linked, and keeps its messages. PeetMail waits with this until the PC has everything that was sent to it, so let it connect first. If your phone still lists that PC afterwards, unlink it there.
 
+## Older WhatsApp messages
+
+WhatsApp only sends a new linked device the messages of recent months. A PC that was linked for longer has older ones, and can add them for your other PCs.
+
+1. Let the PC that's had WhatsApp the longest use your chat bridge, as above.
+2. Under your number in its chat list, choose **Add this PC's older messages**. That shows up some ten minutes after your bridge has got your phone's messages, if this PC has more than a few that it didn't get. It's under **Settings → Chat bridge** too, which shows how far it is.
+
+They go to your sync server encrypted, like all your messages, with the pictures this PC has. It can take a while if there are many. You can go on using PeetMail, and if you close it, it carries on the next time. Your other PCs get them once they're all there. They show up as read, and chats that only have old messages are under **Done**. **Stop** leaves it at what's been added so far.
+
+If another PC has messages that the first one didn't, you can add those as well. Videos, voice messages and documents aren't added: they still come from WhatsApp, for as long as it has them.
+
 ## What's different with a bridge
 
 - What you send, change, react to, delete or read on one PC shows on the others. Done, snoozed and muted chats are still each PC's own.

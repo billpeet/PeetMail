@@ -179,6 +179,9 @@ pub struct PastMessage {
     pub message: wa::WebMessageInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Pic>,
+    /// It says something else than it did at first. Only known of what a PC kept.
+    #[serde(default, skip_serializing_if = "no")]
+    pub edited: bool,
 }
 
 /// A chat in the phone's history, or a part of one.
@@ -210,7 +213,7 @@ impl Past {
         let one = |m: wa::HistorySyncMsg| {
             let w = m.message.into_option()?;
             let picture = w.message.as_option().and_then(Pic::of);
-            Some(PastMessage { chat: chat.clone(), id: w.key.as_option()?.id.clone()?, message: w, picture })
+            Some(PastMessage { chat: chat.clone(), id: w.key.as_option()?.id.clone()?, message: w, picture, edited: false })
         };
         let messages = std::mem::take(&mut c.messages).into_iter().filter_map(one).collect();
         Self { chat: chat.clone(), conversation: c, messages }
@@ -455,6 +458,7 @@ mod tests {
                             id: "A".into(),
                             message: built!(wa::WebMessageInfo { key: MessageField::some(built!(wa::MessageKey { id: Some("A".into()) })), message: MessageField::some(text("hi")), message_timestamp: Some(5) }),
                             picture: None,
+                            edited: false,
                         }],
                     }),
                     more: false,
@@ -509,7 +513,7 @@ mod tests {
     fn a_picture_can_be_asked_for_by_the_message_as_it_came() {
         let image = built!(wa::Message { image_message: MessageField::some(built!(wa::message::ImageMessage { width: Some(7) })) });
         let w = built!(wa::WebMessageInfo { message: MessageField::some(image.clone()) });
-        let past = serde_json::to_value(PastMessage { chat: "c".into(), id: "A".into(), message: w, picture: None }).unwrap();
+        let past = serde_json::to_value(PastMessage { chat: "c".into(), id: "A".into(), message: w, picture: None, edited: false }).unwrap();
         let wanted = |v: Value| serde_json::from_value::<Wanted>(v).unwrap().message();
         assert_eq!(wanted(json!({ "message": past["message"], "id": "A", "past": true })), Some(image.clone()));
         assert_eq!(wanted(serde_json::to_value(Wanted::new(&image, "A")).unwrap()), Some(image));

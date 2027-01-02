@@ -28,6 +28,7 @@ import {
   type Chat,
   type ChatAccount,
   type ChatKey,
+  type Older,
   type ChatListing,
   type ChatMessage,
   type Draft,
@@ -86,8 +87,12 @@ class ChatStore {
   /** An account that could go on through the chat bridge: the user is asked, and then it does. */
   moving = $state<AccountId | null>(null);
   movingNow = $state(false);
+  /** Messages this PC has that could go to the user's others (docs/user/chat-bridge.md). */
+  older = $state.raw<Older[]>([]);
+  /** The account whose older messages the user is asked about. */
+  adding = $state<AccountId | null>(null);
   toast = $state<{ text: string; undo?: boolean; error?: boolean } | null>(null);
-  overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "bridge" | "delete" | null>(null);
+  overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "bridge" | "older" | "delete" | null>(null);
   /** Services a phone can be linked for, and the one the dialog is about. */
   linkable = $state<Provider[]>([]);
   linkFor = $state<Provider>("whatsapp");
@@ -383,6 +388,24 @@ class ChatStore {
   /** The phone was linked to the bridge, and this PC goes on as it was all the same. */
   staysOff(why: string) {
     this.#fail(why);
+  }
+
+  askOlder(id: AccountId) {
+    this.adding = id;
+    this.overlay = "older";
+  }
+
+  /** Adds this PC's older messages for the others, or doesn't and won't ask again. */
+  async answerOlder(what: "add" | "decline") {
+    const id = this.adding;
+    this.overlay = this.adding = null;
+    if (id === null) return;
+    try {
+      await bridgeApi.olderDo(id, what);
+      this.show({ text: what === "add" ? "Adding them for your other PCs. Settings → Chat bridge shows how far it is" : "You can still add them under Settings → Chat bridge" });
+    } catch (e) {
+      this.#fail(String(e));
+    }
   }
 
   askBridge(id: AccountId) {

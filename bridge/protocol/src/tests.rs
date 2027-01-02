@@ -890,6 +890,15 @@ fn what_came_before_a_bridge_was_lost_can_still_be_read() {
     let mut tail = pc.keys.log().unwrap();
     pc.keys.write(&mut tail, &says("x")).unwrap();
     assert_eq!(pc.keys.read_unclosed(&tail.log, &Mark::default(), &tail.waiting()[0]), Err(Error::NotClosed));
+    assert!(pc.keys.goes_on(&tail) && pc.keys.by_pc(&tail.log) && pc.keys.finished(&tail.log).is_none());
+    // Other keys: what there is of it can still be finished, and the rest goes in another.
+    pair(&mut pc);
+    assert!(!pc.keys.goes_on(&tail) && pc.keys.goes_on(&pc.keys.log().unwrap()));
+    pc.keys.close(tail.end());
+    assert_eq!(pc.keys.finished(&tail.log), Some(1));
+    // One of a bridge's that's closed isn't a PC's, whatever the server says.
+    assert!(!pc.keys.by_pc(&old.tail.log) && pc.keys.finished(&old.tail.log).is_none());
+    assert_eq!(read_all(&pc.keys, &tail.log, tail.waiting()).unwrap().0, [says("x")]);
 }
 
 #[test]

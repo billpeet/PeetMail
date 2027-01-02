@@ -2,6 +2,7 @@
 // Graph's id_tokens (its discovery document and keys). Each test gets its own server and
 // database.
 
+import { DatabaseSync } from "node:sqlite";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -43,6 +44,8 @@ export type SyncServer = {
   log: () => string;
   /** Stops it and starts it again on the same database, running `down` in between. */
   restart: (down?: () => Promise<void> | void) => Promise<void>;
+  /** Copies its database, which has to have been closed by then. Returns what puts that back. */
+  backup: () => Promise<() => Promise<void>>;
   close: () => Promise<void>;
 };
 
@@ -134,6 +137,21 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
       await stop();
       await down?.();
       await start();
+    },
+    backup: async () => {
+      await stop();
+      // It was killed: what's only in the WAL yet has to go in as well.
+      const db = new DatabaseSync(dbPath);
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.close();
+      const copy = readFileSync(dbPath);
+      await start();
+      return async () => {
+        await stop();
+        for (const end of ["-wal", "-shm"]) await rm(dbPath + end, { force: true });
+        writeFileSync(dbPath, copy);
+        await start();
+      };
     },
     close: async () => {
       await stop();

@@ -829,6 +829,10 @@ pub fn run() {
             #[cfg(desktop)]
             chat::bridge::chat_bridge_use,
             #[cfg(desktop)]
+            chat::bridge::chat_bridge_older,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_older_do,
+            #[cfg(desktop)]
             chat::chat_link,
             #[cfg(desktop)]
             chat::chat_link_cancel,

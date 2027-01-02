@@ -4,7 +4,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { chat } from "#lib/chat.svelte.js";
-  import { fromKey, REACTIONS, serviceOf, SERVICES, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Provider, type Sent } from "#lib/chat.js";
+  import { bridgeApi, fromKey, olderCount, REACTIONS, serviceOf, SERVICES, type AccountId, type LinkEvent, type LiveChange, type LiveStatus, type Older, type Provider, type Sent } from "#lib/chat.js";
   import { keymap, type Binding } from "#lib/keys.svelte.js";
   import ChatList from "#lib/components/chat/ChatList.svelte";
   import ChatThread from "#lib/components/chat/ChatThread.svelte";
@@ -27,11 +27,13 @@
 
   const snoozing = $derived(chat.chats.find((c) => c.key === chat.snoozing) ?? null);
   const moving = $derived(chat.accounts?.find((a) => a.id === chat.moving) ?? null);
+  const older = $derived(chat.older.find((o) => o.accountId === chat.adding) ?? null);
   const unlinking = $derived(chat.accounts?.find((a) => a.id === chat.unlinking) ?? null);
 
   const base = () => chat.connected.length > 0 && chat.overlay === null;
   const phones = (p: Provider) => chat.connected.filter((a) => a.provider === p);
   const bridgeable = () => chat.accounts?.filter((a) => a.bridgeable) ?? [];
+  const offering = () => chat.older.filter((o) => o.state !== "adding" && o.messages + o.pictures > 0);
   const inChat = () => base() && !!chat.open;
   const onChat = () => base() && !!chat.current;
   const onMessage = () => inChat() && !!chat.target;
@@ -61,10 +63,14 @@
       listen<LinkEvent>("chat-link", (e) => chat.linked(e.payload)),
       listen("chat-bridge", () => chat.lookLinkable()),
       listen<string>("chat-bridge-stays", (e) => chat.staysOff(e.payload)),
+      listen<Older[]>("chat-bridge-older", (e) => (chat.older = e.payload)),
       listen("chat-wanted", () => chat.showWanted()),
       listen("chat-accounts", () => chat.accountsChanged()),
     ]);
-    listening.finally(() => chat.init());
+    listening.finally(() => {
+      chat.init();
+      bridgeApi.older().then((o) => (chat.older = o), () => {});
+    });
     const unregister = keymap.register([
       { id: "chat.down", keys: "j", label: "Next chat", group: "Chats", when: base, run: () => chat.moveCursor(1) },
       { id: "chat.up", keys: "k", label: "Previous chat", group: "Chats", when: base, run: () => chat.moveCursor(-1) },
@@ -88,6 +94,7 @@
         { id: `chat.${p}.unlink`, keys: "", label: `Unlink this ${SERVICES[p].name} phone`, group: "Chats", when: () => base() && phones(p).length === 1, run: () => chat.askUnlink(phones(p)[0].id) },
       ]),
       { id: "chat.bridge", keys: "", label: "Use your chat bridge on this PC", group: "Chats", when: () => base() && bridgeable().length === 1, run: () => chat.askBridge(bridgeable()[0].id) },
+      { id: "chat.older", keys: "", label: "Add this PC's older WhatsApp messages for your other PCs", group: "Chats", when: () => base() && offering().length === 1, run: () => chat.askOlder(offering()[0].accountId) },
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
 
       { id: "chat.write", keys: "r", label: "Write a message", group: "Messages", when: inChat, run: () => input?.focus() },
@@ -179,6 +186,13 @@
   <Ask testid="chat-ask-bridge" title="Use your chat bridge for {moving.name}?" action={chat.movingNow ? "Changing over…" : "Use the bridge"} busy={chat.movingNow} onyes={() => chat.useBridge()}>
     <p>This PC gets its {SERVICES[moving.provider].name} messages through your chat bridge from now on, as your other PCs do. It keeps the messages it has, and your phone stops listing it as a linked device.</p>
     <p>If your bridge isn't linked to this phone yet, you scan a code for it first.</p>
+  </Ask>
+{/if}
+{#if chat.overlay === "older" && older}
+  <Ask testid="chat-ask-older" title="Add this PC's older messages?" action="Add them" onyes={() => chat.answerOlder("add")}>
+    <p>This PC has <strong>{olderCount(older)}</strong> from WhatsApp that aren't on your sync server, mostly from before your chat bridge was linked. Your other PCs may not have them. This one can add them, encrypted.</p>
+    <p>Do this on the PC that's had WhatsApp the longest. Another one then only adds what's still missing.</p>
+    <button data-testid="chat-ask-older-never" onclick={() => chat.answerOlder("decline")} class="text-ink-500 underline hover:text-ink-100">Don't ask again on this PC</button>
   </Ask>
 {/if}
 {#if chat.overlay === "help"}

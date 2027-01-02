@@ -458,6 +458,24 @@ impl ChatKeys {
         tail.write(record, &set.log.public(), &set.command)
     }
 
+    /// Whether one of the PCs wrote this log, as its key says: the server may say something else.
+    pub fn by_pc(&self, log: &LogId) -> bool {
+        matches!(self.writer(log), Ok((_, _, false)))
+    }
+
+    /// The last number of a log that one of the PCs wrote, once that PC has said where it ends. Nobody
+    /// reads it before that.
+    pub fn finished(&self, log: &LogId) -> Option<u64> {
+        let end = self.ends.iter().find(|e| e.log == *log && !e.by_bridge)?;
+        self.by_pc(log).then_some(end.at.seq)
+    }
+
+    /// Whether a log of this PC's goes by the keys in use. Somebody may have those from before: what
+    /// was written with them can be finished, and the rest belongs in another.
+    pub fn goes_on(&self, tail: &Tail) -> bool {
+        self.current().is_ok_and(|s| tail.log.by().is_ok_and(|by| by == s.command.public().id()))
+    }
+
     /// Takes the place of an entry whose message is gone. `Away` for a log of a bridge that
     /// hasn't been heard yet: nobody would believe it, and the record would be gone.
     pub fn remove(&self, log: &LogId, entry: &Entry) -> Result<Entry> {

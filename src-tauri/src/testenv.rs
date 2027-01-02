@@ -13,6 +13,7 @@
 //! | PEETMAIL_GOOGLE_AUTH_URL      | Google OAuth base (serves /authorize and /token)         |
 //! | PEETMAIL_SIGNAL_ADDR          | host:port of a stand-in for the Signal program (tests/harness/fake-signal.ts), so nothing reaches the real Signal |
 //! | PEETMAIL_WHATSAPP_URL         | A stand-in for WhatsApp (tests/harness/fake-whatsapp.ts), so nothing reaches the real one |
+//! | PEETMAIL_CHAT_SETTLE_SECS     | How long the phone's history has to be quiet before a PC counts what the chat bridge lacks (default 600) |
 //! | PEETMAIL_AUTH_AUTOFOLLOW=1    | Follow the authorize URL with reqwest, not a browser     |
 //! | PEETMAIL_SYNC_INTERVAL_SECS   | Background sync interval (default 60)                    |
 //! | PEETMAIL_DELTA_LIMIT          | Messages a fresh folder listing may be cut off at (default 4500) |

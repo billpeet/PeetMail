@@ -2,8 +2,9 @@
 //! records a message came in.
 
 use peetmail_bridge_protocol::file::StoredFile;
-use peetmail_bridge_protocol::log::{LogId, Mark};
+use peetmail_bridge_protocol::log::{LogId, Mark, Tail};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::chat::kept::canon;
@@ -13,7 +14,7 @@ use crate::chat::whatsapp;
 use crate::error::Result;
 
 /// What a message goes by, as a record names it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Named {
     /// Signal: who sent it, and when.
     By { from: String, at: i64 },
@@ -23,7 +24,7 @@ pub enum Named {
 }
 
 /// Who a message is from, as far as a record about it says.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum From {
     Me,
     Them(String),
@@ -31,7 +32,7 @@ pub enum From {
 }
 
 /// A message a record is about.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct About {
     pub of: Named,
     /// It's the message, and not something that was done to it.
@@ -39,7 +40,7 @@ pub struct About {
 }
 
 /// What a record that has been dealt with leaves to remember.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Noted {
     pub seq: u64,
     pub about: Option<About>,
@@ -96,6 +97,37 @@ pub struct Gone {
     pub file: Option<String>,
 }
 
+/// A log of this PC's own that it's writing, or has written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upload {
+    /// "adding", "ending", "done" or "declined".
+    pub state: String,
+    pub tail: Option<Tail>,
+    pub total: u32,
+    pub sent: u32,
+}
+
+/// Remembers which record each message is in.
+fn note(c: &Connection, log: &LogId, acct: &str, noted: &[Noted]) -> Result<()> {
+    let mut put = c.prepare_cached("INSERT OR REPLACE INTO bridge_records (log, seq, acct, chat_id, message_id, itself, file, sender) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+    for n in noted {
+        let Some(a) = &n.about else { continue };
+        let (chat, from, id) = match &a.of {
+            Named::By { from, at } => (String::new(), String::new(), id_of(&author(c, acct, from)?, *at)),
+            Named::In { chat, from, id } => {
+                let from = match from {
+                    From::Me => c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?.unwrap_or_default(),
+                    From::Them(who) => canon(c, acct, who)?,
+                    From::Unsaid => String::new(),
+                };
+                (canon(c, acct, chat)?, from, id.clone())
+            }
+        };
+        put.execute(params![log.as_str(), n.seq as i64, acct, chat, id, a.itself, n.file, from])?;
+    }
+    Ok(())
+}
+
 fn json<T: serde::Serialize>(v: &T) -> Result<String> {
     Ok(serde_json::to_string(v)?)
 }
@@ -123,7 +155,7 @@ impl Store {
             return Ok(());
         }
         self.with(|c| {
-            c.execute_batch("UPDATE links SET bridge = NULL; DELETE FROM bridges; DELETE FROM bridge_logs; DELETE FROM bridge_records; DELETE FROM bridge_pictures;")?;
+            c.execute_batch("UPDATE links SET bridge = NULL; DELETE FROM bridges; DELETE FROM bridge_logs; DELETE FROM bridge_records; DELETE FROM bridge_pictures; DELETE FROM bridge_uploads;")?;
             Ok(())
         })
     }
@@ -188,22 +220,7 @@ impl Store {
             let sql = "SELECT acct FROM bridge_logs b WHERE log = ?1 AND NOT ignored AND EXISTS (SELECT 1 FROM links l WHERE l.acct = b.acct AND l.bridge IS NOT NULL)";
             let acct: Option<String> = tx.query_row(sql, [log.as_str()], |r| r.get(0)).optional()?.flatten();
             if let Some(acct) = &acct {
-                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO bridge_records (log, seq, acct, chat_id, message_id, itself, file, sender) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
-                for n in noted {
-                    let Some(a) = &n.about else { continue };
-                    let (chat, from, id) = match &a.of {
-                        Named::By { from, at } => (String::new(), String::new(), id_of(&author(&tx, acct, from)?, *at)),
-                        Named::In { chat, from, id } => {
-                            let from = match from {
-                                From::Me => tx.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?.unwrap_or_default(),
-                                From::Them(who) => canon(&tx, acct, who)?,
-                                From::Unsaid => String::new(),
-                            };
-                            (canon(&tx, acct, chat)?, from, id.clone())
-                        }
-                    };
-                    put.execute(params![log.as_str(), n.seq as i64, acct, chat, id, a.itself, n.file, from])?;
-                }
+                note(&tx, log, acct, noted)?;
             }
             tx.prepare_cached("UPDATE bridge_logs SET mark = ?2 WHERE log = ?1")?.execute(params![log.as_str(), json(mark)?])?;
             tx.commit()?;
@@ -265,7 +282,8 @@ impl Store {
                                 WHERE EXISTS (SELECT 1 FROM gone g WHERE g.acct = n.acct AND g.message_id = n.id AND g.chat_id = n.chat AND (g.sender = n.whose
                                                 OR (n.whose = '' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.chat_id = n.chat AND m.id = n.id AND m.raw IS NOT x''))))
                                    OR EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id AND m.raw = x'' AND n.chat IN ('', m.chat_id) AND n.whose IN ('', m.sender))
-                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id AND n.chat IN ('', d.chat_id)))
+                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.chat_id = n.chat AND d.message_id = n.id)
+                                   OR (n.chat = '' AND EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id)))
                  SELECT n.log, n.seq, n.file FROM named n JOIN lost l ON l.acct = n.acct AND l.chat = n.chat AND l.whose = n.whose AND l.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
             )?;
             let row = |r: &rusqlite::Row| Ok(Gone { log: r.get(0)?, seq: r.get::<_, i64>(1)? as u64, file: r.get(2)? });
@@ -279,6 +297,107 @@ impl Store {
             for g in gone {
                 tx.execute("DELETE FROM bridge_records WHERE log = ?1 AND seq = ?2", params![g.log, g.seq as i64])?;
             }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    // ---------- older messages, for the other PCs ----------
+
+    /// Something out of the phone's history was in a log, or that the phone was linked.
+    pub fn log_history(&self, log: &LogId, at: i64) -> Result<()> {
+        self.with(|c| {
+            c.prepare_cached("UPDATE bridge_logs SET history_at = MAX(COALESCE(history_at, 0), ?2) WHERE log = ?1")?.execute(params![log.as_str(), at])?;
+            Ok(())
+        })
+    }
+
+    /// When that was last, for an account.
+    pub fn history_at(&self, acct: &str) -> Result<Option<i64>> {
+        self.with(|c| Ok(c.query_row("SELECT MAX(history_at) FROM bridge_logs WHERE acct = ?1", [acct], |r| r.get(0))?))
+    }
+
+    pub fn upload(&self, acct: &str) -> Result<Option<Upload>> {
+        self.with(|c| {
+            let row = c.query_row("SELECT state, tail, total, sent FROM bridge_uploads WHERE acct = ?1", [acct], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?, r.get(3)?))).optional()?;
+            let Some((state, tail, total, sent)) = row else { return Ok(None) };
+            Ok(Some(Upload { state, tail: tail.map(|t| serde_json::from_str(&t)).transpose()?, total, sent }))
+        })
+    }
+
+    /// The user wants it, or not. Nothing changes while it's being done.
+    pub fn set_upload(&self, acct: &str, state: &str, total: u32) -> Result<()> {
+        self.with_care(|c| {
+            c.execute("INSERT INTO bridge_uploads (acct, state, total) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET state = excluded.state, total = excluded.total, sent = 0 WHERE state NOT IN ('adding', 'ending')", params![acct, state, total])?;
+            Ok(())
+        })
+    }
+
+    /// What's been added so far is all. False when nothing was being added.
+    pub fn end_upload(&self, acct: &str) -> Result<bool> {
+        self.with_care(|c| Ok(c.execute("UPDATE bridge_uploads SET state = 'ending' WHERE acct = ?1 AND state = 'adding'", [acct])? > 0))
+    }
+
+    /// Records are about to go to the server. False when the account went meanwhile.
+    pub fn upload_wrote(&self, acct: &str, tail: &Tail, noted: &[Noted]) -> Result<bool> {
+        self.with_care(|c| Ok(c.execute("UPDATE bridge_uploads SET tail = ?2, noted = ?3 WHERE acct = ?1", params![acct, json(tail)?, json(&noted)?])? > 0))
+    }
+
+    /// They're there. Only from now on can they be removed: a message may have gone since.
+    pub fn upload_stored(&self, acct: &str, tail: &Tail) -> Result<()> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let noted: Option<String> = tx.query_row("SELECT noted FROM bridge_uploads WHERE acct = ?1", [acct], |r| r.get(0)).optional()?;
+            let noted: Vec<Noted> = noted.map(|n| serde_json::from_str(&n)).transpose()?.unwrap_or_default();
+            note(&tx, &tail.log, acct, &noted)?;
+            let count = noted.iter().filter(|n| n.about.is_some()).count();
+            tx.execute("UPDATE bridge_uploads SET tail = ?2, noted = '[]', sent = sent + ?3 WHERE acct = ?1", params![acct, json(tail)?, count as i64])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The server has lost a log of this PC's, or the end of it. What's in it goes in another. The records
+    /// are still remembered: any that are there have to be removed with their messages.
+    pub fn upload_lost(&self, acct: &str, log: &LogId) -> Result<()> {
+        self.with_care(|c| {
+            let tx = c.transaction()?;
+            tx.execute("DELETE FROM bridge_pictures WHERE acct = ?1 AND file ->> '$.id' IN (SELECT file FROM bridge_records WHERE log = ?2)", [acct, log.as_str()])?;
+            tx.execute("UPDATE bridge_records SET itself = 0 WHERE log = ?1", [log.as_str()])?;
+            tx.execute("DELETE FROM bridge_logs WHERE log = ?1 AND mine", [log.as_str()])?;
+            // One that the user had stopped stays so.
+            tx.execute(
+                "UPDATE bridge_uploads SET state = CASE state WHEN 'done' THEN 'adding' WHEN 'ending' THEN 'done' ELSE state END, tail = NULL, noted = '[]', sent = 0 WHERE acct = ?1",
+                [acct],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The logs this PC has finished, and how far they go.
+    pub fn own_logs(&self, acct: &str) -> Result<Vec<(LogId, u64)>> {
+        self.with(|c| {
+            let mut q = c.prepare_cached("SELECT log, mark FROM bridge_logs WHERE acct = ?1 AND mine AND NOT ignored")?;
+            let rows = q.query_map([acct], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().map(|(log, mark)| Ok((serde_json::from_value(log.into())?, serde_json::from_str::<Mark>(&mark)?.seq))).collect()
+        })
+    }
+
+    pub fn upload_total(&self, acct: &str, total: u32) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE bridge_uploads SET total = ?2 WHERE acct = ?1", params![acct, total])?;
+            Ok(())
+        })
+    }
+
+    /// That log is finished. This PC has all that's in it. `over`: there's nothing more to add.
+    pub fn upload_finished(&self, acct: &str, bridge: &str, log: &LogId, mark: &Mark, over: bool) -> Result<()> {
+        self.log_of(bridge, log, acct)?;
+        self.with_care(|c| {
+            let tx = c.transaction()?;
+            tx.execute("UPDATE bridge_logs SET mark = ?2, mine = 1 WHERE log = ?1", params![log.as_str(), json(mark)?])?;
+            tx.execute("UPDATE bridge_uploads SET tail = NULL, noted = '[]', state = CASE WHEN ?2 THEN 'done' ELSE state END WHERE acct = ?1", params![acct, over])?;
             tx.commit()?;
             Ok(())
         })
