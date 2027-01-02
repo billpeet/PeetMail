@@ -1,6 +1,6 @@
 # Agents
 
-Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". If you let them, they can sort your mail and write drafts too: "archive the newsletters", "draft a reply saying Tuesday works". It's off until you turn it on. Agents can't send anything.
+Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". If you let them, they can sort your mail and write drafts too: "archive the newsletters", "draft a reply saying Tuesday works". It's off until you turn it on. Nothing an agent writes is sent unless you approve it.
 
 This works on Windows and Linux, for agents that run on the same computer as PeetMail.
 
@@ -41,7 +41,7 @@ With **Let them sort your mail and write drafts** on, an agent can, in the accou
 - write drafts, change them and discard them. They're in your Drafts for you to look over and send, with your signature. They go to your Drafts at Outlook or Gmail too, and in a shared mailbox others can read them there. The draft you're writing in yourself is left alone, and so is one you started in Outlook when it comes to discarding it, as that couldn't be undone whole.
 - put a chat in Done, snooze it, or put it back in the inbox. That's only in PeetMail, and nobody is told.
 
-An agent can't send anything, delete anything for good, block anyone or unsubscribe you.
+An agent can't delete anything for good, block anyone or unsubscribe you. To send something, it has to ask you.
 
 PeetMail doesn't ask you first, so tell your agent if you want it to. What it does shows in PeetMail as it happens, with **Undo**. Later you find it under **Settings → Agents**, for 30 days and also after a restart.
 
@@ -49,6 +49,25 @@ PeetMail doesn't ask you first, so tell your agent if you want it to. What it do
 - `z` is for what you did yourself. It never undoes something an agent did.
 - If new mail came in a conversation after the agent looked at it, PeetMail refuses to change it until the agent has read that too.
 - Marking mail as read can send the sender a read receipt, if they asked for one. Deleting mail that's unread can too. Undo can't take that back.
+
+## When an agent wants to send something
+
+With that switch on, an agent can also ask you to send a draft. A bar at the top of PeetMail says so, and a notification if you're doing something else. Press `g` then `r`, or click **Look at it**, to see the whole message: who it goes to, the text, the files, and the message it answers or passes on.
+
+- **Send** (`Ctrl+Enter`) sends it. You can still take it back for as long as **Undo** shows, like any other message.
+- **Edit** (`e`) opens it as a draft, for you to finish and send yourself.
+- **Don't send** (`x`) keeps it in your Drafts.
+- `Esc` leaves it for later.
+
+What you see is exactly what goes. If the draft changes while you look at it, **Send** stops working until you've seen the new one. PeetMail points out:
+
+- addresses you haven't written to before, as far as the mail on this PC goes
+- people in a reply who weren't on the message it answers
+- characters that don't show or turn text around, text that's hidden, and long gaps that could keep you from scrolling on
+
+An agent can't approve its own messages. Like everything here, that isn't a lock: a program that runs as you could click for you.
+
+At most 10 messages wait at once. If you untick the account, turn agents off or quit PeetMail, they don't wait any more, and the drafts stay. An agent can't send a chat message or ask you to.
 
 ## Turning it off
 

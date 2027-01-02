@@ -217,6 +217,12 @@ impl Access {
         found.filter(|d| self.allows_mail(d.account_id) && !d.hidden).map(|d| d.id).ok_or_else(|| not_found("draft"))
     }
 
+    /// Something the user was asked to send, from an account agents may still use.
+    pub fn request(&self, state: &AppState, id: &ids::Asked) -> Opened<String> {
+        let id = id.open(self);
+        state.requests.account(id, self).filter(|a| self.allows_mail(*a)).map(|_| id.to_string()).ok_or_else(|| not_found("request"))
+    }
+
     /// Every chat account, or the one that's named.
     pub fn chats(&self, one: Option<&ids::ChatAccount>) -> Opened<Vec<ChatAccount>> {
         let Some(one) = one else { return Ok(self.chats.clone()) };

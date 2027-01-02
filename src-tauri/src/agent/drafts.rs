@@ -170,7 +170,7 @@ fn saved(c: &Connection, id: i64) -> Opened<DraftRow> {
 }
 
 /// The draft an agent named, as it saw it.
-fn as_seen(state: &AppState, tx: &Connection, access: &Access, id: &ids::Draft, version: i64) -> Opened<DraftRow> {
+pub fn as_seen(state: &AppState, tx: &Connection, access: &Access, id: &ids::Draft, version: i64) -> Opened<DraftRow> {
     let row = saved(tx, access.draft(tx, id)?)?;
     if is_open(state, row.id) {
         return Err(Failure::new(Code::Changed, "The user is writing in that draft just now. Nothing was changed. Ask them to close it first."));
@@ -181,7 +181,8 @@ fn as_seen(state: &AppState, tx: &Connection, access: &Access, id: &ids::Draft, 
     Ok(row)
 }
 
-fn is_open(state: &AppState, id: i64) -> bool {
+/// You're writing in it just now.
+pub fn is_open(state: &AppState, id: i64) -> bool {
     *state.writing.lock().unwrap_or_else(|e| e.into_inner()) == Some(id)
 }
 
@@ -245,6 +246,7 @@ fn done(core: &Core, access: &Access, made: &steps::Made, draft: Option<Value>) 
     outbox::kick(core);
     let _ = core.emit(EVENT_DRAFTS_CHANGED, ());
     steps::tell(core, Some(made));
+    super::requests::settle(core);
     let mut out = json!({ "step": format!("step:{}", made.id), "did": made.label, "changed": 1 });
     // So that it can be shown to the user without asking for it. Unless agents may not see it any
     // more: it has been done all the same, and the answer says so.

@@ -20,6 +20,8 @@ const FILE: &str = "agents.json";
 const START: Duration = Duration::from_secs(30);
 /// How long it gets to answer. Agents' shells give up on a command after two minutes.
 const PATIENCE: Duration = Duration::from_secs(80);
+/// On top of how long it lets an agent wait for the user.
+const AFTER_WAIT: Duration = Duration::from_secs(10);
 
 /// What PeetMail leaves in its data folder for `peetmail-cli`. It stays there when PeetMail quits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,7 +63,7 @@ pub fn ask(data: &Path, request: &Request) -> Result<Value, Failure> {
     // On a thread of its own: a pipe on Windows can't be read with a time limit.
     let (done, answer) = mpsc::channel();
     std::thread::spawn(move || done.send(exchange(stream, &line)));
-    let line = match answer.recv_timeout(PATIENCE) {
+    let line = match answer.recv_timeout(if request.waits() { crate::WAIT + AFTER_WAIT } else { PATIENCE }) {
         Ok(Ok(line)) if !line.is_empty() => line,
         // It hung up: agent access was turned off, or PeetMail quit.
         Ok(Ok(_)) => return Err(if Left::read(data).is_some_and(|l| l.on) { Failure::new(Code::NotRunning, "PeetMail stopped before it answered.") } else { off(data) }),

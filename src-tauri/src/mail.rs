@@ -916,19 +916,27 @@ fn remote_of(state: &AppState, message_id: i64) -> Result<(i64, String)> {
 
 /// Non-inline attachments of a message.
 pub async fn list_attachments(state: &AppState, message_id: i64) -> Result<Vec<Attachment>> {
+    Ok(forwarded_files(state, message_id).await?.into_iter().filter(|(_, inline)| !inline).map(|(a, _)| a).collect())
+}
+
+/// What goes along when a message is forwarded, and whether each is a picture for its text.
+/// Gmail's are only sent if the text shows them, so those aren't among these.
+pub async fn forwarded_files(state: &AppState, message_id: i64) -> Result<Vec<(Attachment, bool)>> {
     let (account_id, remote_id) = remote_of(state, message_id)?;
     if is_google(state, account_id)? {
-        return crate::gmail::list_attachments(state, account_id, &remote_id).await;
+        return Ok(crate::gmail::list_attachments(state, account_id, &remote_id).await?.into_iter().map(|a| (a, false)).collect());
     }
     let all = crate::graph_send::attachments(state, account_id, &format!("{}/me/messages/{remote_id}", graph::base()), "id,name,contentType,size,isInline").await?;
     Ok(all
         .iter()
-        .filter(|a| !a["isInline"].as_bool().unwrap_or(false))
-        .map(|a| Attachment {
-            id: a["id"].as_str().unwrap_or_default().into(),
-            name: a["name"].as_str().unwrap_or("attachment").into(),
-            content_type: a["contentType"].as_str().unwrap_or_default().into(),
-            size: a["size"].as_i64().unwrap_or(0),
+        .map(|a| {
+            let file = Attachment {
+                id: a["id"].as_str().unwrap_or_default().into(),
+                name: a["name"].as_str().unwrap_or("attachment").into(),
+                content_type: a["contentType"].as_str().unwrap_or_default().into(),
+                size: a["size"].as_i64().unwrap_or(0),
+            };
+            (file, a["isInline"].as_bool().unwrap_or(false))
         })
         .collect())
 }

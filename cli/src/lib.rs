@@ -14,7 +14,7 @@ pub mod windows;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use ids::{Chat, ChatAccount, ChatMessage, Draft, Folder, Mail, Message, Step};
+use ids::{Asked, Chat, ChatAccount, ChatMessage, Draft, Folder, Mail, Message, Step};
 
 /// Goes up when an older `peetmail-cli` or PeetMail would misunderstand the other.
 pub const PROTOCOL: u32 = 1;
@@ -74,7 +74,7 @@ pub enum Request {
     Unlabel(Label),
     /// Move conversations to Trash.
     Trash(Messages),
-    /// Write a new email, as a draft. The user looks it over and sends it.
+    /// Write a new email, as a draft. `send` then asks the user to send it.
     ///
     /// Drafts are plain text. The user's signature is added. The answer has the draft as it's
     /// saved: show it to the user.
@@ -90,6 +90,22 @@ pub enum Request {
     DraftEdit(DraftEdit),
     /// Discard a draft. One that was written in Outlook can't be: it wouldn't come back whole.
     DraftDelete(DraftDelete),
+    /// Ask the user to send a draft. It goes when they approve it in PeetMail, and never without that.
+    ///
+    /// Show them the draft first. This waits for their answer, up to 100 seconds. `state` is then
+    /// `approved`, `declined`, `taken_over` (they finish it themselves) or `withdrawn`. If it's
+    /// still `waiting`, go on with `wait` and the answer's `request`. After `declined`, don't ask
+    /// again unless the user tells you to.
+    Send(Send),
+    /// How something you asked the user to send is doing.
+    ///
+    /// Once it's `approved`, `delivery` says whether it has gone: `waiting`, `sent`, `failed` or
+    /// `taken_back`. Requests are forgotten when PeetMail quits.
+    Request(Requested),
+    /// Wait for the user's answer, up to another 100 seconds.
+    Wait(Requested),
+    /// Don't ask the user any more. The draft stays.
+    Withdraw(Requested),
     /// Take back a step: something a command here changed.
     ///
     /// What was changed again since, by anybody, is left alone (`leftAlone`).
@@ -118,7 +134,7 @@ pub enum Request {
 
 impl Request {
     /// Every operation, as it's called on the command line.
-    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "draft-new", "draft-reply", "draft-forward", "draft-edit", "draft-delete", "undo", "chats", "chat", "chat-search", "chat-done", "chat-snooze", "chat-inbox"];
+    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "draft-new", "draft-reply", "draft-forward", "draft-edit", "draft-delete", "send", "request", "wait", "withdraw", "undo", "chats", "chat", "chat-search", "chat-done", "chat-snooze", "chat-inbox"];
 
     /// For the log and telemetry, which get nothing else of a request.
     pub fn name(&self) -> &'static str {
@@ -145,6 +161,10 @@ impl Request {
             Self::DraftForward(_) => "draft-forward",
             Self::DraftEdit(_) => "draft-edit",
             Self::DraftDelete(_) => "draft-delete",
+            Self::Send(_) => "send",
+            Self::Request(_) => "request",
+            Self::Wait(_) => "wait",
+            Self::Withdraw(_) => "withdraw",
             Self::Undo(_) => "undo",
             Self::Chats(_) => "chats",
             Self::Chat(_) => "chat",
@@ -153,6 +173,17 @@ impl Request {
             Self::ChatSnooze(_) => "chat-snooze",
             Self::ChatInbox(_) => "chat-inbox",
         }
+    }
+}
+
+/// How long PeetMail lets an agent wait for the user. Agents' shells give up on a command after
+/// about two minutes.
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(100);
+
+impl Request {
+    /// It's the user who answers, and not PeetMail.
+    pub fn waits(&self) -> bool {
+        matches!(self, Self::Send(_) | Self::Wait(_))
     }
 }
 
@@ -503,6 +534,25 @@ pub struct DraftDelete {
     /// Its `version`, as you read it. If it has changed since, nothing is done.
     #[cfg_attr(feature = "cli", arg(long))]
     pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Send {
+    /// Which draft (draft:3).
+    pub draft: Draft,
+    /// Its `version`, as you read it. If it has changed since, the user isn't asked.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Requested {
+    /// The `request` of the answer that made it (k4f9x2).
+    pub request: Asked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

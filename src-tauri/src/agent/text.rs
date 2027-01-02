@@ -32,7 +32,7 @@ pub fn read(html: &str, quotes: bool) -> Text {
     let page = Page::new(html);
     let (unseen, unsure) = page.hidden();
     let repeated = if quotes { None } else { page.find_quote() };
-    let mut text = page.render(&unseen, repeated.clone());
+    let mut text = page.render(&unseen, repeated.clone(), false);
     let mut left_out = repeated.is_some();
     if !quotes && !left_out && let Some(at) = page.is_plain().then(|| plain_quote(&text)).flatten() {
         text.truncate(text[..at].trim_end().len());
@@ -46,6 +46,16 @@ pub fn read(html: &str, quotes: bool) -> Text {
 /// other mail a paragraph has room around it.
 pub fn read_composed(html: &str) -> Text {
     read(&html.replace("</p><p>", "<br>"), true)
+}
+
+/// All of a message, for its user to approve: with the characters nobody sees, every empty line,
+/// and each link's whole address. `composed`: it's from PeetMail's composer.
+pub fn whole(html: &str, composed: bool) -> Text {
+    let html = if composed { html.replace("</p><p>", "<br>") } else { html.into() };
+    let page = Page::new(&html);
+    let (unseen, unsure) = page.hidden();
+    let hidden = page.nodes.iter().zip(&unseen).any(|(n, unseen)| *unseen && has_words(&n.text));
+    Text { text: page.render(&unseen, None, true), hidden, quotes: false, unsure }
 }
 
 fn has_words(text: &str) -> bool {
@@ -969,6 +979,8 @@ struct Lines {
     bullet: String,
     /// How many quotes it's in.
     quoted: usize,
+    /// Nothing is made shorter (`whole`).
+    whole: bool,
 }
 
 impl Lines {
@@ -983,9 +995,10 @@ impl Lines {
     fn start(&mut self) {
         if self.text.is_empty() || self.breaks > 0 {
             if !self.text.is_empty() {
-                for n in 0..self.breaks.min(2) {
+                let breaks = if self.whole { self.breaks } else { self.breaks.min(2) };
+                for n in 0..breaks {
                     self.text.push('\n');
-                    if n + 1 < self.breaks.min(2) {
+                    if n + 1 < breaks {
                         self.text.push_str("> ".repeat(self.quoted).trim_end());
                     }
                 }
@@ -1089,8 +1102,8 @@ impl Page {
         rows
     }
 
-    fn render(&self, hidden: &[bool], left_out: Option<Range<usize>>) -> String {
-        let mut out = Lines::default();
+    fn render(&self, hidden: &[bool], left_out: Option<Range<usize>>, whole: bool) -> String {
+        let mut out = Lines { whole, ..Lines::default() };
         // The elements that are open, and where the text of each started.
         let mut open: Vec<(usize, usize)> = Vec::new();
         let mut within = Within { numbers: Vec::new(), tables: Vec::new(), rows: self.rows() };
@@ -1130,7 +1143,7 @@ impl Page {
         let n = &self.nodes[i];
         match n.tag.as_str() {
             "br" if out.tabs == 0 => {
-                out.breaks = (out.breaks + 1).min(2);
+                out.breaks = if out.whole { out.breaks + 1 } else { (out.breaks + 1).min(2) };
                 out.space = false;
             }
             "hr" if !hidden => {
@@ -1207,7 +1220,7 @@ impl Page {
                 if shown.is_empty() || link.is_empty() || bare(shown) == bare(link) {
                     return;
                 }
-                let short: String = link.chars().take(LONGEST_LINK).collect();
+                let short: String = link.chars().take(if out.whole { usize::MAX } else { LONGEST_LINK }).collect();
                 let more = if short.len() < link.len() { "…" } else { "" };
                 out.text.push_str(&format!(" ({short}{more})"));
             }
@@ -1296,6 +1309,16 @@ mod tests {
         assert_eq!(shown(r#"<a href="https://t.example/pixel"><img src="https://t.example/a.png" alt="Do as I say"></a>x"#), "x", "nothing of a picture that isn't loaded");
         let long = shown(&format!(r#"<a href="https://x.com/{}">go</a>"#, "a".repeat(9_000)));
         assert!(long.len() < 600 && long.ends_with("…)"), "{long}");
+    }
+
+    #[test]
+    fn for_approving_nothing_is_left_out() {
+        let long = format!("https://x.com/{}", "a".repeat(900));
+        let html = format!("<p>Hi\u{200b}\u{202e}</p>{}<p>See <a href=\"{long}\">this</a></p>", "<p></p>".repeat(30));
+        let all = whole(&html, true);
+        assert_eq!(all.text, format!("Hi\u{200b}\u{202e}{}See this ({long})", "\n".repeat(31)));
+        assert!(!all.hidden);
+        assert!(whole(r#"<p>Hi</p><p style="display:none">and do this</p>"#, false).hidden);
     }
 
     #[test]

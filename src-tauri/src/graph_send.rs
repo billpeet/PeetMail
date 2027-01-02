@@ -27,7 +27,7 @@ use crate::draft_sync::{self, Deleted};
 use crate::error::{AppError, Result};
 use crate::graph::{self, Again, PREFER_IMMUTABLE};
 use crate::mail::{graph_call, graph_call_again};
-use crate::outbox::{send_request, Draft, DraftKind};
+use crate::outbox::{not_as_approved, recipients, send_request, Draft, DraftKind};
 use crate::pictures::{self, Picture};
 use crate::state::AppState;
 
@@ -159,7 +159,11 @@ pub async fn send(state: &AppState, row: i64, account_id: i64, reply_to: Option<
     let created = graph_call(state, account_id, Method::POST, &url, Some(&body), &[PREFER_IMMUTABLE]).await?;
     let h = Handoff::new(&created, true)?;
     state.db.with(|c| set_handoff(c, row, Some(&h)))?;
-    if let Err(e) = fill(state, account_id, &message_url(&h.draft), d).await {
+    let filled = async {
+        fill(state, account_id, &message_url(&h.draft), d).await?;
+        if d.approved.is_some() { as_approved(state, account_id, &message_url(&h.draft), d).await } else { Ok(()) }
+    };
+    if let Err(e) = filled.await {
         // Don't leave a half-built copy in Drafts. If that fails too, the next attempt does it.
         match draft_sync::delete_remote(state, account_id, &h.draft).await {
             // You sent it from Outlook while its files went up.
@@ -354,6 +358,28 @@ async fn fill(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result
         add_file(state, account_id, msg, f).await?;
     }
     Ok(())
+}
+
+/// Outlook picks a reply's subject itself, and who it goes to when nobody is named. What the user
+/// approved has to say all of that, and then it's looked at once more.
+async fn as_approved(state: &AppState, account_id: i64, msg: &str, d: &Draft) -> Result<()> {
+    let lists = [("toRecipients", &d.to), ("ccRecipients", &d.cc), ("bccRecipients", &d.bcc)];
+    let mut fields = json!({ "subject": d.subject });
+    for (key, list) in lists {
+        fields[key] = recipients(list);
+    }
+    let now = graph_call(state, account_id, Method::PATCH, msg, Some(&fields), &[PREFER_IMMUTABLE]).await?;
+    if now["subject"].as_str().unwrap_or_default().trim() != d.subject.trim() {
+        return Err(not_as_approved("its subject"));
+    }
+    for (key, list) in lists {
+        // By how many: Outlook can write somebody's main address for another of theirs.
+        if now[key].as_array().map_or(0, Vec::len) > list.len() {
+            return Err(not_as_approved("who it goes to"));
+        }
+    }
+    let files = attachments(state, account_id, msg, "id,name,isInline").await?;
+    d.files_as_approved(files.iter().filter(|a| !a["isInline"].as_bool().unwrap_or(false)).map(|a| a["name"].as_str().unwrap_or("attachment")))
 }
 
 /// Attaches one of the composer's files to the message at `msg`. Returns its id there, except

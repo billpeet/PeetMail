@@ -832,6 +832,50 @@ export const agentsApi = {
   tick: (id: string, on: boolean) => invoke<Agents>("tick_agents", { id, on }),
 };
 
+/** An email an agent asks you to send. */
+export type AgentWaiting = { id: string; to: string[]; subject: string };
+/** All of it, as it would go. */
+export type AgentCard = {
+  id: string;
+  draft: number;
+  kind: DraftKind;
+  askedAt: string;
+  /** The address it's from. */
+  account: string;
+  shared: boolean;
+  to: AgentRecipient[];
+  cc: AgentRecipient[];
+  bcc: AgentRecipient[];
+  subject: string;
+  text: string;
+  /** It has text that doesn't show. */
+  hidden: boolean;
+  /** It may have. */
+  unsure: boolean;
+  files: { name: string; size: number; picture: boolean; forwarded: boolean }[];
+  remindAt: string | null;
+  /** What it answers or forwards, which goes along. */
+  original: { from: string; at: string; to: string[]; subject: string; text: string; hidden: boolean; unsure: boolean } | null;
+  /** Why it can't be approved from here. */
+  problem: string | null;
+  /** Stands for all of this. */
+  token: string;
+};
+/** `neverWritten`: nothing you sent them is on this PC. `added`: they aren't on the message it answers. */
+export type AgentRecipient = { address: string; neverWritten: boolean; added: boolean };
+
+export const onAgentRequests = (cb: () => void): Promise<UnlistenFn> => listen("agent-requests", cb);
+
+/** The card (agentRequests.svelte.ts). Only the main window may decide. */
+export const requestsApi = {
+  waiting: () => invoke<AgentWaiting[]>("agent_requests"),
+  card: (id: string) => invoke<AgentCard | null>("agent_request", { id }),
+  /** Sends it, if `token` is still what it says. */
+  approve: (id: string, token: string) => invoke<SendOutcome>("approve_agent_request", { id, token }),
+  decline: (id: string) => invoke<void>("decline_agent_request", { id }),
+  takeOver: (id: string) => invoke<number>("take_over_agent_request", { id }),
+};
+
 export const settingsSyncApi = {
   status: () => invoke<SettingsSyncStatus>("settings_sync_status"),
   /** Accounts on other PCs that sync, not on this one (none while sync is off). */

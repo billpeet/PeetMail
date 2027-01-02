@@ -51,6 +51,8 @@ ids! {
     Folder
     /// Something an agent changed: `step:7`.
     Step
+    /// Something the user was asked to send: `k4f9x2`.
+    Asked
     /// `teams:1`, `whatsapp:2`, `signal:3`.
     ChatAccount
     /// Its account, then the service's own id for it: `teams:1/19:…`.

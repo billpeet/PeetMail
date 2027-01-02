@@ -146,6 +146,8 @@ pub fn delete_draft(core: &Core, id: i64, keep_files: bool, had: Option<Vec<i64>
         Ok(kept.is_none())
     })?;
     outbox::kick(core);
+    #[cfg(desktop)]
+    crate::agent::requests::settle(core);
     Ok(gone)
 }
 
@@ -199,6 +201,7 @@ pub struct SendInput {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct SendOutcome {
     /// Outbox id, for undo / cancel.
     pub id: i64,
@@ -210,6 +213,16 @@ pub struct SendOutcome {
 /// Queues a message for sending and returns immediately. It waits out the undo delay,
 /// or until `send_at` when scheduled.
 pub fn send(core: &Core, input: SendInput) -> Result<SendOutcome> {
+    let sent = send_if(core, input, None, |_| Ok(()))?;
+    // One an agent asked for, and you sent it yourself.
+    #[cfg(desktop)]
+    crate::agent::requests::settle(core);
+    Ok(sent)
+}
+
+/// The same, as the user `approved` it for an agent. `still`: whether that holds, in the
+/// transaction that queues it.
+pub fn send_if(core: &Core, input: SendInput, approved: Option<outbox::Approved>, still: impl FnOnce(&Connection) -> Result<()>) -> Result<SendOutcome> {
     let state = core.state();
     let reference = match input.reference_message_id {
         Some(id) => Some(state.db.with(|c| db::answered_message(c, input.account_id, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
@@ -250,6 +263,7 @@ pub fn send(core: &Core, input: SendInput) -> Result<SendOutcome> {
         dropped_attachments: if input.kind == DraftKind::Forward { input.dropped_attachments } else { vec![] },
         draft_id: input.draft_id,
         remind_at: remind_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        approved,
     };
     if matches!(draft.kind, DraftKind::New | DraftKind::Forward) && draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
         return Err(AppError::Other("add at least one recipient".into()));
@@ -267,6 +281,7 @@ pub fn send(core: &Core, input: SendInput) -> Result<SendOutcome> {
         // draft without its send.
         let tx = conn.transaction()?;
         let c = &tx;
+        still(c)?;
         if let (Some(id), Some(had)) = (draft.draft_id, &input.had) {
             let (came, went) = drafts::files_since(c, id, input.account_id, had, &draft.attachments)?;
             if let Some((f, what)) = came.first().map(|f| (f, "attached to")).or(went.first().map(|f| (f, "taken out of"))) {
@@ -327,6 +342,10 @@ pub fn cancel_send(core: &Core, id: i64) -> Result<Option<outbox::QueuedSend>> {
     })?;
     outbox::emit_status(core, state);
     outbox::kick(core); // what it had made on the server goes
+    #[cfg(desktop)]
+    if taken.is_some() {
+        state.requests.went(core, id, crate::agent::requests::Went::TakenBack);
+    }
     let _ = core.emit(EVENT_SCHEDULED, ());
     Ok(taken)
 }

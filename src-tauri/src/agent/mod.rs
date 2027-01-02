@@ -7,6 +7,7 @@ mod chats;
 mod drafts;
 mod mail;
 pub mod program;
+pub mod requests;
 pub mod settings;
 mod socket;
 pub mod steps;
@@ -178,6 +179,10 @@ enum Kind {
     Read,
     /// A step that can be undone.
     Undoable,
+    /// The user is asked first, each time.
+    Sends,
+    /// Something the agent asked for before. Its answer looks at what agents may use by itself.
+    Asked,
 }
 
 fn kind(request: &Request) -> Kind {
@@ -211,17 +216,23 @@ fn kind(request: &Request) -> Kind {
         | Request::ChatSnooze(_)
         | Request::ChatInbox(_)
         | Request::Undo(_) => Kind::Undoable,
+        Request::Send(_) => Kind::Sends,
+        Request::Request(_) | Request::Wait(_) | Request::Withdraw(_) => Kind::Asked,
     }
 }
 
 async fn checked(core: &Core, request: &Request) -> Answered {
     let allowed = || Access::load(core.state())?.ok_or_else(|| Failure::new(Code::Off, "Agent access was turned off in PeetMail."));
     let access = allowed()?;
-    if kind(request) == Kind::Undoable {
-        // It looks at that again as it changes something (`Access::still`). After that it's done,
-        // and the answer has to say so.
-        access.changes()?;
-        return perform(core, &access, request).await;
+    match kind(request) {
+        Kind::Undoable | Kind::Sends => {
+            // It looks at that again as it changes something (`Access::still`). After that it's done,
+            // and the answer has to say so.
+            access.changes()?;
+            return perform(core, &access, request).await;
+        }
+        Kind::Asked => return perform(core, &access, request).await,
+        Kind::Read => {}
     }
     let answered = perform(core, &access, request).await;
     // Fetching a message's text can take a while, and the user can untick its account meanwhile.
@@ -288,6 +299,10 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
         Request::DraftForward(r) => drafts::forward(core, access, r),
         Request::DraftEdit(r) => drafts::edit(core, access, r),
         Request::DraftDelete(r) => drafts::delete(core, access, r),
+        Request::Send(r) => requests::send(core, access, r).await,
+        Request::Request(r) => requests::about(core, access, r),
+        Request::Wait(r) => requests::wait(core, access, r).await,
+        Request::Withdraw(r) => requests::withdraw(core, access, r),
         Request::ChatDone(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Done),
         Request::ChatSnooze(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Until(a_time(&r.until)?)),
         Request::ChatInbox(r) => chats::put(core, access, &r.chat, None, chats::Put::Inbox),
@@ -298,6 +313,8 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
     }
 }
 
+#[cfg(test)]
+mod requests_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

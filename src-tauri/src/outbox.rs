@@ -203,9 +203,38 @@ pub struct Draft {
     /// Remind me then (UTC RFC 3339) if nobody has replied (followups.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remind_at: Option<String>,
+    /// An agent asked for it and the user approved it as it is here (agent/requests.rs), so
+    /// nothing may be filled in or added as it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<Approved>,
+}
+
+/// What the user saw on the card that isn't in the draft itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Approved {
+    /// Names of the original's attachments that go along with a forward.
+    pub forwarded: Vec<String>,
+}
+
+/// It isn't what the user approved after all. For good: back in Drafts, where they can look.
+pub fn not_as_approved(what: &str) -> AppError {
+    AppError::Graph { status: 409, message: format!("it wasn't sent, as {what} isn't what you approved. It's back in Drafts") }
 }
 
 impl Draft {
+    /// Whether these, the names of everything that would go with it, are what was approved. One
+    /// nobody had to approve can have anything.
+    pub fn files_as_approved<'a>(&self, going: impl Iterator<Item = &'a str>) -> Result<()> {
+        let Some(approved) = &self.approved else { return Ok(()) };
+        let content = pictures::content(self);
+        let mut meant: Vec<&str> = approved.forwarded.iter().map(String::as_str).chain(content.files.iter().map(|f| f.name.as_str())).collect();
+        let mut going: Vec<&str> = going.collect();
+        meant.sort_unstable();
+        going.sort_unstable();
+        if meant == going { Ok(()) } else { Err(not_as_approved("what's attached")) }
+    }
+
     /// The message's own HTML (without any quoted original), as it's sent.
     pub fn html_body(&self) -> String {
         pictures::content(self).html
@@ -288,6 +317,12 @@ pub fn drop_move_with_label(conn: &Connection, account_id: i64, remote_id: &str,
 /// Whether an op was given up on.
 pub fn was_refused(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE id = ?1 AND status = 'failed')", [id], |r| r.get(0))?)
+}
+
+/// Why an op was given up on, if it was.
+#[cfg(desktop)]
+fn refused_because(conn: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT last_error FROM outbox WHERE id = ?1 AND status = 'failed'", [id], |r| r.get(0)).optional()?)
 }
 
 /// SQL for an event op's `series_id` (params: ?1 account, ?2 target, ?5 whether it's one):
@@ -700,6 +735,18 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             tx.commit()?;
             Ok(())
         })?;
+        #[cfg(desktop)]
+        if let Op::Send(Draft { approved: Some(_), .. }) = &row.op {
+            use crate::agent::requests::Went;
+            match &result {
+                Ok(_) => state.requests.went(app, row.id, Went::Sent),
+                Err(_) => {
+                    if let Some(why) = state.db.with(|c| refused_because(c, row.id))? {
+                        state.requests.went(app, row.id, Went::Failed(why));
+                    }
+                }
+            }
+        }
         // A sync says which labels there are now.
         sent_any |= result.is_ok() || lost_move || label_refused;
         if drafts_touched {
@@ -990,7 +1037,7 @@ fn create_body(e: &NewEvent) -> Value {
     body
 }
 
-fn recipients(list: &[String]) -> Value {
+pub fn recipients(list: &[String]) -> Value {
     Value::Array(list.iter().map(|a| json!({ "emailAddress": { "address": a } })).collect())
 }
 

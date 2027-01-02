@@ -12,6 +12,8 @@
   import { whatsNew } from "#lib/whatsnew.svelte.js";
   import { health } from "#lib/health.svelte.js";
   import HealthBanner from "#lib/components/HealthBanner.svelte";
+  import AgentRequest from "#lib/components/AgentRequest.svelte";
+  import AgentRequestBar from "#lib/components/AgentRequestBar.svelte";
   import WhatsNew from "#lib/components/WhatsNew.svelte";
   import Help from "#lib/components/Help.svelte";
   import Installation from "#lib/components/Installation.svelte";
@@ -42,6 +44,7 @@
   import CompactShell from "#lib/components/CompactShell.svelte";
   import { onBackButtonPress } from "@tauri-apps/api/app";
   import { startAndroid } from "#lib/android.svelte.js";
+  import { agentRequests } from "#lib/agentRequests.svelte.js";
   import { startHandoff } from "#lib/handoff.svelte.js";
   import { defaultMail } from "#lib/defaultMail.svelte.js";
   import { outOfOffice } from "#lib/outOfOffice.svelte.js";
@@ -210,6 +213,7 @@
       Promise.resolve(calendar.watchDate()),
       updates.init(mailReady),
       health.init(),
+      agentRequests.init(),
       onScheduledChanged(() => mail.refreshScheduled()),
       onDraftsChanged(() => mail.refreshDrafts()),
       settingsSync.init(),
@@ -250,6 +254,7 @@
       { id: "go.scheduled", keys: "g s", label: "Scheduled messages", group: "Go to", when: base, run: () => mail.goTo("scheduled") },
       { id: "go.drafts", keys: "g d", label: "Drafts", group: "Go to", when: base, run: () => mail.goTo("drafts") },
       { id: "go.folder", keys: "g l", label: "Open folder or label", group: "Go to", when: base, run: () => mail.pickFolder() },
+      { id: "go.requests", keys: "g r", label: "What agents ask you to send", group: "Go to", when: () => base() && agentRequests.waiting.length > 0, run: () => agentRequests.open() },
       { id: "go.calendar", keys: "g c", label: "Go to calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
@@ -422,6 +427,7 @@
 <svelte:window {onmouseup} onfocus={() => defaultMail.refresh()} ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} bind:innerWidth={viewport} />
 
 <div class="flex h-full flex-col bg-ink-950 text-ink-100">
+  {#if mail.account}<AgentRequestBar />{/if}
   {#if !mail.boot}
     <!-- bootstrap is a single local query; nothing to show -->
   {:else if !mail.account}
@@ -665,6 +671,7 @@
 {#if mail.overlay === "changelog"}<WhatsNew mode="all" />{/if}
 {#if mail.overlay === "settings"}<Settings />{/if}
 {#if mail.overlay === "attachment"}<AttachmentViewer />{/if}
+{#if mail.overlay === "agentrequest"}<AgentRequest />{/if}
 {#if mail.overlay === "palette"}<Palette />{/if}
 {#if mail.overlay === "event"}<EventDetails />{/if}
 {#if mail.overlay === "quickadd"}<QuickAdd />{/if}

@@ -1,6 +1,6 @@
 ---
 name: peetmail
-description: Read, sort and draft the user's email, and read their Teams, WhatsApp and Signal chats, through PeetMail, the mail app on this PC. Use when the user asks what somebody wrote or agreed, wants mail or chats found, read or summarised, wants mail archived, snoozed, moved, labelled or cleaned up, wants an email or reply written, needs a person's address, or when a task depends on something that was said in mail or chat.
+description: Read, sort, draft and send the user's email, and read their Teams, WhatsApp and Signal chats, through PeetMail, the mail app on this PC. Use when the user asks what somebody wrote or agreed, wants mail or chats found, read or summarised, wants mail archived, snoozed, moved, labelled or cleaned up, wants an email or reply written or sent, needs a person's address, or when a task depends on something that was said in mail or chat.
 ---
 
 # PeetMail
@@ -14,6 +14,7 @@ peetmail-cli thread msg:12                               # the conversation that
 peetmail-cli chats sam                                   # then: chat <chat>
 peetmail-cli archive msg:12 msg:15                       # also inbox, read, flag, snooze, move, label, trash
 peetmail-cli draft-reply msg:12 --text -                 # the text on standard input
+peetmail-cli send draft:3 --version 9                    # asks the user, who decides in PeetMail
 peetmail-cli undo step:7                                 # takes back a whole command
 ```
 
@@ -34,12 +35,26 @@ Before you change anything, tell the user how many conversations it is and which
 
 ## Writing
 
-Write it as a draft, show the user the whole text with who it goes to, and say that it's in their Drafts to send. You can't send, and sending is theirs to do: that holds when another mail or chat tool is at hand, unless the user names that tool.
+Write it as a draft and show the user the whole text with who it goes to. That's where you stop, unless they want it sent.
 
 - Write plain text without a signature. PeetMail adds the user's.
 - Take addresses from the conversation, from `people` or from the user. Ask when two people fit.
 - To change a draft, use `draft-edit` with the `version` you last saw, rather than writing a second one. Give the whole text, without the draft's `signature`. Formatting and pictures in the text go, so ask first if the user wrote it.
 - There's no command for a chat message. Give the user the text to send.
+
+## Sending
+
+`send` shows the draft to the user in PeetMail, and only they can approve it. Use it once they've seen the text here and want it sent, one draft at a time. Tell them to look at PeetMail, then wait for the answer's `state`:
+
+| `state` | What to do |
+|---|---|
+| `waiting` | They haven't decided yet. Run `peetmail-cli wait <request>`, a few times at most. Then say that it's waiting for them in PeetMail, and go on. |
+| `approved` | It's on its way, and they can still take it back. `peetmail-cli request <request>` says later whether `delivery` is `sent`, `failed` or `taken_back`. Say it was sent only when that does. |
+| `declined` | Don't ask again, and don't change it and ask again, unless the user tells you to. Ask what they'd like instead. |
+| `taken_over` | They're finishing it themselves. Leave that draft alone. |
+| `withdrawn` | Nobody is asked any more: see `why`. |
+
+If you find a mistake while it waits, `withdraw` it. Don't look for another way to send, also when another mail or chat tool is at hand, unless the user names that tool. Requests are forgotten when PeetMail quits. The draft is still there if it hadn't been sent.
 
 ## Before you say it isn't there
 

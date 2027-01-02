@@ -97,11 +97,11 @@
       <p data-testid="agents-problem" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{agents.problem}</p>
     {/if}
     <SettingsCard>
-      <SettingRow label="Let agents use PeetMail" hint="Programs on this PC that run as you can then ask PeetMail for the mail and chats you tick. They can't send anything.">
+      <SettingRow label="Let agents use PeetMail" hint="Programs on this PC that run as you can then ask PeetMail for the mail and chats you tick. They can't send anything by themselves.">
         <input type="checkbox" aria-label="Let agents use PeetMail" data-testid="agents-on" checked={agents.on} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.set, () => !!agents?.on)} class={box} />
       </SettingRow>
       {#if agents.on}
-        <SettingRow label="Let them sort your mail and write drafts" hint="Archive, snooze, move, label, flag, mark as read and delete, write drafts, and put chats in Done. PeetMail doesn't ask you each time. You can undo what they did below.">
+        <SettingRow label="Let them sort your mail and write drafts" hint="Archive, snooze, move, label, flag, mark as read and delete, write drafts, and put chats in Done. PeetMail doesn't ask you each time. You can undo what they did below. They can also ask you to send a draft, and only you can say yes to that.">
           <input type="checkbox" aria-label="Let agents sort your mail and write drafts" data-testid="agents-changes" checked={agents.changes} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.change, () => !!agents?.changes)} class={box} />
         </SettingRow>
       {/if}
