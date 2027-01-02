@@ -442,7 +442,15 @@ fn a_connection_can_ask_again_and_ends_when_its_turned_off() {
     assert!(say(&ask(PROTOCOL + 1, json!({ "new": 1 }))).contains("PeetMail was updated. Restart it."));
     assert!(say(&ask(0, json!("accounts"))).contains("older than PeetMail"));
     p.switch_off();
-    assert_eq!(say(&ask(PROTOCOL, json!("accounts"))), "", "it hung up");
+    // It hangs up. A request can come just before that, and hears that it's off.
+    let since = Instant::now();
+    loop {
+        let last = say(&ask(PROTOCOL, json!("accounts")));
+        if last.is_empty() {
+            break;
+        }
+        assert!(last.contains(r#""code":"off""#) && since.elapsed().as_secs() < 10, "{last}");
+    }
 
     p.m.tick_mine();
     refresh(&p.m.core).unwrap();
