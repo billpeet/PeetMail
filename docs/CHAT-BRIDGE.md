@@ -245,25 +245,17 @@ For the bridge, only on `BRIDGE_PORT`:
 
 ## Running it on futura
 
-A second service next to the sync server in Dokploy:
+A second service next to the sync server in Dokploy: a Compose one, from [bridge/compose.yaml](../bridge/compose.yaml) in this repository, which builds `bridge/Dockerfile` with `signal-helper` in it. Its environment:
 
-```yaml
-bridge:
-  image: peetmail-bridge        # built from bridge/Dockerfile, with signal-helper in it
-  restart: unless-stopped
-  environment:
-    SERVER: http://peetmail-sync:3001   # the sync server's BRIDGE_PORT
-    PAIRING_CODE: …
-  volumes: [peetmail-bridge:/data]
-  read_only: true
-  tmpfs: [/tmp]
-  user: "1000:1000"
-  cap_drop: [ALL]
-  security_opt: [no-new-privileges:true]
-  ulimits: { core: 0 }          # no memory dumps
-  mem_limit: 1g                 # a file of 105 MB is in memory a few times over
-  memswap_limit: 1g             # no swap: keys are in memory
 ```
+SERVER=http://<the sync server's appName>:3001     # its BRIDGE_PORT
+NETWORK=dokploy-network
+PAIRING_CODE=…
+```
+
+- The sync server gets `BRIDGE_PORT=3001`, and nothing else changes for it.
+- Every app on futura is in `dokploy-network`, so each can reach 3001. The token is what keeps them out. A network for just the two wouldn't change that much, as the port is open on every network the sync server is in.
+- futura's nightly backup takes in all Docker volumes. Leave `peetmail-bridge` out of it.
 
 No `ports`, and no domain for 3001. That connection is plain HTTP, but everything that matters in it is encrypted or signed, and it stays on the machine.
 
@@ -345,4 +337,3 @@ The E2E suite runs on Windows, so the bridge has to build there too, for tests o
 
 - **How it does with a real history.** Made-up ones say: 100,000 messages take about 85 MB on the sync server, the bridge a minute or so to write, and a new PC 45 seconds to read and store (an unoptimised build, everything on one machine). Pictures take far more room, and may need a limit.
 - **What the real Signal does** that the stand-in doesn't. The image has shown a real linking code; no phone has scanned one yet.
-- **How the sync server is set up in Dokploy,** and whether its other containers share its network. The token is what keeps them out of `BRIDGE_PORT`, but a network for just the two is better.

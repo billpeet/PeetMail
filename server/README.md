@@ -76,6 +76,8 @@ A chat bridge is the one linked Signal device that all your PCs share: see [Help
      peetmail-bridge
    ```
 
+   With Compose, [bridge/compose.yaml](../bridge/compose.yaml) does both: `SERVER=http://peetmail-sync:3001 PAIRING_CODE='…' docker compose -f bridge/compose.yaml up -d --build`.
+
 | Variable | Meaning |
 |---|---|
 | `SERVER` | **Required.** The sync server's `BRIDGE_PORT`, from where the bridge is. Only `http://`, over a private network. |
