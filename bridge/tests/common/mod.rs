@@ -1,5 +1,7 @@
 //! The real bridge and the real sync server (server/, built), with a stand-in for the program
 //! that talks to Signal and PCs that do what the app does, as far as the bridge can tell.
+// Each of the files with tests has a use for some of it.
+#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::TcpListener;
@@ -163,12 +165,13 @@ pub struct Bridge {
     server: String,
     code: String,
     signal: String,
+    whatsapp: String,
     child: Option<Child>,
 }
 
 impl Bridge {
-    pub fn new(server: &SyncServer, signal: &FakeSignal, code: &Code) -> Self {
-        let mut b = Self { dir: tempfile::tempdir().unwrap(), server: format!("http://127.0.0.1:{}", server.bridge_port), code: code.to_string(), signal: signal.addr.clone(), child: None };
+    pub fn new(server: &SyncServer, signal: &FakeSignal, whatsapp: &FakeSignal, code: &Code) -> Self {
+        let mut b = Self { dir: tempfile::tempdir().unwrap(), server: format!("http://127.0.0.1:{}", server.bridge_port), code: code.to_string(), signal: signal.addr.clone(), whatsapp: whatsapp.addr.clone(), child: None };
         b.up();
         b
     }
@@ -180,6 +183,7 @@ impl Bridge {
             .env("PAIRING_CODE", &self.code)
             .env("DATA_DIR", self.dir.path().join("data"))
             .env("HELPER", if self.signal.starts_with('/') { self.signal.clone() } else { format!("tcp:{}", self.signal) })
+            .env("WHATSAPP_HELPER", format!("tcp:{}", self.whatsapp))
             .env("HISTORY_AGAIN_SECS", "1")
             .stderr(log)
             .spawn()
@@ -240,10 +244,13 @@ struct Shared {
     answered: BTreeMap<u64, bool>,
     /// What's wrong with something, by what's asked for.
     fail: BTreeMap<String, String>,
+    /// Another answer than it would give.
+    reply: BTreeMap<String, Value>,
     tell: u64,
 }
 
-/// As tests/harness/fake-signal.ts, which the app's tests have.
+/// As tests/harness/fake-signal.ts, which the app's tests have. Another stands in for the program
+/// for WhatsApp: to the bridge they're much the same.
 pub struct FakeSignal {
     pub addr: String,
     s: Arc<Mutex<Shared>>,
@@ -314,6 +321,10 @@ impl FakeSignal {
         }
     }
 
+    pub fn reply(&self, op: &str, ok: Value) {
+        self.s.lock().unwrap().reply.insert(op.into(), ok);
+    }
+
     pub fn running(&self) -> usize {
         self.s.lock().unwrap().out.len()
     }
@@ -324,13 +335,18 @@ impl FakeSignal {
 
     /// The phone scans the code.
     pub async fn scan(&self) {
+        self.scan_as(json!({ "type": "linked", "aci": ME, "pni": null, "number": NUMBER })).await;
+    }
+
+    /// `linked`: what the program says of whose phone it is.
+    pub async fn scan_as(&self, linked: Value) {
         {
             let mut s = self.s.lock().unwrap();
             let path = s.calls.iter().rfind(|c| c["op"] == "open").unwrap()["path"].as_str().unwrap().to_string();
             s.linked.insert(path);
         }
         self.say(&json!({ "type": "scanned" }));
-        self.told(json!({ "type": "linked", "aci": ME, "pni": null, "number": NUMBER })).await;
+        self.told(linked).await;
         self.say(&json!({ "type": "connected" }));
     }
 }
@@ -386,6 +402,7 @@ async fn answer(r: tokio::net::tcp::OwnedReadHalf, w: &mut tokio::net::tcp::Owne
                     "download" => json!({ "data": PIXEL }),
                     _ => Value::Null,
                 };
+                let ok = s.reply.get(&op).cloned().unwrap_or(ok);
                 let answer = match refused {
                     Some(code) => json!({ "re": c["id"], "error": code }),
                     None => json!({ "re": c["id"], "ok": ok }),
@@ -621,6 +638,7 @@ pub fn message(at: u64, text: &str) -> Value {
 pub struct World {
     pub server: SyncServer,
     pub signal: FakeSignal,
+    pub whatsapp: FakeSignal,
     pub bridge: Bridge,
     pub pc: Pc,
 }
@@ -628,12 +646,12 @@ pub struct World {
 /// A bridge that's paired with one PC.
 pub async fn paired() -> World {
     let server = SyncServer::start().await;
-    let signal = FakeSignal::start().await;
+    let (signal, whatsapp) = (FakeSignal::start().await, FakeSignal::start().await);
     let mut pc = Pc::new(&server, "pmd_desk").await;
     let code = pc.code().await;
-    let bridge = Bridge::new(&server, &signal, &code);
+    let bridge = Bridge::new(&server, &signal, &whatsapp, &code);
     pc.meet().await;
-    World { server, signal, bridge, pc }
+    World { server, signal, whatsapp, bridge, pc }
 }
 
 /// And linked to a phone.

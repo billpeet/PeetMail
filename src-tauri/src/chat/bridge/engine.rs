@@ -24,12 +24,13 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, Mutex as Turn, Notify};
 
-use super::db::{about, Gone, Noted};
-use super::{line, show, shown, Phase, Shown};
+use super::db::{Gone, Noted};
+use super::{line, service, show, shown, Phase, Shown};
 use crate::chat::kept::{Linked, DROPPED};
 use crate::chat::live::{self, accounts_changed};
 use crate::chat::phone::{self, EVENT_LINK};
-use crate::chat::signal::{self, link as session_of, wire::WANTS, SERVICE};
+use crate::chat::provider::{AccountId, Provider};
+use crate::chat::signal::wire::WANTS;
 use crate::chat::teams::live::{read as read_stream, Said as Heard_};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
@@ -52,7 +53,7 @@ const AGAIN: Duration = Duration::from_secs(60);
 /// Records asked for at once, and removed.
 const PAGE: usize = 500;
 const MOST_GONE: usize = 50_000;
-/// The pictures a picture message may have weigh 16 MB, and a file 105 MB.
+/// What the bridge passes on at most.
 const MAX_FILE: u64 = 105 * 1024 * 1024;
 
 const SYNC_OFF: &str = "Your chat bridge needs settings sync. Turn it on under Settings → Sync.";
@@ -149,22 +150,27 @@ pub fn start(app: &AppHandle) {
     });
 }
 
+/// Every account that could.
+fn links(state: &AppState) -> Result<Vec<Linked>> {
+    Ok(service::ALL.into_iter().map(|p| state.chats.links(service::name(p))).collect::<Result<Vec<_>>>()?.concat())
+}
+
 /// The accounts that come through a bridge.
 fn bridged(state: &AppState) -> Vec<Linked> {
-    state.chats.links(SERVICE).unwrap_or_default().into_iter().filter(|a| a.bridge.is_some()).collect()
+    links(state).unwrap_or_default().into_iter().filter(|a| a.bridge.is_some()).collect()
 }
 
 /// Says how it is for every account: connecting, or with words what's wrong.
 fn everyone(app: &AppHandle, words: Option<&str>) {
     for a in bridged(&app.state::<AppState>()) {
-        say_of(app, a.id, words);
+        say_of(app, &a, words);
     }
 }
 
-fn say_of(app: &AppHandle, id: i64, words: Option<&str>) {
-    if !line::say(id, &json!({ "type": "bridge", "words": words })) {
+fn say_of(app: &AppHandle, a: &Linked, words: Option<&str>) {
+    if !line::say(a.id, &json!({ "type": "bridge", "words": words })) {
         let phase = if words.is_some() { live::Phase::Problem } else { live::Phase::Connecting };
-        live::set_status(app, signal::account(id), phase, words.map(Into::into));
+        live::set_status(app, service::id(a), phase, words.map(Into::into));
     }
 }
 
@@ -230,6 +236,7 @@ struct Pairing {
 
 /// A phone being linked.
 struct Linking {
+    service: Provider,
     /// What the window knows it by.
     id: i64,
     /// The command.
@@ -245,7 +252,7 @@ struct Inner {
     linking: Option<Linking>,
     /// An account this PC is linked to itself, whose phone was linked to the bridge from here. It
     /// goes over to that as soon as the bridge gets what comes.
-    moving: Option<i64>,
+    moving: Option<AccountId>,
     /// Everything that was there has been read.
     caught_up: bool,
     /// Logs that can't be read on, this time.
@@ -403,12 +410,10 @@ impl Engine {
         let state = self.state();
         for a in bridged(&state) {
             state.chats.link_stopped(a.id, false, Some(("unlinked", REMOVED)))?;
-            say_of(&self.app, a.id, Some(REMOVED));
+            say_of(&self.app, &a, Some(REMOVED));
             state.chats.link_apart(a.id)?;
-            if let Some(s) = session_of::session(a.id) {
-                s.leave();
-            }
-            live::set_status(&self.app, signal::account(a.id), live::Phase::Problem, Some(REMOVED.into()));
+            service::leave(service::id(&a));
+            live::set_status(&self.app, service::id(&a), live::Phase::Problem, Some(REMOVED.into()));
         }
         accounts_changed(&self.app);
         state.chats.forget_bridge()
@@ -449,7 +454,7 @@ impl Engine {
             return Ok(());
         }
         for a in bridged(&self.state()) {
-            session_of::connect(&self.app, a.id);
+            service::connect(&self.app, service::id(&a));
         }
         self.tell();
         self.read.notify_one();
@@ -709,7 +714,7 @@ impl Engine {
         let mut changed = false;
         for a in bridged(&state) {
             let Some(status) = status.as_ref().filter(|_| words.is_none()) else {
-                say_of(&self.app, a.id, words);
+                say_of(&self.app, &a, words);
                 continue;
             };
             let head = status.logs.iter().find(|h| h.account == a.acct);
@@ -721,20 +726,18 @@ impl Engine {
                 state.chats.link_stopped(a.id, linked, (!linked).then_some(("unlinked", NOT_LINKED)))?;
             }
             match what {
-                _ if head.is_some_and(|h| stuck.contains(h.log.as_str())) => say_of(&self.app, a.id, Some(SPLIT)),
+                _ if head.is_some_and(|h| stuck.contains(h.log.as_str())) => say_of(&self.app, &a, Some(SPLIT)),
                 Some("connected") => {
-                    session_of::connect(&self.app, a.id);
-                    line::say(a.id, &json!({ "type": "connected" }));
-                    // It's over when the last of it is here, and not when the bridge has written it.
-                    if caught_up {
-                        line::say(a.id, now.get(1).unwrap_or(&json!({ "type": "history", "state": "done" })));
+                    service::connect(&self.app, service::id(&a));
+                    for v in service::going(service::of(&a.acct), now, caught_up) {
+                        line::say(a.id, &v);
                     }
                 }
-                Some("refused") => say_of(&self.app, a.id, Some("Signal refused your chat bridge. It may need updating: do that, then connect again.")),
-                Some("oldCopy") => say_of(&self.app, a.id, Some("Your chat bridge was put back to an older copy, and can't go on from that. Unlink it on your phone, then link it again.")),
-                Some("notStored") => say_of(&self.app, a.id, Some("Your sync server can't store messages at the moment, so none arrive. Its disk may be full.")),
-                Some("loggedOut") | None => say_of(&self.app, a.id, Some(NOT_LINKED)),
-                Some(_) => say_of(&self.app, a.id, None),
+                Some("refused") => say_of(&self.app, &a, Some(&service::refused(service::of(&a.acct), &now[0]))),
+                Some("oldCopy") => say_of(&self.app, &a, Some("Your chat bridge was put back to an older copy, and can't go on from that. Unlink it on your phone, then link it again.")),
+                Some("notStored") => say_of(&self.app, &a, Some("Your sync server can't store messages at the moment, so none arrive. Its disk may be full.")),
+                Some("loggedOut") | None => say_of(&self.app, &a, Some(NOT_LINKED)),
+                Some(_) => say_of(&self.app, &a, None),
             }
         }
         if changed {
@@ -746,13 +749,13 @@ impl Engine {
     // ---------- linking ----------
 
     fn linking(&self, about: &str, event: &Value) {
-        let Some(id) = self.inner().linking.as_ref().filter(|l| l.about == about).map(|l| l.id) else { return };
+        let Some((id, which)) = self.inner().linking.as_ref().filter(|l| l.about == about).map(|l| (l.id, l.service)) else { return };
         match event["type"].as_str() {
             Some("code") => match phone::square(event["code"].as_str().unwrap_or_default()) {
                 Some((size, path)) => drop(self.app.emit(EVENT_LINK, json!({ "id": id, "state": "code", "size": size, "path": path }))),
                 None => self.not_linked(id, "PeetMail couldn't draw the code to scan."),
             },
-            Some("failed") => self.not_linked(id, session_of::unlinkable(event["why"].as_str().unwrap_or_default())),
+            Some("failed") => self.not_linked(id, service::unlinkable(which, event["why"].as_str().unwrap_or_default())),
             Some("linked") => {
                 let log = serde_json::from_value(event["log"].clone()).ok();
                 if let Some(l) = &mut self.inner().linking {
@@ -782,16 +785,16 @@ impl Engine {
             self.read.notify_one();
             return Ok(());
         }
-        let Some(a) = state.chats.links(SERVICE)?.into_iter().find(|a| a.acct == acct) else { return Ok(()) };
+        let Some(a) = links(&state)?.into_iter().find(|a| a.acct == acct) else { return Ok(()) };
         if a.bridge.is_none() {
             // This PC had that phone itself. There's nothing more to scan: now it can let go of it.
-            self.inner().moving = Some(a.id);
+            self.inner().moving = Some(service::id(&a));
         }
         self.inner().linking = None;
         if a.id != id {
             state.chats.link_gone(id)?;
         }
-        let _ = self.app.emit(EVENT_LINK, json!({ "id": id, "state": "done", "accountId": signal::account(a.id) }));
+        let _ = self.app.emit(EVENT_LINK, json!({ "id": id, "state": "done", "accountId": service::id(&a) }));
         accounts_changed(&self.app);
         Ok(())
     }
@@ -810,7 +813,7 @@ impl Engine {
     /// what comes. If that doesn't work, the user is told, and can do it later.
     fn move_on(&self) -> Result<()> {
         let Some(id) = self.inner().moving else { return Ok(()) };
-        let acct = self.state().chats.link(SERVICE, id)?.map(|a| a.acct).unwrap_or_default();
+        let acct = self.state().chats.link(service::name(id.provider), id.id)?.map(|a| a.acct).unwrap_or_default();
         let settled = self.with(|k| k.status.as_ref().and_then(|s| what(s, &acct)).is_some_and(|w| matches!(w, "connected" | "refused" | "loggedOut" | "oldCopy")))?;
         if settled && self.inner().moving.take().is_some() {
             let app = self.app.clone();
@@ -872,8 +875,7 @@ impl Engine {
         let held_back = |h: &peetmail_bridge_protocol::say::Head| all.iter().find(|(l, _)| *l == h.log).is_none_or(|(_, head)| *head < h.seq);
         if let Some(h) = status.iter().flat_map(|s| &s.logs).find(|h| held_back(h)) {
             log::warn!(target: "bridge", "the server has less of a log than the bridge wrote");
-            let id = bridged(&state).into_iter().find(|a| a.acct == h.account).map(|a| a.id);
-            id.into_iter().for_each(|id| say_of(&self.app, id, Some(HELD_BACK)));
+            bridged(&state).iter().filter(|a| a.acct == h.account).for_each(|a| say_of(&self.app, a, Some(HELD_BACK)));
             return Ok(());
         }
         DROPPED.store(true, Ordering::SeqCst);
@@ -907,7 +909,8 @@ impl Engine {
 
     async fn begun(&self, bridge: &str, log: &LogId, event: &Event) -> Result<()> {
         let Event::Begin { service, account, .. } = event else { return Ok(()) };
-        if service != SERVICE {
+        // One from a newer bridge, for something this PeetMail doesn't have.
+        if service::named(service).is_none_or(|p| service::of(account) != p) {
             return Ok(());
         }
         match self.change(|k| k.keys.begun(log, event)).await? {
@@ -933,7 +936,7 @@ impl Engine {
             None => {}
             Some(p) if p.ignored => return Ok(()),
             Some(p) => {
-                let link = state.chats.links(SERVICE)?.into_iter().find(|a| Some(&a.acct) == p.acct.as_ref());
+                let link = links(&state)?.into_iter().find(|a| Some(&a.acct) == p.acct.as_ref());
                 match link {
                     // This PC has that phone's messages from itself (docs/CHAT-BRIDGE.md → Changing over).
                     Some(a) if a.bridge.is_none() && a.linked => return Ok(()),
@@ -1075,7 +1078,7 @@ impl Engine {
             Event::Picture(p) => {
                 if let Some(acct) = state.chats.log_place(&r.log)?.and_then(|p| p.acct) {
                     state.chats.save_bridge_picture(&acct, &p.chat, &p.message, p.n, &p.file)?;
-                    let about = signal::parse::target(&p.message).map(|(from, at)| super::db::About { from, at, itself: false });
+                    let about = service::about_picture(service::of(&acct), &p.chat, &p.message);
                     state.chats.log_read(&r.log, &after, &[Noted { seq, about, file: Some(p.file.id) }])?;
                     // It may have come after its message went.
                     DROPPED.store(true, Ordering::SeqCst);
@@ -1091,7 +1094,8 @@ impl Engine {
                     state.chats.log_read(&r.log, &after, &[])?;
                     return Ok(true);
                 }
-                r.held.push((Noted { seq, about: about(&v), file }, v));
+                let which = state.chats.log_place(&r.log)?.and_then(|p| p.acct).map_or(Provider::Signal, |a| service::of(&a));
+                r.held.push((Noted { seq, about: service::about(which, &v), file }, v));
                 let Some((noted, v)) = together(&mut r.held) else { return Ok(true) };
                 return self.pass_on(&r.log, &noted, v, after).await;
             }
@@ -1105,7 +1109,7 @@ impl Engine {
         let state = self.state();
         let acct = state.chats.log_place(log)?.filter(|p| !p.ignored).and_then(|p| p.acct);
         let Some(a) = bridged(&state).into_iter().find(|a| Some(&a.acct) == acct.as_ref()) else { return Ok(false) };
-        session_of::connect(&self.app, a.id);
+        service::connect(&self.app, service::id(&a));
         line::tell(a.id, v, noted.last().map_or(after.seq, |n| n.seq)).await?;
         state.chats.log_read(log, &after, noted)?;
         Ok(true)
@@ -1115,7 +1119,8 @@ impl Engine {
     fn account(&self, log: &LogId, v: &Value, bridge: &str) -> Result<bool> {
         let state = self.state();
         let Some(acct) = state.chats.log_place(log)?.and_then(|p| p.acct) else { return Ok(false) };
-        match state.chats.links(SERVICE)?.into_iter().find(|a| a.acct == acct) {
+        let which = service::of(&acct);
+        match links(&state)?.into_iter().find(|a| a.acct == acct) {
             Some(a) if a.bridge.is_some() => {}
             Some(a) if a.linked => return Ok(false),
             // It had been linked itself, and goes on through the bridge.
@@ -1125,13 +1130,11 @@ impl Engine {
                 }
             }
             None => {
-                let (Some(aci), number) = (v["aci"].as_str(), v["number"].as_str().unwrap_or_default()) else { return Ok(false) };
                 let id = match self.inner().linking.as_ref().filter(|l| l.log.as_ref() == Some(log)).map(|l| l.id) {
                     Some(id) => id,
-                    None => state.chats.new_link(SERVICE)?,
+                    None => state.chats.new_link(service::name(which))?,
                 };
-                state.chats.sg_linked(id, aci, v["pni"].as_str(), number)?;
-                if !state.chats.link_through(id, bridge)? {
+                if !service::linked(&state, which, id, v)? || !state.chats.link_through(id, bridge)? {
                     return Ok(false);
                 }
             }
@@ -1182,7 +1185,7 @@ impl Engine {
             self.tell();
         }
         if away && self.began.elapsed() > LOOKED_FOR && shown().paired && state.chats.bridge_missed(&id, MISSED_MS)? {
-            live::mention(&self.app, "Your chat bridge has been away for a day".into(), "Until it's back, no PC sends or receives Signal messages. Check that it's running.".into());
+            live::mention(&self.app, "Your chat bridge has been away for a day".into(), "Until it's back, no PC sends or receives messages through it. Check that it's running.".into());
         }
         // Only once everything's here: what comes later can still be about what's gone.
         if !self.inner().caught_up || !DROPPED.swap(false, Ordering::SeqCst) {
@@ -1344,7 +1347,7 @@ pub fn refresh() {
 /// Tries again after the service refused the bridge.
 pub async fn connect(acct: &str) -> Result<()> {
     wake_if_off();
-    carry_out(acct, "connect", json!({})).await.map(drop).map_err(|code| other(signal::wire::words(&code)))
+    carry_out(acct, "connect", json!({})).await.map(drop).map_err(|code| other(&service::words(service::of(acct), &code)))
 }
 
 fn wake_if_off() {
@@ -1369,26 +1372,25 @@ fn what<'a>(s: &'a Status, acct: &str) -> Option<&'a str> {
 ///
 /// Nothing may get lost on the way. So the bridge has to be getting what comes, in a log that this
 /// PC can read, and this PC has to have all that came before (`let_go`).
-pub async fn take_over(id: i64) -> Result<bool> {
+pub async fn take_over(id: AccountId) -> Result<bool> {
     let _one = SETTLING.lock().await;
     let engine = now().ok_or_else(|| other(AWAY))?;
     let state = engine.state();
-    let Some(a) = state.chats.link(SERVICE, id)?.filter(|a| a.linked) else { return Err(other("This PC isn't linked to that phone.")) };
+    let Some(a) = state.chats.link(service::name(id.provider), id.id)?.filter(|a| a.linked) else { return Err(other("This PC isn't linked to that phone.")) };
     if a.bridge.is_some() {
         return Ok(true);
     }
     let (bridge, status, trouble) = engine.with(|k| (k.id.clone(), k.status.clone(), k.trouble))?;
     let status = status.filter(|_| trouble.is_none()).ok_or_else(|| other(trouble.unwrap_or(AWAY)))?;
-    let session = session_of::session(id).ok_or_else(|| other("PeetMail isn't connected to Signal at the moment, so messages may be waiting for this PC. Connect again first."))?;
     // Before anybody scans a code for it, too.
-    session.ready()?;
+    service::ready(id)?;
     if !state.chats.durable() {
         return Err(other("PeetMail can't write to its chat database at the moment. Restart PeetMail and try again."));
     }
     match what(&status, &a.acct) {
         Some("connected") => {}
         None | Some("loggedOut" | "oldCopy") => return Ok(false),
-        Some(_) => return Err(other("Your chat bridge isn't getting messages from Signal at the moment. Try again once it is.")),
+        Some(_) => return Err(other(&format!("Your chat bridge isn't getting messages from {} at the moment. Try again once it is.", service::title(id.provider)))),
     }
     engine.read_logs().await?;
     let log = status.logs.iter().find(|h| h.account == a.acct).map(|h| h.log.clone());
@@ -1400,20 +1402,20 @@ pub async fn take_over(id: i64) -> Result<bool> {
         return Err(other("This PC can't read what your chat bridge wrote yet. Try again in a moment."));
     }
     // Nobody would know what came of one that's on its way out.
-    let turn = crate::chat::sending(signal::account(id));
+    let turn = crate::chat::sending(id);
     let Ok(_turn) = turn.try_lock() else { return Err(other("A message is still being sent. Try again in a moment.")) };
-    session.let_go().await?;
+    service::let_go(id).await?;
     // It may have been deleted here once, and then linked again.
-    let moved = state.chats.ignore_logs(&a.acct, false).and_then(|()| state.chats.link_through(id, &bridge));
+    let moved = state.chats.ignore_logs(&a.acct, false).and_then(|()| state.chats.link_through(id.id, &bridge));
     if !matches!(moved, Ok(true)) {
         // It was removed meanwhile, or the disk is full. Either way the phone has let go of this PC.
-        let why = if moved.is_ok() { REMOVED } else { session_of::UNLINKED };
-        let _ = state.chats.link_stopped(id, false, Some(("unlinked", why)));
-        live::set_status(&engine.app, signal::account(id), live::Phase::Problem, Some(why.into()));
+        let why = if moved.is_ok() { REMOVED } else { service::unlinked(id.provider) };
+        let _ = state.chats.link_stopped(id.id, false, Some(("unlinked", why)));
+        live::set_status(&engine.app, id, live::Phase::Problem, Some(why.into()));
         accounts_changed(&engine.app);
         return Err(moved.err().unwrap_or_else(|| other(why)));
     }
-    live::set_status(&engine.app, signal::account(id), live::Phase::Connecting, None);
+    live::set_status(&engine.app, id, live::Phase::Connecting, None);
     log::info!(target: "bridge", "an account goes on through the chat bridge");
     accounts_changed(&engine.app);
     // There may have been another connection since.
@@ -1426,20 +1428,20 @@ pub async fn take_over(id: i64) -> Result<bool> {
 }
 
 /// Starts linking a phone to the bridge. Returns the number `chat-link` events are about.
-pub fn link(app: &AppHandle) -> Result<i64> {
+pub fn link(app: &AppHandle, which: Provider) -> Result<i64> {
     let engine = now().ok_or_else(|| other(AWAY))?;
     let state = app.state::<AppState>();
     if !state.chats.durable() {
-        return Err(other("PeetMail can't write to its chat database at the moment, so it can't keep Signal messages. Restart PeetMail and try again."));
+        return Err(other("PeetMail can't write to its chat database at the moment, so it can't keep messages. Restart PeetMail and try again."));
     }
-    let id = state.chats.new_link(SERVICE)?;
-    let op = Op::Link { service: SERVICE.into(), stop: false };
+    let id = state.chats.new_link(service::name(which))?;
+    let op = Op::Link { service: service::name(which).into(), stop: false };
     let Ok((command, sealed)) = engine.with(|k| self::command(k, op))? else {
         state.chats.link_gone(id)?;
         return Err(other(AWAY));
     };
     let about = command.id.clone();
-    if let Some(old) = engine.inner().linking.replace(Linking { id, about: about.clone(), log: None }) {
+    if let Some(old) = engine.inner().linking.replace(Linking { service: which, id, about: about.clone(), log: None }) {
         let _ = state.chats.link_gone(old.id);
     }
     let (tell, answer) = oneshot::channel();
@@ -1449,7 +1451,7 @@ pub fn link(app: &AppHandle) -> Result<i64> {
         let got = if sent { tokio::time::timeout(Duration::from_secs(60), answer).await.ok().and_then(std::result::Result::ok).unwrap_or(Err("away".into())) } else { Err("away".into()) };
         engine.waiting().remove(&about);
         if let Err(code) = got {
-            engine.not_linked(id, signal::wire::words(&code));
+            engine.not_linked(id, &if which == Provider::WhatsApp { service::unlinkable(which, &code).into() } else { service::words(which, &code) });
         }
     });
     Ok(id)
@@ -1458,9 +1460,9 @@ pub fn link(app: &AppHandle) -> Result<i64> {
 pub async fn cancel_link(id: i64) {
     let Some(engine) = now() else { return };
     let ours = engine.inner().linking.take_if(|l| l.id == id && l.log.is_none());
-    if ours.is_some() {
+    if let Some(l) = ours {
         let _ = engine.state().chats.link_gone(id);
-        let _ = engine.command(Op::Link { service: SERVICE.into(), stop: true }).await;
+        let _ = engine.command(Op::Link { service: service::name(l.service).into(), stop: true }).await;
     }
 }
 
@@ -1600,9 +1602,11 @@ pub async fn remove(state: &AppState) -> Result<Option<String>> {
     let _one = SETTLING.lock().await;
     let engine = now().ok_or_else(|| other("PeetMail can't reach your sync server at the moment. Try again in a while."))?;
     // The phone would keep listing a device that isn't there.
-    let mut confirmed = true;
+    let mut silent: Vec<&str> = vec![];
     for a in bridged(state).into_iter().filter(|a| a.linked) {
-        confirmed &= matches!(tokio::time::timeout(Duration::from_secs(20), carry_out(&a.acct, "unlink", json!({}))).await, Ok(Ok(_)));
+        if !matches!(tokio::time::timeout(Duration::from_secs(20), carry_out(&a.acct, "unlink", json!({}))).await, Ok(Ok(_))) {
+            silent.push(service::title(service::of(&a.acct)));
+        }
     }
     // What had been written by then, this PC still gets.
     engine.read_logs().await?;
@@ -1612,7 +1616,7 @@ pub async fn remove(state: &AppState) -> Result<Option<String>> {
     engine.tell();
     log::info!(target: "bridge", "the chat bridge was removed");
     wake();
-    Ok((!confirmed).then(|| "Signal didn't confirm that it let go of the bridge. On your phone, look under Settings → Linked devices, and unlink it if it's still there.".into()))
+    Ok((!silent.is_empty()).then(|| format!("{} didn't confirm that it let go of the bridge. On your phone, look there under Settings → Linked devices, and unlink it if it's still on the list.", silent.join(" and "))))
 }
 
 /// The account a session belongs to comes through a bridge: its name in the store.

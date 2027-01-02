@@ -49,16 +49,22 @@ pub fn same_person(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()
     c.execute("UPDATE messages SET sender = ?3 WHERE acct = ?1 AND sender = ?2", [acct, lid, pn])?;
     c.execute("UPDATE OR REPLACE reactions SET sender = ?3 WHERE acct = ?1 AND sender = ?2", [acct, lid, pn])?;
     let known = |id: &str| -> Result<bool> { Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM chats WHERE acct = ?1 AND id = ?2)", [acct, id], |r| r.get(0))?) };
+    for table in ["gone", "bridge_records"] {
+        c.execute(&format!("UPDATE OR IGNORE {table} SET sender = ?3 WHERE acct = ?1 AND sender = ?2"), [acct, lid, pn])?;
+    }
     c.execute("UPDATE OR IGNORE early SET sender = ?3 WHERE acct = ?1 AND sender = ?2", [acct, lid, pn])?;
     // What's kept about a chat that isn't here yet moves as well.
     c.execute("INSERT INTO cleared (acct, chat_id, through) SELECT acct, ?3, through FROM cleared WHERE acct = ?1 AND chat_id = ?2 ON CONFLICT DO UPDATE SET through = MAX(through, excluded.through)", [acct, lid, pn])?;
     c.execute("DELETE FROM cleared WHERE acct = ?1 AND chat_id = ?2", [acct, lid])?;
     let listed = known(lid)?;
     // Both halves may have the same message; the one under the number stays.
-    for table in ["early", "set_up", "removed", "messages", "reactions", "drafts", "opened"] {
+    for table in ["early", "set_up", "removed", "messages", "reactions", "drafts", "opened", "gone", "bridge_records"] {
         c.execute(&format!("UPDATE OR IGNORE {table} SET chat_id = ?3 WHERE acct = ?1 AND chat_id = ?2"), [acct, lid, pn])?;
         c.execute(&format!("DELETE FROM {table} WHERE acct = ?1 AND chat_id = ?2"), [acct, lid])?;
     }
+    // Where a chat bridge stored its pictures. That can be known before the chat is.
+    let of_lid = "acct = ?1 AND substr(url, 1, length(?2)) = ?2";
+    c.execute(&format!("UPDATE OR REPLACE bridge_pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     if !listed {
         return Ok(());
     }
@@ -67,11 +73,8 @@ pub fn same_person(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()
         "UPDATE messages SET json = REPLACE(json, ?2, ?3) WHERE acct = ?1 AND chat_id = ?4 AND json LIKE '%data-hosted%'",
         [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/"), pn],
     )?;
-    let of_lid = "acct = ?1 AND substr(url, 1, length(?2)) = ?2";
     c.execute(&format!("UPDATE OR IGNORE pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     c.execute(&format!("DELETE FROM pictures WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/")])?;
-    // Where a chat bridge stored them.
-    c.execute(&format!("UPDATE OR REPLACE bridge_pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     if known(pn)? {
         // Unread in either is unread.
         let unread: bool = c.query_row("SELECT COALESCE(json ->> '$.unread', 0) FROM chats WHERE acct = ?1 AND id = ?2", [acct, lid], |r| r.get(0))?;
@@ -244,8 +247,11 @@ pub static DROPPED: AtomicBool = AtomicBool::new(false);
 
 /// A message is gone for good. What comes later about it has no place on the sync server either.
 /// Also when this PC is linked itself, and could use the bridge later: it would come again.
-pub fn note_gone(c: &Connection, acct: &str, id: &str) -> Result<()> {
-    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL) OR EXISTS (SELECT 1 FROM bridge_logs WHERE acct = ?1)")?.execute([acct, id])?;
+/// `from`: whose it was.
+pub fn note_gone(c: &Connection, acct: &str, chat: &str, from: &str, id: &str) -> Result<()> {
+    // Signal's go by who sent them and when. One may not know which chat it was in.
+    let (chat, from) = if acct.starts_with(super::signal::SERVICE) { ("", "") } else { (chat, from) };
+    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id, chat_id, sender) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL) OR EXISTS (SELECT 1 FROM bridge_logs WHERE acct = ?1)")?.execute([acct, id, chat, from])?;
     if new > 0 {
         DROPPED.store(true, Ordering::SeqCst);
     }
@@ -262,11 +268,11 @@ pub fn drop_picture(c: &Connection, acct: &str, chat: &str, id: &str) -> Result<
 }
 
 /// A message that was cleared or deleted on the phone, whichever got here first, or that
-/// disappeared here and comes again from the chat bridge. `at` in
-/// milliseconds.
-pub fn is_gone(c: &Connection, acct: &str, chat: &str, id: &str, at: i64) -> Result<bool> {
-    let sql = "SELECT EXISTS (SELECT 1 FROM cleared WHERE acct = ?1 AND chat_id = ?2 AND through >= ?4) OR EXISTS (SELECT 1 FROM removed WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3) OR EXISTS (SELECT 1 FROM gone WHERE acct = ?1 AND message_id = ?3)";
-    Ok(c.prepare_cached(sql)?.query_row(params![acct, chat, id, at], |r| r.get(0))?)
+/// disappeared here and comes again from the chat bridge. `from`: whose it is, where others could
+/// use the same id. `at` in milliseconds.
+pub fn is_gone(c: &Connection, acct: &str, chat: &str, from: &str, id: &str, at: i64) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM cleared WHERE acct = ?1 AND chat_id = ?2 AND through >= ?4) OR EXISTS (SELECT 1 FROM removed WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3) OR EXISTS (SELECT 1 FROM gone WHERE acct = ?1 AND message_id = ?3 AND chat_id IN ('', ?2) AND sender IN ('', ?5))";
+    Ok(c.prepare_cached(sql)?.query_row(params![acct, chat, id, at, from], |r| r.get(0))?)
 }
 
 /// Unread no longer, when nothing's left that is.
@@ -331,11 +337,11 @@ pub fn set_up(c: &Connection, acct: &str, chat: &str, (muted, until): (bool, Opt
 pub type ByAuthor = (String, Vec<String>);
 
 pub fn forget_messages(c: &Connection, which: &str, p: impl rusqlite::Params + Clone) -> Result<()> {
-    let gone: Vec<(String, String, String)> =
-        c.prepare(&format!("DELETE FROM messages WHERE {which} RETURNING acct, chat_id, id"))?.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    for (acct, chat, id) in gone {
+    let gone: Vec<(String, String, String, Option<String>)> =
+        c.prepare(&format!("DELETE FROM messages WHERE {which} RETURNING acct, chat_id, id, sender"))?.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (acct, chat, id, from) in gone {
         drop_picture(c, &acct, &chat, &id)?;
-        note_gone(c, &acct, &id)?;
+        note_gone(c, &acct, &chat, from.as_deref().unwrap_or_default(), &id)?;
         // Its words are in an answer that was begun, too.
         c.prepare_cached("UPDATE drafts SET json = json_remove(json, '$.quote') WHERE acct = ?1 AND chat_id = ?2 AND json ->> '$.quote.messageId' = ?3")?.execute([&acct, &chat, &id])?;
     }

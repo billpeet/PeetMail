@@ -9,13 +9,31 @@ use serde_json::Value;
 use crate::chat::kept::canon;
 use crate::chat::signal::parse::{id_of, target, PICTURE};
 use crate::chat::store::Store;
+use crate::chat::whatsapp;
 use crate::error::Result;
 
-/// A message a record is about, as the record names it.
+/// What a message goes by, as a record names it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Named {
+    /// Signal: who sent it, and when.
+    By { from: String, at: i64 },
+    /// WhatsApp: a name that only means something in its chat, and of which somebody else there can
+    /// have another by the same.
+    In { chat: String, from: From, id: String },
+}
+
+/// Who a message is from, as far as a record about it says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum From {
+    Me,
+    Them(String),
+    Unsaid,
+}
+
+/// A message a record is about.
 #[derive(Debug, Clone, PartialEq)]
 pub struct About {
-    pub from: String,
-    pub at: i64,
+    pub of: Named,
     /// It's the message, and not something that was done to it.
     pub itself: bool,
 }
@@ -29,14 +47,14 @@ pub struct Noted {
     pub file: Option<String>,
 }
 
-/// The message a line of the helper's is about. None for what names it and holds none of it.
+/// The message a line of signal-helper's is about. None for what names it and holds none of it.
 pub fn about(v: &Value) -> Option<About> {
     let m = match v["type"].as_str()? {
         "message" => &v["message"],
         "past" => &v["past"]["messages"][0],
         _ => return None,
     };
-    let of = |who: &Value, at: &Value, itself| Some(About { from: who.as_str()?.into(), at: at.as_i64()?, itself });
+    let of = |who: &Value, at: &Value, itself| Some(About { of: Named::By { from: who.as_str()?.into(), at: at.as_i64()? }, itself });
     if m["said"].is_object() {
         of(&m["from"], &m["at"], true)
     } else if m["edit"].is_object() {
@@ -134,6 +152,14 @@ impl Store {
         self.with(|c| Ok(c.execute("UPDATE bridges SET missed = 1 WHERE id = ?1 AND NOT missed AND seen_at < ?2", params![id, crate::chat::now() - for_ms])? > 0))
     }
 
+    /// Whether this PC reads what a bridge writes.
+    pub fn reads_logs(&self) -> Result<bool> {
+        if self.unused() {
+            return Ok(false);
+        }
+        self.with(|c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM bridge_logs)", [], |r| r.get(0))?))
+    }
+
     pub fn log_place(&self, log: &LogId) -> Result<Option<Place>> {
         self.with(|c| {
             let row = c.prepare_cached("SELECT mark, acct, ignored FROM bridge_logs WHERE log = ?1")?.query_row([log.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))).optional()?;
@@ -162,11 +188,21 @@ impl Store {
             let sql = "SELECT acct FROM bridge_logs b WHERE log = ?1 AND NOT ignored AND EXISTS (SELECT 1 FROM links l WHERE l.acct = b.acct AND l.bridge IS NOT NULL)";
             let acct: Option<String> = tx.query_row(sql, [log.as_str()], |r| r.get(0)).optional()?.flatten();
             if let Some(acct) = &acct {
-                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO bridge_records (log, seq, acct, message_id, itself, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+                let mut put = tx.prepare_cached("INSERT OR REPLACE INTO bridge_records (log, seq, acct, chat_id, message_id, itself, file, sender) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
                 for n in noted {
                     let Some(a) = &n.about else { continue };
-                    let id = id_of(&author(&tx, acct, &a.from)?, a.at);
-                    put.execute(params![log.as_str(), n.seq as i64, acct, id, a.itself, n.file])?;
+                    let (chat, from, id) = match &a.of {
+                        Named::By { from, at } => (String::new(), String::new(), id_of(&author(&tx, acct, from)?, *at)),
+                        Named::In { chat, from, id } => {
+                            let from = match from {
+                                From::Me => tx.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?.unwrap_or_default(),
+                                From::Them(who) => canon(&tx, acct, who)?,
+                                From::Unsaid => String::new(),
+                            };
+                            (canon(&tx, acct, chat)?, from, id.clone())
+                        }
+                    };
+                    put.execute(params![log.as_str(), n.seq as i64, acct, chat, id, a.itself, n.file, from])?;
                 }
             }
             tx.prepare_cached("UPDATE bridge_logs SET mark = ?2 WHERE log = ?1")?.execute(params![log.as_str(), json(mark)?])?;
@@ -185,10 +221,15 @@ impl Store {
         })
     }
 
-    /// Where a picture is that the bridge has stored. `message`: who sent it, and when.
+    /// Where a picture is that the bridge has stored. `message`: what its message goes by.
     pub fn save_bridge_picture(&self, acct: &str, chat: &str, message: &str, n: usize, file: &StoredFile) -> Result<()> {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
+            if acct.starts_with(whatsapp::SERVICE) {
+                let url = format!("{}{chat}/{message}", whatsapp::parse::PICTURE);
+                c.execute("INSERT OR REPLACE INTO bridge_pictures (acct, url, file) VALUES (?1, ?2, ?3)", params![acct, url, json(file)?])?;
+                return Ok(());
+            }
             let message = match target(message) {
                 Some((from, at)) => id_of(&author(c, acct, &from)?, at),
                 None => message.into(),
@@ -217,13 +258,15 @@ impl Store {
             let mut q = c.prepare_cached(
                 // One that went while it was here, or was too late to be; one that's here, but empty;
                 // and one that was deleted on the phone, whether it was ever here or not.
-                "WITH named AS (SELECT r.log, r.seq, r.acct, r.file, COALESCE(v.message_id, r.message_id) AS id
+                "WITH named AS (SELECT r.log, r.seq, r.acct, r.file, r.chat_id AS chat, r.sender AS whose, COALESCE(v.message_id, r.message_id) AS id
                                   FROM bridge_records r LEFT JOIN versions v ON v.acct = r.acct AND v.id = r.message_id),
-                      lost AS (SELECT DISTINCT acct, id FROM named n
-                                WHERE EXISTS (SELECT 1 FROM gone g WHERE g.acct = n.acct AND g.message_id = n.id)
-                                   OR EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id AND m.raw = x'')
-                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id))
-                 SELECT n.log, n.seq, n.file FROM named n JOIN lost l ON l.acct = n.acct AND l.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
+                      -- What doesn't say whose message it's about goes too, unless one by that name is still here.
+                      lost AS (SELECT DISTINCT acct, chat, whose, id FROM named n
+                                WHERE EXISTS (SELECT 1 FROM gone g WHERE g.acct = n.acct AND g.message_id = n.id AND g.chat_id = n.chat AND (g.sender = n.whose
+                                                OR (n.whose = '' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.chat_id = n.chat AND m.id = n.id AND m.raw IS NOT x''))))
+                                   OR EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id AND m.raw = x'' AND n.chat IN ('', m.chat_id) AND n.whose IN ('', m.sender))
+                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id AND n.chat IN ('', d.chat_id)))
+                 SELECT n.log, n.seq, n.file FROM named n JOIN lost l ON l.acct = n.acct AND l.chat = n.chat AND l.whose = n.whose AND l.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
             )?;
             let row = |r: &rusqlite::Row| Ok(Gone { log: r.get(0)?, seq: r.get::<_, i64>(1)? as u64, file: r.get(2)? });
             Ok(q.query_map([limit as i64], row)?.collect::<rusqlite::Result<_>>()?)
@@ -313,8 +356,9 @@ mod tests {
         s.ignore_logs(ACCT, false).unwrap();
         assert_eq!(s.log_place(&log).unwrap(), Some(Place { mark: Mark::default(), acct: Some(ACCT.into()), ignored: false }), "and then all of it is wanted");
         assert_eq!(s.log_place(&serde_json::from_value(json!("other")).unwrap()).unwrap(), None);
+        assert!(s.reads_logs().unwrap());
         s.forget_bridge().unwrap();
-        assert_eq!((s.bridge().unwrap(), s.log_place(&log).unwrap()), (None, None));
+        assert_eq!((s.bridge().unwrap(), s.log_place(&log).unwrap(), s.reads_logs().unwrap()), (None, None, false));
     }
 
     #[test]
@@ -354,7 +398,7 @@ mod tests {
         // That names it by its edit.
         hear(&s, &log, 4, &Msg { said: None, react: Some(React { from: SAM.into(), at: now + 10, emoji: "👍".into(), remove: false }), from: ME.into(), ..said(now + 11, "") });
         hear(&s, &log, 5, &Msg { said: None, group: Some(Changed::default()), ..said(now + 12, "") });
-        s.log_read(&log, &mark(6), &[Noted { seq: 6, about: Some(About { from: SAM.into(), at: now, itself: false }), file: Some("pic".into()) }]).unwrap();
+        s.log_read(&log, &mark(6), &[Noted { seq: 6, about: Some(About { of: Named::By { from: SAM.into(), at: now }, itself: false }), file: Some("pic".into()) }]).unwrap();
         assert!(gone(&s).is_empty());
 
         let deletion = Msg { said: None, delete: Some(Target { from: SAM.into(), at: now + 10, admin: false }), ..said(now + 13, "") };
@@ -385,7 +429,7 @@ mod tests {
         assert_eq!(gone(&s), [1, 2]);
         s.records_removed(&s.gone_records(100).unwrap()).unwrap();
         // A picture of it that was still on its way, and a change that came late.
-        let late = |seq, from: &str, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { from: from.into(), at, itself: false }), file: None }]).unwrap();
+        let late = |seq, from: &str, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { of: Named::By { from: from.into(), at }, itself: false }), file: None }]).unwrap();
         late(4, ME, now);
         late(5, ME, now - 120_000);
         assert_eq!(gone(&s), [4, 5]);
@@ -399,7 +443,7 @@ mod tests {
     fn a_message_that_just_isnt_here_is_never_removed() {
         let (s, log) = store();
         let now = crate::chat::now();
-        let note = |seq, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { from: SAM.into(), at, itself: true }), file: None }]).unwrap();
+        let note = |seq, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { of: Named::By { from: SAM.into(), at }, itself: true }), file: None }]).unwrap();
         note(1, now);
         assert!(gone(&s).is_empty());
         // Its messages are deleted from this PC while one is still on its way here.
@@ -432,7 +476,7 @@ mod tests {
             hear(&s, &log, n, &from_pni(at));
             let (file, _) = StoredFile::of(b"y");
             s.save_bridge_picture(ACCT, &format!("{pni}@pni"), &format!("{at}.{pni}"), 0, &file).unwrap();
-            s.log_read(&log, &mark(n + 1), &[Noted { seq: n + 1, about: Some(About { from: format!("{pni}@signal"), at, itself: false }), file: Some(file.id.clone()) }]).unwrap();
+            s.log_read(&log, &mark(n + 1), &[Noted { seq: n + 1, about: Some(About { of: Named::By { from: format!("{pni}@signal"), at }, itself: false }), file: Some(file.id.clone()) }]).unwrap();
             s.sg_same(ACCT, &format!("{pni}@pni"), kim).unwrap();
             let all = s.window(ACCT, kim, None).unwrap().messages;
             let url = all.last().unwrap().html.split('"').nth(1).unwrap().to_string();
@@ -440,6 +484,131 @@ mod tests {
         }
         s.sg_cleared(ACCT, kim, &[Target { from: kim.into(), at: now + 2, admin: false }], true).unwrap();
         assert_eq!(gone(&s), [2, 3, 4, 5]);
+    }
+
+    mod whatsapp {
+        use super::*;
+        use crate::chat::whatsapp::{about, parse::Me};
+        use peetmail_whatsapp::built;
+        use peetmail_whatsapp::say::{changed, reacted, Event, Incoming, Past, Person, Target};
+        use whatsapp_rust::protobuf::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+
+        const ME: &str = "61400000001@s.whatsapp.net";
+        const SAM: &str = "61400000002@s.whatsapp.net";
+        const LID: &str = "222@lid";
+        const CREW: &str = "120363000000000001@g.us";
+        const ACCT: &str = "whatsapp:61400000001";
+
+        fn me() -> Me {
+            Me { pn: ME.into(), lid: None }
+        }
+
+        fn store() -> (Store, LogId) {
+            let s = Store::beside(None);
+            let id = s.new_link("whatsapp").unwrap();
+            s.wa_linked(id, &me()).unwrap();
+            s.save_bridge("b1", "keys").unwrap();
+            assert!(s.link_through(id, "b1").unwrap());
+            let log: LogId = serde_json::from_value(json!("log")).unwrap();
+            s.log_of("b1", &log, ACCT).unwrap();
+            (s, log)
+        }
+
+        fn said(chat: &str, from: &str, id: &str, text: &str) -> Incoming {
+            Incoming { chat: chat.into(), sender: from.into(), from_me: from == ME, id: id.into(), at: crate::chat::now() / 1000, message: built!(wa::Message { conversation: Some(text.into()) }), ..Incoming::default() }
+        }
+
+        /// As it goes through the log, and into the store.
+        fn hear(s: &Store, log: &LogId, seq: u64, m: Incoming) {
+            s.wa_receive(ACCT, &me(), std::slice::from_ref(&m)).unwrap();
+            let v = serde_json::to_value(Event::message(m)).unwrap();
+            s.log_read(log, &mark(seq), &[Noted { seq, about: about(&v), file: None }]).unwrap();
+        }
+
+        #[test]
+        fn every_record_of_a_message_goes_with_it() {
+            let (s, log) = store();
+            let t = Target { chat: SAM.into(), id: "A".into(), author: ME.into(), mine: true };
+            let now = crate::chat::now();
+            hear(&s, &log, 1, said(SAM, ME, "A", "one"));
+            hear(&s, &log, 2, changed(&me(), &t, Some(said(SAM, ME, "", "uno").message), now / 1000));
+            hear(&s, &log, 3, Incoming { sender: SAM.into(), from_me: false, ..reacted(&me(), &t, "👍", now) });
+            hear(&s, &log, 4, said(SAM, SAM, "B", "two"));
+            s.log_read(&log, &mark(5), &[Noted { seq: 5, about: crate::chat::bridge::service::about_picture(crate::chat::provider::Provider::WhatsApp, SAM, "A"), file: Some("pic".into()) }]).unwrap();
+            assert!(gone(&s).is_empty());
+            hear(&s, &log, 6, changed(&me(), &t, None, now / 1000));
+            assert_eq!(gone(&s), [1, 2, 3, 5], "the deletion itself stays");
+            // One that had disappeared before this PC heard of it, and is told of again.
+            s.records_removed(&s.gone_records(100).unwrap()).unwrap();
+            hear(&s, &log, 7, Incoming { at: now / 1000 - 120, vanish: Some(60), ..said(SAM, SAM, "C", "psst") });
+            assert_eq!(gone(&s), [7]);
+            // And one that's in the phone's history.
+            let w = built!(wa::WebMessageInfo { key: MessageField::some(built!(wa::MessageKey { id: Some("D".into()) })), message: MessageField::some(said(SAM, SAM, "", "old").message) });
+            let c = built!(wa::Conversation { id: SAM.into(), messages: vec![built!(wa::HistorySyncMsg { message: MessageField::some(w) })] });
+            let v = serde_json::to_value(Event::Past { past: Box::new(Past::of(c)), more: true }).unwrap();
+            assert_eq!(about(&v), Some(About { of: Named::In { chat: SAM.into(), from: From::Them(SAM.into()), id: "D".into() }, itself: true }));
+            assert_eq!(about(&json!({ "type": "read", "chat": SAM, "messages": ["A"] })), None);
+        }
+
+        /// Whoever writes a message makes up what it goes by. Using one they've seen elsewhere, and
+        /// then deleting theirs, mustn't take somebody else's off the server.
+        #[test]
+        fn a_message_by_the_same_name_in_another_chat_stays() {
+            let (s, log) = store();
+            hear(&s, &log, 1, said(CREW, ME, "A", "keep this"));
+            hear(&s, &log, 2, said(SAM, SAM, "A", "x"));
+            let t = Target { chat: SAM.into(), id: "A".into(), author: SAM.into(), mine: false };
+            hear(&s, &log, 3, Incoming { sender: SAM.into(), from_me: false, ..changed(&me(), &t, None, crate::chat::now() / 1000) });
+            assert_eq!(gone(&s), [2]);
+            s.records_removed(&s.gone_records(100).unwrap()).unwrap();
+            // Disappearing is no other way to do it.
+            hear(&s, &log, 4, Incoming { at: crate::chat::now() / 1000 - 120, vanish: Some(60), ..said(SAM, SAM, "A", "x") });
+            assert_eq!(gone(&s), [4]);
+            assert!(s.message(ACCT, CREW, "A").unwrap().is_some());
+            hear(&s, &log, 5, said(CREW, ME, "A", "keep this"));
+            assert_eq!(gone(&s), [4]);
+        }
+
+        /// Nor in a group, by whoever is in there with them.
+        #[test]
+        fn somebody_else_using_the_same_name_in_the_group_takes_nothing_along() {
+            let (s, log) = store();
+            let now = crate::chat::now();
+            const KIM: &str = "61400000003@s.whatsapp.net";
+            hear(&s, &log, 1, said(CREW, SAM, "A", "keep this"));
+            let t = Target { chat: CREW.into(), id: "A".into(), author: SAM.into(), mine: false };
+            hear(&s, &log, 2, reacted(&me(), &t, "👍", now));
+            // It has disappeared by the time it's read.
+            hear(&s, &log, 3, Incoming { at: now / 1000 - 120, vanish: Some(60), ..said(CREW, KIM, "A", "x") });
+            assert_eq!(gone(&s), [3]);
+            assert!(s.message(ACCT, CREW, "A").unwrap().is_some());
+            // Told of again, as after changing over, it still counts.
+            hear(&s, &log, 4, said(CREW, SAM, "A", "keep this"));
+            assert_eq!(gone(&s), [3]);
+            // Sam's own goes with what was done to it.
+            hear(&s, &log, 5, Incoming { sender: SAM.into(), from_me: false, ..changed(&me(), &t, None, now / 1000) });
+            assert_eq!(gone(&s), [1, 2, 3, 4]);
+        }
+
+        #[test]
+        fn a_chat_that_gets_another_id_keeps_what_was_noted_of_it() {
+            let (s, log) = store();
+            hear(&s, &log, 1, said(LID, LID, "A", "hidden"));
+            hear(&s, &log, 2, Incoming { at: crate::chat::now() / 1000 - 120, vanish: Some(60), ..said(LID, LID, "B", "psst") });
+            let (file, _) = StoredFile::of(b"x");
+            s.save_bridge_picture(ACCT, LID, "A", 0, &file).unwrap();
+            let person = Person { id: SAM.into(), lid: Some(LID.into()), ..Person::default() };
+            s.wa_call(ACCT, &[], &[(person.lid.unwrap(), person.id)]).unwrap();
+            assert_eq!(gone(&s), [2]);
+            assert_eq!(s.bridge_picture(ACCT, &format!("whatsapp:{SAM}/A")).unwrap(), Some(file.clone()));
+            s.remove_message(ACCT, SAM, "A").unwrap();
+            assert_eq!(gone(&s), [1, 2]);
+            // A picture can be here before anything else is known of its chat.
+            s.save_bridge_picture(ACCT, "333@lid", "P", 0, &file).unwrap();
+            s.wa_call(ACCT, &[], &[("333@lid".into(), "61400000003@s.whatsapp.net".into())]).unwrap();
+            assert_eq!(s.bridge_picture(ACCT, "whatsapp:61400000003@s.whatsapp.net/P").unwrap(), Some(file));
+        }
     }
 
     #[test]

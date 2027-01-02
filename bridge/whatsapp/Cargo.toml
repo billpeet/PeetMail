@@ -1,0 +1,36 @@
+# WhatsApp as a linked device of the user's phone. The app has the library in it, for PCs that
+# link directly; the chat bridge (docs/CHAT-BRIDGE.md) runs the program. Both say what happened
+# in the same words (say.rs).
+[package]
+name = "peetmail-whatsapp"
+version = "0.1.0"
+description = "PeetMail's linked WhatsApp device"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[features]
+# What the program keeps is encrypted as a whole. Without this it only talks to the tests'
+# stand-in: the app's own SQLite has to stay the plain one.
+cipher = ["libsqlite3-sys/bundled-sqlcipher-vendored-openssl"]
+
+[dependencies]
+# Pinned: keys.rs wraps its storage traits. Its session store shares our bundled SQLite, so the
+# two must agree on libsqlite3-sys: rusqlite 0.43 goes with 0.9.
+whatsapp-rust = { version = "=0.9.0", default-features = false, features = ["sqlite-storage-bundled", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client", "ring"] }
+whatsapp-rust-sqlite-storage = { version = "=0.9.0", default-features = false }
+libsqlite3-sys = "0.40"
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+log = "0.4"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+# The tests' stand-in for WhatsApp is only in debug builds (fake.rs), but a dependency can't be.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["net", "process"] }

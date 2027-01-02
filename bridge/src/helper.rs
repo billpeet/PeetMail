@@ -1,5 +1,5 @@
-//! The program that talks to Signal (signal-helper/), and the line to it. The app speaks to it the
-//! same way (src-tauri/src/chat/signal/wire.rs).
+//! The programs that talk to Signal (signal-helper/) and WhatsApp (bridge/whatsapp/), and the line
+//! to one. The app speaks to the first the same way (src-tauri/src/chat/signal/wire.rs).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::log;
+use crate::service::Service;
 
 /// Has to be the program's own.
 const PROTOCOL: u64 = 1;
@@ -38,9 +39,20 @@ pub enum Said {
     Gone,
 }
 
+/// What a run of the program is for.
+#[derive(Clone, Copy)]
+pub enum Start {
+    /// To show codes for a phone.
+    Link,
+    Connect,
+    /// To connect though it was told to stay away: the user says so.
+    Again,
+}
+
 /// The program's file, and the key to that.
 #[derive(Clone)]
 pub struct Session {
+    pub service: Service,
     pub path: String,
     pub key: String,
     /// For its temporary files. The phone's history is one, encrypted, and can be gigabytes: in a
@@ -78,8 +90,8 @@ impl Helper {
 
 type Ends = (Box<dyn AsyncRead + Send + Unpin>, Box<dyn AsyncWrite + Send + Unpin>, Option<tokio::process::Child>);
 
-async fn ends(program: &str, tmp: &Path) -> Result<Ends, String> {
-    // Tests have a stand-in for it (tests/harness/fake-signal.ts).
+async fn ends(program: &str, service: Service, tmp: &Path) -> Result<Ends, String> {
+    // Tests have a stand-in for the one for Signal (tests/harness/fake-signal.ts).
     if let Some(addr) = program.strip_prefix("tcp:").filter(|_| cfg!(debug_assertions)) {
         let (r, w) = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?.into_split();
         return Ok((Box::new(r), Box::new(w), None));
@@ -89,21 +101,22 @@ async fn ends(program: &str, tmp: &Path) -> Result<Ends, String> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(err).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            log::say(format!("signal: {line}"));
+            log::say(format!("{}: {line}", service.name()));
         }
     });
     Ok((Box::new(r), Box::new(w), Some(child)))
 }
 
-/// Starts the program. With `link` it's to show codes for a phone, else to connect.
-pub fn run(program: &str, n: u64, session: Session, link: bool, tell: mpsc::UnboundedSender<(u64, Said)>) -> Helper {
+/// Starts the program.
+pub fn run(program: &str, n: u64, session: Session, start: Start, tell: mpsc::UnboundedSender<(u64, Said)>) -> Helper {
     let (out, lines) = mpsc::unbounded_channel();
     let helper = Helper { out, waiting: Waiting::default(), last: Arc::default() };
     // Not a whole one: it mustn't keep the program going by itself.
     let (program, waiting, line, tmp) = (program.to_string(), helper.waiting.clone(), helper.clone_weak(), session.tmp.clone());
+    let service = session.service;
     tokio::spawn(async move {
-        if let Err(e) = talk(&program, n, session, link, &tell, lines, &waiting, line).await {
-            log::say(format!("the Signal program: {e}"));
+        if let Err(e) = talk(&program, n, session, start, &tell, lines, &waiting, line).await {
+            log::say(format!("the program for {}: {e}", service.name()));
         }
         let _ = std::fs::remove_dir_all(tmp);
         // Whoever still waits for an answer won't get one.
@@ -132,9 +145,9 @@ impl Weak {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn talk(program: &str, n: u64, session: Session, link: bool, tell: &mpsc::UnboundedSender<(u64, Said)>, mut lines: mpsc::UnboundedReceiver<String>, waiting: &Waiting, line: Weak) -> Result<(), String> {
+async fn talk(program: &str, n: u64, session: Session, start: Start, tell: &mpsc::UnboundedSender<(u64, Said)>, mut lines: mpsc::UnboundedReceiver<String>, waiting: &Waiting, line: Weak) -> Result<(), String> {
     std::fs::create_dir_all(&session.tmp).map_err(|e| e.to_string())?;
-    let (r, mut w, mut child) = ends(program, &session.tmp).await?;
+    let (r, mut w, mut child) = ends(program, session.service, &session.tmp).await?;
     let mut said = BufReader::new(r).lines();
     let done = loop {
         tokio::select! {
@@ -158,7 +171,7 @@ async fn talk(program: &str, n: u64, session: Session, link: bool, tell: &mpsc::
                         break Err(format!("it speaks version {} and not {PROTOCOL}", v["protocol"]));
                     }
                     if let Some(h) = line.upgrade() {
-                        tokio::spawn(open(h, n, session.clone(), link, tell.clone()));
+                        tokio::spawn(open(h, n, session.clone(), start, tell.clone()));
                     }
                 } else {
                     let _ = tell.send((n, Said::Event(v)));
@@ -174,10 +187,10 @@ async fn talk(program: &str, n: u64, session: Session, link: bool, tell: &mpsc::
 }
 
 /// Gives the program its file, and sets it to work.
-async fn open(h: Helper, n: u64, s: Session, link: bool, tell: mpsc::UnboundedSender<(u64, Said)>) {
+async fn open(h: Helper, n: u64, s: Session, start: Start, tell: mpsc::UnboundedSender<(u64, Said)>) {
     let what = match h.ask("open", json!({ "path": s.path, "key": s.key, "name": "PeetMail bridge" }), START).await {
-        Ok(got) if link => h.ask("link", json!({}), START).await.map(|_| got),
-        Ok(got) if got["linked"] == true => h.ask("connect", json!({}), START).await,
+        Ok(got) if matches!(start, Start::Link) => h.ask("link", json!({}), START).await.map(|_| got),
+        Ok(got) if got["linked"] == true => h.ask("connect", json!({ "again": matches!(start, Start::Again) }), START).await,
         Ok(_) => return drop(tell.send((n, Said::Empty))),
         Err(e) => Err(e),
     };

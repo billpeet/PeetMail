@@ -1,7 +1,7 @@
 # The chat bridge (docs/CHAT-BRIDGE.md): a service on the user's own server that's the one linked
 # device for all their PCs. `protocol/` is what it shares with the app.
 [workspace]
-members = ["protocol"]
+members = ["protocol", "whatsapp"]
 resolver = "3"
 
 [package]
@@ -32,6 +32,16 @@ tempfile = "3"
 # The tests encrypt a lot, and unoptimised that's slow.
 [profile.dev.package."*"]
 opt-level = 3
+
+# But WhatsApp's library takes minutes to optimise, and no test needs that.
+[profile.dev.package.whatsapp-rust]
+opt-level = 0
+[profile.dev.package.whatsapp-rust-sqlite-storage]
+opt-level = 0
+[profile.dev.package.wacore]
+opt-level = 0
+[profile.dev.package.waproto]
+opt-level = 0
 
 [profile.release]
 lto = true

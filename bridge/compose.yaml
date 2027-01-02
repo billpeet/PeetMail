@@ -26,8 +26,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     # Keys are in memory: no dumps of it, and no swap.
     ulimits: { core: 0 }
-    mem_limit: 1g
-    memswap_limit: 1g
+    mem_limit: 1536m
+    memswap_limit: 1536m
 
 volumes:
   data:

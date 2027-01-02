@@ -36,7 +36,7 @@ Choose **Link Signal** (or **Add Signal**, at the bottom left) and **Show the co
 
 After that, messages show as they arrive. When PeetMail is closed they wait, and come in the next time it runs. Signal unlinks PeetMail if you don't run it for 45 days.
 
-Signal allows five linked devices. If you use PeetMail on more PCs than that and run your own sync server, a [chat bridge](chat-bridge.md) takes one place for all of them.
+Signal allows five linked devices, and WhatsApp four. If you use PeetMail on more PCs than that and run your own sync server, a [chat bridge](chat-bridge.md) takes one place for all of them.
 
 If your phone unlinks PeetMail, or Signal refuses it, PeetMail says so under the list and waits until you press **Connect again**. Your messages stay on this PC. To disconnect, press the unplug button beside your number.
 
@@ -131,4 +131,4 @@ Channels, calls, sending files, who's online, and starting a chat with someone o
 
 PeetMail keeps the Teams chats you've loaded on this PC, for the same number of days as your mail, so they open straight away. Like your mail, they aren't encrypted. Signing the account out of PeetMail removes them.
 
-WhatsApp and Signal are different: they hand each message over once, so PeetMail keeps them all until you unlink your phone and choose to delete them. They aren't encrypted either, though both apps protect them on your phone. With a [chat bridge](chat-bridge.md), your sync server has your Signal messages too, encrypted so that only your PCs can read them. If you lose this PC, unlink it from your phone under **Linked devices**, so nobody can use the link.
+WhatsApp and Signal are different: they hand each message over once, so PeetMail keeps them all until you unlink your phone and choose to delete them. They aren't encrypted either, though both apps protect them on your phone. With a [chat bridge](chat-bridge.md), your sync server has them too, encrypted so that only your PCs can read them. If you lose this PC, unlink it from your phone under **Linked devices**, so nobody can use the link.

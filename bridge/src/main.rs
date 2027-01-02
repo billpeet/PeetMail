@@ -1,5 +1,5 @@
-//! PeetMail's chat bridge (docs/CHAT-BRIDGE.md): the one linked Signal device for all of a
-//! person's PCs. It stores what arrives on their sync server, encrypted to a key only the PCs
+//! PeetMail's chat bridge (docs/CHAT-BRIDGE.md): the one linked device, on Signal and
+//! on WhatsApp, for all of a person's PCs. It stores what arrives on their sync server, encrypted to a key only the PCs
 //! have, and does what they ask for.
 
 mod account;
@@ -24,7 +24,7 @@ fn config() -> Result<bridge::Config, String> {
         return Err("SERVER has to start with http://. The bridge only connects over a private network.".into());
     }
     let code = get("PAIRING_CODE").map(|c| c.trim().parse().map_err(|_| "PAIRING_CODE isn't a code from PeetMail. Copy all of it.")).transpose()?;
-    Ok(bridge::Config { server, code, dir: PathBuf::from(get("DATA_DIR").unwrap_or_else(|| "/data".into())), helper: get("HELPER").unwrap_or_else(|| "peetmail-signal".into()) })
+    Ok(bridge::Config { server, code, dir: PathBuf::from(get("DATA_DIR").unwrap_or_else(|| "/data".into())), signal: get("HELPER").unwrap_or_else(|| "peetmail-signal".into()), whatsapp: get("WHATSAPP_HELPER").unwrap_or_else(|| "peetmail-whatsapp".into()) })
 }
 
 #[tokio::main(flavor = "current_thread")]

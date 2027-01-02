@@ -63,7 +63,7 @@
       <SettingRow>
         {#snippet block()}
           <div class="space-y-3 text-sm text-ink-300">
-            <p>Signal allows five linked devices. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server.</p>
+            <p>Signal allows five linked devices, and WhatsApp four. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server.</p>
             <p data-testid="bridge-off">{bridge!.detail}</p>
             <div class="flex justify-end gap-2">
               <button data-testid="bridge-to-sync" class={button} onclick={() => mail.openSettings("sync")}>Go to Sync</button>
@@ -97,7 +97,7 @@
         <SettingRow>
           {#snippet block()}
             <div class="space-y-3 text-sm text-ink-300">
-              <p>Signal allows five linked devices. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server. Each PC gets its messages, encrypted, from the sync server.</p>
+              <p>Signal allows five linked devices, and WhatsApp four. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server. Each PC gets its messages, encrypted, from the sync server.</p>
               <p class="rounded-md border border-ink-700 bg-ink-950 p-3">Your sync server can't read them, but whoever controls the bridge can: it has to open each message to pass it on. So only run it on a machine that's yours.</p>
               <div class="flex justify-end gap-2">
                 <button class={button} onclick={() => mail.openHelp("chat-bridge")}>How to set it up</button>

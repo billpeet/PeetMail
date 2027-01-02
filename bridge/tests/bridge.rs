@@ -538,7 +538,7 @@ async fn the_helpers_temporary_files_are_on_the_disk_and_dont_stay() {
     signal.addr = program.to_string_lossy().into_owned();
     let mut pc = Pc::new(&server, "pmd_desk").await;
     let code = pc.code().await;
-    let mut bridge = Bridge::new(&server, &signal, &code);
+    let mut bridge = Bridge::new(&server, &signal, &signal, &code);
     pc.meet().await;
     pc.ask(Op::Link { service: "signal".into(), stop: false }).await.unwrap();
     let tmp = until("it runs", async || std::fs::read_to_string(&said).ok().filter(|t| t.ends_with('\n'))).await;

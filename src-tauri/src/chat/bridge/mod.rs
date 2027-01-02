@@ -4,16 +4,18 @@
 //!
 //! To the rest of chat, an account that comes through it is like any other. Its session
 //! (signal/link.rs) has a line to signal-helper, and doesn't mind that this is at the other end
-//! instead (line.rs).
+//! instead (line.rs). What Signal and WhatsApp each need is in service.rs.
 
 pub mod db;
 mod engine;
 mod line;
+mod service;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-pub use engine::{connect, link, of, on, picture, refresh, settling, start, wake};
+use engine::link;
+pub use engine::{connect, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 
 use crate::chat::provider::{AccountId, Provider};
@@ -65,6 +67,20 @@ fn shown() -> Shown {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
 }
 
+/// Starts linking a phone: to the bridge if there's one. None when this PC has to link it itself.
+pub fn link_instead(app: &AppHandle, service: Provider) -> Result<Option<i64>> {
+    if on() {
+        return link(app, service).map(Some);
+    }
+    // One that this PC has read from before, and hasn't heard from since it started. Linking this PC
+    // itself now would take a place of its own.
+    let starting = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|s| s.state == Phase::Connecting);
+    if starting && app.state::<AppState>().chats.reads_logs()? {
+        return Err(crate::error::AppError::Other("PeetMail is still connecting to your chat bridge. Try again in a moment.".into()));
+    }
+    Ok(None)
+}
+
 fn show(app: &AppHandle, now: Shown) {
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     if shown.as_ref() == Some(&now) {
@@ -114,10 +130,10 @@ pub async fn chat_bridge_replace() -> Result<()> {
 /// has. False when the bridge has to be linked to that phone first: nothing has changed then.
 #[tauri::command]
 pub async fn chat_bridge_use(account_id: AccountId) -> Result<bool> {
-    if account_id.provider != Provider::Signal {
-        return Err(crate::error::AppError::Other("The chat bridge is only for Signal so far.".into()));
+    if account_id.provider == Provider::Teams {
+        return Err(crate::error::AppError::Other("Teams doesn't need the chat bridge.".into()));
     }
-    engine::take_over(account_id.id).await
+    engine::take_over(account_id).await
 }
 
 /// Gives up linking a phone.

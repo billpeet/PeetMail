@@ -1,6 +1,7 @@
-// Stands in for WhatsApp: the app (debug builds, PEETMAIL_WHATSAPP_URL) asks here for what
-// happens on its linked device and sends here what the user does (src-tauri/src/chat/whatsapp/
-// fake.rs, which also lists the shapes). Everything after that is the real thing.
+// Stands in for WhatsApp: the app, or a chat bridge's program for it (debug builds,
+// PEETMAIL_WHATSAPP_URL), asks here for what happens on its linked device and sends here what the
+// user does (bridge/whatsapp/src/fake.rs, which also lists the shapes). Everything after that is
+// the real thing.
 
 import { createServer } from "node:http";
 import { PIXEL_PNG } from "./fixtures.ts";
@@ -17,13 +18,15 @@ export const HIDDEN = "555000111@lid";
 export const NEWCOMER = "61400000009@s.whatsapp.net";
 export const FAMILY = "120363000000000001@g.us";
 
-export async function startFakeWhatsApp() {
+/** `phone`: another stand-in for a device of the same phone, with the same history. */
+export async function startFakeWhatsApp(phone?: { history: Json }) {
   /** What happens, by session (one per time a phone is linked), in order. */
   const events = new Map<number, Json[]>();
   /** How many of them the app has stored. */
   const taken = new Map<number, number>();
   /** Where the app's own count starts: it restarts with the app, and nothing comes twice. */
   const base = new Map<number, number>();
+  let restarts = 0;
   const calls: WaCall[] = [];
   /** Everything the app tried to send, with whether it got through: `id` and all. */
   const tried: WaCall[] = [];
@@ -45,7 +48,10 @@ export async function startFakeWhatsApp() {
       const [session, after] = ["session", "after"].map((k) => Number(url.searchParams.get(k)));
       if (!events.has(session)) events.set(session, []);
       const list = events.get(session)!;
-      if (after === 0 && (taken.get(session) ?? 0) > (base.get(session) ?? 0)) base.set(session, list.length);
+      if (after === 0 && (taken.get(session) ?? 0) > (base.get(session) ?? 0)) {
+        base.set(session, list.length);
+        restarts++;
+      }
       const at = (base.get(session) ?? 0) + after;
       taken.set(session, at);
       return reply(200, list.slice(at));
@@ -71,7 +77,10 @@ export async function startFakeWhatsApp() {
     }
   };
 
+  const history = phone?.history ?? past();
+
   const fake = {
+    history,
     url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
     calls,
     tried,
@@ -86,6 +95,13 @@ export async function startFakeWhatsApp() {
     of: (op: string) => calls.filter((c) => c.op === op),
     /** The session last asked about: the phone being linked, or linked. */
     session: () => Math.max(0, ...events.keys()),
+    /** Whatever makes it start anew (a restart, a new connection), it's connected after that. */
+    async reconnect(start: () => unknown) {
+      const before = restarts;
+      await start();
+      await until("came back", () => restarts > before);
+      await fake.happen({ type: "connected" });
+    },
     linking: (after = 0) => until("asked for a code", () => fake.session() > after),
     /** Something happens, and the app has it stored. */
     async happen(...what: Json[]) {
@@ -101,13 +117,13 @@ export async function startFakeWhatsApp() {
     },
     /** Someone writes. */
     async receive(chat: string, text: string, more: Partial<WaMessage> = {}): Promise<string> {
-      const id = more.id ?? `IN${++n}`;
+      const id = more.id ?? `${phone ? "OWN" : "IN"}${++n}`;
       await fake.happen({ type: "messages", messages: [{ chat, id, at: Math.floor(Date.now() / 1000), text, ...more }] });
       return id;
     },
     /** The phone scans the code and sends what it has. */
     async link() {
-      await fake.happen({ type: "linked", pn: ME, lid: "900@lid" }, { type: "connected" }, past(), { type: "contact", id: ROSA, name: "Rosa Diaz", lid: "777@lid" });
+      await fake.happen({ type: "linked", pn: ME, lid: "900@lid" }, { type: "connected" }, history, { type: "contact", id: ROSA, name: "Rosa Diaz", lid: "777@lid" });
     },
     close: () => new Promise<void>((done) => (server.closeAllConnections(), server.close(() => done()))),
   };

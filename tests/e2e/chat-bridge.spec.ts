@@ -1,71 +1,11 @@
 // The chat bridge (docs/CHAT-BRIDGE.md): two PCs and one linked device, through the real sync
 // server and the real bridge, with a stand-in for the program that talks to Signal.
-import { DatabaseSync } from "node:sqlite";
 import type { Page } from "@playwright/test";
-import { expect, openSettings, snap, test, waitForSyncIdle } from "./fixtures";
+import { expect, openSettings, snap } from "./fixtures";
+import { it, input, live, removed, secondPc, turnOnSync, type Signal } from "./chatBridge";
 import { bubble, chatRow, open, openWindow } from "./chatWindow";
-import { launchApp, signIn, waitForKeyboard, type LaunchedApp } from "../harness/app.ts";
-import { startChatBridge } from "../harness/chat-bridge.ts";
+import { launchApp, waitForKeyboard, type LaunchedApp } from "../harness/app.ts";
 import { FAMILY, ME, messageId, ROSA, startFakeSignal, TOM } from "../harness/fake-signal.ts";
-import { startSyncServer, type SyncServer } from "../harness/sync-server.ts";
-
-const PASSPHRASE = "correct horse battery staple";
-type Signal = Awaited<ReturnType<typeof startFakeSignal>>;
-type Bridge = Awaited<ReturnType<typeof startChatBridge>>;
-
-const it = test.extend<{ server: SyncServer; signal: Signal; addBridge: (page: Page) => Promise<Bridge> }>({
-  server: async ({ fake }, use) => {
-    const server = await startSyncServer({ authorityUrl: fake.authorityUrl });
-    await use(server);
-    await server.close();
-  },
-  // eslint-disable-next-line no-empty-pattern
-  signal: async ({}, use) => {
-    const signal = await startFakeSignal();
-    await use(signal);
-    await signal.close();
-  },
-  /** Adds a bridge in Settings, and starts it with the code from there. */
-  addBridge: async ({ server, signal }, use) => {
-    const all: Bridge[] = [];
-    await use(async (page) => {
-      await openSettings(page, "bridge");
-      await page.getByTestId("bridge-add").click();
-      const code = (await page.getByTestId("bridge-code").textContent())!.trim();
-      const bridge = await startChatBridge({ server, signal, code });
-      all.push(bridge);
-      await expect(page.getByTestId("bridge-section")).toHaveAttribute("data-state", "on", { timeout: 20_000 });
-      await expect(page.getByTestId("bridge-code")).toHaveCount(0);
-      return bridge;
-    });
-    for (const b of all) await b.close();
-  },
-});
-
-async function turnOnSync(page: Page, server: SyncServer) {
-  await openSettings(page, "sync");
-  await page.getByTestId("sync-server").fill(server.url);
-  await page.getByTestId("sync-connect").click();
-  if (await page.getByTestId("sync-secret").or(page.getByTestId("sync-passphrase")).first().getAttribute("data-testid") === "sync-secret") {
-    await page.getByTestId("sync-secret").fill(PASSPHRASE);
-    await page.getByTestId("sync-join").click();
-  } else {
-    await page.getByTestId("sync-passphrase").fill(PASSPHRASE);
-    await page.getByTestId("sync-passphrase-confirm").fill(PASSPHRASE);
-    await page.getByTestId("sync-create").click();
-    await page.getByTestId("sync-recovery-done").click();
-  }
-  await expect(page.getByTestId("sync-section")).toHaveAttribute("data-state", "idle", { timeout: 15_000 });
-  await page.keyboard.press("Escape");
-}
-
-async function secondPc(fake: Parameters<typeof launchApp>[0]["fake"] & { clientId: string }, server: SyncServer): Promise<LaunchedApp> {
-  const b = await launchApp({ fake });
-  await signIn(b.page, fake.clientId);
-  await waitForSyncIdle(b.page);
-  await turnOnSync(b.page, server);
-  return b;
-}
 
 /** Links the phone in the chat window. */
 async function link(w: Page, signal: Signal) {
@@ -80,21 +20,8 @@ async function link(w: Page, signal: Signal) {
   await expect(chatRow(w, ROSA)).toContainText("See you at noon", { timeout: 15_000 });
 }
 
-const live = (w: Page) => expect(w.getByTestId("chat-refresh")).toHaveAttribute("data-live", "live", { timeout: 20_000 });
-const input = (w: Page) => w.getByTestId("chat-input");
-
-/** The server's records, by whether a proof has taken their place. */
-const removed = (server: SyncServer) => {
-  const db = new DatabaseSync(server.databasePath, { readOnly: true });
-  try {
-    return (db.prepare("SELECT count(*) AS n FROM records WHERE removed").get() as { n: number }).n;
-  } finally {
-    db.close();
-  }
-};
-
 it("two PCs share one linked device: history, pictures, and what each does", async ({ inbox: a, app, fake, server, signal, addBridge }, testInfo) => {
-  test.setTimeout(180_000);
+  it.setTimeout(180_000);
   await turnOnSync(a, server);
   await openSettings(a, "bridge");
   await expect(a.getByTestId("bridge-add")).toBeVisible({ timeout: 15_000 });
@@ -274,7 +201,7 @@ it("it's unlinked for all, and paired again the chats carry on", async ({ inbox:
 });
 
 it("after losing a PC the keys are replaced, and everything carries on", async ({ inbox: a, app, fake, server, signal, addBridge }, testInfo) => {
-  test.setTimeout(180_000);
+  it.setTimeout(180_000);
   await turnOnSync(a, server);
   const bridge = await addBridge(a);
   const keys = () => a.getByTestId("bridge-fingerprint").textContent();
@@ -348,7 +275,7 @@ it("after losing a PC the keys are replaced, and everything carries on", async (
 });
 
 it("any PC gives the bridge the new keys", async ({ inbox: a, app, fake, server, signal, addBridge }) => {
-  test.setTimeout(120_000);
+  it.setTimeout(120_000);
   await turnOnSync(a, server);
   const bridge = await addBridge(a);
   const first = await a.getByTestId("bridge-fingerprint").textContent();

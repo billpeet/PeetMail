@@ -182,7 +182,7 @@ impl AccountId {
         match self.provider {
             Provider::Teams => teams::connect(app, state, self.id).await,
             #[cfg(desktop)]
-            Provider::WhatsApp => whatsapp::connect(&app, &state, self.id),
+            Provider::WhatsApp => whatsapp::connect(&app, &state, self.id).await,
             #[cfg(desktop)]
             Provider::Signal => signal::connect(&app, &state, self.id).await,
         }

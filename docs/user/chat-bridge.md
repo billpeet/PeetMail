@@ -1,14 +1,15 @@
 # Chat bridge
 
-Signal allows five linked devices on a phone. Each PC with PeetMail takes one, and a PC with both Windows and Linux takes two. A **chat bridge** takes one for all of them. It's a small program on a server of your own, next to your [sync server](sync.md). It's the linked device, and your PCs get their messages from it.
+Signal allows five linked devices on a phone, and WhatsApp four. Each PC with PeetMail takes one, and a PC with both Windows and Linux takes two. A **chat bridge** takes one for all of them. It's a small program on a server of your own, next to your [sync server](sync.md). It's the linked device, and your PCs get their messages from it.
 
-It's for people who already run their own sync server. Without one, nothing changes: each PC links to your phone itself, as [Chat](chat.md) describes. WhatsApp isn't part of it yet.
+It's for people who already run their own sync server. Without one, nothing changes: each PC links to your phone itself, as [Chat](chat.md) describes.
 
 ## What you should know first
 
 - **Whoever controls the bridge can read your messages.** A linked device has to open each message. So run it on a machine that's yours, and only for yourself.
 - **Your sync server can't read them.** The bridge encrypts every message before it goes there, with a key that only your PCs have. The server sees when messages come and how large they are.
-- **When the bridge is off, chat is off on all your PCs.** Signal keeps your messages meanwhile, and they arrive when it's back. Signal unlinks a device that hasn't been there for 45 days.
+- **When the bridge is off, chat is off on all your PCs.** Signal and WhatsApp keep your messages meanwhile, and they arrive when it's back. Signal unlinks a device that hasn't been there for 45 days, and WhatsApp after about a month.
+- **WhatsApp doesn't allow other apps to connect,** with or without a bridge, and could restrict your number: read [the risk](chat.md) first. The bridge is connected all day, where a PC isn't. Whether WhatsApp minds that more or less isn't known.
 - **After the bridge restarts, it waits for one of your PCs.** It keeps its files encrypted, and the first PC that connects unlocks it. You don't have to do anything, but a PC has to be running.
 
 ## Setting it up
@@ -17,16 +18,16 @@ You need a sync server that's up to date, and [settings sync](sync.md) turned on
 
 1. In PeetMail, go to **Settings → Chat bridge** and choose **Add a bridge**. It shows a code.
 2. Put the code in the bridge's settings as `PAIRING_CODE`, and start it. Settings says when it's connected. The code is worthless after that, and can stay where it is.
-3. In the chat window, choose **Link Signal**, and scan the code with your phone. If you let your phone transfer your messages, all your PCs get them.
+3. In the chat window, choose **Link Signal** or **Link WhatsApp**, and scan the code with your phone. All your PCs get the messages your phone sends along: on Signal if you let it transfer them, on WhatsApp usually those of recent months.
 
 Your other PCs need nothing but settings sync. Your chats show up there by themselves, older messages included. At the bottom of the chat list, **via chat bridge** under your number says that a PC gets them from the bridge.
 
-**If a PC is already linked itself,** it stays that way until you choose **Use your chat bridge**, under your number in its chat list. It keeps the messages it has, and your phone stops listing it. If the bridge isn't linked to your phone yet, you scan a code for it first, which takes one more place among your linked devices for a moment. PeetMail waits with this until the PC has everything that was sent to it, so let it connect first. If your phone still lists that PC afterwards, unlink it there.
+**If a PC is already linked itself,** it stays that way until you choose **Use your chat bridge**, under your number in its chat list. It keeps the messages it has, and your phone stops listing it. If the bridge isn't linked to your phone yet, you scan a code for it first, which takes one more place among your linked devices for a moment. WhatsApp allows four, so if they're all taken, unlink one PC on your phone first. That PC goes on through the bridge by itself once that's linked, and keeps its messages. PeetMail waits with this until the PC has everything that was sent to it, so let it connect first. If your phone still lists that PC afterwards, unlink it there.
 
 ## What's different with a bridge
 
 - What you send, change, react to, delete or read on one PC shows on the others. Done, snoozed and muted chats are still each PC's own.
-- Pictures are kept on your sync server as they arrive, so every PC can show them for good. Without a bridge, pictures Signal no longer has can't be shown on a new PC. Other files come from Signal when you open them, for about 45 days.
+- Pictures are kept on your sync server as they arrive, so every PC can show them for good. Without a bridge, pictures Signal or WhatsApp no longer has can't be shown on a new PC. Other files, of up to 105 MB, come from there when you open them, for as long as it has them.
 - A message that's deleted, or disappears, is removed from your sync server by the first PC that drops it. So a disappearing message stays there, encrypted, until one of your PCs runs after its time is up. Backups of your sync server keep what was in them.
 - **Unlink** unlinks the bridge, for all your PCs.
 
@@ -35,7 +36,8 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 **Settings → Chat bridge** says how it is, when it last started, and which PC unlocked it.
 
 - **It isn't connected.** Look whether it's running, and at its log. PeetMail tells you when it's been away for a day.
-- **It can't store messages.** Your sync server has run out of room, most likely. Signal keeps your messages until it has some again.
+- **It can't store messages.** Your sync server has run out of room, most likely. Signal and WhatsApp keep your messages until it has some again.
+- **WhatsApp stopped it,** because it was asking too much, or your number is restricted. It stays away until you press **Connect again** in the chat window, on any PC. Check first that WhatsApp works on your phone.
 - **It has lost its storage, or you moved it without.** Choose **Pair again**, give it the new code, and link your phone again. Your PCs keep their messages.
 - **Someone may have broken into it.** Unlink it on your phone first, under **Settings → Linked devices**: that cuts it off at once. Then choose **Pair again**, and tick that someone may have broken in. Your PCs believe nothing the old one says from then on.
 - **You lost a PC.** Do these in order, on another PC:
@@ -45,7 +47,7 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 
   Whoever has the lost PC can still read the messages that are on it, but gets nothing new and can't send as you. Your phone stays linked, and your other PCs carry on. If the lost PC was linked to your phone itself, unlink it there as well.
 
-Never put the bridge's storage back from a backup, or the whole machine back to an older snapshot. An older copy is out of step with Signal, and messages get lost. Pair it again instead.
+Never put the bridge's storage back from a backup, or the whole machine back to an older snapshot. An older copy is out of step with Signal and WhatsApp, and messages get lost. Pair it again instead.
 
 ## Keys
 
