@@ -88,7 +88,7 @@ windows = { version = "0.62", features = ["Networking_Connectivity"] }
 # Saved sign-ins: a key in the desktop keyring (Secret Service) encrypts them (secure.rs).
 # zbus 5 is already in the tree (notifications, single-instance); ring is a dependency above.
 secret-service = { version = "5.2", features = ["rt-async-io-crypto-rust"] }
-zbus = "5"
+zbus = "6"
 tempfile = "3"
 glib = "0.22"
 # The default mail app (integration.rs); the versions GTK brings.
