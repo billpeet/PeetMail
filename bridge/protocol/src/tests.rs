@@ -742,6 +742,11 @@ fn a_cancelled_code_is_never_any_good_again() {
     let mut stale = pc.clone();
     pc.keys.cancel_pairing();
     assert!(!pc.keys.waits(code.set()) && !pc.keys.stands(code.set()));
+    // The very first as well, with no bridge there to compare it with.
+    let mut first = Pc::new();
+    let given_up = first.keys.pair(Token("t".into()), 1);
+    first.keys.cancel_pairing();
+    assert_eq!(Machine::start(Locked::pair(&given_up)).unlock(&mut first), Err(Error::Replaced));
     let mut m = Machine::start(Locked::pair(&code));
     m.unlock(&mut stale).unwrap();
     stale.meet(&mut m).unwrap();
@@ -796,6 +801,17 @@ fn a_log_is_closed_where_it_was_read_to_once_another_bridge_is_paired() {
     pc.keys.close(old.tail.end());
     behind.keys.merge(&pc.keys).unwrap();
     assert_eq!(read_all(&behind.keys, &old.tail.log, &old.server).unwrap().0.len(), 2);
+
+    // Not one that the same bridge has gone on from: it says itself where that ended.
+    let (mut pc, mut m) = paired();
+    let first = m.tail.log.clone();
+    pc.keys.replace(1).unwrap();
+    replace(&mut pc, &mut m);
+    assert!(!pc.keys.should_close(&first));
+    // Nor that of one that's only said hello so far, in favour of the one before.
+    let new = Running::forged(&pc.keys.pair(Token("t".into()), 2));
+    pc.hear(&new.hello()).unwrap();
+    assert!(!pc.keys.should_close(&new.log().log));
 }
 
 #[test]

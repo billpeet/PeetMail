@@ -53,9 +53,38 @@ If the server isn't open to the whole internet, Teams chat needs `POST /v1/hooks
 
 ### A chat bridge
 
-A chat bridge is the one linked device for WhatsApp and Signal that all your PCs share. It's being built: [docs/CHAT-BRIDGE.md](../docs/CHAT-BRIDGE.md). It runs beside this server and connects to `BRIDGE_PORT`.
+A chat bridge is the one linked Signal device that all your PCs share: see [Help's page on it](../docs/user/chat-bridge.md), and [docs/CHAT-BRIDGE.md](../docs/CHAT-BRIDGE.md) for how it works. It runs beside this server and connects to `BRIDGE_PORT`.
 
 **Never put that port on the internet.** Publish it to nobody (no `-p`, no domain), and let only the bridge's container reach it, over a Docker network. It's what stops somebody with a copy of the bridge's disk from passing for it.
+
+1. Set `BRIDGE_PORT=3001` for the sync server, and put it in a network that's only for the two: `docker network create peetmail`, then `--network peetmail` when you run it. (Publishing its port 3000 goes on working.)
+2. Build the bridge, from the repository root. The first time takes about a quarter of an hour.
+
+   ```sh
+   docker build -f bridge/Dockerfile -t peetmail-bridge .
+   ```
+
+3. In PeetMail, **Settings → Chat bridge → Add a bridge** shows a pairing code. Start the bridge with it:
+
+   ```sh
+   docker run -d --name peetmail-bridge --restart unless-stopped \
+     --network peetmail -v peetmail-bridge:/data \
+     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+     --memory 1g --memory-swap 1g --ulimit core=0 \
+     -e SERVER=http://peetmail-sync:3001 \
+     -e PAIRING_CODE='peetmail-bridge-…' \
+     peetmail-bridge
+   ```
+
+| Variable | Meaning |
+|---|---|
+| `SERVER` | **Required.** The sync server's `BRIDGE_PORT`, from where the bridge is. Only `http://`, over a private network. |
+| `PAIRING_CODE` | The code from PeetMail. It's good once, and can stay. Another one pairs the bridge again, from scratch. |
+| `DATA_DIR` | Where it keeps its files (default `/data`). |
+
+- **Don't back up its volume,** and never put back an older copy of it, or of the whole machine: see Help.
+- **After a restart** it waits until one of your PCs unlocks it. Its log says so.
+- **Update it** together with PeetMail when Settings says so, and now and then anyway: Signal turns old clients away. Pull, build again, and start the new image on the same volume.
 
 ## Looking after it
 

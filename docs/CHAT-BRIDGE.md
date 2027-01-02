@@ -2,7 +2,7 @@
 
 WhatsApp allows four linked devices and Signal five. Each PeetMail install takes one of each, and both halves of a dual-boot PC count. A **bridge** is a small service on your own server that is the linked device for all of them. It passes messages to your PCs through the sync server, which can't read them.
 
-Stages 1 and 2 are built: the protocol, in `bridge/protocol/`, and the sync server's part. Nothing uses them yet. How chat works today: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md).
+Stages 1 to 3 are built: a bridge for Signal, and PCs that use it. It hasn't met the real Signal yet, only the tests' stand-in. How chat works otherwise: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md). For people using it: [user/chat-bridge.md](user/chat-bridge.md).
 
 ## Decisions
 
@@ -51,19 +51,19 @@ WhatsApp / Signal
    your PCs          (chat.db, as today)
 ```
 
-- `bridge/`: the service, a Rust crate of its own. It isn't part of the app and doesn't use Tauri.
-- `bridge/protocol/`: a library with the record types and the encryption, used by `bridge/` and `src-tauri/` as a path dependency. `signal/wire.rs`'s types move here in stage 3, when the bridge needs them.
+- `bridge/`: the service, a Rust crate of its own. It isn't part of the app and doesn't use Tauri. `bridge.rs` is the one task that changes anything, `service.rs` what it makes of the helper's words, `disk.rs` what it remembers.
+- `bridge/protocol/`: a library with the record types and the encryption, used by `bridge/` and `src-tauri/` as a path dependency. It doesn't know Signal's messages: the bridge passes on the helper's lines as they are and looks at a few fields, so something new gets through a bridge that doesn't know it.
 - `server/`: new tables and calls (below).
-- `src-tauri/src/chat/bridge/`: pairing, reading the log, sending commands.
+- `src-tauri/src/chat/bridge/`: pairing, reading the log and sending commands (`engine.rs`), the other end of a session's line (`line.rs`), and what `chat.db` keeps of it all (`db.rs`).
 
 ### What changes in the app
 
-Little, for Signal. `Session` in `signal/link.rs` reads and writes lines of JSON and doesn't mind what's at the other end: normally `signal-helper`, in tests a TCP connection (`ends`). A bridged account gets a third kind of end, which:
+Little, for Signal. `Session` in `signal/link.rs` reads and writes lines of JSON and doesn't mind what's at the other end: normally `signal-helper`, in tests a TCP connection (`ends`). A bridged account (`links.bridge`) gets a third kind of end, which:
 
 - gives the session each record of the log as a line, with the record's number as its `tell`
-- moves its place in the log forward when the session answers `ack`, and holds still on `nack`
-- turns `send`, `edit`, `react`, `delete`, `read`, `lookUp` and `download` into commands to the bridge
-- answers `open`, `link` and `connect` itself
+- moves its place in the log forward when the session answers `ack`, and tells it again on `nack`
+- turns `send`, `edit`, `react`, `delete`, `read`, `lookUp`, `download` and `unlink` into commands to the bridge
+- never says `hello`, so the session doesn't ask it to open a file, and says how the bridge is with a `bridge` event of its own
 
 Storing, showing, searching and notifying stay as they are. Hearing something twice is already harmless (`a_message_told_twice_is_there_once`), so a PC that stops between storing a record and noting its place just reads it again.
 
@@ -138,10 +138,11 @@ Each linked account has a log: numbered records that only the bridge adds to. (O
 - **A record** is `{at, event}` and the hash of the record before it, encrypted to the log key and signed, with the log's id and its number included in the signature. The server can't change, swap or renumber one. And it can't show one PC something else than another: the next record follows on only one of them.
 - **A log belongs to one key.** Its id is made by who writes it, and says which key that is. When the keys are replaced, every account gets a new log, which begins with where the last one ended (`begin`). Nothing after that end is believed any more. A bridge can only end its own logs, and what it said about that counts for nothing once another has been paired.
 - **A `service` event** is what `signal-helper` says today (`message`, `past`, `read`, `removed`, `cleared`, `people`, `group`, `same`, `newKeys`, `unreadable`), unchanged. WhatsApp gets its own set in stage 5.
-- **One message per record**, also from the phone's history. The bridge splits a `past` part, and PCs join neighbouring ones again before storing them. Otherwise one deleted message would mean rewriting a record with 200.
+- **One message per record**, also from the phone's history. The bridge splits a `past` part: a record for each message, marked `more`, and a last one with what goes for all of them. PCs put them together again before storing them. Otherwise one deleted message would mean rewriting a record with 200.
+- **Each log begins** with `begin`, and then what the helper said when the phone was linked (`linked`), so that a PC that wasn't there knows whose it is.
 - **What doesn't fit** in a record (256 KB) goes in a file, and the record says where that is (`big`). Anybody can send you a message that long, and a list of all your contacts can be longer. Without this, one such message would hold up everything behind it.
 - **Numbers have no gaps.** A PC that finds one knows something was held back or lost, and says so. The bridge's status says how far each log goes, so the server can't leave off the end either.
-- **Repeats are left out.** The helper looks people and groups up again after every start, so the bridge remembers a hash of what it last said about each.
+- **Repeats are left out.** The helper looks people and groups up again after every start, so the bridge remembers what it last said about each.
 
 **Nothing is confirmed early.** The bridge answers `ack` to the helper only once the sync server has committed the record. If it can't, Signal keeps the message. So what CHAT.md says under "Everything comes once" holds all the way to the log.
 
@@ -163,12 +164,14 @@ Signal drops files after about 45 days, and a PC that's added later would never 
 - Pictures from the phone's history are fetched as well, newest first and one at a time.
 - Only pictures and stickers of up to 16 MB. Videos, voice messages and other files still come through the bridge when they're opened.
 - Until a picture is stored, a PC that wants to show it asks the bridge, as for other files.
+- Where it goes is saved before it's sent, so that trying again doesn't leave another copy behind.
 
 ### Gone means gone
 
 A message that's deleted or has disappeared must not stay on the server.
 
-- PCs remember which records a message came in, its edits and reactions included (`bridge_records`, a new table in `chat.db`). The first PC that drops the message has the server remove them and its pictures.
+- PCs remember which records a message came in, its edits and reactions included (`bridge_records` in `chat.db`). The first PC that drops the message has the server remove them and its pictures (`gone_records`). Deleting an account's messages from one PC isn't dropping them.
+- Something about a message that was never here isn't dropped either: another PC may have it from before the bridge.
 - In the record's place comes a proof, signed with the command key, that a PC removed it. It has the record's hash, so the server can't use it for another, and the record after it can still be checked. A key from before the log has no say in it.
 - A proof can turn out not to count: two PCs made keys at once, and one's were void. The PCs say so and read on (`skip_removed`), or one such proof would keep them from everything after it.
 - A picture's name stays on the server when it's removed, so that the bridge sending it again doesn't bring it back.
@@ -186,6 +189,9 @@ A PC encrypts a command to the bridge's session key, signs it and posts it. The 
 - **What the bridge says** has a number that goes up, so nothing old passes for new. A PC that has just connected, or connected again, asks with a random word, and believes nothing before the answer with that in it.
 
 - **When the bridge isn't connected,** messages wait in the app's outbox with the error it shows now.
+- **Time left** goes along to the helper (`within`), which gives up by then.
+
+**Pictures to send** don't fit in a command. The PC puts them on the server as files, and the command says where.
 
 **Files** that aren't stored go through the server as encrypted pieces of up to 3 MB (its limit is 4 MB a request), each with a random key that's in the command or its answer. They're deleted once fetched, or after an hour. To open one, a PC asks the bridge, which gets it from Signal. A file Signal no longer has can't be had, as today.
 
@@ -255,8 +261,8 @@ bridge:
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   ulimits: { core: 0 }          # no memory dumps
-  mem_limit: 512m
-  memswap_limit: 512m           # no swap: keys are in memory
+  mem_limit: 1g                 # a file of 105 MB is in memory a few times over
+  memswap_limit: 1g             # no swap: keys are in memory
 ```
 
 No `ports`, and no domain for 3001. That connection is plain HTTP, but everything that matters in it is encrypted or signed, and it stays on the machine.
@@ -264,8 +270,9 @@ No `ports`, and no domain for 3001. That connection is plain HTTP, but everythin
 - **Never restore the bridge's volume from a backup,** and leave it out of them. An old copy of a link's encryption state is out of step with the other side: messages can't be read, and keys get used twice. The same goes for taking the whole VM back to a checkpoint. If it happens or the volume is lost, unlink the bridge on the phone, pair it again and link again. The history is safe in the log.
 - **Back up the sync server** as now. If an older copy is put back, the bridge finds it behind its own number, adds a signed record saying which are missing, and carries on. If the log's `begin` is among them, it writes that again, as that's how PCs know where the one before ended. PCs that had them keep them. An older copy of the chat keys does no harm either, as the PCs merge theirs.
 - **Keep it up to date.** Signal turns old clients away, so a new `signal-helper` means a new bridge image, for the one place instead of every PC. A bridge that speaks another protocol version than the app says so, and the app says which of the two to update.
-- **Logs:** what happened and what went wrong, without names, numbers, ids or text, as `scrubbed` does now.
-- **Noticing trouble.** When the bridge is down, chat is down everywhere. The chat window says whether it's away, locked, unlinked or refused, and PeetMail notifies after a day without it. Left for long enough, the link itself goes: after 30 days on WhatsApp, 45 on Signal.
+- **Logs:** what happened and what went wrong, without names, numbers, ids or text (`log.rs`).
+- **Noticing trouble.** When the bridge is down, chat is down everywhere. The chat window says whether it's away, unlinked or refused, Settings says more, and PeetMail notifies after a day without it. Left for long enough, the link itself goes: after 30 days on WhatsApp, 45 on Signal.
+- **An older copy of its volume** shows when the server has more of a log than the bridge wrote. Then it stops that account and says so, and goes on in a new log once the phone is linked again.
 
 The bridge keeps to the rules in CHAT.md about only doing what a person would: nothing goes out that the user didn't do, no presence, no typing, and no reconnecting after being refused. It's connected all day where a PC isn't. Whether that makes WhatsApp more or less suspicious isn't known. It connects from home like the PCs there do, and replaces several links with one.
 
@@ -276,6 +283,8 @@ It needs its volume and a way to reach `BRIDGE_PORT`. On another machine that me
 ## Changing over
 
 A PC that's linked already has messages the bridge may never get, so nothing is thrown away.
+
+So far that takes two steps. A PC that's linked itself leaves the bridge's log for that phone alone. Unlinked there, with its messages kept, the account goes on through the bridge at once (`account` in `engine.rs`). Stage 4 makes that one step and tests it with real accounts:
 
 1. Link the bridge on the phone. It needs one free place.
 2. On each PC, **Use the bridge** on that account. PeetMail reads the log into the chats it has, under the same account key (`signal:…`), where messages with the same name become one. Then it unlinks itself.
@@ -302,7 +311,7 @@ Each ships on its own and leaves `pnpm verify` green.
 |---|---|
 | 1 (done) | `bridge/protocol`: encryption, records, commands, pairing, unlocking and replacing keys, tested without a network |
 | 2 (done) | Sync server: tables, calls, `BRIDGE_PORT` |
-| 3 | The bridge with Signal, and the app reading from it: pairing, linking, messages, sending, pictures and files, removal. Its Docker image. Help pages and a changelog line |
+| 3 (done) | The bridge with Signal, and the app reading from it: pairing, linking, messages, sending, pictures and files, removal. Its Docker image. Help pages and a changelog line |
 | 4 | Changing over an account that's already linked. Then **a few weeks of real use** before going on |
 | 5 | WhatsApp, and uploading older history |
 | 6 | Done, snooze and mute the same on every PC |
@@ -320,19 +329,20 @@ The button for replacing the chat keys comes before stage 4, as that's when real
 
 - **Encryption:** every kind of tampering by the server is caught (changed, swapped, renumbered, left out, repeated, forked, from another log). What a lost PC and an old disk can still do. And several PCs and a bridge doing everything at random, with crashes, lost messages, wrong clocks and a server that puts back old copies: in the end nobody may be locked out, every record has to be readable, and somebody with a lost PC's keys and the server must get nowhere.
 - **Server:** two PCs, a bridge and somebody else's, through the real handlers and the bridge's real port. What everybody may write, what's left of a removed record in the database's files, and a bridge's token on every public route.
-- **Bridge**, against `tests/harness/fake-signal.ts`: no `ack` before the server has the record. Killed at each step of receiving and sending, it loses nothing and sends nothing twice. A command that's too old is dropped.
-- **E2E**, two PCs, the real server and the real bridge with the fake phone:
+- **Bridge** (`bridge/tests/`), the real one against the real sync server, with a stand-in for the helper: no `ack` before the server has the record. Killed in the middle of receiving, it loses nothing. A command is done once, and not when it's too old. Other keys, a server put back to an older copy, pictures, files and messages too long for a record.
+- **E2E** (`tests/e2e/chat-bridge.spec.ts`), two PCs, the real server and the real bridge with the fake phone:
   - a message reaches both, once
   - one sent, edited, reacted to, deleted or read on A shows on B
   - a PC that joins later gets the whole history, with pictures Signal no longer has
   - a restarted bridge is unlocked and carries on
-  - a deleted message is gone from the server's file
-  - changing over keeps what was there
-- **Canary:** no message text, name, number or chat id in the server's database, WAL or log, nor in the bridge's log.
+  - a deleted message's records are removed from the server
+  - changing over keeps what was there (stage 4)
+- **Canary:** no message text, name, number or chat id in the server's database, WAL or log, nor in the bridge's folder or log.
 
 The E2E suite runs on Windows, so the bridge has to build there too, for tests only.
 
 ## To find out
 
-- **How big a log gets,** and how long a new PC takes to read years of messages one by one. Measure in stage 3 with a made-up history of 100,000. Pictures will take far more room than text, and may need a limit.
+- **How it does with a real history.** Made-up ones say: 100,000 messages take about 85 MB on the sync server, the bridge a minute or so to write, and a new PC 45 seconds to read and store (an unoptimised build, everything on one machine). Pictures take far more room, and may need a limit.
+- **What the real Signal does** that the stand-in doesn't. The image has shown a real linking code; no phone has scanned one yet.
 - **How the sync server is set up in Dokploy,** and whether its other containers share its network. The token is what keeps them out of `BRIDGE_PORT`, but a network for just the two is better.

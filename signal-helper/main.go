@@ -80,9 +80,18 @@ func run(p *pipe) {
 	})
 }
 
-func (c *client) do(ctx context.Context, a *asked) (any, error) {
+// most is how long something may take.
+func (a *asked) most() time.Duration {
 	// Less than PeetMail waits for it (wire.rs): what it takes for failed mustn't still go out.
-	within, cancel := context.WithTimeout(ctx, 110*time.Second)
+	const usual = 110 * time.Second
+	if a.Within > 0 && a.Within < uint64(usual.Milliseconds()) {
+		return time.Duration(a.Within) * time.Millisecond
+	}
+	return usual
+}
+
+func (c *client) do(ctx context.Context, a *asked) (any, error) {
+	within, cancel := context.WithTimeout(ctx, a.most())
 	defer cancel()
 	switch a.Op {
 	case "link":

@@ -35,6 +35,9 @@ export function ensureSyncServerBuilt({ log = console.log }: { log?: (msg: strin
 
 export type SyncServer = {
   url: string;
+  /** Where a chat bridge connects. */
+  bridgeUrl: string;
+  databasePath: string;
   /** The server's SQLite file (with its WAL), as bytes: for the plaintext canary. */
   databaseBytes: () => Buffer;
   log: () => string;
@@ -80,6 +83,7 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
   ensureSyncServerBuilt();
   const dir = await mkdtemp(join(tmpdir(), "peetmail-sync-test-"));
   const port = await freePort();
+  const bridgePort = await freePort();
   const dbPath = join(dir, "sync.db");
   let output = "";
   const run = () => spawn(process.execPath, [BUILD], {
@@ -88,6 +92,8 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
       ...process.env,
       PORT: String(port),
       HOST: "127.0.0.1",
+      BRIDGE_PORT: String(bridgePort),
+      BODY_SIZE_LIMIT: "4M",
       DATABASE_PATH: dbPath,
       MIGRATIONS_DIR: join(SERVER, "drizzle"),
       ALLOW_REGISTER: allowRegister,
@@ -120,6 +126,8 @@ export async function startSyncServer({ authorityUrl, allowRegister = "*" }: { a
   await start();
   return {
     url,
+    bridgeUrl: `http://127.0.0.1:${bridgePort}`,
+    databasePath: dbPath,
     databaseBytes: () => Buffer.concat([dbPath, `${dbPath}-wal`].filter(existsSync).map((f) => readFileSync(f))),
     log: () => output,
     restart: async (down) => {

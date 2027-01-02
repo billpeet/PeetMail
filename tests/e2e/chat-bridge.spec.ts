@@ -1,0 +1,279 @@
+// The chat bridge (docs/CHAT-BRIDGE.md): two PCs and one linked device, through the real sync
+// server and the real bridge, with a stand-in for the program that talks to Signal.
+import { DatabaseSync } from "node:sqlite";
+import type { Page } from "@playwright/test";
+import { expect, openSettings, snap, test, waitForSyncIdle } from "./fixtures";
+import { bubble, chatRow, open, openWindow } from "./chatWindow";
+import { launchApp, signIn, type LaunchedApp } from "../harness/app.ts";
+import { startChatBridge } from "../harness/chat-bridge.ts";
+import { FAMILY, ME, messageId, ROSA, startFakeSignal, TOM } from "../harness/fake-signal.ts";
+import { startSyncServer, type SyncServer } from "../harness/sync-server.ts";
+
+const PASSPHRASE = "correct horse battery staple";
+type Signal = Awaited<ReturnType<typeof startFakeSignal>>;
+type Bridge = Awaited<ReturnType<typeof startChatBridge>>;
+
+const it = test.extend<{ server: SyncServer; signal: Signal; addBridge: (page: Page) => Promise<Bridge> }>({
+  server: async ({ fake }, use) => {
+    const server = await startSyncServer({ authorityUrl: fake.authorityUrl });
+    await use(server);
+    await server.close();
+  },
+  // eslint-disable-next-line no-empty-pattern
+  signal: async ({}, use) => {
+    const signal = await startFakeSignal();
+    await use(signal);
+    await signal.close();
+  },
+  /** Adds a bridge in Settings, and starts it with the code from there. */
+  addBridge: async ({ server, signal }, use) => {
+    const all: Bridge[] = [];
+    await use(async (page) => {
+      await openSettings(page, "bridge");
+      await page.getByTestId("bridge-add").click();
+      const code = (await page.getByTestId("bridge-code").textContent())!.trim();
+      const bridge = await startChatBridge({ server, signal, code });
+      all.push(bridge);
+      await expect(page.getByTestId("bridge-section")).toHaveAttribute("data-state", "on", { timeout: 20_000 });
+      await expect(page.getByTestId("bridge-code")).toHaveCount(0);
+      return bridge;
+    });
+    for (const b of all) await b.close();
+  },
+});
+
+async function turnOnSync(page: Page, server: SyncServer) {
+  await openSettings(page, "sync");
+  await page.getByTestId("sync-server").fill(server.url);
+  await page.getByTestId("sync-connect").click();
+  if (await page.getByTestId("sync-secret").or(page.getByTestId("sync-passphrase")).first().getAttribute("data-testid") === "sync-secret") {
+    await page.getByTestId("sync-secret").fill(PASSPHRASE);
+    await page.getByTestId("sync-join").click();
+  } else {
+    await page.getByTestId("sync-passphrase").fill(PASSPHRASE);
+    await page.getByTestId("sync-passphrase-confirm").fill(PASSPHRASE);
+    await page.getByTestId("sync-create").click();
+    await page.getByTestId("sync-recovery-done").click();
+  }
+  await expect(page.getByTestId("sync-section")).toHaveAttribute("data-state", "idle", { timeout: 15_000 });
+  await page.keyboard.press("Escape");
+}
+
+async function secondPc(fake: Parameters<typeof launchApp>[0]["fake"] & { clientId: string }, server: SyncServer): Promise<LaunchedApp> {
+  const b = await launchApp({ fake });
+  await signIn(b.page, fake.clientId);
+  await waitForSyncIdle(b.page);
+  await turnOnSync(b.page, server);
+  return b;
+}
+
+/** Links the phone in the chat window. */
+async function link(w: Page, signal: Signal) {
+  await w.getByTestId("chat-connect-signal").click();
+  await expect(w.getByTestId("chat-link-shared")).toBeVisible();
+  await w.getByTestId("chat-link-start").click();
+  await signal.asked("link");
+  signal.code();
+  await expect(w.getByTestId("chat-link-code")).toBeVisible();
+  await signal.link();
+  await expect(w.getByTestId("chat-link")).toHaveCount(0, { timeout: 15_000 });
+  await expect(chatRow(w, ROSA)).toContainText("See you at noon", { timeout: 15_000 });
+}
+
+const live = (w: Page) => expect(w.getByTestId("chat-refresh")).toHaveAttribute("data-live", "live", { timeout: 20_000 });
+const input = (w: Page) => w.getByTestId("chat-input");
+
+/** The server's records, by whether a proof has taken their place. */
+const removed = (server: SyncServer) => {
+  const db = new DatabaseSync(server.databasePath, { readOnly: true });
+  try {
+    return (db.prepare("SELECT count(*) AS n FROM records WHERE removed").get() as { n: number }).n;
+  } finally {
+    db.close();
+  }
+};
+
+it("two PCs share one linked device: history, pictures, and what each does", async ({ inbox: a, app, fake, server, signal, addBridge }, testInfo) => {
+  test.setTimeout(180_000);
+  await turnOnSync(a, server);
+  await openSettings(a, "bridge");
+  await expect(a.getByTestId("bridge-add")).toBeVisible({ timeout: 15_000 });
+  await snap(a, testInfo, "bridge-none");
+  await a.keyboard.press("Escape");
+  const bridge = await addBridge(a);
+  const keys = await a.getByTestId("bridge-fingerprint").textContent();
+  await snap(a, testInfo, "bridge-on");
+  await a.keyboard.press("Escape");
+  const onA = await openWindow(app);
+  await link(onA, signal);
+  await live(onA);
+  await open(onA, ROSA);
+  await expect(bubble(onA, "And the view").locator("img").nth(1)).toHaveAttribute("src", /^data:image\/png/);
+  // Both of Rosa's pictures are on the server by now, or soon.
+  await expect.poll(() => signal.of("download").length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => server.databaseBytes().length, { timeout: 20_000 }).toBeGreaterThan(0);
+  await onA.waitForTimeout(2500);
+
+  // Signal has none of the files any more when the other PC comes.
+  signal.fail = (c) => (c.op === "download" ? "gone" : null);
+  const second = await secondPc(fake, server);
+  try {
+    const onB = await openWindow(second as unknown as typeof app);
+    await expect(chatRow(onB, ROSA)).toContainText("Rosa Diaz", { timeout: 20_000 });
+    await expect(chatRow(onB, FAMILY)).toContainText("Family");
+    await live(onB);
+    await open(onB, ROSA);
+    await expect(bubble(onB, "Are you coming on Sunday?").locator("strong")).toHaveText("coming");
+    await expect(bubble(onB, "And the view").locator("img").nth(1)).toHaveAttribute("src", /^data:image\/png/);
+    await snap(onB, testInfo, "bridge-second-pc");
+    await openSettings(second.page, "bridge");
+    await expect(second.page.getByTestId("bridge-fingerprint")).toHaveText(keys!);
+    await second.page.keyboard.press("Escape");
+    signal.fail = null;
+
+    // Somebody writes: once on each.
+    const at = await signal.receive(ROSA, ROSA, "Bring a hat");
+    for (const w of [onA, onB]) await expect(bubble(w, "Bring a hat")).toHaveCount(1);
+    // What's done on one PC shows on the other.
+    await input(onA).fill("I have two");
+    await onA.keyboard.press("Enter");
+    await expect(bubble(onA, "I have two")).toHaveAttribute("data-state", "sent");
+    await expect(bubble(onB, "I have two")).toHaveCount(1);
+    await expect(bubble(onA, "I have two")).toHaveCount(1);
+    await bubble(onB, "Bring a hat").hover();
+    await bubble(onB, "Bring a hat").getByTestId("chat-react").click();
+    await onB.getByTestId("chat-reaction-choice").nth(0).click();
+    await expect(bubble(onA, "Bring a hat").getByTestId("chat-reaction")).toHaveText("👍 1");
+    await bubble(onB, "I have two").hover();
+    await bubble(onB, "I have two").getByTestId("chat-edit").click();
+    await input(onB).fill("I have three");
+    await onB.keyboard.press("Enter");
+    await expect(bubble(onA, "I have three").getByTestId("chat-edited")).toBeVisible();
+    expect(signal.of("react")).toMatchObject([{ emoji: "👍", target: { from: ROSA, at } }]);
+
+    // Read on one, read on the other.
+    await open(onA, FAMILY);
+    await open(onB, FAMILY);
+    const unread = await signal.receive(ROSA, ROSA, "Hello?");
+    for (const w of [onA, onB]) await expect(chatRow(w, ROSA)).toHaveAttribute("data-unread", "true");
+    await open(onA, ROSA);
+    await expect(chatRow(onB, ROSA)).toHaveAttribute("data-unread", "false");
+    expect(signal.of("read").filter((c) => c.at.includes(unread))).toHaveLength(1);
+
+    // A picture goes by way of the server, and is there for both.
+    await onB.evaluate((data) => {
+      const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+      const t = new DataTransfer();
+      t.items.add(new File([bytes], "x.png", { type: "image/png" }));
+      document.querySelector("[data-testid=chat-input]")!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: t, bubbles: true, cancelable: true }));
+    }, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+    await input(onB).fill("My garden");
+    await onB.keyboard.press("Enter");
+    await expect(bubble(onB, "My garden")).toHaveAttribute("data-state", "sent");
+    expect(signal.of("send").at(-1)!.images).toMatchObject([{ type: "image/jpeg", data: expect.stringMatching(/^\/9j\//) }]);
+    await open(onA, FAMILY);
+    await expect(bubble(onA, "My garden").locator("img")).toHaveAttribute("src", /^data:image/);
+
+    // Deleted for everyone, it's gone from the server as well, with all that was done to it.
+    expect(removed(server)).toBe(0);
+    await open(onA, ROSA);
+    await bubble(onA, "I have three").hover();
+    await bubble(onA, "I have three").getByTestId("chat-delete").click();
+    await onA.keyboard.press("Enter");
+    await open(onB, ROSA);
+    await expect(onB.locator(`[data-message-id="${messageId(ME, signal.of("send")[0].at)}"]`)).toContainText("deleted");
+    // The message and its edit.
+    await expect.poll(() => removed(server), { timeout: 20_000 }).toBe(2);
+    await signal.receive(ROSA, ROSA, "Still there?");
+    for (const w of [onA, onB]) await expect(bubble(w, "Still there?")).toHaveCount(1);
+
+    // Nobody can read along.
+    for (const [what, text] of [["the server", server.databaseBytes().toString("latin1") + server.log()], ["the bridge", bridge.bytes().toString("latin1") + bridge.log()]]) {
+      for (const secret of ["Bring a hat", "See you at noon", "Rosa Diaz", "+61400000001", ROSA.split("@")[0], ME.split("@")[0]]) {
+        expect(text, `${secret} at ${what}`).not.toContain(secret);
+      }
+    }
+  } finally {
+    await second.close();
+  }
+});
+
+it("a bridge that stops is waited for, unlocked when it's back, and nothing's lost", async ({ inbox: a, app, server, signal, addBridge }) => {
+  await turnOnSync(a, server);
+  const bridge = await addBridge(a);
+  await a.keyboard.press("Escape");
+  const w = await openWindow(app);
+  await link(w, signal);
+  await live(w);
+  await bridge.stop();
+  await expect(w.getByTestId("chat-live-problem")).toContainText("isn't connected", { timeout: 15_000 });
+  await open(w, ROSA);
+  await input(w).fill("Anybody?");
+  await w.keyboard.press("Enter");
+  await expect(bubble(w, "Anybody?")).toHaveAttribute("data-state", "failed");
+
+  bridge.start();
+  await live(w);
+  await expect(w.getByTestId("chat-live-problem")).toHaveCount(0);
+  await bubble(w, "Anybody?").getByTestId("chat-retry").click();
+  await expect(bubble(w, "Anybody?")).toHaveAttribute("data-state", "sent");
+  expect(signal.of("send")).toHaveLength(1);
+  await signal.receive(ROSA, ROSA, "Me");
+  await expect(bubble(w, "Me").last()).toBeVisible();
+  // And so is one on its way while the sync server restarts.
+  await server.restart();
+  await live(w);
+  await signal.receive(ROSA, ROSA, "And me again");
+  await expect(bubble(w, "And me again")).toHaveCount(1, { timeout: 20_000 });
+});
+
+it("it's unlinked for all, and paired again the chats carry on", async ({ inbox: a, app, server, signal, addBridge }) => {
+  await turnOnSync(a, server);
+  const bridge = await addBridge(a);
+  await a.keyboard.press("Escape");
+  const w = await openWindow(app);
+  await link(w, signal);
+  await live(w);
+  await w.getByTestId("chat-unlink").click();
+  await expect(w.getByTestId("chat-ask-unlink")).toContainText("none of your PCs");
+  await w.getByTestId("chat-ask-unlink-yes").click();
+  await expect(w.getByTestId("chat-live-problem")).toContainText("isn't linked", { timeout: 15_000 });
+  expect(signal.of("unlink")).toHaveLength(1);
+  await expect(chatRow(w, ROSA)).toContainText("See you at noon");
+
+  // It has lost its storage, so to speak: another code starts it over.
+  await openSettings(a, "bridge");
+  await a.getByTestId("bridge-pair").click();
+  await a.getByTestId("bridge-pair-confirm").click();
+  const code = (await a.getByTestId("bridge-code").textContent())!.trim();
+  await bridge.stop();
+  bridge.start(code);
+  await expect(a.getByTestId("bridge-code")).toHaveCount(0, { timeout: 20_000 });
+  await expect(a.getByTestId("bridge-section")).toHaveAttribute("data-state", "on");
+  await a.keyboard.press("Escape");
+  await w.getByTestId("chat-reconnect").click();
+  await w.getByTestId("chat-link-start").click();
+  await signal.asked("link");
+  signal.code();
+  await signal.link();
+  await live(w);
+  await expect(w.locator("[data-testid=chat-account][data-account-id^=signal]")).toHaveCount(1);
+  const at = await signal.receive(FAMILY, TOM, "Back again");
+  await open(w, FAMILY);
+  await expect(w.locator(`[data-message-id="${messageId(TOM, at)}"]`)).toHaveCount(1);
+  await expect(bubble(w, "Who has the keys?").first()).toBeVisible();
+
+  // Removed, the phone is let go of first, and the messages stay.
+  await openSettings(a, "bridge");
+  await a.getByTestId("bridge-remove").click();
+  await a.getByTestId("bridge-remove-confirm").click();
+  await expect(a.getByTestId("bridge-add")).toBeVisible({ timeout: 20_000 });
+  expect(signal.of("unlink")).toHaveLength(2);
+  await expect(w.getByTestId("chat-live-problem")).toContainText("was removed");
+  await expect(chatRow(w, FAMILY)).toContainText("Back again");
+});
+
+it("without a sync server for it, Settings says what's missing", async ({ inbox: a }) => {
+  await openSettings(a, "bridge");
+  await expect(a.getByTestId("bridge-off")).toContainText("needs settings sync");
+});

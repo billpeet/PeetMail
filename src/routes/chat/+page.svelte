@@ -162,8 +162,12 @@
 {/if}
 {#if chat.overlay === "unlink" && unlinking}
   <Ask testid="chat-ask-unlink" title="Unlink {unlinking.name}?" action="Unlink" onyes={() => chat.unlink(forget)}>
-    <p>PeetMail stops sending and receiving its {SERVICES[unlinking.provider].name} messages. Nothing changes on your phone.</p>
-    <label class="flex items-start gap-2"><input data-testid="chat-unlink-forget" type="checkbox" bind:checked={forget} class="mt-0.5" /><span>Also delete its messages from this PC. {SERVICES[unlinking.provider].phone?.forget}</span></label>
+    {#if unlinking.bridged}
+      <p>Your chat bridge lets go of this phone, so <strong>none of your PCs</strong> sends or receives its {SERVICES[unlinking.provider].name} messages any more. Nothing changes on your phone.</p>
+    {:else}
+      <p>PeetMail stops sending and receiving its {SERVICES[unlinking.provider].name} messages. Nothing changes on your phone.</p>
+    {/if}
+    <label class="flex items-start gap-2"><input data-testid="chat-unlink-forget" type="checkbox" bind:checked={forget} class="mt-0.5" /><span>Also delete its messages from this PC. {#if unlinking.bridged}Your other PCs keep theirs.{/if} {SERVICES[unlinking.provider].phone?.forget}</span></label>
   </Ask>
 {/if}
 {#if chat.overlay === "help"}

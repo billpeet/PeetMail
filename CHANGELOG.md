@@ -12,6 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
+- A chat bridge for Signal: if you run your own sync server, one linked device there can serve all your PCs, instead of each taking one of Signal's five places. What you send or read on one PC shows on the others. **Help → Chat bridge** has how to set it up, and what to know first.
 - On Hyprland, Sway and other tiling desktops, PeetMail fits its tile instead of looking squashed when the tile is narrow or short.
 - Signal in the chat window: link your phone with a code, bring your messages along, and read, answer and search your chats beside Teams and WhatsApp. Signal doesn't officially support other apps, so read about the risk under **Help → Chat** first. It's an early version.
 - WhatsApp in the chat window: link your phone with a code, and read, answer and search your chats beside Teams. WhatsApp doesn't officially allow other apps to connect, so read about the risk under **Help → Chat** first. It's an early version.

@@ -219,6 +219,8 @@ test("what was removed is gone from the database's files", async () => {
   try {
     const file = path.join(dir, "sync.db");
     await start(file);
+    // And what's confirmed is on the disk.
+    expect(db.$client.pragma("synchronous", { simple: true })).toBe(2);
     const here = (text: string) => fs.readdirSync(dir).some((f) => fs.readFileSync(path.join(dir, f)).includes(text));
     const picture = Buffer.from("PICTURE".repeat(2000));
     b().append(bridge, "log1", from(1, ["SECRET".repeat(2000), "KEPT".repeat(2000)]));
@@ -292,11 +294,6 @@ test("the other PCs hear when there's another bridge, or one less", async () => 
   b().remove(laptop, second.id);
   expect(await l.heard()).toEqual([{ type: "bridges" }]);
   expect(await d.heard()).toEqual([{ type: "bridges" }]);
-});
-
-test("what's confirmed is on the disk", () => {
-  const db = openDb(":memory:", MIGRATIONS);
-  expect(db.$client.pragma("synchronous", { simple: true })).toBe(2);
 });
 
 test("a bridge has one connection, and only with the token it has now", async () => {

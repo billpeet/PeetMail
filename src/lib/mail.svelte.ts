@@ -66,7 +66,7 @@ export type MailView = Mailbox | "scheduled" | "drafts" | "folder";
 const REMOVALS: Action[] = ["archive", "archiveSnoozed", "trash", "moveToInbox", "spam", "notSpam"];
 
 /** The pages of Settings, in sidebar order. */
-export type SettingsPage = "accounts" | "mail" | "away" | "calendar" | "appearance" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "apps";
+export type SettingsPage = "accounts" | "mail" | "away" | "calendar" | "appearance" | "notifications" | "storage" | "updates" | "privacy" | "sync" | "bridge" | "apps";
 
 export type ComposerState = {
   /** The account it's sent from. */

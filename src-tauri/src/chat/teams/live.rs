@@ -50,6 +50,8 @@ static WAKE: Notify = Notify::const_new();
 /// Accounts, or settings sync, changed: start over.
 pub fn wake() {
     WAKE.notify_one();
+    #[cfg(desktop)]
+    crate::chat::bridge::wake();
 }
 
 /// Where the stream was left, on which device's sign-in.
@@ -195,7 +197,7 @@ async fn listen(app: &AppHandle, place: &mut Place, since: i64) -> Result<Ended>
     Ok(Ended::Dropped(ended))
 }
 
-type Said = (Option<String>, LiveEvent);
+pub(in crate::chat) type Said = (Option<String>, LiveEvent);
 
 /// One server-sent event. None for a comment, or something a newer server says.
 fn parse_event(frame: &str) -> Option<Said> {
@@ -205,7 +207,7 @@ fn parse_event(frame: &str) -> Option<Said> {
 }
 
 /// Passes on what the server says. Returns why it stopped.
-async fn read(mut stream: reqwest::Response, tx: mpsc::UnboundedSender<Said>) -> AppError {
+pub(in crate::chat) async fn read(mut stream: reqwest::Response, tx: mpsc::UnboundedSender<Said>) -> AppError {
     let mut buf = Vec::new();
     loop {
         match tokio::time::timeout(SILENCE, stream.chunk()).await {
@@ -272,7 +274,8 @@ async fn work(app: &AppHandle, api: &Client<'_>, j: &Joined, mut watched: Vec<Wa
                     let c = chats.entry(w.account_id).or_default().entry(chat).or_default();
                     if change_type == "created" { c.new.push(message) } else { c.other = true }
                 }
-                LiveEvent::Unknown => {}
+                // The bridge's are for chat/bridge, which has a stream of its own.
+                _ => {}
             }
         }
         // The rest of what was missed is on its way.

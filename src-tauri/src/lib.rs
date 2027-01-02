@@ -580,6 +580,7 @@ pub fn run() {
             {
                 chat::whatsapp::start(app.handle());
                 chat::signal::start(app.handle());
+                chat::bridge::start(app.handle());
             }
 
             let handle = app.handle().clone();
@@ -769,6 +770,14 @@ pub fn run() {
             chat::chat_file,
             #[cfg(desktop)]
             chat::chat_linkable,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_pair,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_cancel,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_remove,
             #[cfg(desktop)]
             chat::chat_link,
             #[cfg(desktop)]

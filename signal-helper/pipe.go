@@ -37,7 +37,10 @@ type asked struct {
 	Ack uint64 `json:"ack"`
 	// PeetMail couldn't store it.
 	Nack uint64 `json:"nack"`
-	raw  []byte
+	// For how many milliseconds it's still wanted, when that's less than usual: the chat bridge
+	// hears late of what a PC wants.
+	Within uint64 `json:"within"`
+	raw    []byte
 }
 
 func (a *asked) into(v any) error {

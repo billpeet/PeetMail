@@ -1,0 +1,137 @@
+<script lang="ts">
+  // Settings → Chat bridge (docs/user/chat-bridge.md): adding the one linked device that all
+  // the user's PCs share, how it is, pairing it again, and removing it.
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { bridgeApi, bridgeLine, type ChatBridge } from "#lib/chat.js";
+  import { mail } from "#lib/mail.svelte.js";
+  import SettingRow from "./SettingRow.svelte";
+  import SettingsCard from "./SettingsCard.svelte";
+
+  let bridge = $state.raw<ChatBridge | null>(null);
+  let busy = $state(false);
+  let error = $state<string | null>(null);
+  let copied = $state(false);
+  let asking = $state<"pair" | "remove" | null>(null);
+
+  onMount(() => {
+    const off = listen<ChatBridge>("chat-bridge", (e) => (bridge = e.payload));
+    bridgeApi.status().then((b) => (bridge ??= b), (e) => (error = String(e)));
+    return () => void off.then((f) => f());
+  });
+
+  async function act(what: () => Promise<unknown>) {
+    busy = true;
+    error = null;
+    try {
+      // How it is then comes as an event.
+      await what();
+      asking = null;
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function copy() {
+    await navigator.clipboard.writeText(bridge?.code ?? "");
+    copied = true;
+    setTimeout(() => (copied = false), 2000);
+  }
+
+  const button = "rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100 disabled:opacity-50";
+  const primary = "rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-ink-950 hover:opacity-90 disabled:opacity-50";
+  const danger = "rounded-md border border-danger/60 px-3 py-1.5 text-sm text-danger hover:bg-danger-surface disabled:opacity-50";
+</script>
+
+<div class="space-y-7" data-testid="bridge-section" data-state={bridge?.state ?? "loading"}>
+  {#if error}
+    <p data-testid="bridge-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{error}</p>
+  {/if}
+
+  {#if !bridge || (bridge.state === "connecting" && !bridge.paired)}
+    <p class="text-sm text-ink-500">Loading…</p>
+  {:else if bridge.state === "off"}
+    <SettingsCard title="One link for all your PCs">
+      <SettingRow>
+        {#snippet block()}
+          <div class="space-y-3 text-sm text-ink-300">
+            <p>Signal allows five linked devices. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server.</p>
+            <p data-testid="bridge-off">{bridge!.detail}</p>
+            <div class="flex justify-end gap-2">
+              <button class={button} onclick={() => mail.openSettings("sync")}>Go to Sync</button>
+            </div>
+          </div>
+        {/snippet}
+      </SettingRow>
+    </SettingsCard>
+  {:else}
+    {#if bridge.code}
+      <SettingsCard title="Pairing code">
+        <SettingRow>
+          {#snippet block()}
+            <div class="space-y-3 text-sm text-ink-300">
+              <p>Give this to the bridge on your server as <code>PAIRING_CODE</code>, and start it. Keep this page open until it's there.</p>
+              <p data-testid="bridge-code" class="max-h-32 overflow-y-auto rounded-md bg-ink-950 px-3 py-2 font-mono text-xs break-all text-ink-100 select-all">{bridge!.code}</p>
+              <p class="text-ink-500">Whoever has the code can pass for your bridge, until yours has used it. Copy it straight to your server's settings. After that it's worthless.</p>
+              <div class="flex items-center justify-end gap-2">
+                <span data-testid="bridge-waiting" class="mr-auto text-ink-500">Waiting for the bridge…</span>
+                <button data-testid="bridge-cancel" class={button} disabled={busy} onclick={() => act(bridgeApi.cancel)}>Cancel</button>
+                <button data-testid="bridge-copy" class={primary} onclick={copy}>{copied ? "Copied" : "Copy"}</button>
+              </div>
+            </div>
+          {/snippet}
+        </SettingRow>
+      </SettingsCard>
+    {/if}
+
+    {#if !bridge.paired && !bridge.code}
+      <SettingsCard title="One link for all your PCs">
+        <SettingRow>
+          {#snippet block()}
+            <div class="space-y-3 text-sm text-ink-300">
+              <p>Signal allows five linked devices. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server. Each PC gets its messages, encrypted, from the sync server.</p>
+              <p class="rounded-md border border-ink-700 bg-ink-950 p-3">Your sync server can't read them, but whoever controls the bridge can: it has to open each message to pass it on. So only run it on a machine that's yours.</p>
+              <div class="flex justify-end gap-2">
+                <button class={button} onclick={() => mail.openHelp("chat-bridge")}>How to set it up</button>
+                <button data-testid="bridge-add" class={primary} disabled={busy} onclick={() => act(bridgeApi.pair)}>{busy ? "Adding…" : "Add a bridge"}</button>
+              </div>
+            </div>
+          {/snippet}
+        </SettingRow>
+      </SettingsCard>
+    {:else if bridge.paired}
+      <SettingsCard>
+        <SettingRow label={{ on: "Your chat bridge is connected", away: "Your chat bridge isn't connected", problem: "Something's wrong with your chat bridge" }[bridge.state as string] ?? "Connecting to your chat bridge…"} hint={bridge.detail ?? bridgeLine(bridge)} />
+        {#if bridge.fingerprint}
+          <SettingRow label="Keys" hint="The same on each of your PCs. If one shows something else, don't trust it: your sync server may have given it old keys.">
+            <code data-testid="bridge-fingerprint" class="text-sm text-ink-100 select-text">{bridge.fingerprint}</code>
+          </SettingRow>
+        {/if}
+      </SettingsCard>
+      <SettingsCard>
+        <SettingRow label="Pair it again" hint="When it has lost its storage, runs somewhere else, or someone may have broken into it. You link your phone again after that. Your PCs keep their messages.">
+          {#if asking === "pair"}
+            <span class="flex gap-2">
+              <button class={button} onclick={() => (asking = null)}>Cancel</button>
+              <button data-testid="bridge-pair-confirm" class={primary} disabled={busy} onclick={() => act(bridgeApi.pair)}>{busy ? "Making a code…" : "Get a new code"}</button>
+            </span>
+          {:else}
+            <button data-testid="bridge-pair" class={button} disabled={busy || !!bridge.code} onclick={() => (asking = "pair")}>Pair again…</button>
+          {/if}
+        </SettingRow>
+        <SettingRow label="Remove it" hint="Unlinks your phone, and deletes the messages on your sync server. Each PC keeps the ones it has. A PC that hasn't got them all by then won't get the rest.">
+          {#if asking === "remove"}
+            <span class="flex gap-2">
+              <button class={button} onclick={() => (asking = null)}>Keep it</button>
+              <button data-testid="bridge-remove-confirm" class={danger} disabled={busy} onclick={() => act(bridgeApi.remove)}>{busy ? "Removing…" : "Remove"}</button>
+            </span>
+          {:else}
+            <button data-testid="bridge-remove" class={button} disabled={busy} onclick={() => (asking = "remove")}>Remove…</button>
+          {/if}
+        </SettingRow>
+      </SettingsCard>
+    {/if}
+  {/if}
+</div>

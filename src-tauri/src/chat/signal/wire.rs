@@ -286,18 +286,26 @@ pub enum Event {
     Group { group: Group },
     /// Two ids for one person.
     Same { pni: String, aci: String },
+    /// Not the program's: it's a chat bridge at the other end, and it isn't connected to Signal.
+    /// `words`: why, if it isn't just a moment.
+    Bridge { words: Option<String> },
     /// Somebody's safety number has changed.
     NewKeys { who: String, at: i64 },
 }
 
 /// What went wrong with something the user wanted, in words.
-fn words(code: &str) -> &'static str {
+pub fn words(code: &str) -> &'static str {
     match code {
         "offline" => "PeetMail isn't connected to Signal at the moment.",
         "gone" => "Signal doesn't have this file any more. It may still be on your phone.",
         "challenge" => "Signal wants to be sure that you're a person. Open Signal on your phone and answer what it asks, then try again.",
         "limited" => "Signal says this is too much at once. Wait a while before you try again.",
         "unregistered" => "This person isn't on Signal any more, so it wasn't delivered.",
+        "away" => "Your chat bridge isn't connected at the moment.",
+        "files" => "That couldn't be passed on by your sync server. Try again.",
+        "unkept" => "It was sent, but your chat bridge couldn't save it. Try again to keep it: nobody gets it twice.",
+        "linking" => "Your phone is still being linked. Wait a moment, then try again.",
+        "unlinked" => "Your chat bridge isn't linked to your phone.",
         "slow" => "Signal didn't answer in time. Check your connection and try again.",
         _ => "Signal didn't take it. Check your connection and try again.",
     }

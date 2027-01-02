@@ -123,14 +123,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: src-tauri -> target-harness
+          workspaces: |
+            src-tauri -> target-harness
+            bridge -> target
           # Only master writes the cache; PRs restore it.
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build the app and the sync server
+      - name: Build the app, the sync server and the chat bridge
         run: pnpm test:e2e:build
 
       # Paths in the artifact are relative to the checkout, so it unpacks into place.
@@ -142,6 +144,7 @@ jobs:
             src-tauri/target-harness/debug/peetmail.pdb
             src-tauri/target-harness/debug/.harness-build-stamp
             server/build/
+            bridge/target/debug/peetmail-bridge.exe
           include-hidden-files: true
           compression-level: 1
           retention-days: 7
@@ -398,7 +401,8 @@ jobs:
 
   bridge:
     name: Chat bridge (clippy, tests, ${{ matrix.os }})
-    # It runs on Linux. The app on Windows uses the same protocol, and so will the E2E suite.
+    # It runs on Linux. The app on Windows uses the same protocol, and the E2E suite runs the
+    # bridge itself there.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -409,6 +413,17 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Its tests run the real sync server.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter peetmail-sync
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:

@@ -101,4 +101,6 @@ WhatsApp is `fake-whatsapp.ts`: a phone to link, then `phone.receive(chat, text)
 
 Signal is `fake-signal.ts`, which stands in for the program that talks to it (`signal-helper/`): `signal.receive(chat, from, text)` is someone writing, `signal.tell({ type: … })` anything else that has to be kept, and `signal.of("send")` what the app sent. `PEETMAIL_SIGNAL_ADDR` says where it is. The program has tests of its own: `sh signal-helper/build.sh linux test`.
 
+The chat bridge (`bridge/`) is the real one, built by `chat-bridge.ts` and started by `startChatBridge`, between the real sync server and `fake-signal.ts`. `chat-bridge.spec.ts` has two PCs on it. Its own tests (`pnpm test:bridge`) run it against the real sync server without the app, on Linux as well.
+
 When the app starts calling a new Graph endpoint, add it to `fake-graph.ts` with the real API's semantics, including its error cases, then test it through the app.
