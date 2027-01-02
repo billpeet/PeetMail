@@ -204,15 +204,16 @@ jobs:
         # into peetmail.debug before bundling.
         shell: bash
         run: |
+          node scripts/cli.ts
           if [ "${{ matrix.os }}" = linux ]; then
             node scripts/update-manifest.ts --version "$VERSION" --channel "$CHANNEL" --write-compatibility "$RUNNER_TEMP/compatibility.json"
             pnpm tauri signer sign "$RUNNER_TEMP/compatibility.json"
             export CARGO_PROFILE_RELEASE_STRIP=false
             chmod +x signal-helper/out/peetmail-signal-*
-            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.signal.conf.json \
+            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.programs.conf.json \
               --config '{"build":{"beforeBundleCommand":"sh scripts/split-debuginfo.sh"}}'
           else
-            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/target/windows-package/bundle.json --config src-tauri/tauri.signal.conf.json
+            pnpm tauri build --config src-tauri/tauri.release.conf.json --config src-tauri/target/windows-package/bundle.json --config src-tauri/tauri.programs.conf.json
           fi
         env:
           # Signs the installer for the updater (minisign; unrelated to Authenticode).
@@ -238,7 +239,7 @@ jobs:
         if: matrix.os == 'windows' && vars.PEETMAIL_SIGNING_PROFILE != ''
         shell: pwsh
         run: |
-          foreach ($path in @('src-tauri/target/release/peetmail.exe', 'signal-helper/out/peetmail-signal-x86_64-pc-windows-msvc.exe', "src-tauri/target/release/bundle/nsis/PeetMail_$($env:VERSION)_x64-setup.exe")) {
+          foreach ($path in @('src-tauri/target/release/peetmail.exe', 'signal-helper/out/peetmail-signal-x86_64-pc-windows-msvc.exe', 'cli/out/peetmail-cli-x86_64-pc-windows-msvc.exe', "src-tauri/target/release/bundle/nsis/PeetMail_$($env:VERSION)_x64-setup.exe")) {
             $signature = Get-AuthenticodeSignature -LiteralPath $path
             if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw "Missing or invalid timestamped signature on $path" }
             "Publisher: $($signature.SignerCertificate.Subject)" >> $env:GITHUB_STEP_SUMMARY

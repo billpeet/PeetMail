@@ -220,6 +220,15 @@ export async function waitForSyncIdle(page: Page) {
   await expect(page.getByTestId("sync-status")).toHaveAttribute("data-state", "idle", { timeout: 15_000 });
 }
 
+/** Turns on agents (Settings → Agents) for these accounts, without the dialog. */
+export async function letAgentsIn(page: Page, ...ids: string[]) {
+  await page.evaluate(async (ids) => {
+    const invoke = (window as any).__TAURI_INTERNALS__.invoke;
+    await invoke("set_agents", { on: true });
+    for (const id of ids) await invoke("tick_agents", { id, on: true });
+  }, ids);
+}
+
 /** Notifications the app would have shown (PEETMAIL_NOTIFY_LOG). */
 export async function toasts(app: Pick<App, "dataDir">): Promise<{ title: string; body: string }[]> {
   const raw = await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "");

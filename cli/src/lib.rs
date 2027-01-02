@@ -6,6 +6,8 @@
 
 pub mod client;
 pub mod ids;
+pub mod copy;
+pub mod path;
 #[cfg(windows)]
 pub mod windows;
 
@@ -111,9 +113,12 @@ pub enum Mailbox {
 pub struct Search {
     /// What to look for, in one pair of quotes: 'from:sam subject:invoice "exact words" budget'.
     ///
-    /// Also to:, is:unread, is:read, is:flagged, is:invite, has:attachment, account:, and the
+    /// Also to:, label:, is:unread, is:read, is:flagged, is:invite, has:attachment, account:, and the
     /// dates after:, before: and on: (2026-10-03, october, yesterday, "last week", 3d).
     /// Put - in front of one to leave it out. Nothing lists all mail.
+    ///
+    /// A preview marked previewUnchecked can have text in it that's hidden in the message. `thread`
+    /// leaves that out.
     #[cfg_attr(feature = "cli", arg(default_value = "", allow_hyphen_values = true, value_parser = query))]
     pub query: String,
     /// Where to look.

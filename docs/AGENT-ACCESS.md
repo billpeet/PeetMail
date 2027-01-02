@@ -2,13 +2,13 @@
 
 Coding agents such as Claude Code can use PeetMail for you. They search and read your mail and chats, archive, snooze and write drafts. They can ask to send, and you approve each message in PeetMail.
 
-They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stages 1a and 1b are built: reading works, in debug builds only.
+They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stage 1 is built: agents can read. The help for it is [`docs/user/agents.md`](user/agents.md).
 
-To try it, start a debug build with `PEETMAIL_AGENTS=mail:1,teams:1` (or `all`), then:
+To try it with `pnpm tauri dev`, build the program first, so that it's beside the app. Then turn it on under Settings → Agents, which shows where it is:
 
 ```sh
 cargo build --manifest-path src-tauri/Cargo.toml -p peetmail-cli --features cli
-src-tauri/target/debug/peetmail-cli --data .peetmail-dev accounts   # the data folder of `pnpm tauri dev`
+src-tauri/target/debug/peetmail-cli --data .peetmail-dev accounts
 ```
 
 ## Decisions
@@ -156,7 +156,7 @@ Text that other people wrote is in fields of its own, and the skill says it's ne
 
 Settings → Agents has a switch, and a list of mail and chat accounts to tick. None is ticked at first. An account added later isn't either.
 
-- Both settings stay on this PC (`LOCAL` in `sync/mod.rs`).
+- Both settings stay on this PC (`LOCAL` in `sync/mod.rs`). Turning it off keeps the ticks, for when it's turned on again.
 - While it's off there is no socket.
 - **One place decides.** Everything an agent names is looked up through `agent::Access`: a conversation, a message it answers, a draft, a file, a folder, a chat, an event. `ops/` takes plain ids, which anyone could make up. So the ids in a `Request` are of a type that can't be read, and only `Access` can turn one into a plain id. An operation that forgot to check has nothing to pass on, and doesn't compile. A draft has to be in the account it's saved to, or saving it would move it out of an account the agent can't see.
 - **It's checked every time,** for each operation, again before an answer that took a while is given, and again when you approve. Unticking an account withdraws the requests waiting for it. Turning agent access off withdraws all of them and ends every connection.
@@ -202,15 +202,28 @@ Agents in a container or a sandbox that blocks local sockets can't reach it. Tha
 
 ## Installing `peetmail-cli`
 
-It's built and signed with the app and put beside it, like `peetmail-signal`. The app itself can't do it: on Windows it has no console, and an AppImage has to be mounted for each command. The name isn't `peet`, which PeetConnect has.
+It's built and signed with the app and put beside it, like `peetmail-signal` (`scripts/cli.ts`, `tauri.programs.conf.json`). The app itself can't do it: on Windows it has no console, and an AppImage has to be mounted for each command. The name isn't `peet`, which PeetConnect has.
+
+Agents run a copy of it (`agent/program.rs`):
 
 | | Linux | Windows |
 |---|---|---|
-| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | adds PeetMail's folder to your `PATH` |
-| Updates | PeetMail replaces the copy when it starts | the installer stops a running `peetmail-cli.exe` first, as `hooks.nsh` does for Signal |
-| Turning it off | removes it | takes the folder out of `PATH` |
+| Turning agent access on | copies it to `~/.local/bin/peetmail-cli` | copies it to a `peetmail-cli` folder beside PeetMail, and adds that to your `PATH` |
+| Updates | PeetMail replaces the copy when it starts | the same, as the copy isn't a file the installer has to replace |
+| Turning it off | removes it | removes it, and takes the folder out of `PATH` |
+| Uninstalling | **Remove and quit** removes it. Deleting the AppImage by hand doesn't. | removes it, and takes the folder out of `PATH` |
 
-A `peetmail-cli` in `~/.local/bin` that isn't ours is left alone, and Settings says so.
+PeetMail's own folder isn't put on the `PATH`, as that would make `uninstall` a command in every terminal. NSIS cuts off a long `PATH`, so `peetmail-cli --uninstall` takes the folder out.
+
+The folder isn't called `bin`, as PeetMail can be installed in a folder that has one. The uninstaller has `peetmail-cli --uninstall` take its own copy away, if it's the same program, and the folder if that's empty then.
+
+PeetMail keeps a digest of the copy it made, and of the next one while that's being put in place. A `peetmail-cli` that's something else is left alone, and Settings says so. Agents are let in all the same: it's the switch that decides that, not the file.
+
+A folder with a `;` or a `%` in its name can't be put on `PATH`. Agents are then told the whole path.
+
+While an update is being installed, `agents.json` doesn't say where PeetMail is, so that no agent starts it while its file is being replaced. An installer that's started by hand doesn't have that.
+
+Restoring a backup of the database by hand brings back what was ticked then, as it does every setting.
 
 ## The skill
 
@@ -250,7 +263,7 @@ Before stage 3, use stage 2 for a while. It shows how often agents get things wr
 - **The socket:** another user and another PC are refused, off means no socket, two data folders don't meet, and the app starts in the tray when it has to.
 - **Hidden text**, one sample for each way of hiding it.
 - **Leaks:** the canary tests get an agent session. Logs and telemetry have the operation's name and how it went, and nothing else.
-- **Installers:** CI runs `peetmail-cli --version` from both.
+- **Installers:** CI runs `peetmail-cli --version` from both. On Windows it starts the installed PeetMail with agents on, checks the copy and `PATH`, and that uninstalling takes only those away.
 
 The E2E suite drives WebView2, so it's Windows only. Most of this needs no window, so it can run on Linux as well.
 

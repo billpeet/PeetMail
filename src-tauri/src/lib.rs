@@ -602,9 +602,7 @@ pub fn run() {
             }
 
             #[cfg(desktop)]
-            if let Err(e) = agent::refresh(&context::Core::from(app.handle())) {
-                log::error!("agents can't reach PeetMail: {e}");
-            }
+            agent::start(&context::Core::from(app.handle()));
 
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -799,6 +797,12 @@ pub fn run() {
             chat::chat_create,
             chat::chat_image,
             chat::chat_file,
+            #[cfg(desktop)]
+            agent::settings::agents,
+            #[cfg(desktop)]
+            agent::settings::set_agents,
+            #[cfg(desktop)]
+            agent::settings::tick_agents,
             #[cfg(desktop)]
             chat::chat_linkable,
             #[cfg(desktop)]

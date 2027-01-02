@@ -1041,6 +1041,10 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
     if has("drafts", "dirty")? {
         conn.execute("UPDATE drafts SET dirty = 0", [])?;
     }
+    // Agents were let in to the other one (agent/), and turning that off wouldn't reach this copy.
+    if has("settings", "key")? {
+        conn.execute("DELETE FROM settings WHERE substr(key, 1, 6) = 'agent_'", [])?;
+    }
     Ok(())
 }
 
@@ -2276,6 +2280,9 @@ mod tests {
             c.execute("INSERT INTO snoozes (account_id, conversation_id, until) VALUES (?1, 'c1', '2000-01-01T00:00:00.000Z')", [a]).unwrap();
             assert_eq!(crate::drafts::unpushed(c).unwrap().len(), 1);
 
+            for key in ["agent_access", "agent_mail:1", "agent_chat:teams:1", "agent_program"] {
+                set_setting(c, key, "1").unwrap();
+            }
             forget_pending_work(c).unwrap();
             let snoozes: i64 = c.query_row("SELECT COUNT(*) FROM snoozes", [], |r| r.get(0)).unwrap();
             assert_eq!(snoozes, 0, "a stale snooze would move mail on the server");
@@ -2284,6 +2291,8 @@ mod tests {
             assert!(crate::drafts::unpushed(c).unwrap().is_empty());
             let drafts: i64 = c.query_row("SELECT COUNT(*) FROM drafts", [], |r| r.get(0)).unwrap();
             assert_eq!(drafts, 1, "the draft itself stays");
+            let agents: i64 = c.query_row("SELECT COUNT(*) FROM settings WHERE key LIKE 'agent%'", [], |r| r.get(0)).unwrap();
+            assert_eq!(agents, 0, "nobody let agents in to the copy");
             Ok(())
         })
         .unwrap();

@@ -8,6 +8,7 @@ These pages are also in PeetMail itself: press **F1**, or **Ctrl+K** → Help.
 - [Signatures](signatures.md): your signature for each account, and organisations that add their own
 - [Chat](chat.md): your Teams, WhatsApp and Signal chats in a window of their own (early version)
 - [Chat bridge](chat-bridge.md): one linked Signal device for all your PCs, on your own server
+- [Agents](agents.md): letting coding agents on your PC read your mail and chats
 - [Syncing settings](sync.md): the same settings on every PC you use, through a sync server
 - [Updates](updates.md): how PeetMail updates itself, Stable and Canary
 - [Privacy](privacy.md): what's kept on your PC, and what's sent to help fix problems

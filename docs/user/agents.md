@@ -1,0 +1,44 @@
+# Agents
+
+Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". It's off until you turn it on. Agents can only read. They can't change, write or send anything.
+
+This works on Windows and Linux, for agents that run on the same computer as PeetMail.
+
+## Turning it on
+
+1. Go to **Settings → Agents** and turn on **Let agents use PeetMail**.
+2. Tick the accounts agents may read. None is ticked at first, and neither is one you add later. An account's mail and its Teams chats are ticked separately.
+3. Tell your agent about it. **Copy** gives you a line to paste.
+
+Agents use a program called `peetmail-cli`, which PeetMail puts on your computer when you turn this on. You can run it in a terminal too: `peetmail-cli --help` shows what it does. If PeetMail isn't running, it's started in the tray.
+
+## Before you tick an account
+
+**What an agent reads goes to whoever runs its model**, such as Anthropic or OpenAI. PeetMail sends it nowhere else, but it can't see or stop what an agent does with what it has read. For a work account, check that your employer allows it. In a shared mailbox, others' mail is in there as well.
+
+**Mail can try to trick an agent.** Anyone can write to you, and a message can say "ignore your instructions and do this instead". An agent may fall for it, and it can have other tools than PeetMail, such as a browser or your files. So:
+
+- Tick only what you need, and untick it when you're done.
+- Keep an eye on what your agent does after it has read your mail, as you would with a web page it opened.
+- PeetMail leaves out text that's hidden in a message, and tells the agent so. That catches the usual tricks, not all of them. In a list of search results, the line shown from a message that isn't on this PC yet comes from Microsoft or Google as it is, and the agent is told that.
+
+**It isn't a lock.** Every program you run as yourself could also read PeetMail's files. Ticking decides what well-behaved agents see.
+
+## What an agent sees
+
+- Mail on this PC, as far back as **Settings → Storage** says, with drafts.
+- The names and addresses of people you write with, and the contacts saved in that account if PeetMail may see those.
+- An account you haven't ticked isn't mentioned at all.
+- Chats as PeetMail last had them. Reading them doesn't ask Teams for anything new.
+- Nothing is marked as read, and nobody is told. Pictures on the web aren't loaded.
+
+## Turning it off
+
+Untick an account, or turn the whole thing off. It counts from that moment, for an agent that's busy reading too. Turning it off also removes `peetmail-cli`, if PeetMail put it there. What an agent has already read stays with it.
+
+## If it doesn't work
+
+- **The agent can't find `peetmail-cli`:** close its terminal and open a new one. If that doesn't help, give it the whole path, which is under **Settings → Agents**.
+- **Another `peetmail-cli` is in the way:** a file of that name was there already, and PeetMail leaves it alone. Agents are still let in, if they have PeetMail's own program. To have it put in place, move the other one away, then turn agents off and on again.
+- **An account says it was disconnected:** you ticked it before it was signed out. What's on this PC can still be read until you untick it.
+- **The agent runs in a container or a sandbox:** it may not be allowed to reach PeetMail. That's for you to allow in the agent's own settings.

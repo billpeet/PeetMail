@@ -1,9 +1,11 @@
 // Agents on this PC reading mail and chats through `peetmail-cli` (docs/AGENT-ACCESS.md). The
 // operations themselves are tested in src-tauri/src/agent/tests.rs: here it's the real program
 // and the real pipe.
-import { readdir, readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test, expect, openSettings, row, waitForQuiet, waitForSyncIdle } from "./fixtures";
+import type { Page } from "@playwright/test";
+import { letAgentsIn, test, expect, openSettings, row, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
 import { chatRequests, closeWindow, connected } from "./chatWindow";
 import { agentCli, connect, waitForCdp, waitForFreeProfile } from "../harness/app.ts";
 import { WORK_ACCOUNT } from "../harness/fake-pair.ts";
@@ -14,13 +16,68 @@ test("it's off unless it was turned on", async ({ app }) => {
   expect(await readdir(app.dataDir)).not.toContain("agents.json");
 });
 
-test.describe("turned on", () => {
-  // The second account isn't ticked.
-  test.use({ secondAccount: true, appEnv: { PEETMAIL_AGENTS: "mail:1,teams:1" } });
+const box = (page: Page, id: string) => page.locator(`[data-testid=agents-account][data-id="${id}"]`);
+
+test("Settings lets agents in, only where a box is ticked, and shuts them out again", async ({ inbox: page, app }, testInfo) => {
+  const copy = join(app.dataDir, "bin", "peetmail-cli.exe");
+  await openSettings(page, "agents");
+  await expect(page.getByTestId("agents-on")).not.toBeChecked();
+  await expect(page.getByTestId("agents-account")).toHaveCount(0);
+  await page.getByTestId("agents-on").check();
+  await expect(page.getByTestId("agents")).toHaveAttribute("data-on", "true");
+  // Nothing is ticked yet.
+  await expect(box(page, "mail:1")).not.toBeChecked();
+  let { answer } = await agentCli(app, "accounts");
+  expect([answer.mail, answer.chat]).toEqual([[], []]);
+  expect(answer.note).toContain("Settings → Agents");
+
+  await box(page, "mail:1").check();
+  await expect.poll(async () => (await agentCli(app, "accounts")).answer.mail.length).toBe(1);
+  await snap(page, testInfo, "settings-agents");
+
+  // The copy it's told to use, and it's the same program.
+  expect(existsSync(copy)).toBe(true);
+  await expect(page.getByTestId("agents-program")).toContainText(copy);
+  ({ answer } = await agentCli({ env: app.env, cli: copy }, "accounts"));
+  expect(answer.mail[0].address).toBe("boris@peetmail.test");
+
+  // It's still so after a restart of the page, and Help is a click away.
+  await page.getByTestId("agents-help").click();
+  await expect(page.getByTestId("help")).toContainText("Mail can try to trick an agent");
+  await page.keyboard.press("Escape");
+  await openSettings(page, "agents");
+  await expect(box(page, "mail:1")).toBeChecked();
+
+  await box(page, "mail:1").uncheck();
+  await expect.poll(async () => (await agentCli(app, "accounts")).answer.mail.length).toBe(0);
+  await page.getByTestId("agents-on").uncheck();
+  await expect(page.getByTestId("agents")).toHaveAttribute("data-on", "false");
+  expect((await agentCli(app, "accounts")).answer.error.code).toBe("off");
+  expect(existsSync(copy)).toBe(false);
+});
+
+test("somebody else's peetmail-cli is left alone, and Settings says so", async ({ inbox: page, app }) => {
+  const copy = join(app.dataDir, "bin", "peetmail-cli.exe");
+  await mkdir(join(app.dataDir, "bin"));
+  await writeFile(copy, "theirs");
+  await openSettings(page, "agents");
+  await page.getByTestId("agents-on").check();
+  await expect(page.getByTestId("agents-program")).toContainText("Another peetmail-cli is in the way");
+  // They're let in all the same, as it says.
+  expect((await agentCli(app, "accounts")).answer.mail).toEqual([]);
+  await page.getByTestId("agents-on").uncheck();
+  await expect(page.getByTestId("agents")).toHaveAttribute("data-on", "false");
+  expect(await readFile(copy, "utf8")).toBe("theirs");
+});
+
+test.describe("with a second account", () => {
+  // Which isn't ticked.
+  test.use({ secondAccount: true });
 
   test("an agent reads the mail and chats of a ticked account, and nobody notices", async ({ inbox: page, app, fake, pair }) => {
     const w = await connected(app);
     await closeWindow(w, app);
+    await letAgentsIn(page, "mail:1", "teams:1");
     pair.signInAs("b");
     await openSettings(page, "accounts");
     await page.getByTestId("account-add").click();
@@ -69,7 +126,8 @@ test.describe("turned on", () => {
     expect(log).not.toContain("signage");
   });
 
-  test("PeetMail is started when it isn't running, and stays", async ({ app, inbox: _ }) => {
+  test("PeetMail is started when it isn't running, and stays", async ({ app, inbox }) => {
+    await letAgentsIn(inbox, "mail:1");
     await app.kill();
     await waitForFreeProfile(app.dataDir);
     const { status, answer } = await agentCli(app, "accounts");

@@ -32,6 +32,10 @@ const DRAFT_TEXT: usize = 700;
 const RECIPIENTS: usize = 10;
 /// How long fetching messages that aren't on this PC yet may take, altogether.
 const FETCH: Duration = Duration::from_secs(45);
+/// How long looking for hidden text behind previews may take, altogether.
+const CHECK: Duration = Duration::from_secs(5);
+/// About how long Outlook's and Gmail's previews are.
+const PREVIEW: usize = 200;
 
 fn message_id(id: i64) -> String {
     format!("msg:{id}")
@@ -75,7 +79,7 @@ fn mailbox(m: Mailbox) -> db::Mailbox {
     }
 }
 
-pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
+pub async fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
     let accounts = access.mail(r.account.as_ref())?;
     let limit = at_most(r.limit, 20, 100);
     let cursor = match &r.cursor {
@@ -84,12 +88,13 @@ pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
     };
     let mailbox = mailbox(r.mailbox);
     let filter = query::only_accounts(query::compile(&r.query), &accounts);
-    let (found, next) = state.db.with(|c| {
+    let (mut found, places, more, bodies) = state.db.with(|c| {
         // One more, to see whether there is.
         let mut rows = db::list_threads(c, mailbox.scope(), &filter, cursor.as_ref(), limit as i64 + 1)?;
         let more = rows.len() > limit;
         rows.truncate(limit);
         let places: Vec<String> = rows.iter().map(|t| format!("{}|{}", t.sort_at, t.message_id)).collect();
+        let ids: Vec<i64> = rows.iter().map(|t| t.message_id).collect();
         let found = rows.into_iter().map(|t| {
             let newest = db::newest_message(c, t.account_id, &t.conversation_id, Some(mailbox))?.unwrap_or(t.message_id);
             let mut row = json!({
@@ -105,12 +110,50 @@ pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
             }
             Ok(row)
         });
-        let mut found = found.collect::<Result<Vec<_>>>()?;
-        let more = super::fit(&mut found) || more;
-        let next = places.into_iter().nth(found.len().saturating_sub(1)).filter(|_| more);
-        Ok((found, next))
+        let found = found.collect::<Result<Vec<_>>>()?;
+        // Not `get_body`, which keeps what it's asked for longer.
+        let mut body = c.prepare_cached("SELECT html FROM message_bodies WHERE message_id = ?1")?;
+        let bodies = ids.iter().map(|id| Ok(body.query_row([id], |r| r.get::<_, String>(0)).optional()?)).collect::<Result<Vec<_>>>()?;
+        Ok((found, places, more, bodies))
     })?;
+    check_previews(&mut found, bodies).await;
+    // After that: it can make them longer.
+    let more = super::fit(&mut found) || more;
+    let next = places.into_iter().nth(found.len().saturating_sub(1)).filter(|_| more);
     Ok(json!({ "conversations": found, "next": next, "since": since(state)? }))
+}
+
+/// A preview is Outlook's or Gmail's own, and can have text in it that's hidden in the message.
+/// Where the message is on this PC that's looked into, and the preview made from what shows.
+/// The others say that nobody looked.
+async fn check_previews(found: &mut [Value], bodies: Vec<Option<String>>) {
+    let mut reading = JoinSet::new();
+    for (i, html) in bodies.into_iter().enumerate() {
+        found[i]["previewUnchecked"] = true.into();
+        if let Some(html) = html {
+            reading.spawn_blocking(move || (i, text::read(&html, false)));
+        }
+    }
+    // One that takes longer than that keeps saying so.
+    let _ = tokio::time::timeout(CHECK, async {
+        while let Some(done) = reading.join_next().await {
+            let Ok((i, t)) = done else { continue };
+            if let Some(row) = found[i].as_object_mut() {
+                row.remove("previewUnchecked");
+            }
+            if t.hidden || t.unsure {
+                let shows = t.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                found[i]["preview"] = shows.chars().take(PREVIEW).collect::<String>().into();
+            }
+            if t.hidden {
+                found[i]["hiddenTextLeftOut"] = true.into();
+            }
+            if t.unsure {
+                found[i]["mayHaveHiddenText"] = true.into();
+            }
+        }
+    })
+    .await;
 }
 
 fn person(name: Option<String>, address: Option<String>) -> Value {
@@ -219,6 +262,7 @@ fn message(m: MessageRow, body: Option<Result<text::Text>>, r: &Thread, most: us
         other => {
             let why = other.map_or_else(|| "it took too long".into(), |e| e.err().map_or_else(String::new, |e| e.to_string()));
             put("preview", m.preview.into());
+            put("mayHaveHiddenText", true.into());
             put("problem", format!("Its text couldn't be fetched: {why}").into());
         }
     }

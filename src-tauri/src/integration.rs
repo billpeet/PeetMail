@@ -203,6 +203,7 @@ pub fn change(app: &AppHandle, remove: bool) -> Result<()> {
     let enabled = startup.is_enabled().map_err(|e| AppError::Other(e.to_string()))?;
     if remove {
         paths.remove(&source)?;
+        crate::agent::program::remove(&app.state::<crate::state::AppState>());
         if enabled { startup.disable().map_err(|e| AppError::Other(e.to_string()))?; }
         app.exit(0);
         return Ok(());

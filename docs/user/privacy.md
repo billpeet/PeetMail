@@ -6,7 +6,7 @@ PeetMail keeps a copy of your recent mail and calendar on your PC, so it's fast 
 
 Your sign-ins are stored encrypted. On Windows that's done by Windows itself (DPAPI), so only your Windows account on this PC can use them. On Linux the key is kept in your desktop's keyring (GNOME Keyring, KWallet or KeePassXC), which unlocks when you log in; on a desktop without one, the key is in a file in PeetMail's data folder that only your user can read. PeetMail never sees your password: you sign in on Microsoft's or Google's own page.
 
-On Windows, uninstalling keeps your data unless you tick **Delete the application data** in the uninstaller. On Linux, deleting the AppImage leaves your data; delete the folder above to remove it.
+On Windows, uninstalling keeps your data unless you tick **Delete the application data** in the uninstaller. On Linux, deleting the AppImage leaves your data; delete the folder above to remove it. If you let [agents](agents.md) in, turn that off first, or delete `~/.local/bin/peetmail-cli` too.
 
 ## What it asks Microsoft and Google for
 
@@ -19,7 +19,11 @@ If you link [Signal](chat.md), the same goes for Signal: PeetMail becomes one of
 
 If you use a [chat bridge](chat-bridge.md), that runs on your own server and connects to Signal in PeetMail's place. Your messages, and pictures in them, are then on your sync server as well, encrypted with a key that only your PCs have. The server can see when messages come and how large they are, not what's in them or who they're from.
 
-PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
+PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: letting an [agent](agents.md) read them, loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
+
+## Agents
+
+Coding agents on your PC can read mail, saved contacts and chats through PeetMail if you turn that on under **Settings → Agents**, and only in the accounts you tick there. It's off at first. What an agent reads goes to whoever runs its model, such as Anthropic or OpenAI, and what happens to it there is between you and them. PeetMail sends them nothing itself. See [Agents](agents.md).
 
 ## What it sends to help fix problems
 
