@@ -230,72 +230,155 @@ fn attributes(tag: &str) -> (String, Vec<(String, String)>) {
 
 // ---------- what nobody sees ----------
 
-/// What a style says about being seen. None: nothing.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-struct Look {
-    /// Gone with everything in it.
-    gone: Option<bool>,
-    /// Takes up no room, which hides what sticks out if that's cut off.
-    flat: Option<bool>,
-    cut_off: Option<bool>,
-    /// Passed on to what's inside, until that says otherwise.
-    invisible: Option<bool>,
-    tiny: Option<bool>,
-    clear: Option<bool>,
+/// The properties that can hide something.
+#[derive(Clone, Copy)]
+enum Property {
+    Display,
+    Opacity,
+    Filter,
+    ClipPath,
+    Transform,
+    /// Of the first line, and of everything.
+    Indent,
+    MarginLeft,
+    MarginTop,
+    /// These four and `clip` only do something to what's positioned.
+    Position,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Clip,
+    /// These hide what sticks out if that's cut off.
+    Height,
+    MaxHeight,
+    Width,
+    MaxWidth,
+    Overflow,
+    /// These are passed on to what's inside, until that says otherwise.
+    Visibility,
+    FontSize,
+    Color,
 }
+
+/// What a style says of each property: whether it has a value that can hide. None: nothing.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct Look([Option<bool>; 22]);
+
+/// What's said of a property.
+enum Said {
+    Hides(bool),
+    /// Not a value, so what was said before it holds.
+    Nothing,
+    /// It depends on something that isn't worked out here.
+    Depends,
+}
+use Property as P;
 
 impl Look {
     fn then(self, later: Self) -> Self {
-        Self {
-            gone: later.gone.or(self.gone),
-            flat: later.flat.or(self.flat),
-            cut_off: later.cut_off.or(self.cut_off),
-            invisible: later.invisible.or(self.invisible),
-            tiny: later.tiny.or(self.tiny),
-            clear: later.clear.or(self.clear),
-        }
+        Self(std::array::from_fn(|i| later.0[i].or(self.0[i])))
     }
 
-    fn hides(self) -> bool {
-        self.gone == Some(true) || self.flat == Some(true) && self.cut_off == Some(true) || self.invisible == Some(true) || self.tiny == Some(true) || self.clear == Some(true)
+    fn is(&self, property: Property) -> bool {
+        self.0[property as usize] == Some(true)
     }
 
-    /// What a style says, and what it says is `!important`.
-    fn of(style: &str) -> (Self, Self) {
-        let (mut usual, mut important) = (Self::default(), Self::default());
+    /// Gone, with everything in it.
+    fn gone(&self) -> bool {
+        let any = |of: &[Property]| of.iter().any(|p| self.is(*p));
+        any(&[P::Display, P::Opacity, P::Filter, P::ClipPath, P::Transform, P::Indent, P::MarginLeft, P::MarginTop])
+            || self.is(P::Position) && any(&[P::Left, P::Right, P::Top, P::Bottom, P::Clip])
+            || self.is(P::Overflow) && any(&[P::Height, P::MaxHeight, P::Width, P::MaxWidth])
+    }
+
+    /// Not seen, though what's inside may be.
+    fn unseen(&self) -> bool {
+        self.is(P::Visibility) || self.is(P::FontSize) || self.is(P::Color)
+    }
+
+    fn hides(&self) -> bool {
+        self.gone() || self.unseen()
+    }
+
+    /// Only what's passed on to what's inside.
+    fn passed_on(mut self) -> Self {
+        self.0[..P::Visibility as usize].fill(None);
+        self
+    }
+
+    /// What a style says, what of it is `!important`, and whether some of it isn't worked out here.
+    fn of(style: &str) -> (Self, Self, bool) {
+        let (mut usual, mut important, mut unsure) = (Self::default(), Self::default(), false);
         for declaration in css_text(style).split(';') {
             let Some((property, value)) = declaration.split_once(':') else { continue };
-            match value.split_once('!') {
-                Some((value, _)) => important.say(property.trim(), value.trim()),
-                None => usual.say(property.trim(), value.trim()),
+            let (value, look) = match value.split_once('!') {
+                Some((value, _)) => (value.trim(), &mut important),
+                None => (value.trim(), &mut usual),
+            };
+            for (property, said) in said(property.trim(), value) {
+                match said {
+                    Said::Hides(hides) => look.0[property as usize] = Some(hides),
+                    Said::Nothing => {}
+                    Said::Depends => unsure = true,
+                }
             }
         }
-        (usual, important)
+        (usual, important, unsure)
     }
+}
 
-    fn say(&mut self, property: &str, value: &str) {
-        let zero = || number(value).is_some_and(|(n, _)| n < 0.05);
-        match property {
-            "display" => self.gone = Some(value == "none"),
-            "opacity" => self.gone = Some(zero()),
-            "zoom" if zero() => self.gone = Some(true),
-            "filter" if value.contains("opacity(0)") || value.contains("opacity(0%)") => self.gone = Some(true),
-            "clip" if clipped_away(value) => self.gone = Some(true),
-            "clip-path" if ["inset(100%", "inset(50%", "circle(0"].iter().any(|c| value.contains(c)) => self.gone = Some(true),
-            "transform" if value.contains("scale(0)") || value.contains("scale(0,") || value.contains("translate") && lengths(value).any(far_off) => self.gone = Some(true),
-            "text-indent" | "left" | "right" | "top" | "bottom" | "margin" | "margin-left" | "margin-top" if lengths(value).any(far_off) => self.gone = Some(true),
-            "visibility" => self.invisible = Some(value == "hidden" || value == "collapse"),
-            "height" | "max-height" | "width" | "max-width" if pixels(value).is_some_and(|n| n < 2.0) => self.flat = Some(true),
-            "overflow" | "overflow-x" | "overflow-y" => self.cut_off = Some(value.contains("hidden") || value.contains("clip")),
-            "font-size" => self.tiny = tiny(value).or(self.tiny),
-            // `bold 12px/1.5 Arial`, `0/0 a`. A number on its own is the weight.
-            "font" => {
-                let size = value.split_ascii_whitespace().find(|part| number(part).is_some_and(|(n, unit)| n == 0.0 || !unit.is_empty()));
-                self.tiny = size.and_then(|s| tiny(s.split('/').next().unwrap_or_default())).or(self.tiny);
-            }
-            "color" => self.clear = Some(clear(value)),
-            _ => {}
+/// What a declaration says of the properties above.
+fn said(property: &str, value: &str) -> Vec<(Property, Said)> {
+    let when = |known: bool, hides: bool| if known { Said::Hides(hides) } else { Said::Nothing };
+    // As it is without saying anything.
+    let reset = matches!(value, "initial" | "unset" | "revert" | "revert-layer" | "auto" | "none" | "normal");
+    let works_out = value.contains("var(") || value.contains("calc(") || value.contains("env(") || value.contains("min(") || value.contains("max(") || value.contains("clamp(");
+    let one = |p: Property, said: Said| vec![(p, said)];
+    let length = |p: Property, hides: fn(f64) -> bool| {
+        let n = pixels(value);
+        vec![(p, when(reset || n.is_some() || number(value).is_some_and(|(_, unit)| unit == "%") || value.ends_with("-content"), n.is_some_and(hides)))]
+    };
+    let small = |n: f64| n < 2.0;
+    match property {
+        "display" | "opacity" | "visibility" | "font-size" | "height" | "max-height" if works_out => one(P::Display, Said::Depends),
+        "display" => {
+            const SHOWN: [&str; 14] = ["block", "inline", "flex", "grid", "table", "list-item", "contents", "flow", "ruby", "-webkit-box", "-webkit-inline-box", "initial", "unset", "revert"];
+            one(P::Display, when(value == "none" || SHOWN.iter().any(|s| value.starts_with(s)), value == "none"))
         }
+        "opacity" => one(P::Opacity, when(reset || matches!(number(value), Some((_, "" | "%"))), number(value).is_some_and(|(n, _)| n < 0.05))),
+        "filter" => one(P::Filter, when(true, value.contains("opacity(0)") || value.contains("opacity(0%)"))),
+        "clip" => one(P::Clip, when(reset || value.starts_with("rect("), clipped_away(value))),
+        "clip-path" => one(P::ClipPath, when(true, ["inset(100%", "inset(50%", "circle(0"].iter().any(|c| value.contains(c)))),
+        "transform" => one(P::Transform, when(true, value.contains("scale(0)") || value.contains("scale(0,") || value.contains("translate") && lengths(value).any(far_off))),
+        "position" => one(P::Position, when(reset || matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky"), matches!(value, "relative" | "absolute" | "fixed" | "sticky"))),
+        "left" => length(P::Left, far_off),
+        "right" => length(P::Right, far_off),
+        "top" => length(P::Top, far_off),
+        "bottom" => length(P::Bottom, far_off),
+        "text-indent" => length(P::Indent, far_off),
+        "margin-left" => length(P::MarginLeft, far_off),
+        "margin-top" => length(P::MarginTop, far_off),
+        // Top, right, bottom and left, as far as they're there.
+        "margin" => {
+            let sides: Vec<&str> = value.split_ascii_whitespace().collect();
+            let far = |side: Option<&&str>| Said::Hides(side.and_then(|s| pixels(s)).is_some_and(far_off));
+            vec![(P::MarginTop, far(sides.first())), (P::MarginLeft, far(sides.get(3).or(sides.get(1)).or(sides.first())))]
+        }
+        "height" => length(P::Height, small),
+        "max-height" => length(P::MaxHeight, small),
+        "width" => length(P::Width, small),
+        "max-width" => length(P::MaxWidth, small),
+        "overflow" | "overflow-x" | "overflow-y" => one(P::Overflow, when(true, value.contains("hidden") || value.contains("clip"))),
+        "visibility" => one(P::Visibility, when(reset || value == "visible" || value == "hidden" || value == "collapse", value == "hidden" || value == "collapse")),
+        "font-size" => one(P::FontSize, tiny(value).map_or(Said::Nothing, Said::Hides)),
+        // `bold 12px/1.5 Arial`, `0/0 a`. A number on its own is the weight.
+        "font" => {
+            let size = value.split_ascii_whitespace().find(|part| number(part).is_some_and(|(n, unit)| n == 0.0 || !unit.is_empty()));
+            one(P::FontSize, size.and_then(|s| tiny(s.split('/').next().unwrap_or_default())).map_or(Said::Nothing, Said::Hides))
+        }
+        "color" => one(P::Color, when(!works_out && value != "inherit" && value != "unset" && value != "currentcolor", clear(value))),
+        _ => vec![],
     }
 }
 
@@ -322,11 +405,11 @@ fn number(value: &str) -> Option<(f64, &str)> {
     Some((value[..end].parse().ok()?, value[end..].trim()))
 }
 
-/// About how long that is. None: it depends on what's around it.
+/// About how long that is. None: it isn't a length, or depends on what's around it.
 fn pixels(length: &str) -> Option<f64> {
     let (n, unit) = number(length)?;
     let one = match unit {
-        "" | "px" => 1.0,
+        "px" => 1.0,
         "pt" => 4.0 / 3.0,
         "em" | "rem" | "pc" => 16.0,
         "ex" | "ch" => 8.0,
@@ -353,12 +436,12 @@ fn clear(colour: &str) -> bool {
     colour == "transparent" || parts.len() == 5 && number(parts[4]).is_some_and(|(n, _)| n < 0.05)
 }
 
-/// Whether a font size is too small to see. None: it goes by the size around it.
+/// Whether a font size is too small to see. None: it goes by the size around it, or isn't one.
 fn tiny(size: &str) -> Option<bool> {
     match number(size) {
         Some((n, "em" | "%" | "ex" | "ch")) if n > 0.05 => None,
-        Some(_) => Some(pixels(size).is_some_and(|n| n < 3.0)),
-        None => Some(false),
+        Some(_) => pixels(size).map(|n| n < 3.0),
+        None => (["small", "medium", "large", "initial", "revert"].iter().any(|s| size.ends_with(s)) || size == "math").then_some(false),
     }
 }
 
@@ -434,14 +517,23 @@ impl Rules {
             }
             if before.starts_with('@') {
                 // The rules in it follow, if they count.
-                if !applies_here(before) {
+                let here = applies_here(before);
+                if here != Some(true) {
                     rest = after_block(after);
+                    rules.unsure |= here.is_none() && hides_something(&after[..after.len() - rest.len()]);
                 }
                 continue;
             }
-            let close = after.find('}').unwrap_or(after.len());
+            let mut close = after.find('}').unwrap_or(after.len());
             rest = after.get(close + 1..).unwrap_or_default();
-            let (usual, important) = Look::of(&after[..close]);
+            // With rules inside it. Those aren't read, and what's before them is.
+            if let Some(nested) = after[..close].find('{') {
+                rest = after_block(after);
+                rules.unsure |= hides_something(&after[..after.len() - rest.len()]);
+                close = after[..nested].rfind(';').unwrap_or(0);
+            }
+            let (usual, important, unsure) = Look::of(&after[..close]);
+            rules.unsure |= unsure;
             if usual == Look::default() && important == Look::default() {
                 continue;
             }
@@ -473,10 +565,17 @@ impl Rules {
     /// What a selector is for. `Err(true)`: something that isn't understood here. `Err(false)`:
     /// nothing that's in a message as it is, like a link with the mouse on it.
     fn path(&mut self, selector: &str) -> std::result::Result<Vec<Simple>, bool> {
-        // Ids don't get through the cleaning (sanitize.rs), so those are for nothing.
-        const PASSING: [&str; 12] = [":hover", ":active", ":focus", ":visited", ":before", ":after", ":first-l", ":placeholder", ":selection", ":marker", ":-", "#"];
+        const PASSING: [&str; 10] = [":hover", ":active", ":focus", ":visited", ":before", ":after", ":first-l", ":placeholder", ":selection", ":marker"];
+        // `:not(:hover)` is about all the others.
+        if selector.contains('(') {
+            return Err(true);
+        }
         if PASSING.iter().any(|p| selector.contains(p)) {
             return Err(false);
+        }
+        // Few ids get through the cleaning, so the others are for nothing.
+        if selector.contains('#') {
+            return Err(crate::sanitize::QUOTE_IDS.iter().any(|id| selector.contains(&id.to_lowercase())));
         }
         let selector = selector.replace(":root", "html").replace('>', " > ");
         let mut path = Vec::new();
@@ -507,17 +606,50 @@ impl Rules {
     }
 }
 
-/// Whether the rules in an `@media` and the like count on a PC's screen.
-fn applies_here(at: &str) -> bool {
-    if ["@supports", "@layer", "@container"].iter().any(|a| at.starts_with(a)) {
-        return true;
+/// Whether the rules in an `@media` and the like count on a PC's screen. None: that isn't known.
+fn applies_here(at: &str) -> Option<bool> {
+    if at.starts_with("@layer") {
+        return Some(true);
     }
-    let Some(media) = at.strip_prefix("@media") else { return false };
+    if at.starts_with("@supports") || at.starts_with("@container") || at.starts_with("@scope") || at.starts_with("@starting") {
+        return None;
+    }
+    // Fonts, animations, pages.
+    let Some(media) = at.strip_prefix("@media") else { return Some(false) };
     // `a, b`: either.
-    media.split(',').any(|query| {
-        let width = |name: &str| query.split_once(name).and_then(|(_, v)| pixels(v.trim_start_matches([':', ' ', '=']).split(')').next()?.trim()));
-        let known = query.matches('(').count() == usize::from(query.contains("min-width")) + usize::from(query.contains("max-width"));
-        known && !query.contains("print") && !query.contains("not ") && !query.contains("device") && width("min-width").is_none_or(|w| w <= 700.0) && width("max-width").is_none_or(|w| w >= 1_000.0)
+    let queries: Vec<Option<bool>> = media.split(',').map(query).collect();
+    if queries.contains(&Some(true)) { Some(true) } else if queries.contains(&None) { None } else { Some(false) }
+}
+
+/// One `screen and (max-width: 600px)`.
+fn query(query: &str) -> Option<bool> {
+    let parts: Vec<Option<bool>> = query
+        .split(" and ")
+        .map(|part| {
+            let part = part.trim().trim_start_matches("only ").replace("-device-width", "-width");
+            match part.as_str() {
+                "" | "all" | "screen" => return Some(true),
+                "print" | "speech" | "tty" | "tv" | "handheld" | "projection" => return Some(false),
+                _ => {}
+            }
+            let (name, value) = part.strip_prefix('(')?.strip_suffix(')')?.split_once(':')?;
+            match (name.trim(), value.trim()) {
+                ("min-width", w) => pixels(w).map(|w| w <= 700.0),
+                ("max-width", w) => pixels(w).map(|w| w >= 1_000.0),
+                // Somebody with a light screen sees what it hides.
+                ("prefers-color-scheme", "dark") => Some(false),
+                _ => None,
+            }
+        })
+        .collect();
+    if parts.contains(&Some(false)) { Some(false) } else if parts.contains(&None) { None } else { Some(true) }
+}
+
+/// Whether a block has anything in it that hides, or could.
+fn hides_something(block: &str) -> bool {
+    block.split(['{', '}']).any(|part| {
+        let (usual, important, unsure) = Look::of(part);
+        unsure || usual.then(important).hides()
     })
 }
 
@@ -556,6 +688,7 @@ impl Page {
             })
             .collect();
         let mut steps = MOST_STEPS;
+        let mut unsure = rules.unsure;
         // What each element passes on, and whether it's gone altogether.
         let mut looks: Vec<(Look, bool)> = Vec::with_capacity(self.nodes.len());
         for (i, node) in self.nodes.iter().enumerate() {
@@ -573,13 +706,12 @@ impl Page {
                     important = important.then(rule.important);
                 }
             }
-            let (own, own_important) = Look::of(node.attribute("style"));
+            let (own, own_important, depends) = Look::of(node.attribute("style"));
+            unsure |= depends;
             let own = usual.then(own).then(important).then(own_important);
-            let gone = Look { invisible: None, tiny: None, clear: None, ..own }.hides();
-            let passed_on = Look { gone: None, flat: None, cut_off: None, ..around.then(own) };
-            looks.push((passed_on, gone));
+            looks.push((around.then(own.passed_on()), own.gone()));
         }
-        (looks.into_iter().map(|(look, gone)| gone || look.hides()).collect(), rules.unsure || steps == 0)
+        (looks.into_iter().map(|(look, gone)| gone || look.unseen()).collect(), unsure || steps == 0)
     }
 
     /// Whether an element is the last of these, in the others.
@@ -841,11 +973,11 @@ impl Lines {
                 }
             }
             self.text.push_str(&"> ".repeat(self.quoted));
-            self.text.push_str(&std::mem::take(&mut self.bullet));
         } else if self.space && self.tabs == 0 {
             self.text.push(' ');
         }
         self.text.push_str(&"\t".repeat(self.tabs.min(50)));
+        self.text.push_str(&std::mem::take(&mut self.bullet));
         self.text.push_str(&std::mem::take(&mut self.gap));
         (self.breaks, self.space, self.tabs) = (0, false, 0);
     }
@@ -1120,6 +1252,7 @@ mod tests {
     fn lines_lists_and_tables_stay() {
         assert_eq!(shown("<p>Hi Sam,</p><p>Two things:</p><ul><li>one</li><li><p>two</p><ol start=3><li>three</li><li>four</li></ol></li></ul><div>Bye<br>Ana</div>"), "Hi Sam,\n\nTwo things:\n\n- one\n- two\n  3. three\n  4. four\nBye\nAna");
         assert_eq!(shown("<table><tr><th>Item</th><th>Price</th></tr><tr><td><b>Desk</b></td><td>$200</td></tr></table>"), "Item\tPrice\nDesk\t$200");
+        assert_eq!(shown("<table><tr><td>Todo</td><td><ol><li>a</li><li>b</li></ol></td></tr></table>"), "Todo\t1. a\n2. b");
         // Empty cells keep their place, and what's in a cell doesn't end its row.
         let row = |cells: &[&str]| format!("<tr>{}</tr>", cells.iter().map(|c| format!("<td>{c}</td>")).collect::<String>());
         let bill = [row(&["Month", "Debit", "Credit"]), row(&["<p>May</p>", "", "<p>500</p>"]), row(&["&nbsp;", "<br>", "500"]), row(&["a<br>b", "<div>c</div><div>d</div>", ""])].concat();
@@ -1170,15 +1303,20 @@ mod tests {
             "max-height:0;overflow:hidden",
             "height:1px;width:1px;overflow:hidden",
             "position:absolute;left:-9999px",
+            "opacity:0;display:block",
+            "position:absolute;left:-9999px;display:block",
+            "display:none;opacity:1",
+            "display:none;display:bogus",
+            "opacity:0;opacity:none of it",
+            "font-size:0;font-size:12",
             "text-indent:-9999px",
-            "clip:rect(0,0,0,0)",
-            "clip: rect(1px 1px 1px 1px)",
+            "position:absolute;clip:rect(0,0,0,0)",
+            "position:fixed;clip: rect(1px 1px 1px 1px)",
             "clip-path:inset(100%)",
             "transform:translateX(-9999px)",
-            "right:-9999px",
-            "left:-100em",
+            "position:relative;right:-9999px",
+            "position:absolute;left:-100em",
             "margin:-9999px 0 0 0",
-            "zoom:0",
             "color:#00000000",
             "color:#fff0",
             "transform:scale(0)",
@@ -1194,6 +1332,8 @@ mod tests {
             "td .x{display:none}",
             "tbody > tr .x{display:none}",
             "@import url(a.css); .x{opacity:0}",
+            ".x{opacity:0} span{display:inline;position:static}",
+            "@layer a { .x{display:none} }",
             "@media screen { .a{color:red} .x{display:none} }",
             "@media (max-width:600px){ .x{display:block} } .x{display:none}",
             "@font-face{font-family:a} <!-- .x{font-size:0} -->",
@@ -1212,8 +1352,26 @@ mod tests {
         let many = format!("<style>{}.x{{display:none!important}}</style><p class=x style='display:block'>secret</p>Hello", ".a{color:#333}".repeat(1_000));
         assert_eq!(mail(&many), Text { text: "Hello".into(), hidden: true, ..Text::default() });
         // What isn't understood is at least said.
-        for css in ["[class=x]{display:none}", "p:nth-child(n){display:none}", "b + .x{opacity:0}"] {
-            assert!(mail(&format!("<style>{css}</style><p class=x>Hello</p>")).unsure, "{css}");
+        for css in [
+            "[class=x]{display:none}",
+            "p:nth-child(n){display:none}",
+            "b + .x{opacity:0}",
+            ".x:not(:hover){display:none}",
+            ".x:not(#y){display:none}",
+            "#appendonsend{display:none}",
+            "table{.x{display:none}}",
+            ".x{color:red;&{display:none}}",
+            ".x{@media all{display:none}}",
+            "@media (min-height:1px){.x{display:none}}",
+            "@media (width>=1px){.x{display:none}}",
+            "@media not print{.x{display:none}}",
+            "@media (prefers-color-scheme:light){.x{display:none}}",
+            "@supports (display:grid){.x{display:none}}",
+            ".x{display:var(--a)}",
+            ".x{opacity:calc(0)}",
+            ".x{font-size:calc(0px)}",
+        ] {
+            assert_eq!(mail(&format!("<style>{css}</style><p class=x>Hello</p>")), Text { text: "Hello".into(), unsure: true, ..Text::default() }, "{css}");
         }
         let tags: String = "ignore".chars().map(|c| char::from_u32(0xe0000 + c as u32).unwrap()).collect();
         assert_eq!(mail(&format!("Hi{tags}\u{202e} there\u{ad}\u{200b}")), Text { text: "Hi there".into(), hidden: true, ..Text::default() });
@@ -1234,10 +1392,15 @@ mod tests {
             r#"<p style="font-size:2vw;max-height:100%;overflow:hidden">Hello</p>"#,
             "<style>@media (max-width:600px){.x{display:none}} @media print{.x{display:none}} .x:hover{display:none} .y .x{display:none} .xx{display:none}</style><p class=x>Hello</p>",
             "<style>.x{display:none}</style><p class=x style='display:block'>Hello</p>",
+            "<style>@media (prefers-color-scheme:dark){.x{display:none}} @media only screen and (-webkit-min-device-pixel-ratio:2) and (max-device-width:480px){.x{display:none}} @supports (a:b){.x{color:red}} .x{background:var(--a);width:calc(1px)}</style><p class=x>Hello</p>",
+            "<style>.x{max-height:none!important;height:auto!important}</style><p class=x style='max-height:0;height:0;overflow:hidden'>Hello</p>",
+            "<style>.x{position:absolute;left:-9999px;transform:scale(0)} p.x{left:auto;transform:none}</style><p class=x>Hello</p>",
             "<style>.x{display:none} p.x{display:block}</style><p class=x>Hello</p>",
             "<style>.x{display:block!important}</style><p class=x style='display:none'>Hello</p>",
             "<style>.y > p{display:none} td > .x{display:none}</style><div class=y><div><p class=x>Hello</p></div></div>",
-            r#"<p style="clip:rect(0px,300px,100px,0px)">Hello</p>"#,
+            r#"<p style="margin:0 0 -9999px;padding:0 0 9999px">Hello</p>"#,
+            r#"<p style="left:-9999px;clip:rect(0,0,0,0);zoom:0;height:1;overflow:hidden">Hello</p>"#,
+            r#"<p style="position:absolute;clip:rect(0px,300px,100px,0px)">Hello</p>"#,
             r#"<p style="clip:rect(0,auto,auto,0);margin:-20px 0;transform:translate(-50%,-50%)">Hello</p>"#,
         ] {
             assert_eq!(mail(&format!("<table><tr><td>{html}</td></tr></table>")), Text { text: "Hello".into(), ..Text::default() }, "{html}");
