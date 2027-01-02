@@ -178,7 +178,7 @@ fn on_screen(state: &AppState, acct: &str, chat_id: &str, from: Option<String>) 
 /// Messages on this PC with these words. No network.
 #[tauri::command]
 pub async fn chat_search(state: State<'_, AppState>, account_id: AccountId, query: String) -> Result<Vec<Hit>> {
-    state.chats.search(&account_id.key(&state)?, &query, 20)
+    state.chats.search(&account_id.key(&state)?, &query, 20, None)
 }
 
 /// A chat brought up to date, from the oldest message on screen (`from`) on.

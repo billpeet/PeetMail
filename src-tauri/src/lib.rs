@@ -477,6 +477,19 @@ pub fn run() {
                     log::warn!("couldn't make the data folder private: {e}");
                 }
             }
+            // A dev or test build isn't single-instance (above), and two on one folder would both
+            // send what's waiting. `peetmail-cli` can start one just as another comes up.
+            #[cfg(desktop)]
+            if is_test || dev_data {
+                let running = std::fs::File::create(dir.join("running.lock"))?;
+                if let Err(std::fs::TryLockError::WouldBlock) = running.try_lock() {
+                    log::warn!("PeetMail is already running on {}", dir.display());
+                    log::logger().flush();
+                    std::process::exit(0);
+                }
+                // Until this process ends.
+                std::mem::forget(running);
+            }
             match &dev_seed {
                 Ok(true) => log::info!("dev build: copied the installed app's database to {}", dir.display()),
                 Ok(false) => {}

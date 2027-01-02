@@ -52,6 +52,30 @@ fn recency(state: &AppState, account: &ChatAccount) -> Result<Map<String, Value>
     Ok(out)
 }
 
+/// Where something is in a list: its time, the latest first, then its chat and its own id. So each
+/// has a place of its own, and a list can go on from one.
+type Place = (Reverse<i64>, String, String);
+
+fn place(cursor: &str) -> std::result::Result<Place, Failure> {
+    let mut parts = cursor.splitn(3, '|');
+    let at = parts.next().and_then(|at| at.parse().ok());
+    match (at, parts.next(), parts.next()) {
+        (Some(at), Some(chat), Some(id)) => Ok((Reverse(at), chat.into(), id.into())),
+        _ => Err(Failure::new(Code::Usage, "That cursor isn't one from an earlier answer's `next`.")),
+    }
+}
+
+/// As many as fit in an answer, in order, and where the next ones are.
+fn page(mut found: Vec<(Place, Value)>, limit: usize) -> (Vec<Value>, Option<String>) {
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let (places, mut shown): (Vec<Place>, Vec<Value>) = found.into_iter().unzip();
+    let more = super::fit(&mut shown) || more;
+    let next = places.get(shown.len().saturating_sub(1)).filter(|_| more).map(|(Reverse(at), chat, id)| format!("{at}|{chat}|{id}"));
+    (shown, next)
+}
+
 pub fn list(state: &AppState, access: &Access, r: &Chats) -> Answered {
     let accounts = access.chats(r.account.as_ref())?;
     let limit = at_most(r.limit, 30, 200);
@@ -67,12 +91,12 @@ pub fn list(state: &AppState, access: &Access, r: &Chats) -> Answered {
             found.extend(chats.filter(|c| (!r.inbox || !c.done) && (!r.unread || c.unread) && named(c)).map(|c| (a, c)));
         }
     }
-    found.sort_by_cached_key(|(_, c)| Reverse(chat::millis(&c.last_at)));
-    let more = found.len() > limit;
-    let mut chats: Vec<Value> = found.into_iter().take(limit).map(|(a, c)| row(a, c)).collect();
-    let more = super::fit(&mut chats) || more;
+    let after = r.cursor.as_deref().map(place).transpose()?;
+    let mut found: Vec<(Place, Value)> = found.into_iter().map(|(a, c)| ((Reverse(chat::millis(&c.last_at).unwrap_or(0)), chat_id(a, &c.id), String::new()), row(a, c))).collect();
+    found.retain(|(place, _)| after.as_ref().is_none_or(|after| place > after));
+    let (chats, next) = page(found, limit);
     let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
-    Ok(json!({ "chats": chats, "more": more, "accounts": accounts }))
+    Ok(json!({ "chats": chats, "next": next, "accounts": accounts }))
 }
 
 fn row(account: &ChatAccount, c: Chat) -> Value {
@@ -123,7 +147,10 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
         let m = message_of(state, access, &account, &id, m)?;
         // That one itself, and one more.
         let mut all = store.from(acct, &id, &m, PAGE + 2)?.messages;
-        all.remove(0);
+        // Unless it went just now.
+        if all.first().is_some_and(|first| first.id == m.id) {
+            all.remove(0);
+        }
         let later = all.len() > PAGE;
         all.truncate(PAGE);
         (all, later)
@@ -179,13 +206,13 @@ fn message(m: &Message, offset: u32, most: usize) -> Value {
         out["edited"] = true.into();
     }
     if !m.quotes.is_empty() {
-        out["answers"] = m.quotes.iter().map(|q| json!({ "id": q.message_id, "from": q.from, "text": q.preview })).collect();
+        out["answers"] = m.quotes.iter().take(5).map(|q| json!({ "id": q.message_id, "from": q.from, "text": super::start_of(&q.preview, mail::LINE) })).collect();
     }
     if !m.attachments.is_empty() {
-        out["files"] = m.attachments.iter().map(|a| json!({ "name": a.name, "url": a.url })).collect();
+        out["files"] = m.attachments.iter().take(mail::FILES).map(|a| json!({ "name": a.name, "url": a.url })).collect();
     }
     if !m.reactions.is_empty() {
-        out["reactions"] = m.reactions.iter().map(|r| json!({ "emoji": r.emoji, "from": r.names })).collect();
+        out["reactions"] = m.reactions.iter().take(mail::FILES).map(|r| json!({ "emoji": r.emoji, "count": r.count, "from": r.names.iter().take(PEOPLE).collect::<Vec<_>>() })).collect();
     }
     out
 }
@@ -193,23 +220,25 @@ fn message(m: &Message, offset: u32, most: usize) -> Value {
 pub fn search(state: &AppState, access: &Access, r: &ChatSearch) -> Answered {
     let accounts = access.chats(r.account.as_ref())?;
     let limit = at_most(r.limit, 20, 100);
+    let after = r.cursor.as_deref().map(place).transpose()?;
     let mut found = Vec::new();
-    if !chat::nothing_here(state) {
-        for a in &accounts {
-            found.extend(state.chats.search(&a.acct, &r.words, limit + 1)?.into_iter().map(|h| (a, h)));
+    for a in accounts.iter().filter(|_| !chat::nothing_here(state)) {
+        // At the same time as the cursor's, accounts come in the order of their ids. For those
+        // before its own there's nothing left then, and for those after it, everything.
+        let own = format!("{}/", a.id);
+        let from = after.as_ref().map(|(Reverse(at), chat, id)| match chat.strip_prefix(&own) {
+            Some(chat) => (*at, chat, id.as_str()),
+            None if own < *chat => (*at, "\u{10ffff}", ""),
+            None => (*at, "", ""),
+        });
+        for h in state.chats.search(&a.acct, &r.words, limit + 1, from)? {
+            let title = state.chats.chat(&a.acct, &h.chat_id)?.map(|c| c.title);
+            let place = (Reverse(chat::millis(&h.at).unwrap_or(0)), chat_id(a, &h.chat_id), h.id.clone());
+            let from = if h.mine { "You".into() } else { h.from_name };
+            found.push((place, json!({ "chat": chat_id(a, &h.chat_id), "title": title, "id": h.id, "at": h.at, "from": from, "text": h.text })));
         }
     }
-    found.sort_by_cached_key(|(_, h)| Reverse(chat::millis(&h.at)));
-    let more = found.len() > limit;
-    found.truncate(limit);
-    let mut messages = found
-        .into_iter()
-        .map(|(a, h)| {
-            let title = state.chats.chat(&a.acct, &h.chat_id)?.map(|c| c.title);
-            Ok(json!({ "chat": chat_id(a, &h.chat_id), "title": title, "id": h.id, "at": h.at, "from": if h.mine { "You".into() } else { h.from_name }, "text": h.text }))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (messages, next) = page(found, limit);
     let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
-    let more = super::fit(&mut messages) || more;
-    Ok(json!({ "messages": messages, "more": more, "accounts": accounts }))
+    Ok(json!({ "messages": messages, "next": next, "accounts": accounts }))
 }

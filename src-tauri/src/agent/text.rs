@@ -52,7 +52,7 @@ fn smuggles(text: &str) -> bool {
     text.contains(tag) && UNSEEN.captures_iter(text).any(|c| c.get(1).is_none() && c[0].contains(tag))
 }
 
-fn tag(c: char) -> bool {
+pub(super) fn tag(c: char) -> bool {
     matches!(c, '\u{e0000}'..='\u{e0fff}')
 }
 
@@ -887,35 +887,63 @@ impl Lines {
 struct Within {
     /// Each list's next number; None for bullets.
     numbers: Vec<Option<i64>>,
-    rows: Vec<Row>,
-    /// For each node, whether it's a row with a table in it or a single cell, as messages are laid out.
-    layout: Vec<bool>,
+    tables: Vec<Table>,
+    /// For each row, whether there's a table in it, and how many cells.
+    rows: Vec<(bool, usize)>,
 }
 
-/// A row of a table. One that's for the layout has its cells below each other.
-struct Row {
+/// A table, and where in it this is.
+#[derive(Default)]
+struct Table {
+    row: usize,
+    /// For each column, the last row a cell from further up reaches.
+    taken: Vec<usize>,
+    /// The row is there for the layout, as in most messages: it has a table in it, or one cell.
+    /// What's in it is below each other, not beside.
     layout: bool,
-    cells: usize,
-    /// Where its text starts.
+    /// The column after the last cell, and the one the text is in.
+    next: usize,
+    at: usize,
+    /// Where the row's text starts.
     start: usize,
 }
 
+impl Table {
+    /// The next cell. Returns how many columns it is from the one before.
+    fn cell(&mut self, columns: usize, rows: usize) -> usize {
+        const WIDEST: usize = 50;
+        while self.taken.get(self.next).is_some_and(|&until| until >= self.row) {
+            self.next += 1;
+        }
+        let column = self.next;
+        self.next += columns.clamp(1, WIDEST);
+        if rows != 1 && self.next <= 4 * WIDEST {
+            self.taken.resize(self.taken.len().max(self.next), 0);
+            // 0: to the end of the table.
+            let until = if rows == 0 { usize::MAX } else { self.row.saturating_add(rows - 1) };
+            self.taken[column..self.next].fill(until);
+        }
+        column - std::mem::replace(&mut self.at, column)
+    }
+}
+
 impl Page {
-    fn layout_rows(&self) -> Vec<bool> {
-        let (mut table, mut cells) = (vec![false; self.nodes.len()], vec![0; self.nodes.len()]);
+    /// For each row of a table, whether there's another table in it, and how many cells.
+    fn rows(&self) -> Vec<(bool, usize)> {
+        let mut rows = vec![(false, 0); self.nodes.len()];
         for i in (0..self.nodes.len()).filter(|&i| self.nodes[i].is(&["table", "td", "th"])) {
             if let Some(row) = self.ancestors(i).take(DEEPEST).find(|&a| self.nodes[a].tag == "tr") {
-                if self.nodes[i].tag == "table" { table[row] = true } else { cells[row] += 1 }
+                if self.nodes[i].tag == "table" { rows[row].0 = true } else { rows[row].1 += 1 }
             }
         }
-        table.into_iter().zip(cells).map(|(table, cells)| table || cells < 2).collect()
+        rows
     }
 
     fn render(&self, hidden: &[bool], left_out: Option<Range<usize>>) -> String {
         let mut out = Lines::default();
         // The elements that are open, and where the text of each started.
         let mut open: Vec<(usize, usize)> = Vec::new();
-        let mut within = Within { numbers: Vec::new(), rows: Vec::new(), layout: self.layout_rows() };
+        let mut within = Within { numbers: Vec::new(), tables: Vec::new(), rows: self.rows() };
         let mut i = 0;
         loop {
             while let Some(&(at, start)) = open.last()
@@ -966,26 +994,34 @@ impl Page {
                 out.words("[picture]");
                 out.space = true;
             }
+            "table" => {
+                out.end_line(1);
+                within.tables.push(Table::default());
+            }
             "tr" => {
                 out.tabs = 0;
                 out.end_line(1);
-                within.rows.push(Row { layout: within.layout[i], cells: 0, start: out.text.len() });
+                let Some(table) = within.tables.last_mut() else { return };
+                table.row += 1;
+                // A single cell beside one from the row above isn't alone.
+                let beside = table.taken.iter().any(|&until| until >= table.row);
+                let (has_table, cells) = within.rows[i];
+                table.layout = has_table || cells < 2 && !beside;
+                (table.next, table.at, table.start) = (0, 0, out.text.len());
             }
             "td" | "th" => {
-                let Some(row) = within.rows.last_mut() else { return };
-                row.cells += 1;
-                if row.layout {
+                let Some(table) = within.tables.last_mut() else { return };
+                if table.layout {
                     out.end_line(1);
-                } else {
-                    if row.cells > 1 {
-                        out.tabs += 1;
-                    }
-                    // What the last one ended with doesn't end the row.
-                    if out.text.len() > row.start {
-                        out.breaks = 0;
-                    }
-                    out.cell = true;
+                    return;
                 }
+                let spans = |name: &str| n.attribute(name).parse::<usize>().unwrap_or(1);
+                out.tabs += table.cell(spans("colspan"), spans("rowspan"));
+                // What the last one ended with doesn't end the row.
+                if out.text.len() > table.start {
+                    out.breaks = 0;
+                }
+                out.cell = true;
             }
             "ul" | "ol" => {
                 out.end_line(1);
@@ -1037,8 +1073,12 @@ impl Page {
                 out.quoted = out.quoted.saturating_sub(1);
                 out.end_line(1);
             }
+            "table" => {
+                within.tables.pop();
+                (out.tabs, out.cell) = (0, false);
+                out.end_line(1);
+            }
             "tr" => {
-                within.rows.pop();
                 (out.tabs, out.cell) = (0, false);
                 out.end_line(1);
             }
@@ -1085,6 +1125,9 @@ mod tests {
         let bill = [row(&["Month", "Debit", "Credit"]), row(&["<p>May</p>", "", "<p>500</p>"]), row(&["&nbsp;", "<br>", "500"]), row(&["a<br>b", "<div>c</div><div>d</div>", ""])].concat();
         assert_eq!(shown(&format!("<p>Hi</p><table>{bill}</table><p>Bye</p>")), "Hi\n\nMonth\tDebit\tCredit\nMay\t\t500\n\t\t500\na\nb\tc\nd\n\nBye");
         assert_eq!(shown(&format!("<table>{}</table>", row(&["<p>Hello</p><p>there</p>"]))), "Hello\n\nthere");
+        let merged = "<tr><th>Month</th><th>Debit</th><th>Credit</th></tr><tr><td colspan=2>May</td><td>500</td></tr><tr><td rowspan=2>June</td><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr><tr><td rowspan=3 colspan=2>July</td><td>5</td></tr><tr><td>6</td></tr>";
+        assert_eq!(shown(&format!("<table>{merged}</table>")), "Month\tDebit\tCredit\nMay\t\t500\nJune\t1\t2\n\t3\t4\nJuly\t\t5\n\t\t6");
+        shown("<table><tr><td colspan=99999999999 rowspan=0>a</td><td colspan=4000000000>b</td></tr><tr><td>c</td></tr></table>");
         // One that's there for the layout isn't a table to read.
         assert_eq!(shown(&format!("<table>{}</table>", row(&["&nbsp;", "<table><tr><td>Hello</td></tr></table>", "<p>there</p>"]))), "Hello\n\nthere");
         // Outlook's paragraphs are lines, and its blank ones blank lines.

@@ -167,8 +167,8 @@ pub struct Drafts {
     #[cfg_attr(feature = "cli", arg(long, conflicts_with = "draft"))]
     pub account: Option<Mail>,
     /// The last answer's `next`, for more drafts.
-    #[cfg_attr(feature = "cli", arg(long, default_value_t, conflicts_with = "draft"))]
-    pub cursor: u32,
+    #[cfg_attr(feature = "cli", arg(long, conflicts_with = "draft"))]
+    pub cursor: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +197,9 @@ pub struct Chats {
     /// Chats at most (up to 200).
     #[cfg_attr(feature = "cli", arg(long, default_value_t = 30))]
     pub limit: u32,
+    /// The last answer's `next`, for more.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +244,10 @@ pub struct ChatSearch {
     #[cfg_attr(feature = "cli", arg(long, default_value_t = 20))]
     #[serde(default)]
     pub limit: u32,
+    /// The last answer's `next`, for more.
+    #[cfg_attr(feature = "cli", arg(long))]
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// A line from `peetmail-cli`. The request is read after the protocol's number, as a newer
@@ -326,7 +333,7 @@ mod tests {
             Value::String(s) => s,
             v => v.as_object().unwrap().keys().next().unwrap().clone(),
         };
-        for r in [Request::Accounts, Request::ChatSearch(ChatSearch { words: "x".into(), account: None, limit: 1 })] {
+        for r in [Request::Accounts, Request::ChatSearch(ChatSearch { words: "x".into(), account: None, limit: 1, cursor: None })] {
             assert_eq!(on_socket(&r), r.name());
         }
     }

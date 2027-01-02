@@ -895,7 +895,7 @@ mod tests {
         // A late second copy of the original doesn't bring it back, and nor does searching.
         get(&s, &[msg(CREW, SAM, "1", t, text("mine"))]);
         assert_eq!(shown(&s, CREW), ["(deleted)"]);
-        assert!(s.search(ACCT, "changed", 5).unwrap().is_empty());
+        assert!(s.search(ACCT, "changed", 5, None).unwrap().is_empty());
     }
 
     #[test]
@@ -1050,7 +1050,7 @@ mod tests {
         assert!(s.expire((t + 59) * 1000).unwrap().is_empty());
         assert_eq!(s.expire((t + 60) * 1000).unwrap(), [(ACCT.to_string(), SAM.to_string())]);
         assert_eq!((shown(&s, SAM), chat(&s, SAM).preview), (vec!["stays".into()], "stays".into()));
-        assert!(s.search(ACCT, "secret", 5).unwrap().is_empty());
+        assert!(s.search(ACCT, "secret", 5, None).unwrap().is_empty());
         assert!(s.picture(ACCT, &format!("whatsapp:{SAM}/goes"), 1).unwrap().is_none());
     }
 
@@ -1119,7 +1119,7 @@ mod tests {
         s.save_picture(ACCT, &format!("whatsapp:{SAM}/1"), "image/png", &[1], 1).unwrap();
         s.wa_history(ACCT, &me(), &built!(wa::HistorySync { conversations: vec![conversation(SAM, 0, vec![deleted_there("1", SAM, t - 9), deleted_there("0", SAM, t - 99)])] })).unwrap();
         assert_eq!(shown(&s, SAM), ["(deleted)", "(deleted)", "fine"]);
-        assert!(s.search(ACCT, "regretted", 5).unwrap().is_empty() && s.picture(ACCT, &format!("whatsapp:{SAM}/1"), 1).unwrap().is_none());
+        assert!(s.search(ACCT, "regretted", 5, None).unwrap().is_empty() && s.picture(ACCT, &format!("whatsapp:{SAM}/1"), 1).unwrap().is_none());
     }
 
     #[test]
@@ -1466,7 +1466,7 @@ mod tests {
         assert_eq!(s.abandoned_links(SERVICE).unwrap(), [abandoned]);
         // Forgotten: nothing stays.
         s.forget(ACCT).unwrap();
-        assert!(s.chats(ACCT).unwrap().is_empty() && s.search(ACCT, "kept", 5).unwrap().is_empty());
+        assert!(s.chats(ACCT).unwrap().is_empty() && s.search(ACCT, "kept", 5, None).unwrap().is_empty());
     }
 
     #[test]

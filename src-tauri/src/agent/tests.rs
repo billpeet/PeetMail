@@ -119,7 +119,7 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }),
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None, after: None, only: None, offset: 0 }),
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: Some("5".parse().unwrap()), after: None, only: None, offset: 0 }),
-        Request::ChatSearch(ChatSearch { words: word.into(), account: Some(teams.parse().unwrap()), limit: 0 }),
+        Request::ChatSearch(ChatSearch { words: word.into(), account: Some(teams.parse().unwrap()), limit: 0, cursor: None }),
     ]
 }
 
@@ -127,7 +127,7 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
 fn open_ended(query: &str) -> Vec<Request> {
     let mut all = vec![Request::Accounts, Request::Drafts(Drafts::default()), Request::People(People { text: query.into() }), Request::Chats(Chats::default())];
     all.push(Request::Chats(Chats { name: Some(query.into()), ..Chats::default() }));
-    all.push(Request::ChatSearch(ChatSearch { words: query.into(), account: None, limit: 100 }));
+    all.push(Request::ChatSearch(ChatSearch { words: query.into(), account: None, limit: 100, cursor: None }));
     for mailbox in [Mailbox::All, Mailbox::Inbox, Mailbox::Done, Mailbox::Sent, Mailbox::Snoozed, Mailbox::Trash, Mailbox::Junk] {
         all.push(Request::Search(Search { query: query.into(), mailbox, ..Search::default() }));
     }
@@ -319,7 +319,7 @@ async fn a_chat_is_read_a_page_at_a_time_and_from_what_was_found() {
     assert_eq!((ids(&newest), &newest["earlier"], &newest["live"]), ((10..60).collect(), &true.into(), &false.into()));
     let older = read(Some("10"), None).await.unwrap();
     assert_eq!((ids(&older), &older["earlier"], &older["later"]), ((0..10).collect(), &false.into(), &true.into()));
-    let found = m.ask(Request::ChatSearch(ChatSearch { words: "budget 3".into(), account: None, limit: 0 })).await.unwrap();
+    let found = m.ask(Request::ChatSearch(ChatSearch { words: "budget 3".into(), account: None, limit: 0, cursor: None })).await.unwrap();
     assert_eq!(found["messages"][0]["text"], "apples budget 39", "without the marks around what matched");
     let around = read(None, Some("3")).await.unwrap();
     assert_eq!((ids(&around), &around["later"]), ((0..50).collect(), &true.into()));
@@ -413,16 +413,97 @@ async fn an_answer_never_gets_too_long_to_read() {
 }
 
 #[tokio::test]
+async fn every_chat_and_every_hit_is_found_in_the_end_whoever_has_them() {
+    let m = in_memory();
+    m.core.state().db.with(|c| Access::tick(c, &[], &[(AccountId::teams(m.mine), MINE), (AccountId::teams(m.hers), HERS)])).unwrap();
+    for acct in [MINE, HERS] {
+        for n in 0..40 {
+            // Two of each are of the same moment, and so are the two accounts'.
+            let at = format!("2026-12-07T10:{:02}:00Z", n / 2);
+            let chat: Chat = serde_json::from_value(json!({
+                "id": format!("19:many{n}@thread.v2"), "kind": "group", "title": "Crew ".repeat(40), "members": [], "tenantId": null, "preview": "word ".repeat(39), "previewFrom": "Sam",
+                "previewMine": false, "previewEvent": false, "lastAt": at, "unread": true, "done": false, "webUrl": null,
+            }))
+            .unwrap();
+            let message: Message = serde_json::from_value(json!({
+                "id": "1", "fromId": null, "fromName": "Sam", "mine": false, "createdAt": at, "edited": false, "deleted": false,
+                "html": "pineapple", "editText": null, "event": null, "quotes": [], "attachments": [], "reactions": [],
+            }))
+            .unwrap();
+            m.core.state().chats.save_list(acct, std::slice::from_ref(&chat), &[], 0).unwrap();
+            m.core.state().chats.replace(acct, &chat.id, &[message], None, true).unwrap();
+        }
+    }
+    for limit in [1, 7, 100] {
+        let (mut chats, mut hits) = (Vec::new(), Vec::new());
+        let mut cursor = None;
+        loop {
+            let got = m.ask(Request::Chats(Chats { limit, cursor, ..Chats::default() })).await.unwrap();
+            assert!(got.to_string().len() < 30_000);
+            chats.extend(got["chats"].as_array().unwrap().iter().map(|c| c["chat"].to_string()));
+            cursor = got["next"].as_str().map(String::from);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        loop {
+            let got = m.ask(Request::ChatSearch(ChatSearch { words: "pineapple".into(), account: None, limit, cursor })).await.unwrap();
+            hits.extend(got["messages"].as_array().unwrap().iter().map(|c| c["chat"].to_string()));
+            cursor = got["next"].as_str().map(String::from);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        for (found, all) in [(chats, 82), (hits, 80)] {
+            let once: std::collections::HashSet<_> = found.iter().collect();
+            assert_eq!((found.len(), once.len()), (all, all), "{limit} at a time");
+        }
+    }
+}
+
+#[test]
+fn a_part_of_a_text_fits_when_its_written_as_json() {
+    assert_eq!(start_of("a\"b\nc", 5), "a\"b");
+    assert_eq!(start_of("abc", 3), "abc");
+    let flag = "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+    assert_eq!(start_of(&format!("a{flag}b"), 2), format!("a{flag}"));
+}
+
+#[tokio::test]
+async fn a_draft_to_everybody_with_a_lot_to_say_fits_too() {
+    let m = in_memory();
+    m.tick_mine();
+    let many = (0..900).map(|n| format!("somebody.{n}@apples.example")).collect::<Vec<_>>().join(", ");
+    let doc = DraftDoc { to: many.clone(), cc: many, body: "\"\n".repeat(20_000), ..DraftDoc::default() };
+    let id = m.core.state().db.with(|c| Ok(crate::drafts::save(c, None, m.mine, &doc)?.id)).unwrap();
+    let (mut offset, mut text) = (0, String::new());
+    loop {
+        let got = m.ask(Request::Drafts(Drafts { draft: Some(format!("draft:{id}").parse().unwrap()), offset, ..Drafts::default() })).await.unwrap();
+        assert!(got.to_string().len() < 30_000, "{}", got.to_string().len());
+        let d = &got["drafts"][0];
+        assert_eq!(d["toCount"], 900);
+        text.push_str(d["text"].as_str().unwrap());
+        let Some(next) = d["nextOffset"].as_u64() else { break };
+        offset = next as u32;
+    }
+    assert_eq!(text, doc.body);
+}
+
+#[tokio::test]
 async fn every_draft_is_found_in_the_end() {
     let m = in_memory();
     m.tick_mine();
     m.core.state().db.with(|c| (0..70).try_for_each(|n| crate::drafts::save(c, None, m.mine, &DraftDoc { subject: format!("{n}"), ..DraftDoc::default() }).map(drop))).unwrap();
-    let (mut seen, mut cursor) = (std::collections::HashSet::new(), 0);
+    let (mut seen, mut cursor) = (std::collections::HashSet::new(), None);
     loop {
         let got = m.ask(Request::Drafts(Drafts { cursor, ..Drafts::default() })).await.unwrap();
         seen.extend(got["drafts"].as_array().unwrap().iter().map(|d| d["draft"].as_str().unwrap().to_string()));
-        let Some(next) = got["next"].as_u64() else { break };
-        cursor = next as u32;
+        cursor = got["next"].as_i64();
+        if cursor.is_none() {
+            break;
+        }
+        // The newest one is sent meanwhile, which doesn't move the others.
+        m.core.state().db.with(|c| Ok(c.execute("DELETE FROM drafts WHERE seq = (SELECT MAX(seq) FROM drafts)", [])?)).unwrap();
     }
     assert_eq!(seen.len(), 71);
 }

@@ -33,6 +33,24 @@ fn length(part: &Value) -> usize {
     part.to_string().chars().count()
 }
 
+/// The start of a text that takes up no more than `most` in an answer, where a quote and a line
+/// break are two characters each. Flags aren't cut in half.
+fn start_of(text: &str, most: usize) -> &str {
+    let mut room = most;
+    for (i, c) in text.char_indices() {
+        let takes = match c {
+            '"' | '\\' | '\n' | '\t' | '\r' => 2,
+            c if c.is_ascii_control() => 6,
+            _ => 1,
+        };
+        if takes > room && !text::tag(c) {
+            return &text[..i];
+        }
+        room = room.saturating_sub(takes);
+    }
+    text
+}
+
 /// Keeps the first ones, as many as fit (one at least). Whether any went.
 fn fit(parts: &mut Vec<Value>) -> bool {
     let mut room = ROOM;

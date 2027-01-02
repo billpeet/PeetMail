@@ -16,13 +16,16 @@ use crate::error::{AppError, Result};
 use crate::query;
 use crate::state::AppState;
 
-/// The most of a message's text in one answer, and when it's the only one.
+/// The most of a message's text in one answer, and when it's the only one (`start_of`).
 pub(super) const TEXT: usize = 8_000;
 pub(super) const TEXT_ALONE: usize = 20_000;
 /// Messages in one answer, at most.
 const MESSAGES: usize = 10;
 /// Drafts in one answer.
 const DRAFTS: usize = 30;
+/// The longest line of addresses, or a subject, and the most files of one.
+pub(super) const LINE: usize = 1_000;
+pub(super) const FILES: usize = 15;
 /// How much of each one's text is listed.
 const DRAFT_TEXT: usize = 700;
 /// Recipients that are listed.
@@ -90,7 +93,7 @@ pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
         let found = rows.into_iter().map(|t| {
             let newest = db::newest_message(c, t.account_id, &t.conversation_id, Some(mailbox))?.unwrap_or(t.message_id);
             let mut row = json!({
-                "message": message_id(t.message_id), "newest": message_id(newest), "account": account_id(t.account_id), "subject": t.subject,
+                "message": message_id(t.message_id), "newest": message_id(newest), "account": account_id(t.account_id), "subject": super::start_of(&t.subject, LINE),
                 "from": person(t.from_name, t.from_address), "at": t.received_at, "preview": t.preview,
                 "unread": t.unread_count > 0, "flagged": t.is_flagged, "attachments": t.has_attachments,
             });
@@ -139,7 +142,7 @@ pub async fn thread(core: &Core, access: &Access, r: &Thread) -> Answered {
         shown.push(message);
     }
     shown.reverse();
-    Ok(json!({ "account": account_id(at.account), "subject": last, "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
+    Ok(json!({ "account": account_id(at.account), "subject": super::start_of(&last, LINE), "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
 }
 
 /// The messages a request is about, oldest first, and the newest one of the conversation.
@@ -206,7 +209,7 @@ fn message(m: MessageRow, body: Option<Result<text::Text>>, r: &Thread, most: us
             put(key, all.into_iter().take(RECIPIENTS).collect());
         }
     }
-    put("subject", m.subject.into());
+    put("subject", super::start_of(&m.subject, LINE).into());
     put("in", (if m.folder_role.is_empty() { "folder" } else { &m.folder_role }).into());
     put("unread", (!m.is_read).into());
     put("flagged", m.is_flagged.into());
@@ -224,10 +227,11 @@ fn message(m: MessageRow, body: Option<Result<text::Text>>, r: &Thread, most: us
 
 /// A part of a text, where the next one starts, and what was left out.
 pub(super) fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32, most: usize) {
-    let long = t.text.chars().count();
-    let end = (offset as usize).saturating_add(most);
-    out.insert("text".into(), t.text.chars().skip(offset as usize).take(most).collect::<String>().into());
-    if end < long {
+    let from = t.text.char_indices().nth(offset as usize).map_or(t.text.len(), |(i, _)| i);
+    let part = super::start_of(&t.text[from..], most);
+    let (long, end) = (t.text.chars().count(), (offset as usize).saturating_add(part.chars().count()));
+    out.insert("text".into(), part.into());
+    if from + part.len() < t.text.len() {
         out.insert("nextOffset".into(), end.into());
         out.insert("length".into(), long.into());
     }
@@ -244,7 +248,7 @@ pub(super) fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32,
 
 pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
     let accounts = access.mail(r.account.as_ref())?;
-    let (mut found, more) = state.db.with(|c| {
+    let (mut found, more, places) = state.db.with(|c| {
         let one = match &r.draft {
             None => None,
             Some(id) => match access.draft(c, id) {
@@ -254,13 +258,15 @@ pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
         };
         let mut all = drafts::list(c)?;
         all.retain(|d| accounts.contains(&d.account_id) && one.is_none_or(|one| d.id == one));
-        all.drain(..all.len().min(r.cursor as usize));
+        // By when they were saved: one that's sent or changed meanwhile doesn't move the others.
+        all.retain(|d| r.cursor.is_none_or(|c| d.seq < c));
         let more = all.len() > DRAFTS;
         all.truncate(DRAFTS);
-        all.into_iter().map(|d| draft(c, access, d, one.map(|_| r.offset))).collect::<Result<Vec<_>>>().map(|d| Ok((d, more)))
+        let places: Vec<i64> = all.iter().map(|d| d.seq).collect();
+        all.into_iter().map(|d| draft(c, access, d, one.map(|_| r.offset))).collect::<Result<Vec<_>>>().map(|d| Ok((d, more, places)))
     })??;
     let more = super::fit(&mut found) || more;
-    Ok(json!({ "drafts": found, "next": more.then(|| r.cursor as usize + found.len()) }))
+    Ok(json!({ "drafts": found, "next": places.get(found.len().saturating_sub(1)).filter(|_| more) }))
 }
 
 /// `alone`: it's the only one, from this far into its text.
@@ -269,20 +275,28 @@ fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> 
     // The one it answers can be in another account, when its From was changed.
     let answers = reference_message_id.and_then(|id| db::message_remote(c, id).transpose()).transpose()?.filter(|(account, _)| access.allows_mail(*account)).and(reference_message_id);
     let mut out = Map::new();
-    let files: Vec<Value> = attachments.into_iter().map(|f| json!({ "name": f.name, "size": f.size })).collect();
+    let (files_in_all, attachments) = (attachments.len(), attachments.into_iter().take(FILES));
+    let files: Vec<Value> = attachments.map(|f| json!({ "name": f.name, "size": f.size })).collect();
     for (key, value) in [
         ("draft", format!("draft:{}", d.id).into()),
         ("account", account_id(d.account_id).into()),
         ("kind", serde_json::to_value(kind)?),
         ("answers", answers.map(message_id).into()),
         ("savedAt", d.updated_at.into()),
-        ("to", to.into()),
-        ("cc", cc.into()),
-        ("bcc", bcc.into()),
-        ("subject", subject.into()),
+        ("subject", super::start_of(&subject, LINE).into()),
         ("files", files.into()),
     ] {
         out.insert(key.into(), value);
+    }
+    for (key, people) in [("to", to), ("cc", cc), ("bcc", bcc)] {
+        let shown = super::start_of(&people, LINE);
+        out.insert(key.into(), shown.into());
+        if shown.len() < people.len() {
+            out.insert(format!("{key}Count"), people.split([',', ';']).filter(|p| !p.trim().is_empty()).count().into());
+        }
+    }
+    if files_in_all > FILES {
+        out.insert("filesCount".into(), files_in_all.into());
     }
     let text = if html.is_empty() { text::Text { text: body, ..text::Text::default() } } else { text::read(&html, true) };
     let most = if alone.is_some() { TEXT_ALONE } else { DRAFT_TEXT };
