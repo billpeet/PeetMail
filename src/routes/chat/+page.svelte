@@ -26,6 +26,7 @@
   });
 
   const snoozing = $derived(chat.chats.find((c) => c.key === chat.snoozing) ?? null);
+  const moving = $derived(chat.accounts?.find((a) => a.id === chat.moving) ?? null);
   const unlinking = $derived(chat.accounts?.find((a) => a.id === chat.unlinking) ?? null);
 
   const base = () => chat.connected.length > 0 && chat.overlay === null;
@@ -84,6 +85,7 @@
         { id: `chat.${p}.link`, keys: "", label: `Link a phone with ${SERVICES[p].name}`, group: "Chats", when: () => base() && chat.linkable.includes(p), run: () => chat.askLink(p) },
         { id: `chat.${p}.unlink`, keys: "", label: `Unlink this ${SERVICES[p].name} phone`, group: "Chats", when: () => base() && phones(p).length === 1, run: () => chat.askUnlink(phones(p)[0].id) },
       ]),
+      { id: "chat.bridge", keys: "", label: "Use your chat bridge on this PC", group: "Chats", when: () => base() && !!chat.accounts?.some((a) => a.bridgeable), run: () => chat.askBridge(chat.accounts!.find((a) => a.bridgeable)!.id) },
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
 
       { id: "chat.write", keys: "r", label: "Write a message", group: "Messages", when: inChat, run: () => input?.focus() },
@@ -169,6 +171,12 @@
       <p>PeetMail stops sending and receiving its {SERVICES[unlinking.provider].name} messages. Nothing changes on your phone.</p>
     {/if}
     <label class="flex items-start gap-2"><input data-testid="chat-unlink-forget" type="checkbox" bind:checked={forget} class="mt-0.5" /><span>Also delete its messages from this PC. {#if unlinking.bridged}Your other PCs keep theirs.{/if} {SERVICES[unlinking.provider].phone?.forget}</span></label>
+  </Ask>
+{/if}
+{#if chat.overlay === "bridge" && moving}
+  <Ask testid="chat-ask-bridge" title="Use your chat bridge for {moving.name}?" action={chat.movingNow ? "Changing over…" : "Use the bridge"} busy={chat.movingNow} onyes={() => chat.useBridge()}>
+    <p>This PC gets its {SERVICES[moving.provider].name} messages through your chat bridge from now on, as your other PCs do. It keeps the messages it has, and your phone stops listing it as a linked device.</p>
+    <p>If your bridge isn't linked to this phone yet, you scan a code for it first.</p>
   </Ask>
 {/if}
 {#if chat.overlay === "help"}

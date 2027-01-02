@@ -51,10 +51,9 @@
     { id: "apps", label: builtinAny ? "Advanced" : "Sign-in apps", icon: KeyRound, separatorBefore: true },
   ]);
 
-  let page = $state<string>(mail.settingsPage);
-  $effect(() => {
-    mail.settingsPage = page as SettingsPage;
-  });
+  // One page can send the user to another (`openSettings`).
+  const page = $derived<string>(mail.settingsPage);
+  const go = (to: string) => void (mail.settingsPage = to as SettingsPage);
 
   // Android: the permission may have changed in its settings since the last look.
   onMount(() => void checkNotifications(false));
@@ -67,7 +66,7 @@
         label: "Next section",
         group: "Settings",
         when: () => mail.overlay === "settings",
-        run: () => (page = pages[(pages.findIndex((p) => p.id === page) + 1) % pages.length].id),
+        run: () => go(pages[(pages.findIndex((p) => p.id === page) + 1) % pages.length].id),
       },
       {
         id: "settings.prev",
@@ -75,7 +74,7 @@
         label: "Previous section",
         group: "Settings",
         when: () => mail.overlay === "settings",
-        run: () => (page = pages[(pages.findIndex((p) => p.id === page) + pages.length - 1) % pages.length].id),
+        run: () => go(pages[(pages.findIndex((p) => p.id === page) + pages.length - 1) % pages.length].id),
       },
     ]),
   );
@@ -175,7 +174,7 @@
   {/if}
 {/snippet}
 
-<SidebarDialog testid="settings" title="Settings" {pages} bind:current={page}>
+<SidebarDialog testid="settings" title="Settings" {pages} bind:current={() => page, go}>
   <div class="space-y-7">
     {#if page === "accounts"}
       {@render heading("Accounts", "The mailboxes and calendars in PeetMail. They all share one inbox.")}

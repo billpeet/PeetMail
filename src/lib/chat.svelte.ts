@@ -9,6 +9,7 @@
 // also says when something has arrived (`arrived`): Teams with a sync server, WhatsApp and Signal always.
 import { chatVisibility } from "./accounts.svelte";
 import {
+  bridgeApi,
   chatApi,
   dotOf,
   emptyDraft,
@@ -18,6 +19,7 @@ import {
   labelOf,
   latestFirst,
   ofAccount,
+  providerOf,
   pendingBubble,
   toggleReaction,
   serviceOf,
@@ -79,8 +81,11 @@ class ChatStore {
   connecting = $state<AccountId | null>(null);
   /** The phone being unlinked, while the user is asked. */
   unlinking = $state<AccountId | null>(null);
+  /** An account that could go on through the chat bridge: the user is asked, and then it does. */
+  moving = $state<AccountId | null>(null);
+  movingNow = $state(false);
   toast = $state<{ text: string; undo?: boolean; error?: boolean } | null>(null);
-  overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "delete" | null>(null);
+  overlay = $state<"new" | "help" | "jump" | "snooze" | "link" | "unlink" | "bridge" | "delete" | null>(null);
   /** Services a phone can be linked for, and the one the dialog is about. */
   linkable = $state<Provider[]>([]);
   linkFor = $state<Provider>("whatsapp");
@@ -368,6 +373,31 @@ class ChatStore {
   askUnlink(id: AccountId) {
     this.unlinking = id;
     this.overlay = "unlink";
+  }
+
+  askBridge(id: AccountId) {
+    this.moving = id;
+    this.overlay = "bridge";
+  }
+
+  /** This PC lets go of the phone, and gets its chats through the chat bridge. */
+  async useBridge() {
+    const id = this.moving;
+    if (id === null || this.movingNow) return;
+    this.movingNow = true;
+    try {
+      const done = await bridgeApi.use(id);
+      // Scanned for the bridge, this PC goes over by itself.
+      if (!done) return this.askLink(providerOf(id));
+      if (this.overlay === "bridge") this.overlay = null;
+      await this.#reload();
+      this.show({ text: "This PC gets these chats through your chat bridge now" });
+    } catch (e) {
+      if (this.overlay === "bridge") this.overlay = null;
+      this.#fail(String(e));
+    } finally {
+      this.movingNow = false;
+    }
   }
 
   async unlink(forget: boolean) {
