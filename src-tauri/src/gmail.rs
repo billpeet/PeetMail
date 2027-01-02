@@ -14,6 +14,7 @@
 //! after that the History API returns what changed since the last historyId, and each
 //! changed message's metadata is fetched again (its labels say where it now lives). Threads
 //! are Gmail's own threadId. Triage ops become label changes (archive = remove INBOX).
+//! The labels you make yourself don't change where a message is here (labels.rs).
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -102,7 +103,7 @@ pub fn cost(method: &Method, url: &str) -> f64 {
     let tail = path.strip_prefix(base()).unwrap_or(path);
     if tail.starts_with("/history") {
         2.0
-    } else if tail == "/profile" || (tail == "/labels" && method == Method::GET) {
+    } else if tail == "/profile" || (tail.starts_with("/labels") && method == Method::GET) {
         1.0
     } else if tail.ends_with("/send") {
         100.0
@@ -439,6 +440,7 @@ pub fn parse_message(v: &Value, snooze_label: Option<&str>) -> (Option<&'static 
         inference: Some(if category_other { "other" } else { "focused" }.into()),
         message_type: Some("message".into()),
         meeting_message_type: None,
+        labels: Some(crate::labels::own(&labels)),
     };
     (role_for(&labels, snooze_label), m)
 }
@@ -648,6 +650,28 @@ fn backfill_key(name: &str, account_id: i64) -> String {
 }
 
 pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
+    // First, so mail comes in with its labels known. Trouble with them mustn't stop mail.
+    let labels = crate::labels::refresh(state, account_id).await;
+    if *labels.as_ref().unwrap_or(&false) {
+        changed_event(app, account_id);
+    }
+    sync_mail(app, state, account_id).await?;
+    match labels {
+        Ok(_) => {
+            for done in [crate::labels::backfill(state, account_id).await, crate::labels::colors(state, account_id).await] {
+                match done {
+                    Ok(true) => changed_event(app, account_id),
+                    Ok(false) => {}
+                    Err(e) => log::warn!("gmail labels of account {account_id}: {e}"),
+                }
+            }
+        }
+        Err(e) => log::warn!("gmail labels of account {account_id}: {e}"),
+    }
+    Ok(())
+}
+
+async fn sync_mail(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
     let start = state.db.with(|c| db::get_setting(c, &history_key(account_id)))?;
     let Some(h) = start else { return full(app, state, account_id).await };
     match incremental(app, state, account_id, &h).await {
@@ -665,6 +689,11 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
         }
     }
     Ok(())
+}
+
+/// Ids of the messages a listing returns inside the cache window.
+pub async fn list_window(state: &AppState, account_id: i64, listing: &str) -> Result<Vec<String>> {
+    list_ids(state, account_id, listing, (Utc::now() - Duration::days(state.cache_limits()?.cache_days)).timestamp()).await
 }
 
 /// Ids of the messages one listing returns inside the cache window, newest first.
@@ -919,6 +948,10 @@ async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
         for (name, _) in BACKFILLS {
             db::set_setting(c, &backfill_key(name, account_id), "1")?;
         }
+        // All of it was fetched afresh, with its labels, but for what was being changed.
+        if busy.is_empty() {
+            db::set_setting(c, &crate::labels::backfilled_key(account_id), "1")?;
+        }
         Ok(())
     })?;
     prune(app, state, account_id)?;
@@ -1090,6 +1123,10 @@ pub async fn move_if_there(state: &AppState, account_id: i64, id: &str, from: &s
     Ok(if trashed { json!({ crate::outbox::OVERTAKEN: true }) } else { m })
 }
 
+fn as_strs(list: &[String]) -> Vec<&str> {
+    list.iter().map(String::as_str).collect()
+}
+
 /// One outbox op against Gmail.
 pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>, op: &Op) -> Result<Value> {
     let rid = || remote_id.ok_or_else(|| AppError::Other("op has no target message".into()));
@@ -1099,6 +1136,9 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         }
         Op::SetFlag { value } => {
             if *value { modify(state, account_id, rid()?, &["STARRED"], &[]).await } else { modify(state, account_id, rid()?, &[], &["STARRED"]).await }
+        }
+        Op::Label { add, remove } => {
+            modify(state, account_id, rid()?, &as_strs(add), &as_strs(remove)).await
         }
         Op::Move { destination, .. } => {
             let id = rid()?;
@@ -1189,6 +1229,7 @@ mod tests {
         assert_eq!(cost(&Method::GET, &format!("{b}/messages/m1?format=full")), 5.0);
         assert_eq!(cost(&Method::GET, &format!("{b}/history?startHistoryId=1")), 2.0);
         assert_eq!(cost(&Method::GET, &format!("{b}/profile")), 1.0);
+        assert_eq!(cost(&Method::GET, &format!("{b}/labels/Label_1")), 1.0);
         assert_eq!(cost(&Method::POST, &format!("{b}/messages/send")), 100.0);
     }
 

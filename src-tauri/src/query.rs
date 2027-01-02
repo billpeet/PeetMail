@@ -2,6 +2,7 @@
 //!
 //!   from:contoso.com  to:sam  subject:invoice  is:unread  is:read  is:flagged
 //!   is:focused  is:other  is:invite  has:attachment  "exact phrase"  free words
+//!   label:clients  folder:"Clients/Acme"   (either finds Gmail labels and Outlook folders)
 //!   before:2026-10-03  after:october  on:yesterday  after:"last week"  before:3m
 //!
 //! Dates are days, weeks, months or years on this PC's clock (see `period`). `after:`
@@ -23,6 +24,9 @@ enum Term {
     HasAttachment,
     /// account:work — mail of accounts whose address contains this.
     Account(String),
+    /// label:work, folder:work — in a custom Outlook folder, or a conversation with a Gmail
+    /// label, of this name.
+    Folder(String),
     /// Received in [from, to), either end open. None: a date that can't be read.
     Received(Option<Span>),
     Text(String),
@@ -192,6 +196,7 @@ fn parse(input: &str) -> Vec<Clause> {
                     "subject" => Term::Subject(unquote(v)),
                     "is" => Term::Is(v.to_ascii_lowercase()),
                     "has" if v.starts_with("attach") => Term::HasAttachment,
+                    "label" | "folder" => Term::Folder(unquote(v)),
                     "account" | "in" => Term::Account(unquote(v)),
                     key @ ("before" | "after" | "on") => Term::Received(received(key, &unquote(v), Local::now().date_naive())),
                     _ => Term::Text(unquote(&body)),
@@ -248,6 +253,13 @@ pub fn compile(input: &str) -> Filter {
     compile_clauses(parse(input))
 }
 
+/// SQL for `path` ("Clients/Acme") being `name`, or ending with it: "acme" and "clients/acme" both
+/// find that one. A hyphen can stand for a space, as in Gmail's own searches.
+pub fn path_ends_with(path: &str, name: &str) -> (String, SqlValue) {
+    let name = name.trim().trim_matches('/').replace(' ', "-");
+    (format!("replace('/' || {path}, ' ', '-') LIKE ? ESCAPE '\\'"), SqlValue::Text(format!("%/{}", escaped(&name))))
+}
+
 fn compile_clauses(clauses: Vec<Clause>) -> Filter {
     let mut parts = Vec::new();
     let mut params = Vec::new();
@@ -256,6 +268,21 @@ fn compile_clauses(clauses: Vec<Clause>) -> Filter {
             Term::Account(v) => {
                 params.push(if whole_address(&v) { SqlValue::Text(escaped(&v)) } else { like(&v) });
                 "m.account_id IN (SELECT id FROM accounts WHERE email LIKE ? ESCAPE '\\')".to_string()
+            }
+            Term::Folder(v) => {
+                // The whole conversation has the label, as in Gmail; a folder has single messages.
+                let (label, name) = path_ends_with("l.name", &v);
+                let (folder, _) = path_ends_with("replace(f.parent_path, ' / ', '/') || '/' || f.name", &v);
+                params.extend([name.clone(), name]);
+                format!(
+                    // One value, not a pair: NOT IN with a pair goes through the whole list each time.
+                    "(m.account_id || ':' || m.conversation_id IN (
+                        SELECT x.account_id || ':' || x.conversation_id FROM labels l CROSS JOIN message_labels ml ON ml.label = l.remote_id
+                        CROSS JOIN messages x ON x.id = ml.message_id AND x.account_id = l.account_id
+                        CROSS JOIN folders xf ON xf.id = x.folder_id
+                        WHERE {label} AND COALESCE(xf.role, '') NOT IN ('deleteditems', 'junkemail'))
+                      OR m.folder_id IN (SELECT f.id FROM folders f WHERE f.role IS NULL AND {folder}))"
+                )
             }
             Term::From(v) => {
                 params.extend([like(&v), like(&v)]);
@@ -356,7 +383,7 @@ pub fn graph_search(input: &str) -> Option<String> {
                 let ends = [span.from.map(|at| format!("received>={}", day(at, -1))), span.to.map(|at| format!("received<={}", day(at, 1)))];
                 Some(ends.into_iter().flatten().collect::<Vec<_>>().join(" AND "))
             }
-            Term::Is(_) | Term::Account(_) | Term::Received(_) => None,
+            Term::Is(_) | Term::Account(_) | Term::Folder(_) | Term::Received(_) => None,
         };
         let Some(kql) = kql else { continue };
         positive |= !negated;
@@ -372,8 +399,9 @@ pub fn graph_search_param(kql: &str) -> String {
     format!("\"{}\"", kql.replace('"', "\\\""))
 }
 
-/// The query as Gmail search (`q`), or None when nothing in it is searchable there.
-pub fn gmail_search(input: &str) -> Option<String> {
+/// The query as Gmail search (`q`), or None when nothing in it is searchable there. `labels`:
+/// the whole names of the account's labels a `label:` means (labels::named).
+pub fn gmail_search(input: &str, labels: impl Fn(&str) -> Vec<String>) -> Option<String> {
     let mut parts = Vec::new();
     let mut positive = false;
     for Clause { negated, term } in parse(input) {
@@ -388,6 +416,16 @@ pub fn gmail_search(input: &str) -> Option<String> {
                 "flagged" | "starred" => Some("is:starred".into()),
                 _ => None,
             },
+            Term::Folder(v) => {
+                let found: Vec<String> = labels(&v).iter().map(|name| format!("label:{}", gmail_label(name))).collect();
+                match &found[..] {
+                    // No mail of this account can have it.
+                    [] if !negated => return None,
+                    [] => None,
+                    [one] => Some(one.clone()),
+                    _ => Some(format!("{{{}}}", found.join(" "))),
+                }
+            }
             Term::Text(t) => server_value(&t),
             Term::Phrase(t) => server_phrase(&t),
             // `after:` leaves out the second it names.
@@ -404,6 +442,11 @@ pub fn gmail_search(input: &str) -> Option<String> {
     positive.then(|| parts.join(" "))
 }
 
+/// A label's name as Gmail's search box writes it: "Clients/Big Co" is `clients-big-co`.
+fn gmail_label(name: &str) -> String {
+    name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '.' | '&') { c } else { '-' }).collect::<String>().to_lowercase()
+}
+
 /// Whether the query's `account:` terms let it search this account.
 pub fn account_matches(input: &str, email: &str) -> bool {
     let email = email.to_lowercase();
@@ -417,7 +460,7 @@ pub fn account_matches(input: &str, email: &str) -> bool {
 /// (`is:`, `account:`, dates). Free text isn't checked again: the server matched it, often in
 /// a body that isn't cached.
 pub fn server_hits(input: &str) -> Filter {
-    let checks: Vec<Clause> = parse(input).into_iter().filter(|c| matches!(c.term, Term::Is(_) | Term::Account(_) | Term::Received(_))).collect();
+    let checks: Vec<Clause> = parse(input).into_iter().filter(|c| matches!(c.term, Term::Is(_) | Term::Account(_) | Term::Folder(_) | Term::Received(_))).collect();
     let checks = compile_clauses(checks);
     let extra = if checks.sql == "1" { String::new() } else { format!(" AND {}", checks.sql) };
     Filter { sql: format!("m.id IN (SELECT message_id FROM search_cache WHERE hit = 1){extra}"), params: checks.params }
@@ -570,11 +613,11 @@ mod tests {
         let kql = graph_search("budget on:2026-10-03").unwrap();
         assert!(kql.starts_with("budget AND received>=2026-10-0") && kql.contains(" AND received<=2026-10-0"), "{kql}");
         assert!(noon("2026-10-01T00:00:00Z") <= from - Duration::days(1) && !kql.contains("received>=2026-10-03"), "{kql}");
-        assert_eq!(gmail_search("budget on:2026-10-03"), Some(format!("budget after:{} before:{}", from.timestamp() - 1, to.timestamp())));
+        assert_eq!(gmail_search("budget on:2026-10-03", |_| vec![]), Some(format!("budget after:{} before:{}", from.timestamp() - 1, to.timestamp())));
         // A date is enough to search on; one that can't be read, or "not on", isn't.
         assert!(graph_search("before:2025").unwrap().starts_with("received<="));
-        assert!(gmail_search("-before:2025").unwrap().starts_with("after:"));
-        assert_eq!((graph_search("on:someday"), gmail_search("-on:2025")), (None, None));
+        assert!(gmail_search("-before:2025", |_| vec![]).unwrap().starts_with("after:"));
+        assert_eq!((graph_search("on:someday"), gmail_search("-on:2025", |_| vec![])), (None, None));
         let hits = with_server_hits(compile("on:2026-10-03"), "on:2026-10-03");
         assert!(hits.sql.ends_with("WHERE hit = 1) AND (m.received_at >= ? AND m.received_at < ?))"), "{}", hits.sql);
         assert_eq!(hits.params.len(), 4);
@@ -629,14 +672,31 @@ mod tests {
     }
 
     #[test]
+    fn a_label_is_searched_by_its_whole_name_in_gmail_and_checked_here_for_outlook() {
+        let labels = |name: &str| match name {
+            "acme" => vec!["Clients/Acme & Sons".to_string()],
+            "old" => vec!["Old".into(), "Work/Old".into()],
+            _ => vec![],
+        };
+        assert_eq!(gmail_search("label:acme invoice", labels).as_deref(), Some("label:clients-acme-&-sons invoice"));
+        assert_eq!(gmail_search("label:old", labels).as_deref(), Some("{label:old label:work-old}"));
+        assert_eq!(gmail_search("invoice -label:old", labels).as_deref(), Some("invoice -{label:old label:work-old}"));
+        // No such label: nothing to find, or nothing to leave out.
+        assert_eq!(gmail_search("label:nope invoice", labels), None);
+        assert_eq!(gmail_search("-label:nope invoice", labels).as_deref(), Some("invoice"));
+        assert_eq!(graph_search("folder:acme invoice").as_deref(), Some("invoice"));
+        assert!(server_hits("folder:acme invoice").sql.contains("f.role IS NULL"));
+    }
+
+    #[test]
     fn gmail_search_maps_terms_to_gmail_operators() {
         assert_eq!(
-            gmail_search(r#"from:sam budget "q4 plan" -to:kim is:unread is:flagged is:focused account:me"#).as_deref(),
+            gmail_search(r#"from:sam budget "q4 plan" -to:kim is:unread is:flagged is:focused account:me"#, |_| vec![]).as_deref(),
             Some(r#"from:sam budget "q4 plan" -{to:kim cc:kim} is:unread is:starred"#)
         );
-        assert_eq!(gmail_search("cats OR dogs {x}").as_deref(), Some(r#"cats "OR" dogs "{x}""#));
-        assert_eq!(gmail_search("is:focused"), None);
-        assert_eq!(gmail_search("-from:sam"), None);
+        assert_eq!(gmail_search("cats OR dogs {x}", |_| vec![]).as_deref(), Some(r#"cats "OR" dogs "{x}""#));
+        assert_eq!(gmail_search("is:focused", |_| vec![]), None);
+        assert_eq!(gmail_search("-from:sam", |_| vec![]), None);
     }
 
     #[test]

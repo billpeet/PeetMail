@@ -91,7 +91,7 @@
         <button data-testid="selection-archive" aria-label="Archive" onclick={() => mail.triage(mail.triageFor("archive"))} class="icon-btn size-11"><Archive size={20} /></button>
         <button data-testid="selection-trash" aria-label="Delete" onclick={() => mail.triage(mail.triageFor("trash"))} class="icon-btn size-11"><Trash2 size={20} /></button>
         <button data-testid="selection-read" aria-label="Toggle read" onclick={() => mail.toggleRead()} class="icon-btn size-11"><MailOpen size={20} /></button>
-        <button data-testid="selection-move" aria-label="Move to folder" onclick={() => mail.startMove()} class="icon-btn size-11"><FolderInput size={20} /></button>
+        <button data-testid="selection-move" aria-label="Move or label" onclick={() => mail.startMove()} class="icon-btn size-11"><FolderInput size={20} /></button>
         <button data-testid="selection-snooze" aria-label="Snooze" onclick={() => mail.startSnooze()} class="icon-btn size-11"><AlarmClock size={20} /></button>
       </header>
     {:else if searching && !inCalendar}
@@ -199,15 +199,15 @@
             {#if m.id === "scheduled" && mail.scheduled.length}<span class="text-xs text-ink-500">{mail.scheduled.length}</span>{/if}
           </button>
         {/each}
-        {#if mail.hasFolders}
-          {@const active = !inCalendar && !searching && mail.mailbox === "folder"}
+        {#if mail.foldersName}
+          {@const active = !inCalendar && !searching && (mail.mailbox === "folder" || mail.mailbox === "label")}
           <button
             data-testid="drawer-folders"
             data-active={active}
             onclick={() => { drawer = false; mail.showMail(); mail.pickFolder(); }}
             class={["flex min-h-12 w-full items-center gap-3 rounded-full px-4 text-left text-[15px]", active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
           >
-            <Folder size={19} class={active ? "text-accent" : "text-ink-500"} /> Folders
+            <Folder size={19} class={active ? "text-accent" : "text-ink-500"} /> {mail.foldersName}
           </button>
         {/if}
         <div class="mx-4 my-2 border-t border-ink-800"></div>

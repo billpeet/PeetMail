@@ -10,7 +10,7 @@
 //   GET  .../history?startHistoryId=     (404 when older than the kept history)
 //   GET/POST .../labels
 //
-// Control API under /_test (deliver, label, delete, message?id=, state, config).
+// Control API under /_test (deliver, label, new-label, rename-label, delete-label, delete, message?id=, state, config).
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -212,13 +212,14 @@ function payloadOf(m: FakeGmailMessage, format: string): Json {
 
 /**
  * Gmail search beyond the in:/after: terms sync uses, as PeetMail's server search sends
- * it: from: subject: {to:x cc:x} is:unread|read|starred has:attachment, words and
+ * it: from: subject: {to:x cc:x} is:unread|read|starred has:attachment label:clients-acme, words and
  * "phrases" (anywhere in the subject, sender, snippet or text), `-` to negate.
  */
-function searchMatcher(q: string): (m: FakeGmailMessage) => boolean {
+function searchMatcher(q: string, labels: { id: string; name: string }[]): (m: FakeGmailMessage) => boolean {
   const rest = q.replace(/-?in:\w+/g, "").replace(/(after|before):\d+/g, "");
   const terms = [...rest.matchAll(/(-?)(\{[^}]*\}|(?:(\w+):)?("[^"]*"|\S+))/g)].map((t) => {
-    const group = t[2].startsWith("{");
+    const group = t[2].startsWith("{") && !t[2].startsWith("{label:");
+    if (t[2].startsWith("{label:")) return { not: t[1] === "-", key: "label", value: t[2].slice(1, -1) };
     return { not: t[1] === "-", key: group ? "to" : t[3]?.toLowerCase(), value: (group ? t[2].match(/to:(\S+)/)?.[1] ?? "" : t[4]).replace(/^"|"$/g, "").toLowerCase() };
   });
   return (m) =>
@@ -228,6 +229,7 @@ function searchMatcher(q: string): (m: FakeGmailMessage) => boolean {
         : t.key === "to" ? `${m.to} ${m.cc ?? ""}`.toLowerCase().includes(t.value)
         : t.key === "subject" ? m.subject.toLowerCase().includes(t.value)
         : t.key === "is" ? (t.value === "unread" ? m.labelIds.includes("UNREAD") : t.value === "read" ? !m.labelIds.includes("UNREAD") : m.labelIds.includes("STARRED"))
+        : t.key === "label" ? labels.some((l) => t.value.split(" ").map((v) => v.replace(/^label:/, "")).includes(l.name.toLowerCase().replace(/[ /]/g, "-")) && m.labelIds.includes(l.id))
         : t.key === "has" ? !!m.attachments?.length
         : [m.subject, m.from, m.snippet, m.text ?? "", m.html ?? ""].join(" ").toLowerCase().includes(t.value);
       return hit !== t.not;
@@ -261,7 +263,7 @@ export function fillerGmail(n: number, now = Date.now()): FakeGmailMessage[] {
 /** Gmail's quota cost per call (developers.google.com/workspace/gmail/api/reference/quota). */
 function quotaCost(method: string, rest: string) {
   if (rest.startsWith("/history")) return 2;
-  if (rest === "/profile" || (rest === "/labels" && method === "GET")) return 1;
+  if (rest === "/profile" || (rest.startsWith("/labels") && method === "GET")) return 1;
   if (rest.endsWith("/send")) return 100;
   return 5;
 }
@@ -269,7 +271,7 @@ function quotaCost(method: string, rest: string) {
 export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGmailMessage[]; extra?: number } = {}) {
   const state = {
     messages: new Map<string, FakeGmailMessage>(),
-    labels: [] as { id: string; name: string; type: string }[],
+    labels: [] as { id: string; name: string; type: string; color?: { backgroundColor: string; textColor: string } }[],
     historyId: 1000,
     /** Oldest startHistoryId still answered (older ones get 404, like expired history). */
     minHistory: 0,
@@ -287,11 +289,13 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       quotaPerMinute: 15_000,
       /** The next N Gmail calls fail with a quota error regardless. */
       failQuotaNext: 0,
+      /** The same for the next N uploads of a big message. */
+      failUploads: 0,
       /** message id -> how many more GETs of it fail with 500. */
       failIds: {} as Record<string, number>,
       /** Taking this message out of the inbox finds it just deleted on the phone: "busy" while it's turned down for quota, "between" just before it's done. */
       trashedMeanwhile: null as { id: string; when: "busy" | "between" } | null,
-      /** The primary calendar's conferenceProperties.allowedConferenceSolutionTypes. */
+      /** What the primary calendar allows: a save that asks for another is turned down. */
       conferenceTypes: ["hangoutsMeet"] as string[],
       /** freeBusy: when people are busy. Whoever isn't here can't be seen. */
       freeBusy: {} as Record<string, { start: string; end: string }[]>,
@@ -321,6 +325,13 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     /** draft id -> its message id (which changes on every update, like Gmail's). */
     drafts: new Map<string, string>(),
   };
+  let labelSeq = 0;
+  function addLabel(name: string, backgroundColor?: string) {
+    const label = { id: `Label_${++labelSeq}`, name, type: "user", ...(backgroundColor ? { color: { backgroundColor, textColor: "#ffffff" } } : {}) };
+    state.labels.push(label);
+    return label;
+  }
+  const isOwnLabel = (id: string) => id.startsWith("Label_");
   let draftSeq = 0;
   let draftMessageSeq = 0;
   /** Stores a draft's message, replacing its previous one. Returns the draft resource. */
@@ -441,7 +452,9 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     state.usage = state.usage.filter((u) => now - u.at < 60_000);
     const used = (ms: number) => state.usage.filter((u) => now - u.at < ms).reduce((n, u) => n + u.cost, 0);
     const c = quotaCost(method, rest);
-    if (state.config.failQuotaNext > 0 || used(1000) + c > state.config.quotaPerSecond || used(60_000) + c > state.config.quotaPerMinute) {
+    const uploadFails = uploadSend && state.config.failUploads > 0;
+    if (uploadFails) state.config.failUploads--;
+    if (uploadFails || state.config.failQuotaNext > 0 || used(1000) + c > state.config.quotaPerSecond || used(60_000) + c > state.config.quotaPerMinute) {
       if (state.config.failQuotaNext > 0) state.config.failQuotaNext--;
       state.quotaErrors++;
       return reply(
@@ -465,6 +478,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
 
     if (rest === "/messages" && method === "GET") {
       const label = url.searchParams.get("labelIds");
+      if (label && isOwnLabel(label) && !state.labels.some((l) => l.id === label)) return reply(400, err(400, `Invalid label: ${label}`));
       const q = url.searchParams.get("q") ?? "";
       const after = Number(q.match(/after:(\d+)/)?.[1] ?? 0) * 1000;
       const before = Number(q.match(/before:(\d+)/)?.[1] ?? Infinity) * 1000;
@@ -477,7 +491,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const all = [...state.messages.values()]
         .filter((m) => (!label || m.labelIds.includes(label)) && m.internalDate > after && m.internalDate < before)
         .filter((m) => terms.every((t) => m.labelIds.includes(t.label) !== t.not))
-        .filter(searchMatcher(q))
+        .filter(searchMatcher(q, state.labels))
         .filter((m) => spamTrash || !m.labelIds.some((l) => l === "SPAM" || l === "TRASH"))
         .sort((a, b) => b.internalDate - a.internalDate);
       const start = Number(url.searchParams.get("pageToken") ?? 0);
@@ -516,6 +530,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const msg = state.messages.get(m[1]);
       if (!msg) return reply(404, err(404, "Requested entity was not found."));
       const b = await readBody(req);
+      const unknown = [...(b.addLabelIds ?? []), ...(b.removeLabelIds ?? [])].find((id: string) => isOwnLabel(id) && !state.labels.some((l) => l.id === id));
+      if (unknown) return reply(400, err(400, `Invalid label: ${unknown}`));
       const trashed = state.config.trashedMeanwhile;
       if (m[2] === "modify" && trashed?.id === msg.id && b.removeLabelIds?.includes("INBOX")) {
         state.config.trashedMeanwhile = null;
@@ -618,11 +634,15 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       if (start < state.minHistory) return reply(404, err(404, "Requested entity was not found."));
       return reply(200, { history: state.history.filter((h) => Number(h.id) > start), historyId: String(state.historyId) });
     }
-    if (rest === "/labels" && method === "GET") return reply(200, { labels: [{ id: "INBOX", name: "INBOX", type: "system" }, ...state.labels] });
+    if (rest === "/labels" && method === "GET") return reply(200, { labels: [{ id: "INBOX", name: "INBOX", type: "system" }, ...state.labels.map(({ color: _, ...l }) => l)] }); // without colours, as documented
+    if ((m = rest.match(/^\/labels\/([^/]+)$/)) && method === "GET") {
+      const label = state.labels.find((l) => l.id === m![1]);
+      return label ? reply(200, label) : reply(404, err(404, "Requested entity was not found."));
+    }
     if (rest === "/labels" && method === "POST") {
       const b = await readBody(req);
-      const label = { id: `Label_${state.labels.length + 1}`, name: b.name, type: "user" };
-      state.labels.push(label);
+      if (state.labels.some((l) => l.name.toLowerCase() === b.name.toLowerCase())) return reply(409, err(409, "Label name exists or conflicts"));
+      const label = addLabel(b.name);
       state.sent.push({ kind: "create-label", ...b });
       return reply(200, label);
     }
@@ -653,7 +673,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     if (!state.grantCalendar) return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", errors: [{ reason: "insufficientPermissions" }], status: "PERMISSION_DENIED" } });
     const method = req.method ?? "GET";
     if (url.pathname === "/calendar/v3/calendars/primary" && method === "GET") {
-      return reply(200, { kind: "calendar#calendar", id: "primary", conferenceProperties: { allowedConferenceSolutionTypes: state.config.conferenceTypes } });
+      // Not with calendar.events, which is all PeetMail asks for.
+      return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", status: "PERMISSION_DENIED" } });
     }
     if (url.pathname === "/calendar/v3/freeBusy" && method === "POST") {
       const scope = "calendar.events.freebusy";
@@ -709,8 +730,10 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const link = `https://meet.google.com/fak-${String(conferenceData.createRequest?.requestId ?? "").slice(-4)}`;
       return { ...rest, hangoutLink: link, conferenceData: { ...conferenceData, entryPoints: [{ entryPointType: "video", uri: link }] } };
     };
+    const noMeet = (b: Json) => b.conferenceData && q.get("conferenceDataVersion") === "1" && !state.config.conferenceTypes.includes(b.conferenceData.createRequest?.conferenceSolutionKey?.type);
     if (rest === "" && method === "POST") {
       const b = await readBody(req);
+      if (noMeet(b)) return reply(400, err(400, "Invalid conference type value."));
       const id = `gcal-created-${events.size + 1}`;
       const ev = { kind: "calendar#event", id, status: "confirmed", iCalUID: `${id}@google.com`, organizer: me, htmlLink: `https://calendar.google.com/${id}`, ...conference(b) };
       events.set(id, ev);
@@ -724,6 +747,7 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     if (one && method === "GET") return reply(200, ev);
     if (one && method === "PATCH") {
       const b = await readBody(req);
+      if (noMeet(b)) return reply(400, err(400, "Invalid conference type value."));
       Object.assign(ev!, conference(b));
       touchEvent(ev!.id);
       // Only your answer changed: an RSVP. Anything else: an edit.
@@ -787,6 +811,16 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
         state.drafts.delete(b.id);
         return reply(200, { ok: true });
       }
+      case "new-label":
+        return reply(200, addLabel(b.name, b.color));
+      case "rename-label":
+        state.labels.find((l) => l.id === b.id)!.name = b.name;
+        return reply(200, {});
+      case "delete-label":
+        // Off every message too, as in Gmail.
+        state.labels = state.labels.filter((l) => l.id !== b.id);
+        for (const msg of state.messages.values()) changeLabels(msg, [], [b.id]);
+        return reply(200, {});
       case "label": {
         const msg = state.messages.get(b.id);
         if (!msg) return reply(404, { error: "no such message" });

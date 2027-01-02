@@ -65,6 +65,25 @@ pub fn move_to(core: &Core, targets: &[Target], folder_id: i64, from: Option<Mai
     Ok(out)
 }
 
+/// Puts a Gmail label on conversations or takes it off, as one undo step (`labels::label_many`).
+pub fn label(core: &Core, targets: &[Target], label_id: i64, on: bool, archive: bool, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    let did = core.state().db.with(|c| crate::labels::label_many(c, targets, label_id, on, archive, from))?;
+    if did.entries.is_empty() {
+        return Ok(NOTHING);
+    }
+    let (verb, to) = if on && archive { ("Moved", "to") } else if on { ("Added", "to") } else { ("Removed", "from") };
+    let label = match (on && archive, did.changed) {
+        (true, 1) => format!("Moved to {}", did.name),
+        (true, n) => format!("{verb} {n} conversations {to} {}", did.name),
+        (false, 1) => format!("{verb} {}", did.name),
+        (false, n) => format!("{verb} {} {to} {n} conversations", did.name),
+    };
+    let accounts: Vec<i64> = did.entries.iter().map(|e| e.account_id).collect();
+    let out = ActionOutcome { changed: did.changed, ..done(core, label, did.entries) };
+    changed(core, accounts);
+    Ok(out)
+}
+
 /// Snoozes conversations until `until`, as one undo step. `in_snoozed`: they were picked in the
 /// Snoozed view.
 pub fn snooze(core: &Core, targets: &[Target], until: chrono::DateTime<chrono::Utc>, folder_id: Option<i64>, in_snoozed: bool) -> Result<ActionOutcome> {

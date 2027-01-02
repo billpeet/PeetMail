@@ -68,7 +68,7 @@ pub struct UndoEntry {
 impl UndoEntry {
     /// Nothing needed doing.
     pub fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.snooze.is_none() && self.followup.is_none()
+        self.before.is_empty() && self.ops.is_empty() && self.snooze.is_none() && self.followup.is_none()
     }
 }
 
@@ -144,7 +144,7 @@ fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin:
         } else {
             None
         };
-        let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None };
+        let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None, back_to: None };
         db::set_folder(tx, m.id, target.0)?;
         if target.1 == "inbox" {
             screen::let_back(tx, m.id)?;
@@ -164,34 +164,33 @@ pub fn move_many(conn: &mut Connection, targets: &[(i64, String)], folder_id: i6
     let mut name = String::new();
     let mut out = Vec::new();
     for (account_id, conversation_id) in targets {
-        let folder = db::folder_by_id(&tx, *account_id, folder_id)?.ok_or_else(|| AppError::Other("that folder isn't in this conversation's account".into()))?;
-        let dest = match folder.role.as_deref() {
-            None => {
-                name = folder.name;
-                folder.remote_id
-            }
-            Some("inbox") => {
-                name = "Inbox".into();
-                "inbox".into()
-            }
-            Some("archive") => {
-                name = "Done".into();
-                "archive".into()
-            }
-            Some(_) => return Err(AppError::Other("mail can't be moved to that folder".into())),
-        };
-        let mut origin = origins(&tx, *account_id, &["inbox", SNOOZED_ROLE, "archive"])?;
-        origin.extend(from.and_then(db::Mailbox::hidden_role).map(|r| origins(&tx, *account_id, &[r])).transpose()?.unwrap_or_default());
-        origin.extend(db::custom_folders(&tx, *account_id)?.into_iter().map(|f| (f.id, f.remote_id)));
-        let all = db::conversation_states(&tx, *account_id, conversation_id, None)?;
-        let mut entry = move_messages(&tx, *account_id, &all, &origin, (folder.id, &dest), format!("Moved to {name}"))?;
-        if !entry.before.is_empty() {
-            entry.followup = settle(&tx, *account_id, conversation_id, false)?;
-            out.push(entry);
-        }
+        let (folder, entry) = move_in(&tx, *account_id, conversation_id, folder_id, from)?;
+        name = folder;
+        out.extend(entry);
     }
     tx.commit()?;
     Ok((name, out))
+}
+
+/// `move_many` for one conversation, inside the caller's transaction.
+pub fn move_in(tx: &Connection, account_id: i64, conversation_id: &str, folder_id: i64, from: Option<db::Mailbox>) -> Result<(String, Option<UndoEntry>)> {
+    let folder = db::folder_by_id(tx, account_id, folder_id)?.ok_or_else(|| AppError::Other("that folder isn't in this conversation's account".into()))?;
+    let (name, dest): (String, String) = match folder.role.as_deref() {
+        None => (folder.name, folder.remote_id),
+        Some("inbox") => ("Inbox".into(), "inbox".into()),
+        Some("archive") => ("Done".into(), "archive".into()),
+        Some(_) => return Err(AppError::Other("mail can't be moved to that folder".into())),
+    };
+    let mut origin = origins(tx, account_id, &["inbox", SNOOZED_ROLE, "archive"])?;
+    origin.extend(from.and_then(db::Mailbox::hidden_role).map(|r| origins(tx, account_id, &[r])).transpose()?.unwrap_or_default());
+    origin.extend(db::custom_folders(tx, account_id)?.into_iter().map(|f| (f.id, f.remote_id)));
+    let all = db::conversation_states(tx, account_id, conversation_id, None)?;
+    let mut entry = move_messages(tx, account_id, &all, &origin, (folder.id, &dest), format!("Moved to {name}"))?;
+    if entry.before.is_empty() {
+        return Ok((name, None));
+    }
+    entry.followup = settle(tx, account_id, conversation_id, false)?;
+    Ok((name, Some(entry)))
 }
 
 /// Snoozes several conversations in one transaction. Returns an entry for each one that changed.
@@ -564,6 +563,10 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
     };
     let mut ops = Vec::with_capacity(entry.ops.len());
     for (outbox_id, remote_id, inverse) in &entry.ops {
+        // A label the server turned down was taken back then (labels::take_back).
+        if matches!(inverse, Op::Label { .. }) && outbox::was_refused(tx, *outbox_id)? {
+            continue;
+        }
         let mut inverse = inverse.clone();
         if let Op::Move { destination, snoozed_until, .. } = &mut inverse
             && destination != SNOOZE_DEST
@@ -575,6 +578,9 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
     }
     for m in &entry.before {
         db::restore_state(tx, entry.account_id, m)?;
+    }
+    for (_, remote_id, inverse) in &ops {
+        crate::labels::apply(tx, entry.account_id, remote_id, inverse)?;
     }
     if let Some((conversation_id, previous)) = &entry.snooze {
         match previous {

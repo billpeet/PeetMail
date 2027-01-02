@@ -110,7 +110,7 @@ test("a reply to Latin-1 mail quotes it correctly in UTF-8", async ({ inbox: pag
   expect(textPart(s.mime, "text/plain")).toContain("> Café confirmado");
 });
 
-test("big forwards go through Gmail's upload endpoint", async ({ inbox: page, gmail }) => {
+test("big forwards go through Gmail's upload endpoint, and wait when it's too busy", async ({ inbox: page, gmail }) => {
   await addGmail(page);
   const { id } = await gmail.control("deliver", { subject: "Big file", attachmentBytes: 4_500_000 });
   await page.keyboard.press("Control+r");
@@ -119,8 +119,10 @@ test("big forwards go through Gmail's upload endpoint", async ({ inbox: page, gm
   await expect(selectedRow(page)).toHaveAttribute("data-conversation-id", "g-thread-new-1");
   await page.keyboard.press("f");
   await page.getByTestId("compose-to").fill("lee@friends.example");
+  await gmail.control("config", { failUploads: 1 });
   await page.keyboard.press("Control+Enter");
   const s = await sent(gmail);
+  expect(gmail.state.config.failUploads).toBe(0);
   expect(s.upload).toBe(true);
   const big = leaves(s.mime).find((l) => l.filename === "big.bin")!;
   expect(big.body.length).toBe(4_500_000);
