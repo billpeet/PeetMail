@@ -50,7 +50,9 @@ pub enum Request {
     Chats(Chats),
     /// Read a chat, oldest message first.
     ///
-    /// Reading doesn't mark anything as read, and nobody is told.
+    /// Shows the newest messages that fit, and the start of a very long one. `earlier` says there
+    /// are older ones on this PC: ask for those with --before and the first message's id. `later`
+    /// says there are newer ones. Reading doesn't mark anything as read, and nobody is told.
     Chat(ChatRead),
     /// Find chat messages by their words, newest first.
     ChatSearch(ChatSearch),
@@ -157,6 +159,9 @@ pub struct Drafts {
     /// One account, as `accounts` names it (mail:1).
     #[cfg_attr(feature = "cli", arg(long, conflicts_with = "draft"))]
     pub account: Option<Mail>,
+    /// The last answer's `next`, for more drafts.
+    #[cfg_attr(feature = "cli", arg(long, default_value_t, conflicts_with = "draft"))]
+    pub cursor: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +206,14 @@ pub struct ChatRead {
     #[cfg_attr(feature = "cli", arg(long))]
     #[serde(default)]
     pub around: Option<ChatMessage>,
+    /// Only this message, and more of its text at a time.
+    #[cfg_attr(feature = "cli", arg(long, conflicts_with_all = ["before", "around"]))]
+    #[serde(default)]
+    pub only: Option<ChatMessage>,
+    /// With --only: start this far into its text (the message's `nextOffset`).
+    #[cfg_attr(feature = "cli", arg(long, default_value_t, requires = "only"))]
+    #[serde(default)]
+    pub offset: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

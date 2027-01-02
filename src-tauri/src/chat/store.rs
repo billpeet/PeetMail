@@ -458,6 +458,13 @@ impl Store {
         })
     }
 
+    /// The latest message there is, in the list or in a chat.
+    #[cfg(desktop)]
+    pub fn newest_message(&self, acct: &str) -> Result<Option<i64>> {
+        let sql = "SELECT MAX(MAX(last_at, COALESCE((SELECT MAX(at) FROM messages m WHERE m.acct = chats.acct AND m.chat_id = chats.id), 0))) FROM chats WHERE acct = ?1";
+        self.with(|c| Ok(c.query_row(sql, [acct], |r| r.get(0))?))
+    }
+
     /// The latest message in any chat, as far as the list has shown.
     pub fn newest(&self, acct: &str) -> Result<Option<i64>> {
         self.with(|c| Ok(c.query_row("SELECT MAX(last_at) FROM chats WHERE acct = ?1", [acct], |r| r.get(0))?))
@@ -608,6 +615,20 @@ impl Store {
         })?;
         let from = from.and_then(chrono::DateTime::from_timestamp_millis).map(|t| t.to_rfc3339());
         self.window(acct, chat_id, from.as_deref())
+    }
+
+    /// A message and those after it, `limit` at most.
+    #[cfg(desktop)]
+    pub fn from(&self, acct: &str, chat_id: &str, first: &Message, limit: usize) -> Result<Window> {
+        let mut messages = self.with(|c| {
+            message_rows(
+                c,
+                "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND (at, id) >= (?3, ?4) ORDER BY at, id LIMIT ?5",
+                params![acct, chat_id, millis(&first.created_at), first.id, limit as i64],
+            )
+        })?;
+        messages.reverse();
+        self.finish(acct, chat_id, messages)
     }
 
     /// Messages with all these words (or words starting with them), newest first.

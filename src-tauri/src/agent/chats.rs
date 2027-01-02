@@ -9,15 +9,15 @@ use peetmail_cli::{at_most, ChatRead, ChatSearch, Chats, Code, Failure};
 use serde_json::{json, Map, Value};
 
 use super::access::{Access, ChatAccount};
-use super::{text, Answered};
+use super::{mail, text, Answered};
 use crate::chat::live::{status, Phase};
 use crate::chat::store::{Before, PAGE};
 use crate::chat::{self, Chat, Message};
 use crate::error::Result;
 use crate::state::AppState;
 
-/// The most text in one answer, as for mail.
-const TEXT_IN_ALL: usize = 20_000;
+/// Messages shown before the one that's asked about.
+const CONTEXT: usize = 15;
 /// People of a chat that are listed. A meeting can have hundreds.
 const PEOPLE: usize = 30;
 
@@ -44,7 +44,7 @@ pub fn accounts(state: &AppState, access: &Access) -> Result<Vec<Value>> {
 
 /// An account, and how recent what's known of it is.
 fn recency(state: &AppState, account: &ChatAccount) -> Result<Map<String, Value>> {
-    let newest = if chat::nothing_here(state) { None } else { state.chats.newest(&account.acct)? };
+    let newest = if chat::nothing_here(state) { None } else { state.chats.newest_message(&account.acct)? };
     let mut out = Map::new();
     out.insert("account".into(), account.id.to_string().into());
     out.insert("live".into(), (status(state, account.id).state == Phase::Live).into());
@@ -98,28 +98,36 @@ fn message_of(state: &AppState, access: &Access, account: &ChatAccount, chat: &s
 pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     let (account, id) = access.chat(state, &r.chat)?;
     let (store, acct) = (&state.chats, account.acct.as_str());
+    let older = |m: &Message| Ok::<_, Failure>(store.older(acct, &id, &Before { at: m.created_at.clone(), id: m.id.clone() })?.messages);
     let title = store.chat(acct, &id)?.map(|c| c.title);
-    let (mut messages, mut later) = match (&r.before, &r.around) {
-        (Some(m), _) => {
-            let m = message_of(state, access, &account, &id, m)?;
-            (store.older(acct, &id, &Before { at: m.created_at, id: m.id })?.messages, true)
-        }
-        (None, Some(m)) => {
-            let m = message_of(state, access, &account, &id, m)?;
-            let mut all = store.around(acct, &id, &m.id)?.messages;
-            let later = all.len() > PAGE;
-            all.truncate(PAGE);
-            (all, later)
-        }
-        (None, None) => (store.window(acct, &id, None)?.messages, false),
+    // The one that's asked about, which stays whatever fits with it.
+    let mut kept = None;
+    let (mut messages, mut later) = if let Some(m) = &r.only {
+        (vec![message_of(state, access, &account, &id, m)?], false)
+    } else if let Some(m) = &r.before {
+        (older(&message_of(state, access, &account, &id, m)?)?, true)
+    } else if let Some(m) = &r.around {
+        let m = message_of(state, access, &account, &id, m)?;
+        let mut all = older(&m)?;
+        all.drain(..all.len().saturating_sub(CONTEXT));
+        // One more, to see whether there is.
+        let room = PAGE - all.len();
+        all.extend(store.from(acct, &id, &m, room + 1)?.messages);
+        let later = all.len() > PAGE;
+        all.truncate(PAGE);
+        kept = Some(m.id);
+        (all, later)
+    } else {
+        (store.window(acct, &id, None)?.messages, false)
     };
 
-    // As many as fit: the newest, or with --around the first.
-    let mut shown: Vec<Value> = messages.iter().map(message).collect();
+    // As many as fit: the newest, or what's around the one that's asked about.
+    let most = if r.only.is_some() { mail::TEXT_ALONE } else { mail::TEXT };
+    let mut shown: Vec<Value> = messages.iter().map(|m| message(m, r.offset, most)).collect();
     let long = |v: &Value| v["text"].as_str().map_or(0, |t| t.chars().count());
-    let mut room = shown.iter().map(long).sum::<usize>();
-    while room > TEXT_IN_ALL && shown.len() > 1 {
-        let gone = if r.around.is_some() {
+    let mut length = shown.iter().map(long).sum::<usize>();
+    while length > mail::TEXT_IN_ALL && shown.len() > 1 {
+        let gone = if kept.is_some() && messages.last().map(|m| &m.id) != kept.as_ref() {
             later = true;
             messages.pop();
             shown.pop()
@@ -127,12 +135,12 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
             messages.remove(0);
             Some(shown.remove(0))
         };
-        room -= gone.as_ref().map_or(0, long);
+        length -= gone.as_ref().map_or(0, long);
     }
-    // Further back: on this PC, or only at the service.
+    // Further back on this PC. There can be more at the service.
     let earlier = match messages.first() {
-        Some(first) => !store.older(acct, &id, &Before { at: first.created_at.clone(), id: first.id.clone() })?.messages.is_empty(),
-        None => false,
+        Some(first) if r.only.is_none() => !older(first)?.is_empty(),
+        _ => false,
     };
     let mut out = recency(state, &account)?;
     for (key, value) in [("chat", chat_id(&account, &id).into()), ("title", title.into()), ("earlier", earlier.into()), ("later", later.into()), ("messages", shown.into())] {
@@ -141,18 +149,15 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     Ok(out.into())
 }
 
-fn message(m: &Message) -> Value {
+fn message(m: &Message, offset: u32, most: usize) -> Value {
     let mut out = json!({ "id": m.id, "at": m.created_at, "from": if m.mine { "You" } else { &m.from_name }, "mine": m.mine });
     let t = text::read(&m.html, true);
     if let Some(event) = &m.event {
         out["event"] = event.clone().into();
     } else if m.deleted {
         out["deleted"] = true.into();
-    } else {
-        out["text"] = t.text.into();
-    }
-    if t.hidden {
-        out["hiddenTextLeftOut"] = true.into();
+    } else if let Some(out) = out.as_object_mut() {
+        mail::put_text(out, t, offset, most);
     }
     if m.edited {
         out["edited"] = true.into();

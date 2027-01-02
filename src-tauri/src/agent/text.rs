@@ -160,9 +160,11 @@ impl Page {
         self.nodes[part].iter().map(|n| n.text.as_str()).collect()
     }
 
-    /// One element with everything in it, as plain-text messages are kept.
+    /// All of it is in one element for plain text: ours, or Outlook's.
     fn is_plain(&self) -> bool {
-        self.nodes.first().is_some_and(|n| n.tag == "pre" && n.end == self.nodes.len())
+        let mut outlooks = (0..self.nodes.len()).filter(|&i| self.nodes[i].has_class("PlainText"));
+        let plain = self.nodes.first().filter(|n| n.tag == "pre" && n.end == self.nodes.len()).map(|_| 0).or_else(|| outlooks.next().filter(|_| outlooks.next().is_none()));
+        plain.is_some_and(|i| self.is_blank(0..i) && self.is_blank(self.nodes[i].end..self.nodes.len()))
     }
 
     fn ancestors(&self, i: usize) -> impl Iterator<Item = usize> {
@@ -247,7 +249,7 @@ impl Look {
         for declaration in css_text(style).split(';') {
             let Some((property, value)) = declaration.split_once(':') else { continue };
             let value = value.trim().trim_end_matches("!important").trim();
-            let far_off = || number(value).is_some_and(|(n, _)| n <= -500.0);
+            let far_off = || pixels(value).is_some_and(|n| n <= -500.0);
             match property.trim() {
                 "display" => look.gone = Some(value == "none"),
                 "opacity" => look.gone = Some(number(value).is_some_and(|(n, _)| n < 0.05)),
@@ -256,7 +258,7 @@ impl Look {
                 "text-indent" | "left" | "top" | "margin-left" | "margin-top" if far_off() => look.gone = Some(true),
                 "visibility" => look.invisible = Some(value == "hidden" || value == "collapse"),
                 "height" | "max-height" | "width" | "max-width" => {
-                    if number(value).is_some_and(|(n, _)| n < 2.0) {
+                    if pixels(value).is_some_and(|n| n < 2.0) {
                         look.flat = Some(true);
                     }
                 }
@@ -281,6 +283,24 @@ fn number(value: &str) -> Option<(f64, &str)> {
     Some((value[..end].parse().ok()?, value[end..].trim()))
 }
 
+/// About how long that is. None: it depends on what's around it.
+fn pixels(length: &str) -> Option<f64> {
+    let (n, unit) = number(length)?;
+    let one = match unit {
+        "" | "px" => 1.0,
+        "pt" => 4.0 / 3.0,
+        "em" | "rem" | "pc" => 16.0,
+        "ex" | "ch" => 8.0,
+        "vw" | "vh" | "vmin" | "vmax" => 8.0,
+        "cm" => 38.0,
+        "mm" => 3.8,
+        "in" => 96.0,
+        _ if n == 0.0 => 0.0,
+        _ => return None,
+    };
+    Some(n * one)
+}
+
 /// `rgba(0, 0, 0, 0)`, `rgb(0 0 0 / 0%)`.
 fn clear(colour: &str) -> bool {
     let parts: Vec<&str> = colour.split(['(', ')', ',', '/', ' ']).filter(|p| !p.is_empty()).collect();
@@ -291,8 +311,7 @@ fn clear(colour: &str) -> bool {
 fn tiny(size: &str) -> Option<bool> {
     match number(size) {
         Some((n, "em" | "%" | "ex" | "ch")) if n > 0.05 => None,
-        Some((n, "rem")) => Some(n < 0.2),
-        Some((n, _)) => Some(n < 3.0),
+        Some(_) => Some(pixels(size).is_some_and(|n| n < 3.0)),
         None => Some(false),
     }
 }
@@ -598,7 +617,8 @@ fn plain_quote(text: &str) -> Option<usize> {
         .collect();
     if let Some(original) = lines.iter().position(|(_, l)| ORIGINAL_MESSAGE.is_match(l.trim())) {
         let headers = lines[original + 1..].iter().take(5).filter(|(_, l)| HEADER.is_match(l)).count();
-        return (headers >= 2 && !text[..lines[original].0].trim().is_empty()).then_some(lines[original].0);
+        let own = text[..lines[original].0].trim();
+        return (headers >= 2 && !own.is_empty() && !ANSWERS_INSIDE.is_match(own)).then_some(lines[original].0);
     }
     let quoted = |l: &str| l.trim_start().starts_with('>');
     let last = lines.iter().rposition(|(_, l)| !l.trim().is_empty() && !quoted(l))?;
@@ -633,7 +653,10 @@ struct Lines {
     /// Line breaks before what comes next: one, or two for a blank line.
     breaks: usize,
     space: bool,
-    tab: bool,
+    /// Cells of a table's row since the last one with something in it.
+    tabs: usize,
+    /// In such a cell.
+    cell: bool,
     /// What the next line starts with: a list's "- ".
     bullet: String,
     /// How many quotes it's in.
@@ -642,11 +665,11 @@ struct Lines {
 
 impl Lines {
     fn end_line(&mut self, breaks: usize) {
-        // "- " stays on the line of the text it's for.
-        if self.bullet.is_empty() {
+        // "- " stays on the line of the text it's for, and a cell on its row's.
+        if self.bullet.is_empty() && self.tabs == 0 {
             self.breaks = self.breaks.max(breaks);
         }
-        (self.space, self.tab) = (false, false);
+        self.space = false;
     }
 
     fn start(&mut self) {
@@ -661,17 +684,16 @@ impl Lines {
             }
             self.text.push_str(&"> ".repeat(self.quoted));
             self.text.push_str(&std::mem::take(&mut self.bullet));
-        } else if self.tab {
-            self.text.push('\t');
-        } else if self.space {
+        } else if self.space && self.tabs == 0 {
             self.text.push(' ');
         }
-        (self.breaks, self.space, self.tab) = (0, false, false);
+        self.text.push_str(&"\t".repeat(self.tabs.min(50)));
+        (self.breaks, self.space, self.tabs) = (0, false, 0);
     }
 
     fn words(&mut self, text: &str) {
         // Outlook's blank lines.
-        if !text.is_empty() && text.contains('\u{a0}') && text.trim().is_empty() && (self.breaks > 0 || self.text.is_empty()) {
+        if !self.cell && text.contains('\u{a0}') && text.trim().is_empty() && (self.breaks > 0 || self.text.is_empty()) {
             self.breaks += 1;
             return;
         }
@@ -697,20 +719,46 @@ impl Lines {
     }
 }
 
+/// What's open around a place in a message.
+struct Within {
+    /// Each list's next number; None for bullets.
+    numbers: Vec<Option<i64>>,
+    rows: Vec<Row>,
+    /// For each node, whether it's a row with a table in it or a single cell, as messages are laid out.
+    layout: Vec<bool>,
+}
+
+/// A row of a table. One that's for the layout has its cells below each other.
+struct Row {
+    layout: bool,
+    cells: usize,
+    /// Where its text starts.
+    start: usize,
+}
+
 impl Page {
+    fn layout_rows(&self) -> Vec<bool> {
+        let (mut table, mut cells) = (vec![false; self.nodes.len()], vec![0; self.nodes.len()]);
+        for i in (0..self.nodes.len()).filter(|&i| self.nodes[i].is(&["table", "td", "th"])) {
+            if let Some(row) = self.ancestors(i).take(DEEPEST).find(|&a| self.nodes[a].tag == "tr") {
+                if self.nodes[i].tag == "table" { table[row] = true } else { cells[row] += 1 }
+            }
+        }
+        table.into_iter().zip(cells).map(|(table, cells)| table || cells < 2).collect()
+    }
+
     fn render(&self, hidden: &[bool], left_out: Option<Range<usize>>) -> String {
         let mut out = Lines::default();
         // The elements that are open, and where the text of each started.
         let mut open: Vec<(usize, usize)> = Vec::new();
-        // Each list's next number; None for bullets.
-        let mut lists: Vec<Option<i64>> = Vec::new();
+        let mut within = Within { numbers: Vec::new(), rows: Vec::new(), layout: self.layout_rows() };
         let mut i = 0;
         loop {
             while let Some(&(at, start)) = open.last()
                 && self.nodes[at].end <= i
             {
                 open.pop();
-                self.close(at, start, &mut out, &mut lists);
+                self.close(at, start, &mut out, &mut within);
             }
             if i >= self.nodes.len() {
                 break;
@@ -727,7 +775,7 @@ impl Page {
                     if exactly { out.exactly(&n.text) } else { out.words(&n.text) }
                 }
             } else {
-                self.open(i, hidden[i], &mut out, &mut lists);
+                self.open(i, hidden[i], &mut out, &mut within);
                 open.push((i, out.text.len()));
             }
             i += 1;
@@ -736,10 +784,10 @@ impl Page {
         out.text.trim_end().into()
     }
 
-    fn open(&self, i: usize, hidden: bool, out: &mut Lines, lists: &mut Vec<Option<i64>>) {
+    fn open(&self, i: usize, hidden: bool, out: &mut Lines, within: &mut Within) {
         let n = &self.nodes[i];
         match n.tag.as_str() {
-            "br" => {
+            "br" if out.tabs == 0 => {
                 out.breaks = (out.breaks + 1).min(2);
                 out.space = false;
             }
@@ -754,16 +802,35 @@ impl Page {
                 out.words("[picture]");
                 out.space = true;
             }
-            // The first of a row comes after the row's line break.
-            "td" | "th" => out.tab = out.breaks == 0 && !out.text.is_empty(),
+            "tr" => {
+                out.tabs = 0;
+                out.end_line(1);
+                within.rows.push(Row { layout: within.layout[i], cells: 0, start: out.text.len() });
+            }
+            "td" | "th" => {
+                let Some(row) = within.rows.last_mut() else { return };
+                row.cells += 1;
+                if row.layout {
+                    out.end_line(1);
+                } else {
+                    if row.cells > 1 {
+                        out.tabs += 1;
+                    }
+                    // What the last one ended with doesn't end the row.
+                    if out.text.len() > row.start {
+                        out.breaks = 0;
+                    }
+                    out.cell = true;
+                }
+            }
             "ul" | "ol" => {
                 out.end_line(1);
-                lists.push((n.tag == "ol").then(|| n.attribute("start").parse().unwrap_or(1)));
+                within.numbers.push((n.tag == "ol").then(|| n.attribute("start").parse().unwrap_or(1)));
             }
             "li" => {
                 out.end_line(1);
-                let indent = "  ".repeat(lists.len().saturating_sub(1).min(8));
-                out.bullet = match lists.last_mut() {
+                let indent = "  ".repeat(within.numbers.len().saturating_sub(1).min(8));
+                out.bullet = match within.numbers.last_mut() {
                     Some(Some(number)) => {
                         *number = number.saturating_add(1);
                         format!("{indent}{}. ", *number - 1)
@@ -779,7 +846,7 @@ impl Page {
         }
     }
 
-    fn close(&self, i: usize, start: usize, out: &mut Lines, lists: &mut Vec<Option<i64>>) {
+    fn close(&self, i: usize, start: usize, out: &mut Lines, within: &mut Within) {
         let n = &self.nodes[i];
         match n.tag.as_str() {
             "a" => {
@@ -795,7 +862,7 @@ impl Page {
                 out.text.push_str(&format!(" ({short}{more})"));
             }
             "ul" | "ol" => {
-                lists.pop();
+                within.numbers.pop();
                 out.end_line(1);
             }
             "li" => {
@@ -804,6 +871,11 @@ impl Page {
             }
             "blockquote" => {
                 out.quoted = out.quoted.saturating_sub(1);
+                out.end_line(1);
+            }
+            "tr" => {
+                within.rows.pop();
+                (out.tabs, out.cell) = (0, false);
                 out.end_line(1);
             }
             "br" | "hr" | "img" | "td" | "th" => {}
@@ -821,7 +893,7 @@ impl Page {
         let paragraph = n.is(&["p", "h1", "h2", "h3", "h4", "h5", "h6"]);
         let margin = || n.attribute("style").to_lowercase().split_whitespace().collect::<String>().replace("margin:0", "\0").contains('\0');
         let in_list = || n.parent.is_some_and(|p| self.nodes[p].tag == "li");
-        let line = n.attribute("class").contains("Mso") || margin() || in_list();
+        let line = n.attribute("class").contains("Mso") || margin() || in_list() || out.cell;
         out.end_line(if paragraph && !line { 2 } else { 1 });
     }
 }
@@ -844,6 +916,13 @@ mod tests {
     fn lines_lists_and_tables_stay() {
         assert_eq!(shown("<p>Hi Sam,</p><p>Two things:</p><ul><li>one</li><li><p>two</p><ol start=3><li>three</li><li>four</li></ol></li></ul><div>Bye<br>Ana</div>"), "Hi Sam,\n\nTwo things:\n\n- one\n- two\n  3. three\n  4. four\nBye\nAna");
         assert_eq!(shown("<table><tr><th>Item</th><th>Price</th></tr><tr><td><b>Desk</b></td><td>$200</td></tr></table>"), "Item\tPrice\nDesk\t$200");
+        // Empty cells keep their place, and what's in a cell doesn't end its row.
+        let row = |cells: &[&str]| format!("<tr>{}</tr>", cells.iter().map(|c| format!("<td>{c}</td>")).collect::<String>());
+        let bill = [row(&["Month", "Debit", "Credit"]), row(&["<p>May</p>", "", "<p>500</p>"]), row(&["&nbsp;", "<br>", "500"]), row(&["a<br>b", "<div>c</div><div>d</div>", ""])].concat();
+        assert_eq!(shown(&format!("<p>Hi</p><table>{bill}</table><p>Bye</p>")), "Hi\n\nMonth\tDebit\tCredit\nMay\t\t500\n\t\t500\na\nb\tc\nd\n\nBye");
+        assert_eq!(shown(&format!("<table>{}</table>", row(&["<p>Hello</p><p>there</p>"]))), "Hello\n\nthere");
+        // One that's there for the layout isn't a table to read.
+        assert_eq!(shown(&format!("<table>{}</table>", row(&["&nbsp;", "<table><tr><td>Hello</td></tr></table>", "<p>there</p>"]))), "Hello\n\nthere");
         // Outlook's paragraphs are lines, and its blank ones blank lines.
         assert_eq!(shown(r#"<p class="MsoNormal">One</p><p class="MsoNormal">two&nbsp;<b>three</b></p><p class="MsoNormal">&nbsp;</p><p class="MsoNormal">four</p>"#), "One\ntwo three\n\nfour");
         assert_eq!(shown("<div>a</div><div><br></div><div>b</div><br><br><br><br><div>c &lt;d&gt; &amp;amp;</div>"), "a\n\nb\n\nc <d> &amp;");
@@ -875,6 +954,8 @@ mod tests {
             "font-size:0",
             "font-size:1px",
             "font-size:0.0em",
+            "font-size:0vw",
+            "height:0%;overflow:hidden",
             "font:0/0 a",
             "font: 1px Arial",
             "max-height:0;overflow:hidden",
@@ -911,13 +992,15 @@ mod tests {
     fn what_people_do_see_stays() {
         for html in [
             // Usual in newsletters: no gaps between the cells, and a size where there's text.
-            r#"<td style="font-size:0px"><div style="font-size:13px">Hello</div></td>"#,
+            r#"<table><tr><td style="font-size:0px"><div style="font-size:13px">Hello</div></td></tr></table>"#,
             r#"<div style="font-size:0"><span style="font:bold 14px/1.5 Arial">Hello</span></div>"#,
             r#"<div style="visibility:hidden"><p style="visibility:visible">Hello</p></div>"#,
             r#"<div style="color:transparent"><p style="color:#333">Hello</p></div>"#,
             r#"<p style="color:rgb(0,0,0);opacity:1;max-height:0">Hello</p>"#,
             r#"<p style="color:rgba(0,0,0,0.9);overflow:hidden;height:20px">Hello</p>"#,
             r#"<p style="font-size:90%;left:-3px;font-weight:400">Hello</p>"#,
+            r#"<p style="height:1.5em;overflow:hidden">Hello</p>"#,
+            r#"<p style="font-size:2vw;max-height:100%;overflow:hidden">Hello</p>"#,
             "<style>@media (max-width:600px){.x{display:none}} @media print{.x{display:none}} .x:hover{display:none} .y .x{display:none} .xx{display:none}</style><p class=x>Hello</p>",
             "<style>.x{display:none}</style><p class=x style='display:block'>Hello</p>",
         ] {
@@ -941,6 +1024,10 @@ mod tests {
         for plain in ["Yes, Friday.\n\nOn Mon, 2 Nov 2026 at 10:00, Sam wrote:\n> Friday?\n>\n> Sam\n", "Yes, Friday.\n\n-----Original Message-----\nFrom: Sam\nSent: Monday\n\nFriday?", "Yes, Friday.\n\nOn Mon, 2 Nov 2026 at 10:00, Sam\n<s@x.com> wrote:\n\n> Friday?"] {
             assert_eq!(read(&text_to_html(plain), false), Text { text: "Yes, Friday.".into(), hidden: false, quotes: true }, "{plain}");
         }
+        let plain_text = r#"<div><div class="PlainText">Yes, Friday.<br><br>On Mon, 2 Nov 2026 at 10:00, Sam wrote:<br>&gt; Friday?</div></div>"#;
+        assert_eq!(mail(plain_text), Text { text: "Yes, Friday.".into(), hidden: false, quotes: true });
+        let answers = read(&text_to_html("My answers below.\n\n-----Original Message-----\nFrom: Sam\nSent: Monday\n\nFriday?\nYes."), false);
+        assert!(answers.text.ends_with("Yes.") && !answers.quotes, "{answers:?}");
         // In doubt, it all stays: answers in between, and nothing but the quote.
         for html in [
             r#"<div>See my answers below.</div><div class="gmail_quote"><div class="gmail_attr">On 2 Nov 2026, Sam wrote:</div><blockquote>Friday?</blockquote></div>"#,

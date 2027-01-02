@@ -130,7 +130,7 @@ Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, s
 ### How they behave
 
 - **Output is JSON**, one format, and errors are too. An error has a code for the agent (`off`, `not_found`, `try_again`, later `changed` and `already_sent`) and a sentence for you. What isn't there and what's in an account that isn't ticked get the same error, word for word.
-- **Reading changes nothing.** `thread` doesn't mark anything read, and doesn't load remote pictures, which would tell the sender.
+- **Reading changes nothing you'd notice.** `thread` doesn't mark anything read, and doesn't load remote pictures, which would tell the sender. Text that isn't on this PC yet is fetched and kept, as it is when you open a message.
 - **Mail is named by message.** Each command takes the id of a conversation's newest message, as the agent saw it. If something newer has come since, PeetMail refuses with `changed`. So nobody archives a reply you haven't seen. The check is in the same transaction as the change, for all of them before any is changed, or a reply could come in between. `search` finds older messages too, so its answers give the newest one's id as well.
 - **Several at once** are one undo step. At most 200 in one command.
 - **Undo is the agent's own step.** Today there's one undo stack, and `z` takes back whatever came last. With agents on it, `z` after your own archive could bring back an agent's forty. So each step gets an id. The toast and `undo` take back the step they name, and `z` only what you did yourself. Agents' steps are kept apart, so that they don't push yours off the end of the stack.

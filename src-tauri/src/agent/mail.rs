@@ -17,10 +17,10 @@ use crate::query;
 use crate::state::AppState;
 
 /// The most of a message's text in one answer, and when it's the only one.
-const TEXT: usize = 8_000;
-const TEXT_ALONE: usize = 20_000;
+pub(super) const TEXT: usize = 8_000;
+pub(super) const TEXT_ALONE: usize = 20_000;
 /// The most text in one answer. Agents' shells cut off what's longer than some 30,000.
-const TEXT_IN_ALL: usize = 20_000;
+pub(super) const TEXT_IN_ALL: usize = 20_000;
 /// Messages in one answer, at most.
 const MESSAGES: usize = 10;
 /// Drafts in one answer.
@@ -213,7 +213,7 @@ fn message(m: MessageRow, body: Option<Result<String>>, r: &Thread, most: usize)
 }
 
 /// A part of a text, where the next one starts, and what was left out.
-fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32, most: usize) {
+pub(super) fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32, most: usize) {
     let long = t.text.chars().count();
     let end = (offset as usize).saturating_add(most);
     out.insert("text".into(), t.text.chars().skip(offset as usize).take(most).collect::<String>().into());
@@ -241,11 +241,12 @@ pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
         };
         let mut all = drafts::list(c)?;
         all.retain(|d| accounts.contains(&d.account_id) && one.is_none_or(|one| d.id == one));
+        all.drain(..all.len().min(r.cursor as usize));
         let more = all.len() > DRAFTS;
         all.truncate(DRAFTS);
         all.into_iter().map(|d| draft(c, access, d, one.map(|_| r.offset))).collect::<Result<Vec<_>>>().map(|d| Ok((d, more)))
     })??;
-    Ok(json!({ "drafts": found, "more": more }))
+    Ok(json!({ "drafts": found, "next": more.then(|| r.cursor as usize + DRAFTS) }))
 }
 
 /// `alone`: it's the only one, from this far into its text.

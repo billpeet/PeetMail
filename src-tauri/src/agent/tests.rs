@@ -116,9 +116,9 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Drafts(Drafts { draft: Some(format!("draft:{draft}").parse().unwrap()), ..Drafts::default() }),
         Request::People(People { text: word.into() }),
         Request::Chats(Chats { account: Some(teams.parse().unwrap()), ..Chats::default() }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: Some("5".parse().unwrap()) }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, only: None, offset: 0 }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None, only: None, offset: 0 }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: Some("5".parse().unwrap()), only: None, offset: 0 }),
         Request::ChatSearch(ChatSearch { words: word.into(), account: Some(teams.parse().unwrap()), limit: 0 }),
     ]
 }
@@ -313,7 +313,7 @@ async fn a_chat_is_read_a_page_at_a_time_and_from_what_was_found() {
     let m = in_memory();
     m.tick_mine();
     let chat = format!("teams:{}/19:apples@thread.v2", m.mine);
-    let read = |before: Option<&str>, around: Option<&str>| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: before.map(|b| b.parse().unwrap()), around: around.map(|a| a.parse().unwrap()) }));
+    let read = |before: Option<&str>, around: Option<&str>| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: before.map(|b| b.parse().unwrap()), around: around.map(|a| a.parse().unwrap()), only: None, offset: 0 }));
     let ids = |v: &Value| v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().parse::<i64>().unwrap()).collect::<Vec<_>>();
     let newest = read(None, None).await.unwrap();
     assert_eq!((ids(&newest), &newest["earlier"], &newest["live"]), ((10..60).collect(), &true.into(), &false.into()));
@@ -323,7 +323,55 @@ async fn a_chat_is_read_a_page_at_a_time_and_from_what_was_found() {
     assert_eq!(found["messages"][0]["text"], "apples budget 39", "without the marks around what matched");
     let around = read(None, Some("3")).await.unwrap();
     assert_eq!((ids(&around), &around["later"]), ((0..50).collect(), &true.into()));
+    let last = read(None, Some("59")).await.unwrap();
+    assert_eq!((ids(&last), &last["later"]), ((44..60).collect(), &false.into()));
     assert_eq!(read(None, Some("999")).await.unwrap_err().code, Code::NotFound);
+}
+
+#[tokio::test]
+async fn a_long_chat_message_is_read_in_parts_and_the_one_asked_about_is_always_there() {
+    let m = in_memory();
+    m.tick_mine();
+    let chat = format!("teams:{}/19:apples@thread.v2", m.mine);
+    let long = |n: i64, length: usize| -> Message {
+        // All at the same moment, as an import can have them.
+        serde_json::from_value(json!({
+            "id": format!("{n}"), "fromId": null, "fromName": "Sam", "mine": false, "createdAt": "2026-12-06T09:00:00Z", "edited": false, "deleted": false,
+            "html": "x".repeat(length), "editText": null, "event": null, "quotes": [], "attachments": [], "reactions": [],
+        }))
+        .unwrap()
+    };
+    let mut messages: Vec<Message> = (100..160).map(|n| long(n, 1_400)).collect();
+    messages.push(long(200, 25_000));
+    m.core.state().chats.save_changes(MINE, "19:apples@thread.v2", &messages, None).unwrap();
+    let ask = |around: Option<&str>, only: Option<&str>, offset| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: around.map(|a| a.parse().unwrap()), only: only.map(|a| a.parse().unwrap()), offset }));
+    for id in ["100", "130", "159", "200"] {
+        let got = ask(Some(id), None, 0).await.unwrap();
+        let all = got["messages"].as_array().unwrap();
+        assert!(all.iter().any(|m| m["id"] == id), "{id} isn't in its own answer");
+        assert!(all.iter().map(|m| m["text"].as_str().unwrap().len()).sum::<usize>() <= 20_000);
+        assert_eq!(got["newestMessageAt"], "2026-12-06T09:00:00Z", "later than the list knows");
+    }
+    let newest = ask(None, None, 0).await.unwrap();
+    let last = newest["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&last["nextOffset"], &last["length"]), (&8_000.into(), &25_000.into()));
+    let rest = ask(None, Some("200"), 8_000).await.unwrap();
+    assert_eq!((rest["messages"].as_array().unwrap().len(), rest["messages"][0]["text"].as_str().unwrap().len()), (1, 17_000));
+}
+
+#[tokio::test]
+async fn every_draft_is_found_in_the_end() {
+    let m = in_memory();
+    m.tick_mine();
+    m.core.state().db.with(|c| (0..70).try_for_each(|n| crate::drafts::save(c, None, m.mine, &DraftDoc { subject: format!("{n}"), ..DraftDoc::default() }).map(drop))).unwrap();
+    let (mut seen, mut cursor) = (std::collections::HashSet::new(), 0);
+    loop {
+        let got = m.ask(Request::Drafts(Drafts { cursor, ..Drafts::default() })).await.unwrap();
+        seen.extend(got["drafts"].as_array().unwrap().iter().map(|d| d["draft"].as_str().unwrap().to_string()));
+        let Some(next) = got["next"].as_u64() else { break };
+        cursor = next as u32;
+    }
+    assert_eq!(seen.len(), 71);
 }
 
 // ---------- the socket ----------

@@ -97,7 +97,11 @@ fn exchange(mut stream: Stream, line: &str) -> io::Result<String> {
 
 /// Connects to PeetMail, and starts it first if it isn't running.
 fn connect(data: &Path) -> Result<Stream, Failure> {
-    let mut started: Option<Instant> = None;
+    // Two agents can find it closed at the same moment. One starts it and keeps this locked until
+    // it's up (or the one that did has gone), and the other waits with it.
+    let mut lock = None;
+    let (mut mine, mut started) = (false, false);
+    let mut waiting: Option<Instant> = None;
     loop {
         // Each time: starting, it may say something else than before.
         let left = Left::read(data).filter(|l| l.on).ok_or_else(|| off(data))?;
@@ -106,14 +110,19 @@ fn connect(data: &Path) -> Result<Stream, Failure> {
             Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Err(failed(e)),
             Err(_) => {}
         }
-        match started {
-            None => {
-                let program = left.program.ok_or_else(|| Failure::new(Code::NotRunning, "PeetMail isn't running. Start it, then ask again."))?;
-                start(&program, data).map_err(|e| Failure::new(Code::NotRunning, format!("PeetMail isn't running, and starting it failed: {e}")))?;
-                started = Some(Instant::now());
-            }
-            Some(at) if at.elapsed() > START => return Err(Failure::new(Code::NotRunning, "PeetMail was started, but doesn't answer. Have a look at it.")),
-            Some(_) => {}
+        let since = *waiting.get_or_insert_with(Instant::now);
+        let starting = lock.get_or_insert_with(|| std::fs::File::create(data.join("agents.lock")));
+        if !mine && starting.as_ref().is_ok_and(|f| f.try_lock().is_ok()) {
+            // Somebody may have started it since it was last looked for: once more, then.
+            mine = true;
+            continue;
+        }
+        if !started && (mine || starting.is_err()) {
+            let program = left.program.ok_or_else(|| Failure::new(Code::NotRunning, "PeetMail isn't running. Start it, then ask again."))?;
+            start(&program, data).map_err(|e| Failure::new(Code::NotRunning, format!("PeetMail isn't running, and starting it failed: {e}")))?;
+            started = true;
+        } else if since.elapsed() > START {
+            return Err(Failure::new(Code::NotRunning, "PeetMail was started, but doesn't answer. Have a look at it."));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -239,6 +248,22 @@ mod tests {
         let [flag, folder, pid, session] = noted.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{noted}") };
         assert_eq!((flag, folder), ("--minimized", data.to_str().unwrap()));
         assert_eq!(pid, session, "it leads a session of its own");
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn two_that_find_it_closed_start_it_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = folder("twice");
+        let (program, noted) = (data.join("peetmail"), data.join("noted"));
+        // Takes a moment to say something.
+        let script = format!("#!/bin/sh\necho started >> {}\nsleep 0.5\necho '{{\"on\":false,\"address\":\"\"}}' > {}\n", noted.display(), data.join(FILE).display());
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        Left { on: true, address: data.join("s").display().to_string(), program: Some(program) }.write(&data).unwrap();
+        std::thread::scope(|s| (0..8).for_each(|_| drop(s.spawn(|| assert_eq!(code(&data), Code::Off)))));
+        assert_eq!(std::fs::read_to_string(noted).unwrap(), "started\n");
         let _ = std::fs::remove_dir_all(data);
     }
 }
