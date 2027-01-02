@@ -116,7 +116,7 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
     let msg = |remote: &str| format!("msg:{}", if n > 90 { n } else { m.id_of(n, remote) });
     let draft = m.core.state().db.with(|c| Ok(crate::drafts::list(c)?.into_iter().find(|d| d.account_id == n).map_or(n, |d| d.id))).unwrap();
     // Something an agent did there while it was ticked.
-    let step = m.core.state().db.with(|c| if n > 90 { Ok(n) } else { Ok(steps::record(c, &format!("Archived {word}"), &[(steps::Whose::Mail(n), steps::Part::Mail { conversation: "c2".into(), undo: crate::actions::apply_in(c, n, "c2", Action::Flag, None)? })])?.id) }).unwrap();
+    let step = m.core.state().db.with(|c| if n > 90 { Ok(n) } else { Ok(steps::record(c, &format!("Archived {word}"), &[(steps::Whose::Mail(n), steps::Part::Mail { conversation: "c2".into(), undo: Box::new(crate::actions::apply_in(c, n, "c2", Action::Flag, None)?) })])?.id) }).unwrap();
     let place = |kind: &str| -> peetmail_cli::ids::Folder {
         let table = format!("{kind}s");
         let id: Option<i64> = m.core.state().db.with(|c| Ok(c.query_row(&format!("SELECT MAX(id) FROM {table} WHERE account_id = ?1"), [n], |r| r.get(0))?)).unwrap();

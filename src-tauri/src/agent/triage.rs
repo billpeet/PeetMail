@@ -104,7 +104,7 @@ pub fn change(core: &Core, access: &Access, messages: &[ids::Message], with: imp
             Change::Apply(_) | Change::Snooze(_) => triage::applied(&entries).unwrap_or_default(),
         };
         let accounts: Vec<i64> = parts.iter().map(|p| p.0).collect();
-        let parts: Vec<(Whose, Part)> = parts.into_iter().zip(entries).map(|((a, conversation, _), undo)| (Whose::Mail(a), Part::Mail { conversation, undo })).collect();
+        let parts: Vec<(Whose, Part)> = parts.into_iter().zip(entries).map(|((a, conversation, _), undo)| (Whose::Mail(a), Part::Mail { conversation, undo: Box::new(undo) })).collect();
         Ok((Some(steps::record(tx, &label, &parts)?), accounts, unchanged, n))
     })?;
     if let Some(made) = &made {

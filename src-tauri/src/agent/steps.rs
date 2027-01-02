@@ -28,9 +28,9 @@ const SUBJECTS: usize = 3;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Part {
-    Mail { conversation: String, undo: UndoEntry },
+    Mail { conversation: String, undo: Box<UndoEntry> },
     /// `before`: none, it was new. `after`: none, it was discarded.
-    Draft { id: i64, before: Option<Before>, after: Option<DraftDoc> },
+    Draft { id: i64, before: Option<Box<Before>>, after: Option<Box<DraftDoc>> },
     /// `acct`: the account's key in the chat store.
     Chat { acct: String, chat: String, before: Away, after: Away },
 }
@@ -76,7 +76,7 @@ pub fn record(tx: &Connection, label: &str, parts: &[(Whose, Part)]) -> Result<M
         let (account, chat) = match whose {
             Whose::Mail(account) => (Some(*account), None),
             // Teams' is the mail account's.
-            Whose::Chat(a) => (Some(a.id).filter(|_| *a == AccountId::teams(a.id)), Some(a.to_string())),
+            Whose::Chat(a) => ((*a == AccountId::teams(a.id)).then_some(a.id), Some(a.to_string())),
         };
         add.execute(params![id, account, chat, serde_json::to_string(part)?])?;
     }
@@ -147,7 +147,7 @@ pub fn undo_in(state: &AppState, tx: &Connection, step: i64) -> Result<Option<Un
         let Some(one) = part.thing(&whose) else { continue };
         let undone = match (&part, &whose) {
             (Part::Mail { undo, .. }, _) => actions::undo_unless_changed(tx, undo)?,
-            (Part::Draft { id, before, after }, Whose::Mail(account)) => drafts::undo(state, tx, *account, *id, before.as_ref(), after.as_ref())?,
+            (Part::Draft { id, before, after }, Whose::Mail(account)) => drafts::undo(state, tx, *account, *id, before.as_deref(), after.as_deref())?,
             (Part::Chat { acct, chat, before, after }, Whose::Chat(account)) => {
                 let as_left = state.chats.away(acct, chat)?.as_ref() == Some(after);
                 if as_left {
@@ -215,7 +215,7 @@ pub fn list(state: &AppState) -> Result<Vec<Shown>> {
                     *was |= kept;
                     continue;
                 }
-                let of_draft = if let Part::Draft { before, after, .. } = part { after.or(before.map(Before::doc)).map(|d| d.subject) } else { None };
+                let of_draft = if let Part::Draft { before, after, .. } = part { after.map(|d| d.subject).or(before.map(|b| b.doc().subject)) } else { None };
                 all.push((thing, kept, of_draft));
             }
             step.things = all.len();

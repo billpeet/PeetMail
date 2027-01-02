@@ -136,7 +136,7 @@ fn add(core: &Core, access: &Access, label: &str, make: impl FnOnce(&Connection)
         let (account, doc) = make(tx)?;
         let id = compose::save_in(tx, None, account, &doc)?;
         let row = saved(tx, id)?;
-        Ok((steps::record(tx, label, &[(steps::Whose::Mail(account), Part::Draft { id, before: None, after: Some(row.doc.clone()) })])?, row))
+        Ok((steps::record(tx, label, &[(steps::Whose::Mail(account), Part::Draft { id, before: None, after: Some(Box::new(row.doc.clone())) })])?, row))
     })?;
     done(core, access, &made, Some(row.id))
 }
@@ -182,7 +182,7 @@ pub fn edit(core: &Core, access: &Access, r: &DraftEdit) -> Answered {
         }
         compose::save_in(tx, Some(old.id), old.account_id, &doc)?;
         let row = saved(tx, old.id)?;
-        let part = Part::Draft { id: old.id, before: Some(Before { doc: old.doc, remote: None }), after: Some(row.doc.clone()) };
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, remote: None })), after: Some(Box::new(row.doc.clone())) };
         Ok((steps::record(tx, "Changed a draft", &[(steps::Whose::Mail(old.account_id), part)])?, row))
     })?;
     done(core, access, &made, Some(row.id))
@@ -195,7 +195,7 @@ pub fn delete(core: &Core, access: &Access, r: &DraftDelete) -> Answered {
         let gone = drafts::delete(tx, old.id, true)?;
         let op = gone.map(|(account, remote)| outbox::enqueue(tx, account, Some(&remote), &Op::DeleteDraft, std::time::Duration::ZERO)).transpose()?;
         let remote = old.remote_id.zip(op).map(|(id, op)| Remote { id, version: old.remote_version, meta: old.meta, op });
-        let part = Part::Draft { id: old.id, before: Some(Before { doc: old.doc, remote }), after: None };
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, remote })), after: None };
         Ok(steps::record(tx, "Discarded a draft", &[(steps::Whose::Mail(old.account_id), part)])?)
     })?;
     done(core, access, &made, None)
