@@ -553,6 +553,18 @@ it("a reply that's discarded elsewhere closes, unless you're in it or it has som
   mail.composer = null;
   await vi.waitFor(() => expect(saved.length).toBe(1));
   expect(await left(false, "and more")).toEqual(["and more", "and more"]);
+  // Changed there instead: it shows that, unless you're in it or it has something of yours.
+  const changed = async (focused: boolean, typed: string) => {
+    mail.composer = null;
+    await lists([reply]);
+    mail.openDraft(reply);
+    mail.composerFocused = focused;
+    if (typed) mail.composer!.body = typed;
+    await lists([{ ...(reply as object), draft: { ...draft, body: "as it is now", html: "<p>as it is now</p>" } }]);
+    mail.composerFocused = false;
+    return said();
+  };
+  expect([await changed(false, ""), await changed(true, ""), await changed(false, "and more")]).toEqual(["as it is now", "as it was", "and more"]);
   // A list from before it was first saved doesn't have it either, and it hasn't gone.
   mail.composer = null;
   await lists([]);
