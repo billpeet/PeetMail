@@ -36,7 +36,7 @@ while (monday.getDay() !== 1) monday.setDate(monday.getDate() + 1);
 const at = (day: number, h: number, m = 0) => new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + day, h, m);
 const busy = (start: Date, end: Date, status: Busy["status"] = "busy"): Busy => ({ start: start.toISOString(), end: end.toISOString(), status });
 const guest = (address: string, over: Partial<EditAttendee> = {}): EditAttendee => ({ name: null, address, optional: false, response: null, ...over });
-const event = (remoteId: string, start: Date, end: Date, over = {}) => ({ remoteId, accountId: 1, subject: "Daily", organizerAddress: "me@x.com", seriesMasterId: null, startAt: start.toISOString(), endAt: end.toISOString(), isAllDay: false, isCancelled: false, isOrganizer: true, response: "organizer", showAs: "busy", ...over }) as unknown as CalendarEvent;
+const event = (remoteId: string, start: Date, end: Date, over = {}) => ({ remoteId, accountId: 1, subject: "Daily", organizerAddress: "me@x.com", seriesMasterId: null, startAt: start.toISOString(), endAt: end.toISOString(), isAllDay: false, isCancelled: false, isOrganizer: true, response: "organizer", showAs: "busy", yours: true, ...over }) as unknown as CalendarEvent;
 
 let shown: Record<string, unknown> | null = null;
 const all = (id: string) => [...document.querySelectorAll<HTMLElement>(`[data-testid=${id}]`)];

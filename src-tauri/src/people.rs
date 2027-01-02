@@ -79,8 +79,14 @@ fn is_gmail(email: &str) -> bool {
     domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com")
 }
 
+/// An error for the log. One without an answer has the address that was asked in it, which can
+/// name people and calendars.
+pub fn for_log(e: &AppError) -> String {
+    if matches!(e, AppError::Http(_)) { why(e) } else { e.to_string() }
+}
+
 /// What went wrong, without the address asked for: that has what you typed in it.
-fn why(e: &AppError) -> String {
+pub fn why(e: &AppError) -> String {
     match e {
         AppError::Graph { status, .. } => format!("the server returned {status}"),
         AppError::Http(e) if e.is_timeout() => "it took too long".into(),

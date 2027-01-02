@@ -113,6 +113,9 @@ pub struct NewEvent {
     pub location: Option<String>,
     /// IANA zone for all-day events (their dates are local to it).
     pub time_zone: String,
+    /// Another of a Google account's calendars than its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<String>,
     /// The rest of a full event (description, guests, show-as, reminder, privacy, repeat).
     #[serde(default, skip_serializing_if = "crate::event_edit::EventChanges::is_empty")]
     pub details: crate::event_edit::EventChanges,
@@ -263,6 +266,12 @@ const SERIES_OF_TARGET: &str =
     "CASE WHEN ?5 THEN COALESCE((SELECT series_master_id FROM events WHERE account_id = ?1 AND remote_id = ?2), ?2) END";
 
 impl Op {
+    /// A 404 then means it's gone, so there's nothing left to do. For what makes something new it's
+    /// the place for it that's gone, like a calendar that isn't shared with you any more.
+    fn is_about_something_there(&self) -> bool {
+        !matches!(self, Op::Send(_) | Op::CreateEvent(_))
+    }
+
     pub fn move_to(destination: &str) -> Self {
         Op::Move { destination: destination.into(), snoozed_until: None, only_from: None }
     }
@@ -620,12 +629,12 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     c.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
                 }
                 // The message is gone on the server; nothing left to do.
-                Err(AppError::Graph { status: 404, .. }) if !matches!(row.op, Op::Send(_)) => {
+                Err(AppError::Graph { status: 404, .. }) if row.op.is_about_something_there() => {
                     log::warn!("outbox op {} target vanished, dropping", row.id);
                     c.execute("DELETE FROM outbox WHERE id = ?1", [row.id])?;
                 }
                 Err(e) if given_up => {
-                    log::error!("outbox op {} failed permanently: {e}", row.id);
+                    log::error!("outbox op {} failed permanently: {}", row.id, crate::people::for_log(e));
                     // A rejected creation mustn't leave its placeholder in the calendar.
                     if let (Op::CreateEvent(_), Some(local)) = (&row.op, row.remote_id.as_deref()) {
                         crate::calendar::delete_event(c, row.account_id, local)?;
@@ -634,6 +643,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     // puts the server's version back.
                     if matches!(row.op, Op::UpdateEvent { .. } | Op::DeleteEvent { .. }) {
                         c.execute("UPDATE calendar_sync SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
+                        c.execute("UPDATE calendars SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                     }
                     c.execute(
                         "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
@@ -643,7 +653,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                 Err(e) => {
                     let backoff = 2i64.pow(row.attempts.min(8) as u32).min(300);
                     let attempts = if never_arrived(e) { row.attempts.max((row.attempts + 1).min(UNSENT_ATTEMPTS)) } else { row.attempts + 1 };
-                    log::warn!("outbox op {} failed ({e}), retrying in {backoff}s", row.id);
+                    log::warn!("outbox op {} failed ({}), retrying in {backoff}s", row.id, crate::people::for_log(e));
                     c.execute(
                         "UPDATE outbox SET status = 'pending', attempts = ?4, last_error = ?2,
                            not_before = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?3) WHERE id = ?1",
@@ -988,6 +998,14 @@ mod tests {
     use crate::db::{self, Db};
 
     #[test]
+    fn a_new_event_whose_calendar_is_gone_is_a_failure_not_done() {
+        let new = NewEvent { subject: "Picnic".into(), start: "2027-01-26".into(), end: "2027-01-27".into(), all_day: true, location: None, time_zone: "UTC".into(), calendar: Some("fam@g".into()), details: Default::default() };
+        assert!(!Op::CreateEvent(new).is_about_something_there());
+        assert!(Op::DeleteEvent { cancel: false, comment: None }.is_about_something_there());
+        assert!(is_permanent(&AppError::Graph { status: 404, message: String::new() }), "so its placeholder goes and you hear of it");
+    }
+
+    #[test]
     fn op_json_round_trips() {
         let op = Op::Send(Draft { kind: DraftKind::ReplyAll, to: vec![], cc: vec!["a@b.c".into()], subject: String::new(), body: "hi".into(), send_at: None, reference_message_id: Some(7), ..Default::default() });
         let s = serde_json::to_string(&op).unwrap();
@@ -1201,7 +1219,7 @@ mod tests {
     fn create_event_bodies() {
         let timed = NewEvent {
             subject: "Lunch".into(), start: "2026-10-30T02:00:00Z".into(), end: "2026-10-30T02:30:00Z".into(),
-            all_day: false, location: Some("Café".into()), time_zone: "Australia/Sydney".into(), details: Default::default(),
+            all_day: false, location: Some("Café".into()), time_zone: "Australia/Sydney".into(), calendar: None, details: Default::default(),
         };
         let b = create_body(&timed);
         assert_eq!(b["start"], json!({ "dateTime": "2026-10-30T02:00:00", "timeZone": "UTC" }));

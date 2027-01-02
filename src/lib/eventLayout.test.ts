@@ -41,4 +41,20 @@ describe("layoutDay", () => {
   it("gives very short events a minimum height", () => {
     expect(layoutDay([ev("a", at(10), at(10, 5))], day)[0].height).toBe(15);
   });
+
+  it("goes by the clock on the days it changes", () => {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    try {
+      process.env.TZ = "Australia/Melbourne";
+      for (const [month, date] of [[3, 4], [9, 3]]) { // back an hour, and on
+        const on = (h: number, m = 0, n = 0) => new Date(2027, month, date + n, h, m);
+        const placed = byId(layoutDay([ev("nine", on(9), on(10)), ev("late", on(23, 30), on(0, 15, 1)), ev("tomorrow", on(0, 30, 1), on(1, 0, 1))], on(0)));
+        expect(placed.nine).toMatchObject({ top: 540, height: 60 });
+        expect(placed.late).toMatchObject({ top: 23 * 60 + 30, height: 30 });
+        expect(placed.tomorrow).toBeUndefined();
+      }
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
 });

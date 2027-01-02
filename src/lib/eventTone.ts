@@ -8,8 +8,9 @@ export type Tone = "confirmed" | "pending" | "tentative" | "declined";
  * organise, and personal appointments, come back from Graph with response "none" or
  * "organizer": those are confirmed.
  */
-export function eventTone(e: Pick<CalendarEvent, "response" | "isOrganizer">): Tone {
-  if (e.isOrganizer) return "confirmed";
+export function eventTone(e: Pick<CalendarEvent, "response" | "isOrganizer"> & { yours?: boolean }): Tone {
+  // In somebody else's calendar the answer is theirs.
+  if (e.isOrganizer || e.yours === false) return "confirmed";
   switch (e.response) {
     case "declined":
       return "declined";

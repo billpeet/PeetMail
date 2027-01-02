@@ -515,6 +515,16 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
       return reply(200, { value: inside.slice(skip, skip + top).map(fullForm), ...(skip + top < inside.length ? { "@odata.nextLink": `${origin}/v1.0${p}${next.search}` } : {}) });
     }
 
+    // Searching: only contains(subject,'…') and …; series as themselves, without their occurrences.
+    if (p === "/me/events" && method === "GET") {
+      const filter = url.searchParams.get("$filter") ?? "";
+      const words = [...filter.matchAll(/contains\(subject,'((?:[^']|'')*)'\)/g)].map((m) => m[1].replaceAll("''", "'").toLowerCase());
+      if (!words.length || filter.replace(/contains\(subject,'(?:[^']|'')*'\)/g, "").replaceAll(" and ", "")) return graphError(reply, 400, "ErrorInvalidUrlQueryFilter", "The query filter isn't valid");
+      if (state.config.failCalendarView) return graphError(reply, 500, "InternalServerError", "Event search failed (test)");
+      const found = [...state.events.values()].filter((e) => e.type !== "occurrence" && words.every((w) => String(e.subject ?? "").toLowerCase().includes(w)));
+      return reply(200, { value: found.map(fullForm) });
+    }
+
     if (p === "/$batch" && method === "POST") {
       // GETs of folders, which is all the app batches. Answers come back in any order.
       const b = await readBody(req);

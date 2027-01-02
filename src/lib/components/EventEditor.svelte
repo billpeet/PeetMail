@@ -9,6 +9,7 @@
   import { DoorOpen, Repeat, Users, Video } from "@lucide/svelte";
   import { api, type Contact, type EditAttendee, type EditableEvent, type EventChanges, type EventTimes, type Room, type RoomList } from "#lib/api.js";
   import { FreeBusy } from "#lib/availability.svelte.js";
+  import { calendars } from "#lib/calendars.svelte.js";
   import { calendar, localDate } from "#lib/calendar.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
@@ -39,6 +40,9 @@
       ? req.event.accountId
       : (req.accountId ?? (mail.ownAccounts.some((a) => a.id === remembered) ? remembered : (mail.account?.id ?? 0))),
   );
+  /** Another of a Google account's calendars than its own, for a new event. */
+  let calendarId = $state<string | null>(null);
+  const place = (id: number, other: string | null) => JSON.stringify([id, other]);
   let subject = $state("");
   let allDay = $state(false);
   let startDate = $state("");
@@ -215,10 +219,13 @@
   let meetingProvider = $state<string | null>(null);
   $effect(() => {
     const id = accountId;
+    const other = req.mode === "edit" ? req.event.calendarId : calendarId;
     meetingProvider = null;
     // A new event's tick was for the last calendar's meeting kind; this one may offer another, or none.
     if (creating) online = false;
-    api.meetingProvider(id).then((p) => accountId === id && (meetingProvider = p), () => {});
+    let current = true;
+    api.meetingProvider(id, other).then((p) => current && (meetingProvider = p), () => {});
+    return () => (current = false);
   });
   const hadOnline = $derived(!!original?.onlineMeeting);
   /** Once an event has one it stays: Outlook and Google don't take it off again. */
@@ -427,7 +434,7 @@
   }
 
   /** The rest of the form that a meeting from a conversation starts with. */
-  const schedule = () => JSON.stringify([allDay, startDate, startTime, endDate, endTime, recurrence, showAs, reminder, isPrivate, accountId]);
+  const schedule = () => JSON.stringify([allDay, startDate, startTime, endDate, endTime, recurrence, showAs, reminder, isPrivate, accountId, calendarId]);
   let untouched = $state<string | null>(null);
   const dirty = $derived.by(() => {
     if (req.mode === "create") {
@@ -470,6 +477,7 @@
           allDay: times.allDay,
           location: location.trim() || null,
           timeZone: zone,
+          ...(calendarId ? { calendar: calendarId } : {}),
           details: {
             ...(descriptionHtml ? { descriptionHtml } : {}),
             ...(locationEmail && location.trim() ? { locationEmail } : {}),
@@ -579,19 +587,20 @@
         <p data-testid="editor-error" class="text-sm text-danger">Couldn't load the event: {loadError}</p>
       {:else}
         <div class="grid grid-cols-[7rem_1fr] items-center gap-x-3 gap-y-3 text-sm text-ink-300">
-          {#if creating && mail.ownAccounts.length > 1}
+          {#if creating && (mail.ownAccounts.length > 1 || calendars.writable(accountId).length)}
             <span>Calendar</span>
             <span class="flex items-center gap-2">
               <span class={["size-2.5 rounded-full", mail.accountColor(accountId)]}></span>
-              <select data-testid="editor-calendar" bind:value={accountId} class={field}>
+              <select data-testid="editor-calendar" bind:value={() => place(accountId, calendarId), (v) => ([accountId, calendarId] = JSON.parse(v))} class={field}>
                 {#each mail.ownAccounts as a (a.id)}
-                  <option value={a.id}>{a.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {a.email}</option>
+                  <option value={place(a.id, null)}>{a.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {a.email}</option>
+                  {#each calendars.writable(a.id) as c (c.id)}<option value={place(a.id, c.id)}>{c.name} · {a.email}</option>{/each}
                 {/each}
               </select>
             </span>
           {:else if account}
             <span>Calendar</span>
-            <span data-testid="editor-calendar-fixed" class="flex items-center gap-2"><span class={["size-2.5 rounded-full", mail.accountColor(accountId)]}></span>{account.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {account.email}</span>
+            <span data-testid="editor-calendar-fixed" class="flex items-center gap-2"><span class={["size-2.5 rounded-full", mail.accountColor(accountId)]}></span>{#if req.mode === "edit" && req.event.calendarName && req.event.calendarId}{req.event.calendarName}{" · "}{/if}{account.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {account.email}</span>
           {/if}
 
           <span>Starts</span>
