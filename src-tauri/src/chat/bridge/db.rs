@@ -152,6 +152,14 @@ impl Store {
         self.with(|c| Ok(c.execute("UPDATE bridges SET missed = 1 WHERE id = ?1 AND NOT missed AND seen_at < ?2", params![id, crate::chat::now() - for_ms])? > 0))
     }
 
+    /// Whether this PC reads what a bridge writes.
+    pub fn reads_logs(&self) -> Result<bool> {
+        if self.unused() {
+            return Ok(false);
+        }
+        self.with(|c| Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM bridge_logs)", [], |r| r.get(0))?))
+    }
+
     pub fn log_place(&self, log: &LogId) -> Result<Option<Place>> {
         self.with(|c| {
             let row = c.prepare_cached("SELECT mark, acct, ignored FROM bridge_logs WHERE log = ?1")?.query_row([log.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))).optional()?;
@@ -348,8 +356,9 @@ mod tests {
         s.ignore_logs(ACCT, false).unwrap();
         assert_eq!(s.log_place(&log).unwrap(), Some(Place { mark: Mark::default(), acct: Some(ACCT.into()), ignored: false }), "and then all of it is wanted");
         assert_eq!(s.log_place(&serde_json::from_value(json!("other")).unwrap()).unwrap(), None);
+        assert!(s.reads_logs().unwrap());
         s.forget_bridge().unwrap();
-        assert_eq!((s.bridge().unwrap(), s.log_place(&log).unwrap()), (None, None));
+        assert_eq!((s.bridge().unwrap(), s.log_place(&log).unwrap(), s.reads_logs().unwrap()), (None, None, false));
     }
 
     #[test]

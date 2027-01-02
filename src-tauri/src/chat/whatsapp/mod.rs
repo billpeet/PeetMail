@@ -74,7 +74,7 @@ pub fn key_of(state: &AppState, id: i64) -> Result<String> {
 
 /// Starts linking a phone: to the chat bridge, if there is one.
 pub fn link(app: &AppHandle) -> Result<i64> {
-    if bridge::on() { bridge::link(app, Provider::WhatsApp) } else { link::link(app) }
+    bridge::link_instead(app, Provider::WhatsApp)?.map_or_else(|| link::link(app), Ok)
 }
 
 pub fn cancel(id: i64) {

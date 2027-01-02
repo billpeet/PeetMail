@@ -1,8 +1,9 @@
 <script lang="ts">
   // Links a phone: what that means first, then the code to scan with it.
+  import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { bridgeApi, SERVICES } from "#lib/chat.js";
+  import { bridgeApi, SERVICES, type ChatBridge } from "#lib/chat.js";
 
   const name = $derived(SERVICES[chat.linkFor].name);
   const phone = $derived(SERVICES[chat.linkFor].phone!);
@@ -16,7 +17,12 @@
   onMount(() => {
     go?.focus();
     bridgeApi.status().then((b) => (shared = b.paired), () => {});
-    return () => chat.cancelLink();
+    // PeetMail may have just started, and not know of the bridge yet.
+    const bridge = listen<ChatBridge>("chat-bridge", (e) => (shared = e.payload.paired));
+    return () => {
+      bridge.then((stop) => stop());
+      chat.cancelLink();
+    };
   });
 
   function start() {

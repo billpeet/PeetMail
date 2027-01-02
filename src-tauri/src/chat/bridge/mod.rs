@@ -12,9 +12,10 @@ mod line;
 mod service;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-pub use engine::{connect, link, of, on, picture, refresh, settling, start, wake};
+use engine::link;
+pub use engine::{connect, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 
 use crate::chat::provider::{AccountId, Provider};
@@ -64,6 +65,20 @@ static SHOWN: std::sync::Mutex<Option<Shown>> = std::sync::Mutex::new(None);
 
 fn shown() -> Shown {
     SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Starts linking a phone: to the bridge if there's one. None when this PC has to link it itself.
+pub fn link_instead(app: &AppHandle, service: Provider) -> Result<Option<i64>> {
+    if on() {
+        return link(app, service).map(Some);
+    }
+    // One that this PC has read from before, and hasn't heard from since it started. Linking this PC
+    // itself now would take a place of its own.
+    let starting = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|s| s.state == Phase::Connecting);
+    if starting && app.state::<AppState>().chats.reads_logs()? {
+        return Err(crate::error::AppError::Other("PeetMail is still connecting to your chat bridge. Try again in a moment.".into()));
+    }
+    Ok(None)
 }
 
 fn show(app: &AppHandle, now: Shown) {
