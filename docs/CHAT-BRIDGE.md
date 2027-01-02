@@ -150,6 +150,8 @@ Each linked account has a log: numbered records that only the bridge adds to. (O
 - **Numbers have no gaps.** A PC that finds one knows something was held back or lost, and says so. The bridge's status says how far each log goes, so the server can't leave off the end either.
 - **Repeats are left out.** `signal-helper` looks people and groups up again after every start, so the bridge remembers what it last said about each. WhatsApp's only says so when something changes. So when the server turns out to have lost some of a WhatsApp log, the bridge writes what it remembers once more.
 
+**What WhatsApp doesn't wait for** is kept as well. It only waits with messages and the phone's history. That a chat was read, cleared or deleted on the phone, or that a contact changed, it says once. The program writes that to its own file first (`peetmail_later`), and takes it out once the bridge has it. So a sync server that's down, or a restart, loses none of it.
+
 **Nothing is confirmed early.** The bridge answers `ack` to the helper only once the sync server has committed the record. If it can't, Signal keeps the message. So what CHAT.md says under "Everything comes once" holds all the way to the log.
 
 **Written once.** The bridge saves a record, encrypted as it is, before sending it, and sends exactly that until the server has it. It never writes another with the same number: a server that said it had failed could show one to one PC and the other to the next. After a crash the message may come again under a new number, which is harmless.
@@ -178,7 +180,7 @@ Signal drops files after about 45 days, and a PC that's added later would never 
 A message that's deleted or has disappeared must not stay on the server.
 
 - PCs remember which records a message came in, its edits and reactions included (`bridge_records` in `chat.db`). The first PC that drops the message has the server remove them and its pictures (`gone_records`). Deleting an account's messages from one PC isn't dropping them.
-- **WhatsApp's messages go by chat as well** (`Named::In`). Whoever writes one makes up its id. If they use one they've seen in another chat, and delete theirs, the other stays.
+- **WhatsApp's messages go by chat and sender as well** (`Named::In`). Whoever writes one makes up its id. If they use one they've seen, in another chat or in the same group, and delete theirs or let it disappear, the other stays.
 - **Only on evidence** (`gone`): the message disappeared or was deleted or cleared, here or before it got here. That it isn't here says nothing. This PC may not have understood it, or lost it on the way, and the server has the only whole copy.
 - What comes later about a message that's gone, such as its picture, goes as well.
 - In the record's place comes a proof, signed with the command key, that a PC removed it. It has the record's hash, so the server can't use it for another, and the record after it can still be checked. A key from before the log has no say in it.
@@ -275,13 +277,13 @@ No `ports`, and no domain for 3001. That connection is plain HTTP, but everythin
 - **Logs:** what happened and what went wrong, without names, numbers, ids or text (`log.rs`).
 - **Noticing trouble.** When the bridge is down, chat is down everywhere. The chat window says whether it's away, unlinked or refused, Settings says more, and PeetMail notifies after a day without it. Left for long enough, the link itself goes: after 30 days on WhatsApp, 45 on Signal.
 - **When the sync server can't store anything,** a full disk for one, nothing is confirmed to Signal. The bridge tries on, still says how it is, and the chat window says why nothing arrives.
-- **The phone's history** is tried three times by the helper, and by the bridge again every hour after that.
+- **The phone's history** is tried three times by `signal-helper`, and by the bridge again every hour after that. WhatsApp's comes in parts, each announced once. The program keeps the announcements until their parts are in, and tries what's missing whenever it connects and every hour.
 - **Temporary files** of the helper are in `/data/tmp`, and go with each run. The phone's history is one, still encrypted, and can be gigabytes. A container's `/tmp` is memory.
 - **An older copy of its volume** shows when the server has more of a log than the bridge wrote. Then it stops that account and says so, and goes on in a new log once the phone is linked again.
 
 - **What the program for WhatsApp keeps** is one file, encrypted whole (SQLCipher) with a key from the bridge: the library's own secrets, messages on their way, and numbers. Built without that it only talks to the tests' stand-in, and the image's build checks that it has it (`--check`).
 - **A group's name** is asked for by every PC that doesn't know it. The program asks WhatsApp once.
-- **WhatsApp that says no** (restricted, too much, refused, replaced) stops it, over restarts too, until the user presses **Connect again** on a PC. The reason goes to the PCs as the program gave it (`Kept::why`).
+- **WhatsApp that says no** (restricted, too much, refused, replaced) stops it, over restarts too, until the user presses **Connect again** on a PC. The reason goes to the PCs as the program gave it (`Kept::why`). The program closes the connection itself and writes that down, as the bridge may not get to it while the sync server is down.
 
 The bridge keeps to the rules in CHAT.md about only doing what a person would: nothing goes out that the user didn't do, no presence, no typing, and no reconnecting after being refused. It's connected all day where a PC isn't. Whether that makes WhatsApp more or less suspicious isn't known. It connects from home like the PCs there do, and replaces several links with one.
 
@@ -299,7 +301,7 @@ A PC that's linked itself leaves the bridge's log for that phone alone, until th
 2. The PC unlinks itself, and reads the log into the chats it has, under the same account key (`signal:…`), where messages with the same name become one.
 3. What only that PC had stays on that PC.
 
-**Nothing gets lost on the way.** What was sent before the bridge was linked is only for the PC. So it lets go of the phone only when the service has said that nothing is waiting for it any more (`caughtUp`), the phone's history is in, the bridge is connected, and its log can be read. If Signal turns down the unlinking, nothing changes. (Its library takes a connection that drops just then for a yes. Nothing is lost by that, but the phone may go on listing the PC.) If it did it all the same, or PeetMail is stopped right after it, the PC hears that it's unlinked, then or at the next start, and goes on through the bridge (`stop` in `signal/link.rs`). Messages that disappeared on this PC don't come back from the bridge's log: they're in `gone`, which is kept from when the bridge has that phone.
+**Nothing gets lost on the way.** What was sent before the bridge was linked is only for the PC. So it lets go of the phone only when the service has said that nothing is waiting for it any more (`caughtUp`), the phone's history is in, the bridge is connected, and its log can be read. If the service turns down the unlinking, nothing changes. (WhatsApp's library is done after it has asked, whatever the answer. So then the PC connects anew, with the same session.) (Signal's takes a connection that drops just then for a yes. Nothing is lost by that, but the phone may go on listing the PC.) If it did it all the same, or PeetMail is stopped right after it, the PC hears that it's unlinked, then or at the next start, and goes on through the bridge (`stop` in `signal/link.rs`). Messages that disappeared on this PC don't come back from the bridge's log: they're in `gone`, which is kept from when the bridge has that phone.
 
 Unlinking a PC by hand and keeping its messages does the same, without those checks. WhatsApp only has four places, so that's how to make room for the bridge if they're all taken: a PC that was unlinked goes on through the bridge once that has the phone.
 

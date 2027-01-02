@@ -148,13 +148,10 @@ async fn a_phone_is_linked_and_what_it_says_is_kept_before_anything_else_comes()
     let messages: Vec<Value> = (0..450).map(|n| json!({ "id": format!("M{n}"), "at": 1000 + n, "text": "hi" })).collect();
     phone.happen(json!({ "type": "history", "progress": 100, "pushNames": { ROSA: "rosa" }, "chats": [{ "id": ROSA, "name": "Rosa", "messages": messages }] }));
     assert_eq!(p.keep("people").await["people"][0]["push"], "rosa");
-    let mut seen = vec![];
-    for more in [true, true, false] {
-        let v = p.keep("past").await;
-        assert_eq!((v["more"] == true, v["past"]["conversation"].is_string()), (more, !more), "how the chat is comes last");
-        seen.extend(v["past"]["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()));
-    }
-    assert_eq!((seen.len(), seen[0].as_str(), seen[449].as_str()), (450, "M449", "M0"));
+    // All in one: nothing else may come between, or the PCs take it for the end.
+    let v = p.keep("past").await;
+    let seen: Vec<&str> = v["past"]["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!((seen.len(), seen[0], seen[449], v["past"]["conversation"].is_string()), (450, "M449", "M0", true));
     assert_eq!(p.hear("history").await["state"], "done");
 
     // Contacts come one by one, and go on together.
@@ -168,18 +165,29 @@ async fn a_phone_is_linked_and_what_it_says_is_kept_before_anything_else_comes()
     p.write(&json!({ "nack": v["tell"] })).await;
     assert_eq!(p.keep("read").await["messages"], json!(["M1"]));
 
+    // What was done on the phone isn't said twice. So it's still there after a restart.
+    phone.happen(json!({ "type": "read", "chat": ROSA, "ids": ["M2"] }));
+    p.hear("read").await;
+    phone.happen(json!({ "type": "cleared", "chat": ROSA, "until": 9 }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
     // Ended and started again, it's the same device.
     drop(p.say);
     assert!(tokio::time::timeout(Duration::from_secs(5), p.child.wait()).await.expect("it ends when the line to it does").unwrap().success());
     let (mut p, linked) = Program::start(&url, &path).await;
     assert!(linked && p.ask("link", json!({})).await.is_err());
+    phone.events.lock().unwrap().clear();
+    p.ask("connect", json!({})).await.unwrap();
+    assert_eq!(p.keep("read").await["messages"], json!(["M2"]));
+    assert_eq!(p.keep("cleared").await["until"]["through"], 9999);
 }
 
 #[tokio::test]
 async fn told_to_stay_away_it_says_so_at_once_and_does() {
     let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whatsapp-1.db");
     let (phone, url) = Phone::start().await;
-    let (mut p, _) = Program::start(&url, &dir.path().join("whatsapp-1.db")).await;
+    let (mut p, _) = Program::start(&url, &path).await;
     p.linked(&phone).await;
     // The bridge can't store anything at the moment, and doesn't answer.
     phone.happen(json!({ "type": "read", "chat": ROSA, "ids": ["A"] }));
@@ -189,6 +197,29 @@ async fn told_to_stay_away_it_says_so_at_once_and_does() {
     assert_eq!(p.hear("refused").await["why"], "limited");
     phone.happen(json!({ "type": "messages", "messages": [{ "chat": ROSA, "id": "B", "at": 5, "text": "hi" }] }));
     assert!(tokio::time::timeout(Duration::from_millis(500), p.said.next_line()).await.is_err(), "nothing is taken in any more");
+
+    // The bridge was stopped before it got to that.
+    drop(p);
+    phone.events.lock().unwrap().clear();
+    phone.happen(json!({ "type": "connected" }));
+    let (mut p, _) = Program::start(&url, &path).await;
+    p.write(&json!({ "id": 9, "op": "connect", "again": false })).await;
+    assert_eq!(p.hear("refused").await["why"], "limited");
+    assert_eq!(p.next().await["re"], 9);
+    assert!(tokio::time::timeout(Duration::from_millis(500), p.said.next_line()).await.is_err(), "it doesn't connect");
+    // Until the user says so.
+    drop(p);
+    let (mut p, _) = Program::start(&url, &path).await;
+    p.ask("connect", json!({ "again": true })).await.unwrap();
+    let mut heard = vec![];
+    while heard.last().is_none_or(|k| k != "caughtUp") {
+        let v = p.next().await;
+        heard.push(v["type"].as_str().unwrap().to_string());
+        if v["tell"].is_u64() {
+            p.ack(&v).await;
+        }
+    }
+    assert!(heard.contains(&"connected".into()), "{heard:?}");
 }
 
 #[tokio::test]

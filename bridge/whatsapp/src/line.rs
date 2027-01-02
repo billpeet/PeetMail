@@ -411,7 +411,9 @@ impl Line {
         }
     }
 
-    /// Takes this device off the phone's list. False when WhatsApp didn't confirm it.
+    /// Takes this device off the phone's list. False when WhatsApp didn't confirm it. Either way
+    /// the library is done after this, and says that it was logged out: whoever goes on has to open
+    /// the session anew, and hears then whether it's still linked.
     pub async fn unlink(&self) -> bool {
         match self {
             Self::Real(l) => {
@@ -420,7 +422,7 @@ impl Line {
                 done.is_ok_and(|r| matches!(r.deregistration, DeregistrationOutcome::Confirmed))
             }
             #[cfg(debug_assertions)]
-            Self::Fake(p) => p.call("unlink", serde_json::json!({})).await.is_ok(),
+            Self::Fake(p) => p.unlink().await,
         }
     }
 }

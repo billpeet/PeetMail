@@ -55,10 +55,9 @@ async fn both_services_go_through_it_each_in_a_log_of_its_own() {
     assert_eq!(w.pc.status.as_ref().unwrap().logs.iter().map(|l| l.service.as_str()).collect::<Vec<_>>(), ["signal", "whatsapp"]);
     w.signal.told(common::message(1, "on Signal")).await;
     w.whatsapp.told(message("A", "on WhatsApp", json!({}))).await;
-    // A chat's history, in two parts.
+    // A chat's history.
     let m = |id: &str| json!({ "chat": CREW, "id": id, "message": "AA==" });
-    w.whatsapp.told(json!({ "type": "past", "more": true, "past": { "chat": CREW, "messages": [m("3"), m("2")] } })).await;
-    w.whatsapp.told(json!({ "type": "past", "more": false, "past": { "chat": CREW, "conversation": "BB==", "messages": [m("1")] } })).await;
+    w.whatsapp.told(json!({ "type": "past", "past": { "chat": CREW, "conversation": "BB==", "messages": [m("3"), m("2"), m("1")] } })).await;
     assert_eq!(kinds(&events(&mut w).await), ["message", "past+", "past+", "past+", "past"]);
     assert_eq!(w.pc.texts().await, ["on Signal"], "that's the first log");
 
@@ -103,7 +102,7 @@ async fn pictures_are_stored_and_go_with_their_message() {
     link(&mut w).await;
     w.whatsapp.told(message("P", "a picture's message", json!({ "picture": { "type": "image/png", "size": 70 } }))).await;
     let asked = w.whatsapp.asked("download", 1).await;
-    assert_eq!(asked[0]["file"], json!({ "type": "image/png", "message": "a picture's message", "id": "P" }));
+    assert_eq!(asked[0]["file"], json!({ "type": "image/png", "message": "a picture's message", "id": "P", "past": false }));
     let picture = until("the picture is in the log", async || events(&mut w).await.into_iter().find_map(|e| if let Event::Picture(p) = e { Some(p) } else { None })).await;
     assert_eq!((picture.chat.as_str(), picture.message.as_str(), picture.kind.as_str()), (ROSA, "P", "image/png"));
     assert_eq!(base64::engine::general_purpose::STANDARD.encode(w.pc.download(&picture.file).await.unwrap()), PIXEL);
@@ -126,8 +125,26 @@ async fn refused_it_says_why_and_waits_for_the_user() {
     w.pc.meet().await;
     assert_eq!(now(&w), [json!({ "type": "refused", "why": "banned", "until": 1_900_000_000_000_i64 })]);
     assert_eq!(w.whatsapp.running(), 0, "it stays away until the user says so");
+    assert!(w.whatsapp.of("connect").is_empty());
     service(&mut w, "connect", json!({})).await.unwrap();
     w.pc.until("it's connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    // The program may have its own note of it. By itself the bridge never tells it to ignore that.
+    assert_eq!(w.whatsapp.of("connect")[0]["again"], true);
+    w.bridge.kill();
+    w.bridge.up();
+    w.pc.meet().await;
+    w.pc.until("it's connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    assert_eq!(w.whatsapp.of("connect").last().unwrap()["again"], false);
+}
+
+#[tokio::test]
+async fn refused_while_its_linked_it_says_so() {
+    let mut w = paired().await;
+    let id = w.pc.command(Op::Link { service: "whatsapp".into(), stop: false }).await;
+    w.whatsapp.asked("link", 1).await;
+    w.whatsapp.say(&json!({ "type": "refused", "why": "outdated", "until": null }));
+    w.pc.until("that it failed", |pc| pc.live.iter().any(|(about, e)| *about == id && e["type"] == "failed" && e["why"] == "outdated").then_some(())).await;
+    until("the program has stopped", async || (w.whatsapp.running() == 0).then_some(())).await;
 }
 
 /// The program only says what somebody is called when that changes.
@@ -149,4 +166,25 @@ async fn names_the_server_has_lost_are_written_again() {
     w.whatsapp.told(message("A", "hello", json!({}))).await;
     let all = events(&mut w).await;
     assert_eq!(kinds(&all), ["Missing", "people", "group", "message"], "{all:?}");
+}
+
+/// Its disk is full, as far as it can tell, just as the phone says yes.
+#[tokio::test]
+async fn a_phone_that_couldnt_be_saved_is_told_of_again() {
+    let mut w = paired().await;
+    let linked = json!({ "type": "linked", "pn": "61400000001@s.whatsapp.net", "lid": null });
+    w.pc.ask(Op::Link { service: "whatsapp".into(), stop: false }).await.unwrap();
+    w.whatsapp.asked("link", 1).await;
+    let lock = rusqlite::Connection::open(w.bridge.data().join("state.db")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let n = w.whatsapp.tell(linked.clone());
+    assert!(!until("it answers", async || w.whatsapp.answered(n)).await);
+    // Nothing else gets in before that.
+    let n = w.whatsapp.tell(json!({ "type": "people", "people": [{ "id": ROSA, "saved": "Rosa" }] }));
+    assert!(!until("it answers", async || w.whatsapp.answered(n)).await);
+    lock.execute_batch("ROLLBACK").unwrap();
+    w.whatsapp.scan_as(linked).await;
+    w.whatsapp.told(message("A", "hello", json!({}))).await;
+    w.pc.until("it's connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    assert_eq!(kinds(&events(&mut w).await), ["message"]);
 }

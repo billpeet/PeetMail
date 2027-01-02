@@ -69,6 +69,30 @@ impl Told {
         changed
     }
 
+    /// Something changed in a group. What was last said of it has to keep up, or it would be back
+    /// if it's ever said again. False when nothing is known of that group.
+    fn changes(&mut self, c: &Value) -> bool {
+        let Some(known) = c["chat"].as_str().and_then(|id| self.0.get_mut(id)) else { return false };
+        for k in ["subject", "vanish"] {
+            if !c[k].is_null() {
+                known[k] = c[k].clone();
+            }
+        }
+        if !c["subject"].is_null() && !known["saved"].is_null() {
+            known["saved"] = c["subject"].clone();
+        }
+        if let Some(people) = known["people"].as_array_mut() {
+            let gone = c["left"].as_array().cloned().unwrap_or_default();
+            people.retain(|p| !gone.contains(p));
+            for p in c["came"].as_array().into_iter().flatten() {
+                if !people.contains(p) {
+                    people.push(p.clone());
+                }
+            }
+        }
+        true
+    }
+
     /// All of it once more, for WhatsApp: its helper only says what somebody is called when that
     /// changes.
     pub fn again(&self) -> Vec<Value> {
@@ -90,6 +114,10 @@ pub fn records(mut v: Value, told: &mut Told) -> Vec<Value> {
             let new: Vec<Value> = all.into_iter().filter(|p| told.hears(p)).collect();
             new.chunks(PEOPLE).map(|some| json!({ "type": "people", "people": some })).collect()
         }
+        Some("changed") => {
+            told.changes(&v["change"]);
+            vec![v]
+        }
         Some("group") => if told.hears(&v["group"]) { vec![v] } else { vec![] },
         // One message in each, so that a deleted one takes nothing else along. What goes for all
         // of them comes last: until then a PC waits.
@@ -97,9 +125,7 @@ pub fn records(mut v: Value, told: &mut Told) -> Vec<Value> {
             let Value::Array(all) = std::mem::replace(&mut v["past"]["messages"], json!([])) else { return vec![v] };
             let chat = v["past"]["chat"].clone();
             let one = |m| json!({ "type": "past", "more": true, "past": { "chat": chat, "messages": [m] } });
-            // A part of a longer one has nothing else to say.
-            let last = (v["more"] != true).then(|| v.clone());
-            all.into_iter().map(one).chain(last).collect()
+            all.into_iter().map(one).chain([v.clone()]).collect()
         }
         _ => vec![v],
     }
@@ -152,7 +178,7 @@ pub fn pictures(service: Service, account: u64, v: &Value) -> Vec<Job> {
         if !m["picture"].is_object() || m["picture"]["size"].as_u64().unwrap_or(0) > MAX_PICTURE {
             return vec![];
         }
-        let file = json!({ "type": m["picture"]["type"], "message": m["message"], "id": id });
+        let file = json!({ "type": m["picture"]["type"], "message": m["message"], "id": id, "past": past });
         return vec![Job { account, chat: chat.into(), message: id.into(), n: 0, file, past, tries: 0, due: 0, stored: None }];
     }
     let (Some(chat), Some(message)) = (m["chat"].as_str(), name(&m["from"], &m["at"])) else { return vec![] };
@@ -293,13 +319,12 @@ mod tests {
     fn whatsapps_messages_are_taken_apart_the_same_way() {
         let m = |id: &str, picture: Value| json!({ "chat": "c@g.us", "id": id, "message": "AA==", "picture": picture });
         let pic = json!({ "type": "image/jpeg", "size": 9 });
-        let past = |more: bool| json!({ "type": "past", "tell": 1, "more": more, "past": { "chat": "c@g.us", "conversation": "BB==", "messages": [m("A", pic.clone()), m("B", Value::Null)] } });
-        let all = records(past(false), &mut Told::default());
+        let past = json!({ "type": "past", "tell": 1, "past": { "chat": "c@g.us", "conversation": "BB==", "messages": [m("A", pic.clone()), m("B", Value::Null)] } });
+        let all = records(past, &mut Told::default());
         assert_eq!(all.len(), 3);
-        assert_eq!((&all[2]["past"]["conversation"], &all[2]["more"]), (&json!("BB=="), &json!(false)));
-        assert_eq!(records(past(true), &mut Told::default()).len(), 2, "the rest of it follows");
+        assert_eq!((&all[2]["past"]["conversation"], &all[0]["more"], &all[2]["more"]), (&json!("BB=="), &json!(true), &Value::Null));
         let found = pictures(Service::WhatsApp, 3, &all[0]);
-        assert_eq!((found.len(), found[0].message.as_str(), &found[0].file), (1, "A", &json!({ "type": "image/jpeg", "message": "AA==", "id": "A" })));
+        assert_eq!((found.len(), found[0].message.as_str(), &found[0].file), (1, "A", &json!({ "type": "image/jpeg", "message": "AA==", "id": "A", "past": true })));
         assert!(pictures(Service::WhatsApp, 3, &all[1]).is_empty());
         assert!(pictures(Service::WhatsApp, 3, &json!({ "type": "message", "message": m("A", json!({ "size": MAX_PICTURE + 1 })) })).is_empty());
     }
@@ -313,6 +338,16 @@ mod tests {
         assert_eq!(again.len(), 2);
         assert_eq!(again[0]["people"][0], json!({ "id": "a", "saved": "Ann", "push": "ann" }));
         assert_eq!((again[0]["people"].as_array().unwrap().len(), &again[1]["group"]["people"]), (2, &json!(["a"])));
+        // As it is by then, and not as it was looked up.
+        let change = |more: Value| {
+            let mut c = json!({ "chat": "g@g.us", "subject": null, "came": [], "left": [], "vanish": null });
+            c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            json!({ "type": "changed", "change": c })
+        };
+        assert_eq!(records(change(json!({ "subject": "Team" })), &mut told).len(), 1);
+        records(change(json!({ "came": ["b"], "left": ["a"] })), &mut told);
+        let again = told.again();
+        assert_eq!((&again[1]["group"]["subject"], &again[1]["group"]["people"], &again[0]["people"][1]["saved"]), (&json!("Team"), &json!(["b"]), &json!("Team")));
     }
 
     #[test]

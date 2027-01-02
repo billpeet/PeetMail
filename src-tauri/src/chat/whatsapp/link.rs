@@ -7,12 +7,12 @@
 //! It stops for good at any sign that WhatsApp doesn't want it there: logged out, restricted,
 //! or replaced. Only the user starts it again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use peetmail_whatsapp::device::{Device, Host, PartKey};
+use peetmail_whatsapp::device::{Device, Host, PartKey, GROUP_AGAIN};
 use peetmail_whatsapp::keys::{Sealed, Vault};
 use peetmail_whatsapp::say::{self, why, Event, Group, Incoming};
 use peetmail_whatsapp::{built, Fault};
@@ -92,11 +92,10 @@ pub struct Session {
     caught_up: AtomicBool,
     /// How the history is coming, while it is.
     history: Mutex<Option<String>>,
-    /// This PC is asking WhatsApp to let go of it, and whether it has.
+    /// This PC is asking WhatsApp to let go of it.
     letting_go: AtomicBool,
-    let_go: AtomicBool,
-    /// Groups looked up in this run.
-    asked: Mutex<HashSet<String>>,
+    /// When groups were looked up in this run.
+    asked: Mutex<HashMap<String, Instant>>,
     /// Held by whoever is looking one up, and for a while after.
     looking: tokio::sync::Mutex<()>,
     /// Counts changes to names, so a flood of them reaches the window once.
@@ -210,7 +209,6 @@ fn run(app: &AppHandle, id: i64, who: Option<Who>) {
         caught_up: AtomicBool::new(false),
         history: Mutex::default(),
         letting_go: AtomicBool::new(false),
-        let_go: AtomicBool::new(false),
         asked: Mutex::default(),
         looking: tokio::sync::Mutex::default(),
         renamed: AtomicU64::new(0),
@@ -263,6 +261,9 @@ impl Host for Session {
     async fn part_done(&self, key: PartKey) -> std::result::Result<(), Fault> {
         self.me()?.blocking(move |s| s.state().chats.wa_part_done(s.id, &key)).await.map_err(Into::into)
     }
+    async fn unfinished(&self) -> std::result::Result<Vec<(PartKey, Vec<u8>)>, Fault> {
+        self.me()?.blocking(|s| s.state().chats.wa_parts(s.id)).await.map_err(Into::into)
+    }
     async fn part_tried(&self, key: PartKey) -> std::result::Result<bool, Fault> {
         self.me()?.blocking(move |s| s.state().chats.wa_part_tried(s.id, &key)).await.map_err(Into::into)
     }
@@ -305,8 +306,7 @@ impl Session {
             None => {
                 let path = phone::file(&self.app, SERVICE, self.id)?;
                 let store = SqliteStore::open(&path.to_string_lossy()).await?;
-                let unfinished = self.state().chats.wa_parts(self.id).unwrap_or_default();
-                Device::open(Sealed::new(store, Arc::new(InStore(self.app.clone(), self.id))), "PeetMail", known, unfinished, host).await?
+                Device::open(Sealed::new(store, Arc::new(InStore(self.app.clone(), self.id))), "PeetMail", known, host).await?
             }
         };
         let _ = self.wire.set(Wire::Phone(device.clone()));
@@ -532,6 +532,19 @@ impl Session {
     pub async fn let_go(&self) -> Result<()> {
         self.ready()?;
         if !self.unlink().await {
+            // The library is done after that, whatever WhatsApp did. A new connection goes on with the
+            // same session, and if it has been unlinked after all, that's when it hears so.
+            self.finish();
+            sessions().remove(&self.id);
+            if let Some(d) = self.device().cloned() {
+                let released = d.line().and_then(|l| l.released());
+                let _ = tokio::time::timeout(Duration::from_secs(10), d.close()).await;
+                drop(d);
+                if let Some(released) = released {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), released.wait()).await;
+                }
+            }
+            connect(&self.app, self.id);
             return Err(AppError::Other("WhatsApp didn't confirm it, so this PC is still linked itself. Try again in a while.".into()));
         }
         self.end();
@@ -542,9 +555,9 @@ impl Session {
     pub async fn unlink(&self) -> bool {
         let Some(wire) = self.wire() else { return false };
         self.letting_go.store(true, Ordering::SeqCst);
-        let asked = wire.unlink().await;
+        let confirmed = wire.unlink().await;
         self.letting_go.store(false, Ordering::SeqCst);
-        asked || self.let_go.load(Ordering::SeqCst)
+        confirmed
     }
 
     /// Ends it, and it stays that way until the user does something about it. `linked` says
@@ -694,14 +707,16 @@ impl Session {
         let asked = || locked(&self.asked);
         // In what a PC still has to read from the chat bridge, the name may be next.
         let reading = matches!(wire, Wire::Bridge(_)) && !self.caught_up.load(Ordering::SeqCst);
-        if asked().contains(id) || reading || !self.up.load(Ordering::SeqCst) {
+        let lately = |id: &str| asked().get(id).is_some_and(|at| at.elapsed() < GROUP_AGAIN);
+        if lately(id) || reading || !self.up.load(Ordering::SeqCst) {
             return;
         }
         // One after another, whoever wants to know, never a volley.
         let _turn = self.looking.lock().await;
-        if self.is_over() || !asked().insert(id.into()) {
+        if self.is_over() || lately(id) {
             return;
         }
+        asked().insert(id.into(), Instant::now());
         match wire.group(id).await {
             Ok(group) => {
                 let done = self.change(move |who, state| {
@@ -751,15 +766,24 @@ impl Session {
             },
             Event::Failed { why } => self.stop("failed", unlinkable(&why), false),
             Event::Linked { me } => self.settle(me).await?,
-            Event::Connected => self.connected(true),
+            Event::Connected => {
+                self.connected(true);
+                // Messages can come in before that.
+                self.name_groups();
+            }
             Event::Disconnected => self.connected(false),
             Event::CaughtUp => self.caught_up.store(true, Ordering::SeqCst),
-            // That can come before the answer.
-            Event::LoggedOut if self.letting_go.load(Ordering::SeqCst) => self.let_go.store(true, Ordering::SeqCst),
+            // The library says so whatever WhatsApp answered (`unlink`).
+            Event::LoggedOut if self.letting_go.load(Ordering::SeqCst) => {}
             Event::LoggedOut => self.stop("unlinked", UNLINKED, false),
             Event::Refused { why, until } => self.stop(&why, &refused(&why, until, false), true),
             Event::History { state, progress } => {
-                *locked(&self.history) = (state == "fetching").then(|| format!("Getting your messages from your phone: {}%", progress.unwrap_or(0)));
+                *locked(&self.history) = match (state.as_str(), progress) {
+                    ("fetching", Some(p)) => Some(format!("Getting your messages from your phone: {p}%")),
+                    ("fetching", None) => Some("Getting your messages from your phone…".into()),
+                    ("failed", _) => Some("Some of your older messages didn't arrive from your phone. That's tried again within the hour.".into()),
+                    _ => None,
+                };
                 self.say_again();
             }
             Event::Restricted { until } => {
@@ -818,6 +842,8 @@ pub fn unlinkable(why: &str) -> &'static str {
     match why {
         "unscanned" => "Nobody scanned the code. Try again when you have your phone at hand.",
         "elsewhere" => "This code isn't good any more, because another PC has begun to link a phone to your chat bridge.",
+        why::OUTDATED => "WhatsApp doesn't accept this version any more. Update PeetMail, or your chat bridge if you have one, to link your phone.",
+        why::REFUSED | why::LIMITED | why::BANNED => "WhatsApp refused it. Check that WhatsApp works on your phone, and wait a few hours before you try again.",
         "linking" => "Your phone is still being linked. Wait a moment, then try again.",
         "unknown" => "Your chat bridge is too old for WhatsApp. Update it, then try again.",
         "away" => "Your chat bridge isn't connected at the moment.",

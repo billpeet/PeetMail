@@ -250,7 +250,8 @@ pub enum Event {
     LoggedOut,
     /// It has to stop, and only the user starts it again. `until`: in milliseconds.
     Refused { why: String, #[serde(default)] until: Option<i64> },
-    /// How the phone's history is coming: "fetching", with a percentage, or "done".
+    /// How the phone's history is coming: "fetching", with a percentage, "done", or "failed" when
+    /// some of it is missing. That's tried again.
     History { state: String, #[serde(default)] progress: Option<u32> },
     /// The user mustn't write to people who haven't written to them, for now; or with None, may
     /// again. In milliseconds.
@@ -320,9 +321,25 @@ pub struct Uploaded {
 /// A file in a message, as a chat bridge asks for it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wanted {
-    #[serde(with = "message")]
-    pub message: wa::Message,
+    #[serde(with = "bytes")]
+    message: Vec<u8>,
     pub id: String,
+    /// It's as it was in the phone's history (`PastMessage`).
+    #[serde(default, skip_serializing_if = "no")]
+    past: bool,
+}
+
+impl Wanted {
+    pub fn new(m: &wa::Message, id: &str) -> Self {
+        Self { message: m.encode_to_vec(), id: id.into(), past: false }
+    }
+
+    pub fn message(&self) -> Option<wa::Message> {
+        if self.past {
+            return wa::WebMessageInfo::decode_from_slice(&self.message).ok()?.message.into_option();
+        }
+        wa::Message::decode_from_slice(&self.message).ok()
+    }
 }
 
 /// What the user wants done. `images` and `file` are called that for the chat bridge, which
@@ -426,6 +443,27 @@ mod tests {
                 json!({ "type": "message", "message": { "chat": "2@s.whatsapp.net", "sender": "2@s.whatsapp.net", "id": "A", "at": 5, "pushName": "Sam", "message": hi, "aliases": [["8@lid", "2@s.whatsapp.net"]], "vanish": 60 } }),
                 Event::message(Incoming { chat: "2@s.whatsapp.net".into(), sender: "2@s.whatsapp.net".into(), id: "A".into(), at: 5, push_name: Some("Sam".into()), message: text("hi"), aliases: vec![("8@lid".into(), "2@s.whatsapp.net".into())], vanish: Some(60), ..Incoming::default() }),
             ),
+            (
+                // key: { id: "A" }, message: { conversation: "hi" }, messageTimestamp: 5; and a chat with id "c@g.us" and name "Crew".
+                json!({ "type": "past", "past": { "chat": "c@g.us", "conversation": "CgZjQGcudXNqBENyZXc=", "messages": [{ "chat": "c@g.us", "id": "A", "message": "CgMaAUESBAoCaGkYBQ==" }] } }),
+                Event::Past {
+                    past: Box::new(Past {
+                        chat: "c@g.us".into(),
+                        conversation: built!(wa::Conversation { id: "c@g.us".into(), name: Some("Crew".into()) }),
+                        messages: vec![PastMessage {
+                            chat: "c@g.us".into(),
+                            id: "A".into(),
+                            message: built!(wa::WebMessageInfo { key: MessageField::some(built!(wa::MessageKey { id: Some("A".into()) })), message: MessageField::some(text("hi")), message_timestamp: Some(5) }),
+                            picture: None,
+                        }],
+                    }),
+                    more: false,
+                },
+            ),
+            (
+                json!({ "type": "unreadable", "message": { "chat": "c", "sender": "s", "id": "A", "at": 5, "message": "" }, "once": true }),
+                Event::Unreadable { message: Box::new(Incoming { chat: "c".into(), sender: "s".into(), id: "A".into(), at: 5, ..Incoming::default() }), once: true },
+            ),
             (json!({ "type": "read", "chat": "c", "messages": ["A"], "until": null }), Event::Read { chat: "c".into(), messages: vec!["A".into()], until: None }),
             (json!({ "type": "unread", "chat": "c" }), Event::Unread { chat: "c".into() }),
             (json!({ "type": "people", "people": [{ "id": "a", "saved": "Ann", "lid": "b" }] }), Event::People { people: vec![Person { id: "a".into(), saved: Some("Ann".into()), push: None, lid: Some("b".into()) }] }),
@@ -464,6 +502,17 @@ mod tests {
         assert_eq!(past.messages.len(), 1);
         let part = json!({ "type": "past", "more": true, "past": { "chat": "c@g.us", "messages": [] } });
         assert!(matches!(serde_json::from_value(part).unwrap(), Event::Past { more: true, .. }));
+    }
+
+    /// A chat bridge has nothing else to ask for it by.
+    #[test]
+    fn a_picture_can_be_asked_for_by_the_message_as_it_came() {
+        let image = built!(wa::Message { image_message: MessageField::some(built!(wa::message::ImageMessage { width: Some(7) })) });
+        let w = built!(wa::WebMessageInfo { message: MessageField::some(image.clone()) });
+        let past = serde_json::to_value(PastMessage { chat: "c".into(), id: "A".into(), message: w, picture: None }).unwrap();
+        let wanted = |v: Value| serde_json::from_value::<Wanted>(v).unwrap().message();
+        assert_eq!(wanted(json!({ "message": past["message"], "id": "A", "past": true })), Some(image.clone()));
+        assert_eq!(wanted(serde_json::to_value(Wanted::new(&image, "A")).unwrap()), Some(image));
     }
 
     #[test]

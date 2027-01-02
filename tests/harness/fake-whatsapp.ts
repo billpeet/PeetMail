@@ -18,6 +18,9 @@ export const HIDDEN = "555000111@lid";
 export const NEWCOMER = "61400000009@s.whatsapp.net";
 export const FAMILY = "120363000000000001@g.us";
 
+/** What's received is named by this: WhatsApp never uses a name twice, whichever device it's for. */
+let n = 0;
+
 /** `phone`: another stand-in for a device of the same phone, with the same history. */
 export async function startFakeWhatsApp(phone?: { history: Json }) {
   /** What happens, by session (one per time a phone is linked), in order. */
@@ -26,12 +29,12 @@ export async function startFakeWhatsApp(phone?: { history: Json }) {
   const taken = new Map<number, number>();
   /** Where the app's own count starts: it restarts with the app, and nothing comes twice. */
   const base = new Map<number, number>();
+  let restarts = 0;
   const calls: WaCall[] = [];
   /** Everything the app tried to send, with whether it got through: `id` and all. */
   const tried: WaCall[] = [];
   let fail: RegExp | null = null;
   let refuse: ((c: WaCall) => string | null) | null = null;
-  let n = 0;
 
   const answer = (c: WaCall): Json => {
     if (c.op === "group") return { subject: c.id === FAMILY ? "Family" : `Group ${c.id.slice(-6, -5)}`, people: [ME, ROSA, TOM] };
@@ -47,7 +50,10 @@ export async function startFakeWhatsApp(phone?: { history: Json }) {
       const [session, after] = ["session", "after"].map((k) => Number(url.searchParams.get(k)));
       if (!events.has(session)) events.set(session, []);
       const list = events.get(session)!;
-      if (after === 0 && (taken.get(session) ?? 0) > (base.get(session) ?? 0)) base.set(session, list.length);
+      if (after === 0 && (taken.get(session) ?? 0) > (base.get(session) ?? 0)) {
+        base.set(session, list.length);
+        restarts++;
+      }
       const at = (base.get(session) ?? 0) + after;
       taken.set(session, at);
       return reply(200, list.slice(at));
@@ -91,6 +97,13 @@ export async function startFakeWhatsApp(phone?: { history: Json }) {
     of: (op: string) => calls.filter((c) => c.op === op),
     /** The session last asked about: the phone being linked, or linked. */
     session: () => Math.max(0, ...events.keys()),
+    /** Whatever makes it start anew (a restart, a new connection), it's connected after that. */
+    async reconnect(start: () => unknown) {
+      const before = restarts;
+      await start();
+      await until("came back", () => restarts > before);
+      await fake.happen({ type: "connected" });
+    },
     linking: (after = 0) => until("asked for a code", () => fake.session() > after),
     /** Something happens, and the app has it stored. */
     async happen(...what: Json[]) {

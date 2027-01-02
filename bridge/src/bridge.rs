@@ -22,7 +22,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::account::{Account, Kept, Session, Stopped, stored};
 use crate::disk::{self, Disk, Row};
-use crate::helper::{self, Helper, Said};
+use crate::helper::{self, Helper, Said, Start};
 use crate::log;
 use crate::server::{Heard, Patience, Server, Trouble};
 use crate::service::{self, Job, MAX_PICTURE, Service, Told};
@@ -629,6 +629,7 @@ impl Bridge {
         if op == "connect" {
             if a.kept.stopped == Some(Stopped::Refused) {
                 a.resume();
+                a.again = true;
                 let i = self.accounts.iter().position(|a| a.has(log)).expect("it was there");
                 self.save(i, vec![])?;
             }
@@ -669,15 +670,15 @@ impl Bridge {
         // One from an earlier try may still be closing.
         let keep: Vec<u64> = self.accounts.iter().filter_map(|a| Some(a.kept.session.as_ref()?.n)).collect();
         let _ = self.disk.tidy(&keep);
-        let (run, helper) = self.start_helper(service, &session, true);
+        let (run, helper) = self.start_helper(service, &session, Start::Link);
         self.linking = Some(Linking { service, run, helper, session, from, about: about.clone(), scanned: false });
         self.answer(from, about, Ok(Value::Null), now).await
     }
 
-    fn start_helper(&mut self, service: Service, s: &Session, link: bool) -> (u64, Helper) {
+    fn start_helper(&mut self, service: Service, s: &Session, start: Start) -> (u64, Helper) {
         self.runs += 1;
         let session = helper::Session { service, path: self.disk.session(service, s.n).to_string_lossy().into_owned(), key: s.key.clone(), tmp: self.disk.tmp(self.runs) };
-        (self.runs, helper::run(self.helpers.of(service), self.runs, session, link, self.tell.clone()))
+        (self.runs, helper::run(self.helpers.of(service), self.runs, session, start, self.tell.clone()))
     }
 
     fn give_up(&mut self) {
@@ -694,6 +695,7 @@ impl Bridge {
             o.remove("tell");
         }
         let (run, h, session) = (l.run, l.helper.clone(), l.session.clone());
+        let many = self.accounts.len();
         let i = match self.accounts.iter().position(|a| a.kept.account == name) {
             Some(i) => i,
             None => {
@@ -704,6 +706,7 @@ impl Bridge {
             }
         };
         let a = &mut self.accounts[i];
+        let before = (a.kept.clone(), a.run, a.up, a.due);
         if a.kept.stopped == Some(Stopped::OldCopy) {
             // That log is spoilt. What's in it stays there to be read.
             (a.kept.tail, a.kept.after, a.kept.ended) = (self.r.log(), None, vec![]);
@@ -714,7 +717,19 @@ impl Bridge {
         (a.kept.linked, a.kept.session, a.kept.me) = (linked.clone(), Some(session), me);
         // With a new log it's in there already.
         let events = if a.kept.tail.seq() == 0 { vec![] } else { vec![Event::Service(linked)] };
-        self.write(i, events, vec![]).await?;
+        if let Err(e) = self.write(i, events, vec![]).await {
+            // It's told again. If nothing of it was written down, all is as it was until then. What was
+            // has a number, and that's never used twice.
+            if self.accounts[i].kept.tail.seq() == before.0.tail.seq() && self.accounts[i].kept.tail.log == before.0.tail.log {
+                if self.accounts.len() > many {
+                    self.accounts.pop();
+                } else {
+                    let a = &mut self.accounts[i];
+                    ((a.kept, a.run, a.up, a.due), a.helper) = (before, old);
+                }
+            }
+            return Err(e);
+        }
         if let Some(old) = old {
             // The phone would go on listing both.
             tokio::spawn(async move { old.ask("unlink", json!({}), LEAVE).await });
@@ -780,7 +795,8 @@ impl Bridge {
             }
             Some("history") => {
                 let over = matches!(v["state"].as_str(), Some("done" | "none"));
-                a.over = (v["state"] == "failed").then(|| Instant::now() + history_again());
+                // The one for WhatsApp tries again by itself.
+                a.over = (v["state"] == "failed" && a.kept.service == Service::Signal).then(|| Instant::now() + history_again());
                 a.history = (!over).then_some(v);
             }
             Some("restricted") => a.besides = (!v["until"].is_null()).then_some(v),
@@ -812,7 +828,19 @@ impl Bridge {
                     self.give_up();
                     Ok(())
                 }
-                _ => Ok(()),
+                // It doesn't stop by itself after that.
+                Some("refused" | "loggedOut") => {
+                    self.live(json!({ "type": "failed", "why": v["why"].as_str().unwrap_or("other") }), now).await?;
+                    self.give_up();
+                    Ok(())
+                }
+                // Not before it's known whose it is: it's told again.
+                _ => {
+                    if let (Some(l), Some(tell)) = (&self.linking, v["tell"].as_u64()) {
+                        l.helper.settle(tell, false);
+                    }
+                    Ok(())
+                }
             },
             Said::Gone | Said::Empty => {
                 self.live(json!({ "type": "failed", "why": "other" }), now).await?;
@@ -824,7 +852,7 @@ impl Bridge {
 
     /// Writes down what has to be kept.
     async fn keep(&mut self, i: usize, v: Value) -> Done {
-        let about_people = matches!(v["type"].as_str(), Some("people" | "group"));
+        let about_people = matches!(v["type"].as_str(), Some("people" | "group" | "changed"));
         let a = &mut self.accounts[i];
         let (n, service) = (a.n, a.kept.service);
         let records = service::records(v, &mut a.told);
@@ -863,7 +891,8 @@ impl Bridge {
                 (a.helper, a.up, a.over, a.history, a.due) = (None, false, None, None, Some(Instant::now() + Duration::from_secs(2)));
             }
             if self.accounts[i].due.is_some_and(|d| d <= Instant::now()) && let Some(s) = self.accounts[i].kept.session.clone() {
-                let (run, h) = self.start_helper(self.accounts[i].kept.service, &s, false);
+                let start = if std::mem::take(&mut self.accounts[i].again) { Start::Again } else { Start::Connect };
+                let (run, h) = self.start_helper(self.accounts[i].kept.service, &s, start);
                 let a = &mut self.accounts[i];
                 (a.run, a.helper, a.due, a.began) = (run, Some(h), None, Instant::now());
             }

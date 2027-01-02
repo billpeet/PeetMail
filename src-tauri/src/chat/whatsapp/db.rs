@@ -56,7 +56,7 @@ fn call(c: &Connection, acct: &str, who: &Called) -> Result<()> {
 }
 
 fn happened(c: &Connection, acct: &str, chat: &str, id: &str, second: i64, who: &str, text: String) -> Result<bool> {
-    if is_gone(c, acct, chat, id, second * 1000)? {
+    if is_gone(c, acct, chat, who, id, second * 1000)? {
         return Ok(false);
     }
     kept::happened(c, acct, chat, id, moment(c, acct, chat, second)?, who, text)
@@ -92,8 +92,8 @@ fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<S
     match said {
         Said::Nothing => return Ok(gone),
         Said::Content(content) => {
-            if !shows || is_gone(c, acct, &chat, &m.id, m.at * 1000)? {
-                note_gone(c, acct, &chat, &m.id)?;
+            if !shows || is_gone(c, acct, &chat, &sender, &m.id, m.at * 1000)? {
+                note_gone(c, acct, &chat, &sender, &m.id)?;
                 return Ok(gone);
             }
             list(c, acct, &chat, &address)?;
@@ -253,7 +253,7 @@ fn past(c: &Connection, acct: &str, me: &Me, chat: &str, address: &str, w: &wa::
                 if matches!(amend(c, acct, me, chat, "", true, Said::Revoke { id: id.clone() })?, Amended::Yes) {
                     return Ok(());
                 }
-                if is_gone(c, acct, chat, &id, at * 1000)? {
+                if is_gone(c, acct, chat, &canon(c, acct, &sender)?, &id, at * 1000)? {
                     return Ok(());
                 }
                 let (who, at) = (canon(c, acct, &sender)?, moment(c, acct, chat, at)?);
@@ -478,7 +478,7 @@ impl Store {
             let Some(address) = bare(&m.chat) else { return Ok(None) };
             let (chat, author) = (canon(&tx, acct, &address)?, if m.from_me { me.pn.clone() } else { bare(&m.sender).unwrap_or_else(|| m.sender.clone()) });
             let who = canon(&tx, acct, &author)?;
-            if is_gone(&tx, acct, &chat, &m.id, m.at * 1000)? {
+            if is_gone(&tx, acct, &chat, &who, &m.id, m.at * 1000)? {
                 return Ok(None);
             }
             list(&tx, acct, &chat, &address)?;

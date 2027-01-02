@@ -29,8 +29,12 @@ export async function startChatBridge({ server, signal, whatsapp, code }: { serv
   let proc: ChildProcess;
   const bridge = {
     log: () => output,
-    /** Everything in its folder, as bytes: for the plaintext canary. Not SQLite's lock table, which Windows keeps to itself. */
-    bytes: () => Buffer.concat(readdirSync(dir).map((f) => join(dir, f)).filter((f) => !f.endsWith("-shm") && statSync(f).isFile()).map((f) => readFileSync(f))),
+    /**
+     * Everything in its folder, as bytes: for the plaintext canary. Not SQLite's lock table, which Windows keeps to itself.
+     * And not the file of the program for WhatsApp: what encrypts that is only in the real build, and tested there
+     * (`nothing_in_the_programs_file_can_be_read_without_the_key` in bridge/whatsapp/src/main.rs).
+     */
+    bytes: () => Buffer.concat(readdirSync(dir).filter((f) => !f.startsWith("whatsapp-")).map((f) => join(dir, f)).filter((f) => !f.endsWith("-shm") && statSync(f).isFile()).map((f) => readFileSync(f))),
     start(pairing = code) {
       proc = spawn(EXE, { env: { ...process.env, SERVER: server.bridgeUrl, PAIRING_CODE: pairing, DATA_DIR: dir, HELPER: `tcp:${signal.addr}`, WHATSAPP_HELPER: WHATSAPP, PEETMAIL_WHATSAPP_URL: whatsapp.url }, stdio: ["ignore", "pipe", "pipe"] });
       proc.stderr?.on("data", (d) => (output += d));

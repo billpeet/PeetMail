@@ -135,7 +135,7 @@ it("WhatsApp and Signal go through one bridge, and a WhatsApp that's had enough 
   await a.keyboard.press("Escape");
   const w = await openWindow(app);
   await link(w, phone);
-  await w.getByTestId("chat-connect-signal").click();
+  await w.getByTestId("chat-link-signal").click();
   await w.getByTestId("chat-link-start").click();
   await signal.asked("link");
   signal.code();
@@ -146,7 +146,7 @@ it("WhatsApp and Signal go through one bridge, and a WhatsApp that's had enough 
 
   await bridge.stop();
   await expect(w.getByTestId("chat-live-problem").first()).toContainText("isn't connected", { timeout: 15_000 });
-  bridge.start();
+  await phone.reconnect(() => bridge.start());
   await live(w);
   await phone.receive(ROSA, "Back?");
   await expect(chatRow(w, ROSA)).toContainText("Back?");
@@ -160,7 +160,7 @@ it("WhatsApp and Signal go through one bridge, and a WhatsApp that's had enough 
   await open(w, ROSA);
   await send(w, "Anybody?");
   await expect(bubble(w, "Anybody?")).toHaveAttribute("data-state", "failed");
-  await w.getByTestId("chat-reconnect").click();
+  await phone.reconnect(() => w.getByTestId("chat-reconnect").click());
   await live(w);
   await expect(w.getByTestId("chat-live-problem")).toHaveCount(0);
   await bubble(w, "Anybody?").getByTestId("chat-retry").click();
@@ -212,13 +212,22 @@ it.describe("a PC that's linked to WhatsApp itself", () => {
     // The bridge doesn't have that phone yet: it's linked first, and then this PC goes over.
     await use(w);
     await expect(w.getByTestId("chat-link-shared")).toBeVisible();
-    await scan(w, phone);
+    // WhatsApp doesn't confirm that it let go of this PC. It goes on as it was, on a new connection.
+    direct.fail = /unlink/;
+    await direct.reconnect(() => scan(w, phone));
+    await expect(w.getByTestId("chat-toast")).toContainText("still linked itself", { timeout: 20_000 });
+    await expect(w.getByTestId("chat-account-bridged")).toHaveCount(0);
+    direct.fail = null;
+    await live(w);
+    await direct.receive(ROSA, "And this");
+    await expect(chatRow(w, ROSA)).toContainText("And this");
+    await use(w);
     await expect(w.getByTestId("chat-account-bridged")).toHaveText("via chat bridge", { timeout: 20_000 });
     await live(w);
     expect(direct.of("unlink")).toHaveLength(1);
     await expect(w.locator("[data-testid=chat-account][data-account-id^=whatsapp]")).toHaveCount(1);
     await open(w, ROSA);
-    for (const text of ["See you at noon", "Only this PC has this"]) await expect(bubble(w, text)).toHaveCount(1);
+    for (const text of ["See you at noon", "Only this PC has this", "And this"]) await expect(bubble(w, text)).toHaveCount(1);
     await phone.receive(ROSA, "From the bridge");
     await expect(bubble(w, "From the bridge")).toHaveCount(1);
     await send(w, "Through it");

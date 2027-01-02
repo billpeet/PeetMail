@@ -134,7 +134,7 @@ impl Wire {
             }),
             Self::Bridge(p) => p,
         };
-        match ask(pipe, &Op::Download { file: Wanted { message: m.clone(), id: id.into() } }).await {
+        match ask(pipe, &Op::Download { file: Wanted::new(m, id) }).await {
             Ok(v) => Ok(Some(STANDARD.decode(v["data"].as_str().unwrap_or_default()).map_err(|_| AppError::Other("That file came through damaged. Try again.".into()))?)),
             Err(code) if code == code::GONE => Ok(None),
             Err(code) => said("downloading", Err(code)),

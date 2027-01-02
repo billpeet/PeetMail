@@ -28,17 +28,19 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// For a log: numbers can be somebody's.
+/// For a log: no numbers, which can be somebody's, and no ids of messages.
 pub fn without_numbers(text: &str) -> String {
     let mut out = String::new();
-    let mut digits = String::new();
+    let mut word = String::new();
     for c in text.chars().chain(['\0']) {
-        if c.is_ascii_digit() {
-            digits.push(c);
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
             continue;
         }
-        out.push_str(if digits.len() > 4 { "#" } else { &digits });
-        digits.clear();
+        let digits = word.chars().filter(char::is_ascii_digit).count();
+        let longest = word.split(|c: char| !c.is_ascii_digit()).map(str::len).max().unwrap_or(0);
+        out.push_str(if longest > 4 || (word.len() >= 12 && digits > 0) { "#" } else { &word });
+        word.clear();
         if c != '\0' {
             out.push(c);
         }
@@ -51,8 +53,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_goes_in_a_log_has_no_numbers_of_peoples() {
+    fn what_goes_in_a_log_names_nobody_and_no_message() {
         assert_eq!(without_numbers("61400000001@s.whatsapp.net: 404 (61400000001)"), "#@s.whatsapp.net: 404 (#)");
+        assert_eq!(without_numbers("[msg:3EB0A1B2C3D4E5F60718] try 2 of sha256, AC1F"), "[msg:#] try 2 of sha256, AC1F");
         assert_eq!(without_numbers("503"), "503");
     }
 }

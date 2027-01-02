@@ -30,7 +30,7 @@ use parse::{Me, PICTURE};
 use wire::Wire;
 
 use super::bridge;
-use super::bridge::db::{About, Named};
+use super::bridge::db::{About, From, Named};
 use super::kept::Linked;
 use super::live::{self, Phase};
 use super::model::{Chat, Edited, Image, Message, Outgoing, Person};
@@ -130,16 +130,25 @@ pub async fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
 /// The message that something the chat bridge wrote down is about. None for what names it and
 /// holds none of it.
 pub fn about(v: &Value) -> Option<About> {
-    let named = |chat: &str, id: String, itself| Some(About { of: Named::In { chat: parse::bare(chat)?, id }, itself });
+    let named = |chat: &str, from: From, id: String, itself| Some(About { of: Named::In { chat: parse::bare(chat)?, from, id }, itself });
+    let them = |who: &str| parse::bare(who).map_or(From::Unsaid, From::Them);
     match serde_json::from_value::<Event>(v.clone()).ok()? {
-        Event::Message { message: m } => match parse::read(&m.message, "", &Me::default()) {
-            parse::Said::Content(_) => named(&m.chat, m.id, true),
-            parse::Said::Edit { id, .. } | parse::Said::React { id, .. } => named(&m.chat, id, false),
-            _ => None,
-        },
+        Event::Message { message: m } => {
+            let from = if m.from_me { From::Me } else { them(&m.sender) };
+            match parse::read(&m.message, "", &Me::default()) {
+                parse::Said::Content(_) => named(&m.chat, from, m.id, true),
+                // Only whoever wrote it can change it.
+                parse::Said::Edit { id, .. } => named(&m.chat, from, id, false),
+                parse::Said::React { id, .. } => named(&m.chat, From::Unsaid, id, false),
+                _ => None,
+            }
+        }
         Event::Past { past, .. } => {
             let m = past.messages.into_iter().next().filter(|m| m.message.message.is_set())?;
-            named(&m.chat, m.id, true)
+            let key = m.message.key.as_option()?;
+            let who = key.participant.as_deref().or(m.message.participant.as_deref()).filter(|p| !p.is_empty()).unwrap_or(&m.chat);
+            let from = if key.from_me == Some(true) { From::Me } else { them(who) };
+            named(&m.chat, from, m.id, true)
         }
         _ => None,
     }

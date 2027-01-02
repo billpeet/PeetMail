@@ -19,13 +19,14 @@ use base64::engine::general_purpose::STANDARD;
 use peetmail_whatsapp::device::{Device, Groups, Host, PartKey};
 use peetmail_whatsapp::ids::{now, without_numbers};
 use peetmail_whatsapp::line::{Line, code};
-use peetmail_whatsapp::say::{Event, Got, Incoming, Op, Past, Span, changed, reacted, sent};
+use peetmail_whatsapp::say::{Event, Got, Incoming, Op, Span, changed, reacted, sent};
 use peetmail_whatsapp::whatsapp_rust::async_trait;
 use peetmail_whatsapp::Fault;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use rusqlite::OptionalExtension;
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const PROTOCOL: u32 = 1;
 /// Bigger files don't go through the chat bridge.
@@ -35,8 +36,6 @@ const AGAIN: Duration = Duration::from_secs(3);
 /// A phone names every contact by itself. They go on together.
 const TOGETHER: Duration = Duration::from_millis(300);
 const PEOPLE: usize = 200;
-/// Messages of a chat's history in one line.
-const PART: usize = 200;
 /// For saying goodbye to WhatsApp.
 const GOODBYE: Duration = Duration::from_secs(4);
 
@@ -83,22 +82,29 @@ struct Program {
     opened: OnceLock<Opened>,
     device: OnceLock<Arc<Device>>,
     groups: Groups,
-    /// What happened and has to be kept, though WhatsApp doesn't wait for that (`pass_on`).
-    later: mpsc::UnboundedSender<Event>,
+    /// There's something for the bridge that WhatsApp doesn't wait for (`pass_on`).
+    later: Notify,
     /// The bridge has whose phone it is.
     known: AtomicBool,
-    /// WhatsApp is being asked to let go of this device, and whether it has.
+    /// WhatsApp is being asked to let go of this device.
     leaving: AtomicBool,
-    left: AtomicBool,
 }
 
 /// The program's file.
 struct Opened {
     with: Open,
     linked: bool,
-    /// Announced parts of the history, in a table of ours beside the library's.
-    parts: Mutex<rusqlite::Connection>,
+    /// Tables of ours beside the library's: parts of the history that were announced, what the bridge
+    /// hasn't heard yet, and why this has to stay away.
+    db: Mutex<rusqlite::Connection>,
 }
+
+const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS peetmail_parts (
+      chat TEXT NOT NULL, sender TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL,
+      tries INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, sender, id));
+    CREATE TABLE IF NOT EXISTS peetmail_later (n INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS peetmail_refused (event TEXT NOT NULL);";
 
 async fn kept(answer: oneshot::Receiver<bool>) -> Result<(), Fault> {
     if answer.await.unwrap_or(false) { Ok(()) } else { Err("it couldn't be kept".into()) }
@@ -130,45 +136,53 @@ impl Program {
 
     /// Tells the bridge what was done on the phone, one thing after another, until it has each. It
     /// may not be able to store anything for hours, and what WhatsApp says meanwhile of how it's
-    /// going mustn't wait for that.
-    async fn pass_on(&self, mut later: mpsc::UnboundedReceiver<Event>) {
-        let mut next = None;
+    /// going mustn't wait for that. WhatsApp won't say any of it again, so until then it's kept here.
+    async fn pass_on(&self) {
         loop {
-            let Some(mut event) = (match next.take() {
-                Some(event) => Some(event),
-                None => later.recv().await,
-            }) else {
-                return;
-            };
-            if let Event::People { people } = &mut event {
+            let waiting = self.waiting_for_bridge().unwrap_or_else(|e| {
+                log::error!("what's waiting for the bridge can't be read: {e}");
+                None
+            });
+            let Some((last, event)) = waiting else {
+                // Whatever comes right after it goes along.
+                self.later.notified().await;
                 tokio::time::sleep(TOGETHER).await;
-                while people.len() < PEOPLE
-                    && let Ok(event) = later.try_recv()
-                {
-                    match event {
-                        Event::People { people: more } => people.extend(more),
-                        other => {
-                            next = Some(other);
-                            break;
-                        }
-                    }
-                }
+                continue;
+            };
+            if self.tell(&event).await.is_err() {
+                tokio::time::sleep(AGAIN).await;
+                continue;
             }
-            while self.tell(&event).await.is_err() {
+            if let Err(e) = self.db().and_then(|c| Ok(c.execute("DELETE FROM peetmail_later WHERE n <= ?1", [last])?)) {
+                log::error!("what the bridge has heard can't be let go of: {e}");
                 tokio::time::sleep(AGAIN).await;
             }
         }
     }
 
-    fn parts(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, Fault> {
-        Ok(locked(&self.opened.get().ok_or("nothing is open")?.parts))
+    /// The next thing the bridge hasn't heard, and how far that goes: names are put together.
+    fn waiting_for_bridge(&self) -> Result<Option<(i64, Event)>, Fault> {
+        let c = self.db()?;
+        let mut q = c.prepare_cached("SELECT n, event FROM peetmail_later ORDER BY n LIMIT ?1")?;
+        let rows = q.query_map([PEOPLE as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut all = None;
+        for row in rows {
+            let (n, text) = row?;
+            let event: Event = serde_json::from_str(&text)?;
+            all = match (all, event) {
+                (None, event) => Some((n, event)),
+                (Some((_, Event::People { people: mut so_far })), Event::People { people }) => {
+                    so_far.extend(people);
+                    Some((n, Event::People { people: so_far }))
+                }
+                (so_far, _) => return Ok(so_far),
+            };
+        }
+        Ok(all)
     }
 
-    fn unfinished(&self) -> Result<Vec<(PartKey, Vec<u8>)>, Fault> {
-        let c = self.parts()?;
-        let mut q = c.prepare("SELECT chat, sender, id, data FROM peetmail_parts ORDER BY rowid")?;
-        let rows = q.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+    fn db(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, Fault> {
+        Ok(locked(&self.opened.get().ok_or("nothing is open")?.db))
     }
 
     fn line(&self) -> Result<&Line, String> {
@@ -210,7 +224,7 @@ impl Program {
                 return Ok(json!({ "linked": linked }));
             }
             "link" | "connect" => {
-                self.start(op == "connect").await.map_err(|e| other("starting", e))?;
+                self.start(op == "connect", v["again"] == true).await.map_err(|e| other("starting", e))?;
                 return Ok(Value::Null);
             }
             _ => {}
@@ -218,7 +232,7 @@ impl Program {
         let what: Op = serde_json::from_value(v).map_err(|e| other("something wasn't understood", fault(e)))?;
         let line = self.line()?;
         if let Op::Download { file } = &what {
-            let data = line.download(&file.message, &file.id, MAX_FILE).await?.ok_or(code::GONE)?;
+            let data = line.download(&file.message().ok_or("other")?, &file.id, MAX_FILE).await?.ok_or(code::GONE)?;
             return Ok(json!({ "data": STANDARD.encode(data) }));
         }
         let got = self.did(line, what).await?;
@@ -270,7 +284,7 @@ impl Program {
             }
             Op::Unlink => {
                 self.leaving.store(true, Ordering::SeqCst);
-                if !line.unlink().await && !self.left.load(Ordering::SeqCst) {
+                if !line.unlink().await {
                     return Err(code::UNCONFIRMED.into());
                 }
                 Got::default()
@@ -289,23 +303,31 @@ impl Program {
             return Err("that's no key".into());
         }
         let linked = file::linked(&with.path, &with.key).await?;
-        let parts = file::connect(&with.path, &with.key)?;
-        parts.execute_batch(
-            "CREATE TABLE IF NOT EXISTS peetmail_parts (
-               chat TEXT NOT NULL, sender TEXT NOT NULL, id TEXT NOT NULL, data BLOB NOT NULL,
-               tries INTEGER NOT NULL DEFAULT 0, UNIQUE (chat, sender, id));",
-        )?;
-        self.opened.set(Opened { with, linked, parts: Mutex::new(parts) }).map_err(|_| "it's open already")?;
+        let db = file::connect(&with.path, &with.key)?;
+        db.execute_batch(TABLES)?;
+        self.opened.set(Opened { with, linked, db: Mutex::new(db) }).map_err(|_| "it's open already")?;
         Ok(linked)
     }
 
-    async fn start(self: &Arc<Self>, connect: bool) -> Result<(), Fault> {
+    /// `again`: the user wants it to, whatever WhatsApp said last.
+    async fn start(self: &Arc<Self>, connect: bool, again: bool) -> Result<(), Fault> {
         let o = self.opened.get().ok_or("nothing is open")?;
         if connect != o.linked {
             return Err(if connect { "no phone is linked" } else { "a phone is linked already" }.into());
         }
+        if again {
+            self.db()?.execute("DELETE FROM peetmail_refused", [])?;
+        }
+        // The bridge may have been stopped before it got to hear this.
+        let refused: Option<String> = self.db()?.query_row("SELECT event FROM peetmail_refused LIMIT 1", [], |r| r.get(0)).optional()?;
+        if let Some(event) = refused {
+            self.say(&serde_json::from_str(&event)?);
+            return Ok(());
+        }
+        let passing = self.clone();
+        tokio::spawn(async move { passing.pass_on().await });
         let me: Arc<dyn Host> = self.clone();
-        let device = file::device(o, self.unfinished()?, Arc::downgrade(&me)).await?;
+        let device = file::device(o, Arc::downgrade(&me)).await?;
         self.known.store(o.linked, Ordering::SeqCst);
         self.device.set(device.clone()).map_err(|_| "it has been started already")?;
         device.start();
@@ -317,46 +339,38 @@ impl Program {
 impl Host for Program {
     async fn hear(&self, event: Event) -> Result<(), Fault> {
         if event.lasts() {
-            return self.later.send(event).map_err(fault);
-        }
-        if event == Event::LoggedOut && self.leaving.load(Ordering::SeqCst) {
-            // That was asked for, and the answer says so.
-            self.left.store(true, Ordering::SeqCst);
+            self.db()?.execute("INSERT INTO peetmail_later (event) VALUES (?1)", [serde_json::to_string(&event)?])?;
+            self.later.notify_one();
             return Ok(());
         }
-        self.say(&serde_json::to_value(&event)?);
-        // The bridge ends this, when it gets to it. Until then nothing may connect again.
-        if matches!(event, Event::Refused { .. })
-            && let Some(d) = self.device.get().cloned()
-        {
-            d.end();
-            tokio::spawn(async move { d.close().await });
+        if event == Event::LoggedOut && self.leaving.load(Ordering::SeqCst) {
+            // The library says so whatever WhatsApp answered. What came of it is in the answer.
+            return Ok(());
         }
+        let said = serde_json::to_value(&event)?;
+        if matches!(event, Event::Refused { .. }) {
+            // The bridge ends this when it gets to it, which may take until the sync server is back.
+            // Until then nothing may connect again, and not after a restart either.
+            if let Err(e) = self.db().and_then(|c| Ok(c.execute("INSERT INTO peetmail_refused (event) VALUES (?1)", [said.to_string()])?)) {
+                log::error!("that it has to stay away couldn't be written down: {e}");
+            }
+            if let Some(d) = self.device.get().cloned() {
+                d.end();
+                tokio::spawn(async move { d.close().await });
+            }
+        }
+        self.say(&said);
         Ok(())
     }
 
     async fn keep(&self, event: Event) -> Result<(), Fault> {
-        match event {
-            Event::Past { mut past, .. } => {
-                // What goes for the whole chat comes last.
-                while past.messages.len() > PART {
-                    let rest = past.messages.split_off(PART);
-                    let messages = std::mem::replace(&mut past.messages, rest);
-                    let part = Past { chat: past.chat.clone(), messages, ..Past::default() };
-                    self.tell(&Event::Past { past: Box::new(part), more: true }).await?;
-                }
-                self.tell(&Event::Past { past, more: false }).await
-            }
-            event => {
-                self.tell(&event).await?;
-                if matches!(event, Event::Linked { .. }) {
-                    self.known.store(true, Ordering::SeqCst);
-                    #[cfg(debug_assertions)]
-                    self.parts()?.execute_batch("CREATE TABLE IF NOT EXISTS peetmail_linked (yes)")?;
-                }
-                Ok(())
-            }
+        self.tell(&event).await?;
+        if matches!(event, Event::Linked { .. }) {
+            self.known.store(true, Ordering::SeqCst);
+            #[cfg(debug_assertions)]
+            self.db()?.execute_batch("CREATE TABLE IF NOT EXISTS peetmail_linked (yes)")?;
         }
+        Ok(())
     }
 
     async fn arrived(&self, messages: Vec<Incoming>) -> Result<(), Fault> {
@@ -370,20 +384,29 @@ impl Host for Program {
     }
 
     async fn part(&self, k: PartKey, data: Vec<u8>) -> Result<(), Fault> {
-        self.parts()?.execute("INSERT OR REPLACE INTO peetmail_parts (chat, sender, id, data) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![k.0, k.1, k.2, data])?;
+        self.db()?.execute("INSERT OR REPLACE INTO peetmail_parts (chat, sender, id, data) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![k.0, k.1, k.2, data])?;
         Ok(())
     }
 
     async fn part_done(&self, k: PartKey) -> Result<(), Fault> {
-        self.parts()?.execute("DELETE FROM peetmail_parts WHERE chat = ?1 AND sender = ?2 AND id = ?3", [k.0, k.1, k.2])?;
+        self.db()?.execute("DELETE FROM peetmail_parts WHERE chat = ?1 AND sender = ?2 AND id = ?3", [k.0, k.1, k.2])?;
         Ok(())
     }
 
+    async fn unfinished(&self) -> Result<Vec<(PartKey, Vec<u8>)>, Fault> {
+        let c = self.db()?;
+        let mut q = c.prepare("SELECT chat, sender, id, data FROM peetmail_parts ORDER BY rowid")?;
+        let rows = q.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     async fn part_tried(&self, k: PartKey) -> Result<bool, Fault> {
-        let c = self.parts()?;
+        // The bridge runs for weeks, and its server may be out of room for days.
+        const MOST: u32 = 100;
+        let c = self.db()?;
         // Counted first, in case it's what brings this down.
         c.execute("UPDATE peetmail_parts SET tries = tries + 1 WHERE chat = ?1 AND sender = ?2 AND id = ?3", [&k.0, &k.1, &k.2])?;
-        Ok(c.execute("DELETE FROM peetmail_parts WHERE chat = ?1 AND sender = ?2 AND id = ?3 AND tries > 10", [&k.0, &k.1, &k.2])? == 0)
+        Ok(c.execute("DELETE FROM peetmail_parts WHERE chat = ?1 AND sender = ?2 AND id = ?3 AND tries > ?4", rusqlite::params![k.0, k.1, k.2, MOST])? == 0)
     }
 }
 
@@ -446,13 +469,13 @@ mod file {
         Ok(store.exists().await? && store.load().await?.is_some_and(|d| d.pn.is_some()))
     }
 
-    pub async fn device(o: &Opened, unfinished: Vec<(PartKey, Vec<u8>)>, host: Weak<dyn Host>) -> Result<Arc<Device>, Fault> {
+    pub async fn device(o: &Opened, host: Weak<dyn Host>) -> Result<Arc<Device>, Fault> {
         #[cfg(debug_assertions)]
         if let Some(url) = stand_in() {
             let n = o.with.path.file_stem().and_then(|f| f.to_str()?.rsplit('-').next()?.parse().ok()).unwrap_or(1);
             return Ok(Device::fake(peetmail_whatsapp::fake::Phone::new(url, n), o.linked, host));
         }
-        Device::open(store(&o.with.path, &o.with.key).await?, &o.with.name, o.linked, unfinished, host).await
+        Device::open(store(&o.with.path, &o.with.key).await?, &o.with.name, o.linked, host).await
     }
 
     #[cfg(all(test, feature = "cipher"))]
@@ -503,12 +526,13 @@ async fn main() -> ExitCode {
         let _ = std::fs::remove_dir_all(dir);
         return if works { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
+    // What it says can have anything in it.
+    std::panic::set_hook(Box::new(|p| eprintln!("the program broke{}", p.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default())));
     let _ = log::set_logger(&Log);
     log::set_max_level(log::LevelFilter::Warn);
 
     let (out, mut lines) = mpsc::unbounded_channel::<String>();
-    let (later, happened) = mpsc::unbounded_channel();
-    let p = Arc::new(Program { out, waiting: Mutex::default(), last: AtomicU64::new(0), opened: OnceLock::new(), device: OnceLock::new(), groups: Groups::default(), later, known: AtomicBool::new(false), leaving: AtomicBool::new(false), left: AtomicBool::new(false) });
+    let p = Arc::new(Program { out, waiting: Mutex::default(), last: AtomicU64::new(0), opened: OnceLock::new(), device: OnceLock::new(), groups: Groups::default(), later: Notify::new(), known: AtomicBool::new(false), leaving: AtomicBool::new(false) });
     let writing = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = lines.recv().await {
@@ -518,8 +542,6 @@ async fn main() -> ExitCode {
         }
     });
     p.say(&json!({ "type": "hello", "protocol": PROTOCOL }));
-    let passing = p.clone();
-    tokio::spawn(async move { passing.pass_on(happened).await });
     let mut asked = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = asked.next_line().await {
         if writing.is_finished() {

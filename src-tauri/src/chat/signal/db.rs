@@ -89,8 +89,8 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
         let dies = Some(i64::from(said.lasts)).filter(|s| *s > 0).map(|s| s * 1000);
         // Mine run from when they're sent, others' from when they're read. The phone knows.
         let expires_at = dies.and_then(|d| if m.began > 0 { Some(m.began + d) } else { mine.then_some(m.at + d) });
-        if expires_at.is_some_and(|at| at <= crate::chat::now()) || is_gone(c, acct, &chat, &id, m.at)? {
-            note_gone(c, acct, &chat, &id)?;
+        if expires_at.is_some_and(|at| at <= crate::chat::now()) || is_gone(c, acct, &chat, "", &id, m.at)? {
+            note_gone(c, acct, &chat, "", &id)?;
             return Ok(None);
         }
         // It couldn't be read at first, and then nobody knows which chat it's in.
@@ -154,7 +154,7 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
     if m.gone {
         // The phone has it as deleted: so it is, whatever's here.
         let id = named(c, acct, &from, m.at)?;
-        if matches!(amend(c, acct, me, &chat, &id, "", true, None)?, Amended::Yes) || is_gone(c, acct, &chat, &id, m.at)? {
+        if matches!(amend(c, acct, me, &chat, &id, "", true, None)?, Amended::Yes) || is_gone(c, acct, &chat, "", &id, m.at)? {
             return Ok(Some(chat));
         }
         list(c, acct, &chat, &chat)?;
@@ -162,7 +162,7 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
         insert(c, acct, &Row { chat: &chat, message: &message, at: m.at, who: Some((&from, &m.from)), raw: Some(&[]), expires_at: None, lasts: None })?;
         return Ok(Some(chat));
     }
-    if is_gone(c, acct, &chat, &id, m.at)? {
+    if is_gone(c, acct, &chat, "", &id, m.at)? {
         return Ok(None);
     }
     let who = token(&from);
@@ -504,7 +504,7 @@ impl Store {
             let tx = begin(c, acct)?;
             let id = id_of(&t.from, t.at);
             let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND id = ?2)", [acct, &id], |r| r.get(0))?;
-            if known || t.from == me || is_gone(&tx, acct, &t.from, &id, t.at)? {
+            if known || t.from == me || is_gone(&tx, acct, &t.from, "", &id, t.at)? {
                 return Ok(None);
             }
             list(&tx, acct, &t.from, &t.from)?;

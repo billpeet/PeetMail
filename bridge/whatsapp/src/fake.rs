@@ -3,6 +3,7 @@
 //! Everything between that and the window is the real thing, with a chat bridge or without.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ pub struct Phone {
     session: i64,
     http: reqwest::Client,
     me: Arc<Mutex<Option<Me>>>,
+    /// Like the library, it's of no use after it was asked to unlink, whatever came of that.
+    done: Arc<AtomicBool>,
 }
 
 #[derive(Deserialize)]
@@ -179,7 +182,7 @@ fn history(progress: Option<u32>, chats: Vec<Past>, push_names: HashMap<String, 
 impl Phone {
     /// `url`: where the harness is. `session`: tells one time a phone is linked from another.
     pub fn new(url: String, session: i64) -> Self {
-        Self { url, session, http: reqwest::Client::new(), me: Arc::default() }
+        Self { url, session, http: reqwest::Client::new(), me: Arc::default(), done: Arc::default() }
     }
 
     pub fn me(&self) -> Option<Me> {
@@ -191,7 +194,7 @@ impl Phone {
     /// once this one is stored: that's how it knows.
     pub(crate) async fn run(self, d: Arc<Device>) {
         let mut after = 0;
-        while !d.is_over() {
+        while !d.is_over() && !self.done.load(Ordering::SeqCst) {
             let got = self.http.get(format!("{}/events?session={}&after={after}", self.url, self.session)).send().await;
             let events = match got {
                 Ok(r) => r.json::<Vec<Happening>>().await.unwrap_or_else(|e| {
@@ -218,6 +221,9 @@ impl Phone {
     async fn ask(&self, op: &str, mut what: Value) -> Result<Value> {
         what["op"] = op.into();
         what["session"] = self.session.into();
+        if self.done.load(Ordering::SeqCst) {
+            return Err(code::FAILED.into());
+        }
         let failed = |_| code::FAILED.to_string();
         let r = self.http.post(format!("{}/call", self.url)).json(&what).send().await.map_err(failed)?;
         if !r.status().is_success() {
@@ -228,6 +234,12 @@ impl Phone {
 
     pub async fn call(&self, op: &str, what: Value) -> Result<()> {
         self.ask(op, what).await.map(|_| ())
+    }
+
+    pub async fn unlink(&self) -> bool {
+        let confirmed = self.call("unlink", json!({})).await.is_ok();
+        self.done.store(true, Ordering::SeqCst);
+        confirmed
     }
 
     /// What the server says to something that was sent. The harness can have it refuse.

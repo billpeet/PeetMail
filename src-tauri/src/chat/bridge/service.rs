@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use super::db::{About, Named};
+use super::db::{About, From, Named};
 use crate::chat::kept::Linked;
 use crate::chat::provider::{AccountId, Provider};
 use crate::chat::{signal, whatsapp};
@@ -129,7 +129,7 @@ pub fn about(p: Provider, v: &Value) -> Option<About> {
 /// And the one a stored picture goes with.
 pub fn about_picture(p: Provider, chat: &str, message: &str) -> Option<About> {
     let of = if p == Provider::WhatsApp {
-        Named::In { chat: chat.into(), id: message.into() }
+        Named::In { chat: chat.into(), from: From::Unsaid, id: message.into() }
     } else {
         let (from, at) = signal::parse::target(message)?;
         Named::By { from, at }

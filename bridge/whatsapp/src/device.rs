@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use whatsapp_rust::bot::{Bot, BotHandle};
 use whatsapp_rust::types::events::{DecryptFailMode, Event as Said, GroupUpdate, InboundMessage, UnavailableType};
 use whatsapp_rust::wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
@@ -30,6 +31,10 @@ const EVENTS: usize = 65_536;
 const MAX_HISTORY: u64 = 1 << 30;
 /// A phone can stop short of 100%.
 const STOPPED_SHORT: Duration = Duration::from_secs(120);
+/// Between tries to get a part of the history that didn't come in.
+const PART_AGAIN: Duration = Duration::from_secs(3600);
+/// One that was announced this recently is still on its way.
+const ON_ITS_WAY: Duration = Duration::from_secs(1800);
 
 /// What tells one part of the history from another: chat, sender and id of its announcement.
 pub type PartKey = (String, String, String);
@@ -54,6 +59,8 @@ pub trait Host: Send + Sync + 'static {
     /// Ok once it's kept.
     async fn part(&self, key: PartKey, announcement: Vec<u8>) -> Result<(), Fault>;
     async fn part_done(&self, key: PartKey) -> Result<(), Fault>;
+    /// Those that were announced and aren't in.
+    async fn unfinished(&self) -> Result<Vec<(PartKey, Vec<u8>)>, Fault>;
     /// One is about to be tried again. False when that's been done often enough: it's given up.
     async fn part_tried(&self, key: PartKey) -> Result<bool, Fault>;
 }
@@ -68,8 +75,10 @@ pub struct Device {
     running: Mutex<Option<BotHandle>>,
     /// Counts parts of the history.
     parts: AtomicU64,
-    /// Those from an earlier run that never got in.
-    unfinished: Mutex<Vec<(PartKey, Vec<u8>)>>,
+    /// When those were announced, or tried again, that were in this run.
+    announced: Mutex<HashMap<PartKey, Instant>>,
+    /// Connected again: what's missing can be fetched now.
+    fetch: Arc<Notify>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,7 +112,9 @@ fn part_key(k: &HistorySyncKey) -> PartKey {
 #[async_trait]
 impl HistorySyncDurabilityHook for Keeper {
     async fn on_notification(&self, key: &HistorySyncKey, _: &HistorySyncMetadata<'_>, notification: &[u8]) -> Result<(), Fault> {
-        self.device()?.host()?.part(part_key(key), notification.to_vec()).await
+        let d = self.device()?;
+        locked(&d.announced).insert(part_key(key), Instant::now());
+        d.host()?.part(part_key(key), notification.to_vec()).await
     }
 
     async fn on_compressed_chunk(&self, key: &HistorySyncKey, _: &HistorySyncMetadata<'_>, compressed: &[u8]) -> Result<(), Fault> {
@@ -113,7 +124,9 @@ impl HistorySyncDurabilityHook for Keeper {
         let raw = whatsapp_rust::wacore_binary::zlib_pool::decompress_zlib_pooled(compressed, MAX_HISTORY)?;
         let history = whatsapp_rust::waproto::codec::history_sync_decode(&raw[..])?;
         drop(raw);
-        d.history(history).await?;
+        let kept = d.history(history).await;
+        locked(&d.announced).remove(&part_key(key));
+        kept?;
         d.host()?.part_done(part_key(key)).await
     }
 }
@@ -200,7 +213,9 @@ fn told(mut h: wa::HistorySync) -> Vec<Event> {
         }
         // Most of what a phone lists has nothing in it. Then only who it is matters.
         let name = c.name.or(c.display_name);
-        let who = person(Some(c.id.clone()), c.pn_jid.or(c.lid_jid)).unwrap_or(Person { id: c.id, ..Person::default() });
+        // It can come with both, and one of them is the id itself.
+        let other = if c.id.ends_with("@lid") { c.pn_jid } else { c.lid_jid };
+        let who = person(Some(c.id.clone()), other).unwrap_or(Person { id: c.id, ..Person::default() });
         if name.is_some() || who.lid.is_some() {
             people.push(Person { saved: name, ..who });
         }
@@ -210,7 +225,7 @@ fn told(mut h: wa::HistorySync) -> Vec<Event> {
 }
 
 impl Device {
-    fn new(host: Weak<dyn Host>, known: bool, unfinished: Vec<(PartKey, Vec<u8>)>) -> Arc<Self> {
+    fn new(host: Weak<dyn Host>, known: bool) -> Arc<Self> {
         Arc::new(Self {
             host,
             line: OnceLock::new(),
@@ -219,14 +234,15 @@ impl Device {
             bot: Mutex::default(),
             running: Mutex::default(),
             parts: AtomicU64::new(0),
-            unfinished: Mutex::new(unfinished),
+            announced: Mutex::default(),
+            fetch: Arc::default(),
         })
     }
 
     /// Opens a session, without connecting yet (`start`). `known`: a phone is linked to it
-    /// already. `unfinished`: parts of the history that were announced and never came in.
-    pub async fn open(store: impl Backend + 'static, name: &str, known: bool, unfinished: Vec<(PartKey, Vec<u8>)>, host: Weak<dyn Host>) -> Result<Arc<Self>, Fault> {
-        let device = Self::new(host, known, unfinished);
+    /// already.
+    pub async fn open(store: impl Backend + 'static, name: &str, known: bool, host: Weak<dyn Host>) -> Result<Arc<Self>, Fault> {
+        let device = Self::new(host, known);
         let events = Arc::downgrade(&device);
         let keeper = Arc::new(Keeper(Arc::downgrade(&device)));
         let bot = Bot::builder()
@@ -255,7 +271,7 @@ impl Device {
     /// One that's linked to the tests' stand-in.
     #[cfg(debug_assertions)]
     pub fn fake(phone: crate::fake::Phone, known: bool, host: Weak<dyn Host>) -> Arc<Self> {
-        let device = Self::new(host, known, vec![]);
+        let device = Self::new(host, known);
         let _ = device.line.set(Line::Fake(phone));
         device
     }
@@ -272,6 +288,7 @@ impl Device {
         }
         if let Some(bot) = locked(&self.bot).take() {
             *locked(&self.running) = Some(bot.spawn());
+            tokio::spawn(fetch_parts(Arc::downgrade(self), self.fetch.clone()));
         }
     }
 
@@ -286,6 +303,7 @@ impl Device {
     /// Nothing more is heard from it.
     pub fn end(&self) {
         self.over.store(true, Ordering::SeqCst);
+        self.fetch.notify_one();
     }
 
     /// Closes the connection, writing down where it was. Not from inside what it's telling,
@@ -346,52 +364,75 @@ impl Device {
 
     pub(crate) async fn connected(self: &Arc<Self>) {
         self.mention(Event::Connected).await;
-        let Some(Line::Real(line)) = self.line.get().cloned() else { return };
-        let unfinished = std::mem::take(&mut *locked(&self.unfinished));
-        let d = self.clone();
-        tokio::spawn(async move {
+        if let Some(Line::Real(line)) = self.line.get() {
             line.anew().await;
-            for (key, data) in unfinished {
-                let Ok(host) = d.host() else { return };
-                match host.part_tried(key.clone()).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        log::error!("WhatsApp: a part of the history couldn't be fetched, and is given up");
-                        continue;
-                    }
-                    Err(e) => log::warn!("WhatsApp: {e}"),
-                }
-                let (chat, sender, id) = key.clone();
-                if let Err(e) = line.client.replay_history_sync_notification(&HistorySyncKey::new(chat, sender, id), &data).await {
-                    log::warn!("WhatsApp: a part of the history that was cut off: {}", without_numbers(&e.to_string()));
-                    // For the next time it connects.
-                    locked(&d.unfinished).push((key, data));
-                }
+        }
+        self.fetch.notify_one();
+    }
+
+    /// Fetches the parts of the history that were announced and never came in.
+    async fn fetch_missing(&self) -> Result<(), Fault> {
+        let Some(Line::Real(line)) = self.line.get() else { return Ok(()) };
+        if !line.client.is_logged_in() {
+            return Ok(());
+        }
+        let (host, now) = (self.host()?, Instant::now());
+        for (key, data) in host.unfinished().await? {
+            let coming = locked(&self.announced).get(&key).is_some_and(|at| now.duration_since(*at) < ON_ITS_WAY);
+            if coming {
+                continue;
             }
-        });
+            if !host.part_tried(key.clone()).await? {
+                log::error!("WhatsApp: a part of the history couldn't be fetched, and is given up");
+                continue;
+            }
+            locked(&self.announced).insert(key.clone(), Instant::now());
+            let (chat, sender, id) = key.clone();
+            if let Err(e) = line.client.replay_history_sync_notification(&HistorySyncKey::new(chat, sender, id), &data).await {
+                log::warn!("WhatsApp: a part of the history that was cut off: {}", without_numbers(&e.to_string()));
+                // For the next time it connects, or in an hour.
+                locked(&self.announced).remove(&key);
+            }
+        }
+        Ok(())
     }
 
     /// What a phone sends along when it's linked, a part at a time.
     pub(crate) async fn history(self: &Arc<Self>, h: wa::HistorySync) -> Result<(), Fault> {
         let part = self.parts.fetch_add(1, Ordering::SeqCst) + 1;
         let progress = h.progress;
+        let mut kept = Ok(());
         for event in told(h) {
-            self.host()?.keep(event).await.inspect_err(|_| log::error!("WhatsApp: a part of the history wasn't stored"))?;
+            kept = self.host()?.keep(event).await;
+            if kept.is_err() {
+                log::error!("WhatsApp: a part of the history wasn't stored");
+                break;
+            }
         }
-        let done = || Event::History { state: "done".into(), progress: None };
-        let Some(so_far) = progress.filter(|p| *p < 100) else {
-            self.mention(done()).await;
+        let over = progress.is_none_or(|p| p >= 100);
+        if kept.is_ok() && over {
+            self.history_over().await;
             return Ok(());
-        };
-        self.mention(Event::History { state: "fetching".into(), progress: Some(so_far) }).await;
+        }
+        self.mention(Event::History { state: "fetching".into(), progress: progress.filter(|_| !over) }).await;
         let d = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(STOPPED_SHORT).await;
             if d.parts.load(Ordering::SeqCst) == part {
-                d.mention(done()).await;
+                d.history_over().await;
             }
         });
-        Ok(())
+        kept
+    }
+
+    /// No more of it is coming for now. Whether all of it came.
+    async fn history_over(&self) {
+        let missing = match self.host() {
+            // The one that's just in is still on that list.
+            Ok(host) => host.unfinished().await.is_ok_and(|all| all.iter().any(|(k, _)| !locked(&self.announced).contains_key(k))),
+            Err(_) => return,
+        };
+        self.mention(Event::History { state: if missing { "failed" } else { "done" }.into(), progress: None }).await;
     }
 
     async fn on_event(self: Arc<Self>, event: &Said, client: &Client) {
@@ -418,12 +459,13 @@ impl Device {
             Said::Messages(batch) => {
                 let late: Vec<Incoming> = batch.iter().filter(|m| m.info.unavailable_request_id.is_some()).filter_map(incoming).collect();
                 // These aren't offered again if they can't be stored.
-                for _ in 0..3 {
-                    let Ok(host) = self.host() else { break };
-                    if late.is_empty() || host.arrived(late.clone()).await.is_ok() {
-                        break;
+                for m in late {
+                    for _ in 0..3 {
+                        if self.is_over() || self.tell(Event::message(m.clone())).await.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                     }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
             Said::ServerAck(a) if a.class.as_deref().is_none_or(|c| c == "message") => {
@@ -514,23 +556,41 @@ impl Device {
     }
 }
 
-/// Groups somebody asked about in this run, each looked up once: one after another, whoever wants
-/// to know, never a volley.
+/// Gets what's missing of the history whenever it connects, and every hour after that.
+async fn fetch_parts(device: Weak<Device>, now: Arc<Notify>) {
+    loop {
+        // No hold on the device meanwhile: it has to be able to go.
+        let _ = tokio::time::timeout(PART_AGAIN, now.notified()).await;
+        let Some(d) = device.upgrade().filter(|d| !d.is_over()) else { return };
+        if let Err(e) = d.fetch_missing().await
+            && !d.is_over()
+        {
+            log::warn!("WhatsApp: {}", without_numbers(&e.to_string()));
+        }
+    }
+}
+
+/// What's known of groups in this run. Each is looked up once: one after another, whoever wants to
+/// know, never a volley. One that couldn't be is left alone for a while.
 #[derive(Default)]
-pub struct Groups(tokio::sync::Mutex<HashMap<String, Option<crate::say::Group>>>);
+pub struct Groups(tokio::sync::Mutex<HashMap<String, Result<crate::say::Group, Instant>>>);
 
 /// Between looking up one group and the next.
 const GROUP_PAUSE: Duration = Duration::from_secs(1);
+pub const GROUP_AGAIN: Duration = Duration::from_secs(600);
 
 impl Groups {
     pub async fn get(&self, line: &Line, id: &str) -> crate::line::Result<crate::say::Group> {
         let mut all = self.0.lock().await;
-        if !all.contains_key(id) {
-            let got = line.group(id).await;
-            all.insert(id.into(), got.ok());
-            tokio::time::sleep(GROUP_PAUSE).await;
+        match all.get(id) {
+            Some(Ok(group)) => return Ok(group.clone()),
+            Some(Err(at)) if at.elapsed() < GROUP_AGAIN => return Err(crate::line::code::FAILED.into()),
+            _ => {}
         }
-        all.get(id).cloned().flatten().ok_or_else(|| crate::line::code::FAILED.into())
+        let got = line.group(id).await;
+        all.insert(id.into(), got.clone().map_err(|_| Instant::now()));
+        tokio::time::sleep(GROUP_PAUSE).await;
+        got
     }
 }
 
@@ -563,7 +623,7 @@ mod tests {
         let h = built!(wa::HistorySync {
             conversations: vec![
                 built!(wa::Conversation { id: "1@g.us".into(), messages: vec![m] }),
-                built!(wa::Conversation { id: "2@s.whatsapp.net".into(), name: Some("Sam".into()), lid_jid: Some("8@lid".into()) }),
+                built!(wa::Conversation { id: "2@s.whatsapp.net".into(), name: Some("Sam".into()), pn_jid: Some("2@s.whatsapp.net".into()), lid_jid: Some("8@lid".into()) }),
                 built!(wa::Conversation { id: "3@s.whatsapp.net".into() }),
                 built!(wa::Conversation { id: "4@s.whatsapp.net".into(), mute_end_time: Some(9) }),
                 built!(wa::Conversation { id: "status@broadcast".into() }),

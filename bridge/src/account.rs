@@ -67,6 +67,8 @@ pub struct Account {
     pub run: u64,
     pub began: Instant,
     tries: u32,
+    /// The user wants it to connect, whatever the service said last.
+    pub again: bool,
     /// When to start it again.
     pub due: Option<Instant>,
     /// When to stop it, to be started again: it only tries some things when it starts.
@@ -86,7 +88,7 @@ pub fn stored(t: &Tail) -> u64 {
 impl Account {
     pub fn new(n: u64, kept: Kept, told: Told) -> Self {
         let due = kept.stopped.is_none().then(Instant::now);
-        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, due, over: None, up: false, history: None, besides: None }
+        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, again: false, due, over: None, up: false, history: None, besides: None }
     }
 
     pub fn row(&self) -> String {
