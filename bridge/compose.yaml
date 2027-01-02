@@ -8,7 +8,8 @@
 name: peetmail-bridge
 
 services:
-  bridge:
+  # By a name of its own: in a network with other apps, that is what they find it by.
+  peetmail-bridge:
     build:
       context: ..
       dockerfile: bridge/Dockerfile
