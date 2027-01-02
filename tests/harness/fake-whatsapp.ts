@@ -18,9 +18,6 @@ export const HIDDEN = "555000111@lid";
 export const NEWCOMER = "61400000009@s.whatsapp.net";
 export const FAMILY = "120363000000000001@g.us";
 
-/** What's received is named by this: WhatsApp never uses a name twice, whichever device it's for. */
-let n = 0;
-
 /** `phone`: another stand-in for a device of the same phone, with the same history. */
 export async function startFakeWhatsApp(phone?: { history: Json }) {
   /** What happens, by session (one per time a phone is linked), in order. */
@@ -35,6 +32,7 @@ export async function startFakeWhatsApp(phone?: { history: Json }) {
   const tried: WaCall[] = [];
   let fail: RegExp | null = null;
   let refuse: ((c: WaCall) => string | null) | null = null;
+  let n = 0;
 
   const answer = (c: WaCall): Json => {
     if (c.op === "group") return { subject: c.id === FAMILY ? "Family" : `Group ${c.id.slice(-6, -5)}`, people: [ME, ROSA, TOM] };
@@ -119,7 +117,7 @@ export async function startFakeWhatsApp(phone?: { history: Json }) {
     },
     /** Someone writes. */
     async receive(chat: string, text: string, more: Partial<WaMessage> = {}): Promise<string> {
-      const id = more.id ?? `IN${++n}`;
+      const id = more.id ?? `${phone ? "OWN" : "IN"}${++n}`;
       await fake.happen({ type: "messages", messages: [{ chat, id, at: Math.floor(Date.now() / 1000), text, ...more }] });
       return id;
     },

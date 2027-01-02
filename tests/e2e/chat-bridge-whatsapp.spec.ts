@@ -156,7 +156,7 @@ it("WhatsApp and Signal go through one bridge, and a WhatsApp that's had enough 
   await snap(w, testInfo, "bridge-whatsapp-banned");
   await bridge.stop();
   bridge.start();
-  await expect(w.getByTestId("chat-live-problem")).toContainText("restricted your number until", { timeout: 15_000 });
+  await expect(w.getByTestId("chat-live-problem").filter({ hasText: "restricted your number until" })).toHaveCount(1, { timeout: 15_000 });
   await open(w, ROSA);
   await send(w, "Anybody?");
   await expect(bubble(w, "Anybody?")).toHaveAttribute("data-state", "failed");
