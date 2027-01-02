@@ -31,7 +31,10 @@
             >
               <span class={["size-2 shrink-0 rounded-full", hidden ? "border border-ink-500" : chat.dotOf(a.id)]}></span>
               <span class={["shrink-0 font-medium", hidden ? "line-through" : "text-ink-300"]}>{service}</span>
-              <span class={["min-w-0 flex-1 truncate", hidden && "line-through"]}>{a.name}</span>
+              <span class="min-w-0 flex-1">
+                <span class={["block truncate", hidden && "line-through"]}>{a.name}</span>
+                {#if a.bridged}<span data-testid="chat-account-bridged" class="block truncate text-[11px] text-ink-500">via chat bridge</span>{/if}
+              </span>
               {#if hidden && chat.feeds[a.id]?.live.state === "problem"}<span title={chat.feeds[a.id].live.detail ?? undefined} class="text-warning"><TriangleAlert size={13} aria-label="Needs attention" /></span>{/if}
               {#if several && chat.unread[a.id]}<span data-testid="chat-account-unread" class={["rounded-full px-1.5 text-[11px] leading-4 font-semibold", hidden ? "bg-accent text-chrome" : "bg-ink-800 text-ink-300"]}>{chat.unread[a.id]}</span>{/if}
             </button>

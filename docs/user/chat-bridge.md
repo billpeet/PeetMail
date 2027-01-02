@@ -19,7 +19,7 @@ You need a sync server that's up to date, and [settings sync](sync.md) turned on
 2. Put the code in the bridge's settings as `PAIRING_CODE`, and start it. Settings says when it's connected. The code is worthless after that, and can stay where it is.
 3. In the chat window, choose **Link Signal**, and scan the code with your phone. If you let your phone transfer your messages, all your PCs get them.
 
-Your other PCs need nothing but settings sync. Your chats show up there by themselves, older messages included.
+Your other PCs need nothing but settings sync. Your chats show up there by themselves, older messages included. At the bottom of the chat list, **via chat bridge** under your number says that a PC gets them from the bridge.
 
 **If a PC is already linked itself,** it stays that way. To move it over, unlink it there with the unplug button beside your number, and keep its messages. It goes on through the bridge, with the messages it had. Until then the same phone is linked twice, which does no harm.
 
