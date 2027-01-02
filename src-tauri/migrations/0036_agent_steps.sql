@@ -12,7 +12,8 @@ CREATE TABLE agent_steps (
 CREATE TABLE agent_step_parts (
   id         INTEGER PRIMARY KEY,
   step_id    INTEGER NOT NULL REFERENCES agent_steps (id) ON DELETE CASCADE,
-  account_id INTEGER NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
+  -- None: a phone's chats, whose account isn't one of these.
+  account_id INTEGER REFERENCES accounts (id) ON DELETE CASCADE,
   -- JSON: what undoes it.
   part       TEXT NOT NULL,
   -- It had changed since, so undoing the step left it alone.
