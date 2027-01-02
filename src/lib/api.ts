@@ -101,7 +101,14 @@ export type MessageRow = {
   messageType: string;
   /** meetingRequest | meetingCancelled | meetingAccepted | meetingTenativelyAccepted (Graph's spelling) | meetingDeclined */
   meetingMessageType: string | null;
+  /** The one of its conversation that R, A and F answer unless you're on another. */
+  answerThis: boolean;
+  /** What each way of answering it starts with. */
+  reply: AnswerStart;
+  replyAll: AnswerStart;
+  forward: AnswerStart;
 };
+export type AnswerStart = { to: string; cc: string; subject: string };
 
 /**
  * `moveToInbox`: archived or deleted mail back to the inbox (e in Done, # in Trash).

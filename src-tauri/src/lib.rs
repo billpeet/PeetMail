@@ -37,6 +37,7 @@ mod mail;
 mod mail_folders;
 mod meeting_links;
 mod notify;
+mod ops;
 mod out_of_office;
 mod outbox;
 mod people;
