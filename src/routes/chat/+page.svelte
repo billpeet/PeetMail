@@ -57,6 +57,7 @@
       listen<LiveChange>("chat-live", (e) => chat.arrived(e.payload)),
       listen<LiveStatus & { accountId: AccountId }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
       listen<LinkEvent>("chat-link", (e) => chat.linked(e.payload)),
+      listen("chat-bridge", () => chat.lookLinkable()),
       listen("chat-wanted", () => chat.showWanted()),
       listen("chat-accounts", () => chat.accountsChanged()),
     ]);
