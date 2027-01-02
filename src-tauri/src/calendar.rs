@@ -69,7 +69,7 @@ pub struct Event {
     pub calendar_color: Option<String>,
     /// Its calendar is turned on.
     pub shown: bool,
-    /// Its calendar is one you own, so it takes up your time.
+    /// Its calendar is your own, so it takes up your time and its invitations are to you.
     pub yours: bool,
     /// Its calendar lets you change what's in it.
     pub can_edit: bool,
@@ -240,13 +240,15 @@ const EVENT_COLS: &str = "id, account_id, remote_id, subject, start_at, end_at, 
     organizer_address, attendees_json, response, is_organizer, is_cancelled, show_as, join_url, web_link, preview,
     event_type, series_master_id, calendar_id";
 /// What event_view adds of the calendar it's in.
-const CALENDAR_COLS: &str = "calendar_name, calendar_color, calendar_role, calendar_shown";
+const CALENDAR_COLS: &str = "calendar_name, calendar_color, calendar_role, calendar_mine, calendar_shown";
+/// The same for a series itself, which isn't in the view.
+const NO_CALENDAR: &str = "NULL, NULL, 'owner', 1, 1";
 
 fn event_from_row(r: &rusqlite::Row) -> rusqlite::Result<Event> {
     let attendees: String = r.get(10)?;
     let location: Option<String> = r.get(7)?;
     let preview: String = r.get(17)?;
-    let role: Option<String> = r.get(23)?;
+    let role: String = r.get(23)?;
     // Found at read time, so events synced before this existed get it too.
     let join_url = r
         .get::<_, Option<String>>(15)?
@@ -275,12 +277,12 @@ fn event_from_row(r: &rusqlite::Row) -> rusqlite::Result<Event> {
         preview,
         event_type: r.get(18)?,
         series_master_id: r.get(19)?,
-        yours: role.as_deref().is_none_or(|r| r == "owner"),
-        can_edit: role.as_deref().is_none_or(|r| r == "owner" || r == "writer"),
+        yours: r.get(24)?,
+        can_edit: crate::gcal::can_write(&role),
         calendar_id: r.get(20)?,
         calendar_name: r.get(21)?,
         calendar_color: r.get(22)?,
-        shown: r.get(24)?,
+        shown: r.get(25)?,
     })
 }
 
@@ -307,7 +309,7 @@ pub fn event_by_remote(conn: &Connection, account_id: i64, remote_id: &str) -> R
             &format!(
                 "SELECT {EVENT_COLS}, {CALENDAR_COLS} FROM event_view WHERE account_id = ?1 AND remote_id = ?2
                  UNION ALL
-                 SELECT {EVENT_COLS}, NULL, NULL, NULL, 1 FROM events WHERE account_id = ?1 AND remote_id = ?2 AND event_type = 'seriesMaster'"
+                 SELECT {EVENT_COLS}, {NO_CALENDAR} FROM events WHERE account_id = ?1 AND remote_id = ?2 AND event_type = 'seriesMaster'"
             ),
             params![account_id, remote_id],
             event_from_row,
@@ -533,8 +535,10 @@ pub async fn fetch_range(state: &AppState, account: &crate::db::Account, range: 
         calendars.extend(state.db.with(|c| crate::gcal::others_shown(c, account.id))?.into_iter().map(Some));
     }
     let mut any = false;
+    let mut trouble = None;
     for calendar in calendars {
         let calendar = calendar.as_deref();
+        let Some(turned) = state.db.with(|c| crate::gcal::turned(c, account.id, calendar))? else { continue };
         match state.db.with(|c| sync_state_of(c, account.id, calendar))? {
             Some(w) if w.window_start <= range.from && range.to <= w.window_end => continue,
             None if google && state.stored_scopes(account.id).await?.is_some_and(|s| !crate::auth::has_scope(&s, crate::gcal::SCOPE)) => return Ok(any),
@@ -543,21 +547,31 @@ pub async fn fetch_range(state: &AppState, account: &crate::db::Account, range: 
         any = true;
         let asked = std::time::Instant::now();
         let events = if google {
-            crate::gcal::list_range(state, account.id, calendar, &range.from, &range.to, None).await?
+            crate::gcal::list_range(state, account.id, calendar, &range.from, &range.to, None).await
         } else {
-            graph_range(state, account.id, range).await?
+            graph_range(state, account.id, range).await
+        };
+        let events = match events {
+            Ok(events) => events,
+            // The others can still be asked.
+            Err(e) => {
+                trouble.get_or_insert(e);
+                continue;
+            }
         };
         state.db.with(|c| {
             // Changed here, and what the server answered may be from before that.
             let mut busy = crate::outbox::busy_remote_ids(c, account.id)?;
             busy.extend(state.settled.since(account.id, asked));
             let tx = c.transaction()?;
-            store_range(&tx, account.id, calendar, range, &events, &busy)?;
+            if crate::gcal::turned(&tx, account.id, calendar)? == Some(turned) {
+                store_range(&tx, account.id, calendar, range, &events, &busy)?;
+            }
             tx.commit()?;
             Ok(())
         })?;
     }
-    Ok(any)
+    trouble.map_or(Ok(any), Err)
 }
 
 async fn graph_range(state: &AppState, account_id: i64, range: &Range) -> Result<Vec<EventUpsert>> {
@@ -617,14 +631,19 @@ fn words(query: &str) -> Vec<String> {
 }
 
 /// Events on this PC with every word of `query` in their name, place, people, calendar or the
-/// start of their description, oldest first.
+/// start of their description, oldest first. Series are there as themselves too.
 pub fn search(conn: &Connection, query: &str) -> Result<Vec<Event>> {
     let words = words(query);
     if words.is_empty() {
         return Ok(vec![]);
     }
     // Compared here: SQLite's LIKE only knows the case of plain English letters.
-    let mut stmt = conn.prepare_cached(&format!("SELECT {EVENT_COLS}, {CALENDAR_COLS} FROM event_view WHERE is_cancelled = 0 AND calendar_shown = 1 ORDER BY start_at"))?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLS}, {CALENDAR_COLS} FROM event_view WHERE is_cancelled = 0 AND calendar_shown = 1
+         UNION ALL
+         SELECT {EVENT_COLS}, {NO_CALENDAR} FROM events WHERE is_cancelled = 0 AND event_type = 'seriesMaster' AND has_details = 1
+         ORDER BY start_at"
+    ))?;
     let mut found = Vec::new();
     for e in stmt.query_map([], event_from_row)? {
         let e = e?;
@@ -648,51 +667,110 @@ fn subject_filter(query: &str) -> String {
     words(query).iter().map(|w| format!("contains(subject,'{}')", w.replace('\'', "''"))).collect::<Vec<_>>().join(" and ")
 }
 
+/// Of a series, which can be there a thousand times, the next time and the last.
+fn thin(found: Vec<EventUpsert>, now: &str) -> Vec<EventUpsert> {
+    let mut ends: std::collections::HashMap<&str, (Option<usize>, Option<usize>)> = Default::default();
+    for (i, e) in found.iter().enumerate() {
+        let Some(series) = e.series_master_id.as_deref() else { continue };
+        let (next, last) = ends.entry(series).or_default();
+        if e.end_at.as_str() > now {
+            if next.is_none_or(|n| e.start_at < found[n].start_at) {
+                *next = Some(i);
+            }
+        } else if last.is_none_or(|n| e.start_at > found[n].start_at) {
+            *last = Some(i);
+        }
+    }
+    let keep: HashSet<usize> = ends.values().flat_map(|(next, last)| [*next, *last]).flatten().collect();
+    found.into_iter().enumerate().filter(|(i, e)| e.series_master_id.is_none() || keep.contains(i)).map(|(_, e)| e).collect()
+}
+
 /// Asks the account's service for events like `query`, for those this PC doesn't have: further
 /// away than what's synced. They're kept as days looked at are. Outlook gives a series as itself
-/// rather than each time it happens.
-pub async fn search_server(state: &AppState, account: &crate::db::Account, query: &str) -> Result<Vec<Event>> {
+/// rather than each time it happens. False when some of it couldn't be asked.
+pub async fn search_server(state: &AppState, account: &crate::db::Account, query: &str) -> Result<(Vec<Event>, bool)> {
     if words(query).is_empty() {
-        return Ok(vec![]);
+        return Ok((vec![], true));
+    }
+    let now = Utc::now();
+    let stamp = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let (mut events, mut complete) = (Vec::new(), true);
+    if account.provider == "google" {
+        let (from, to) = (stamp(now - Duration::days(SEARCH_DAYS)), stamp(now + Duration::days(SEARCH_DAYS)));
+        for calendar in state.db.with(|c| crate::gcal::searched(c, account.id))? {
+            let calendar = calendar.as_deref();
+            let Some(turned) = state.db.with(|c| crate::gcal::turned(c, account.id, calendar))? else { continue };
+            let asked = std::time::Instant::now();
+            let mut found = match crate::gcal::list_range(state, account.id, calendar, &from, &to, Some(query)).await {
+                Ok(found) => thin(found, &stamp(now)),
+                // What the others have still counts.
+                Err(e) => {
+                    log::warn!("searching a google calendar of account {} failed: {}", account.id, crate::people::why(&e));
+                    complete = false;
+                    continue;
+                }
+            };
+            found.truncate(FOUND_AT_MOST);
+            events.extend(keep_found(state, account.id, asked, |c, busy| {
+                if crate::gcal::turned(c, account.id, calendar)? == Some(turned) { store_found(c, account.id, &found, busy) } else { Ok(vec![]) }
+            })?);
+        }
+        return Ok((events, complete));
     }
     let asked = std::time::Instant::now();
+    let base = format!("{}/me/events", graph::base());
+    let mut url = Url::parse_with_params(&base, &[("$filter", subject_filter(query).as_str()), ("$top", "50")]).expect("valid url").to_string();
     let mut found: Vec<EventUpsert> = Vec::new();
-    if account.provider == "google" {
-        let now = Utc::now();
-        let at = |days: i64| (now + Duration::days(days)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let calendars = state.db.with(|c| crate::gcal::others_shown(c, account.id))?;
-        for calendar in std::iter::once(None).chain(calendars.iter().map(|c| Some(c.as_str()))) {
-            found.extend(crate::gcal::list_range(state, account.id, calendar, &at(-SEARCH_DAYS), &at(SEARCH_DAYS), Some(query)).await?);
+    let all = loop {
+        let page = mail::graph_call(state, account.id, reqwest::Method::GET, &url, None, &[PREFER_IMMUTABLE, PREFER_UTC]).await?;
+        found.extend(page["value"].as_array().into_iter().flatten().filter_map(parse_event));
+        match page["@odata.nextLink"].as_str() {
+            Some(next) if found.len() < FOUND_AT_MOST => url = next.to_string(),
+            next => break next.is_none(),
         }
-    } else {
-        let base = format!("{}/me/events", graph::base());
-        let mut url = Url::parse_with_params(&base, &[("$filter", subject_filter(query).as_str()), ("$top", "50")]).expect("valid url").to_string();
-        loop {
-            let page = mail::graph_call(state, account.id, reqwest::Method::GET, &url, None, &[PREFER_IMMUTABLE, PREFER_UTC]).await?;
-            found.extend(page["value"].as_array().into_iter().flatten().filter_map(parse_event));
-            match page["@odata.nextLink"].as_str() {
-                Some(next) if found.len() < FOUND_AT_MOST => url = next.to_string(),
-                _ => break,
-            }
+    };
+    let events = keep_found(state, account.id, asked, |c, busy| {
+        if all {
+            forget_unfound(c, account.id, query, &found, busy)?;
         }
-    }
-    found.retain(|e| !e.is_cancelled);
-    found.truncate(FOUND_AT_MOST);
+        store_found(c, account.id, &found, busy)
+    })?;
+    Ok((events, true))
+}
+
+/// Runs `keep` in a transaction, with what's been changed here since the server was `asked`.
+fn keep_found(state: &AppState, account_id: i64, asked: std::time::Instant, keep: impl FnOnce(&Connection, &HashSet<String>) -> Result<Vec<Event>>) -> Result<Vec<Event>> {
     state.db.with(|c| {
-        let mut busy = crate::outbox::busy_remote_ids(c, account.id)?;
-        busy.extend(state.settled.since(account.id, asked));
+        let mut busy = crate::outbox::busy_remote_ids(c, account_id)?;
+        busy.extend(state.settled.since(account_id, asked));
         let tx = c.transaction()?;
-        let events = store_found(&tx, account.id, &found, &busy)?;
+        let events = keep(&tx, &busy)?;
         tx.commit()?;
         Ok(events)
     })
+}
+
+/// Outlook's answer was all there is by these names: what an earlier look or search left here and
+/// isn't in it has gone. Not the times of a series, which it doesn't give.
+fn forget_unfound(conn: &Connection, account_id: i64, query: &str, found: &[EventUpsert], busy: &HashSet<String>) -> Result<()> {
+    let words = words(query);
+    let there: HashSet<&str> = found.iter().map(|e| e.remote_id.as_str()).collect();
+    let mut stmt = conn.prepare("SELECT remote_id, subject FROM events WHERE account_id = ?1 AND outside = 1 AND series_master_id IS NULL")?;
+    let left = stmt.query_map([account_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, subject) in left {
+        let subject = subject.to_lowercase();
+        if words.iter().all(|w| subject.contains(w)) && !there.contains(id.as_str()) && !busy.contains(&id) {
+            delete_event(conn, account_id, &id)?;
+        }
+    }
+    Ok(())
 }
 
 /// Keeps what a search found, apart from what sync has, or is `busy` (changed here). Returns it.
 fn store_found(conn: &Connection, account_id: i64, found: &[EventUpsert], busy: &HashSet<String>) -> Result<Vec<Event>> {
     let mut events = Vec::new();
     for e in found {
-        if busy.contains(&e.remote_id) || e.series_master_id.as_ref().is_some_and(|s| busy.contains(s)) {
+        if e.is_cancelled || busy.contains(&e.remote_id) || e.series_master_id.as_ref().is_some_and(|s| busy.contains(s)) {
             continue;
         }
         let outside: Option<bool> = conn.query_row("SELECT outside FROM events WHERE account_id = ?1 AND remote_id = ?2", params![account_id, e.remote_id], |r| r.get(0)).optional()?;
@@ -1077,11 +1155,39 @@ mod tests {
             // Its place, organizer and guests count too.
             assert_eq!(ids("lunch ROOM sam@x.com boris"), ["other"]);
             assert!(ids("budget lunch").is_empty());
+            upsert_event(c, a, &EventUpsert { event_type: "seriesMaster".into(), ..named("series", "Weekly yoga", "2020-01-01") })?;
+            assert_eq!(ids("yoga"), ["series"]);
             assert!(ids("  ").is_empty());
             Ok(())
         })
         .unwrap();
         assert_eq!(subject_filter("Sam's  plan"), "contains(subject,'sam''s') and contains(subject,'plan')");
+    }
+
+    #[test]
+    fn of_a_series_found_only_the_next_and_last_time_count() {
+        let on = |id: &str, day: &str, series: Option<&str>| EventUpsert { series_master_id: series.map(String::from), ..parse_event(&timed(id, &format!("{day}T03:00:00"), &format!("{day}T03:30:00"))).unwrap() };
+        let found = vec![on("old", "2026-01-05", Some("s")), on("last", "2027-01-01", Some("s")), on("one", "2025-01-01", None), on("later", "2027-02-01", Some("s")), on("next", "2027-01-03", Some("s")), on("other", "2027-05-01", Some("t"))];
+        let kept: Vec<String> = thin(found, "2027-01-02T00:00:00Z").into_iter().map(|e| e.remote_id).collect();
+        assert_eq!(kept, ["last", "one", "next", "other"]);
+    }
+
+    #[test]
+    fn what_outlook_no_longer_finds_goes_unless_sync_or_you_have_it() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
+            let named = |id: &str, subject: &str| EventUpsert { subject: subject.into(), ..parse_event(&timed(id, "2025-10-01T03:00:00", "2025-10-01T03:30:00")).unwrap() };
+            upsert_event(c, a, &named("synced", "Roof"))?;
+            let occurrence = EventUpsert { series_master_id: Some("s".into()), ..named("occ", "Roof") };
+            store_found(c, a, &[named("gone", "The ROOF"), named("there", "Roof 2"), named("busy", "Roof"), named("lunch", "Lunch"), occurrence], &HashSet::new())?;
+            forget_unfound(c, a, "roof", &[named("there", "Roof 2")], &HashSet::from(["busy".to_string()]))?;
+            let mut left: Vec<String> = c.prepare("SELECT remote_id FROM events")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            left.sort();
+            assert_eq!(left, ["busy", "lunch", "occ", "synced", "there"]);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -177,9 +177,9 @@ Your calendar from a month back to about four months ahead is kept on your PC, s
 
 In the calendar (**2**), **D**, **W** and **M** show a day, a week or a month. **←** and **→** go to the one before or after, and **T** goes back to today. In a month, click a day's number to open that day.
 
-To find an event, press **/** in the calendar and type part of its name, its place or who's in it. PeetMail looks on your PC first, then asks Outlook and Google for events further back or ahead; Outlook looks only at their names, and Google two years each way. An event that repeats is listed once for the next time and once for the last.
+To find an event, press **/** in the calendar and type part of its name, its place or who's in it. PeetMail looks on your PC first, then asks Outlook and Google for events further back or ahead; Outlook looks only at their names, and Google two years each way. An event that repeats is listed once for the next time and once for the last, or under **Repeating events** when Outlook has it and none of its days are on your PC. Accounts you've hidden aren't searched.
 
-A Google account can have several calendars. To show more than your own, choose **Allow** under **Settings → Calendar**. The ones that show in Google Calendar then show here, and you can turn each on or off. Events carry a dot in their calendar's colour. When you make an event in the event editor, you can put it in any calendar you may change. With Outlook, PeetMail shows your own calendar.
+A Google account can have several calendars. To show more than your own, choose **Allow** under **Settings → Calendar**. The ones that show in Google Calendar then show here, and you can turn each on or off. Events carry a dot in their calendar's colour. When you make an event in the event editor, you can put it in any calendar that shows and that you may change. One that's off doesn't count when PeetMail looks for a free time, and neither do other people's. With Outlook, PeetMail shows your own calendar.
 
 To give an event an online meeting, tick **Teams meeting** (**Google Meet** on a Google calendar) in the event editor, or press **Ctrl+M** there. The join link is added when you save.
 

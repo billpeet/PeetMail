@@ -5,7 +5,7 @@ export type Timed = { start: Date; end: Date };
 
 export type Placed<T> = {
   item: T;
-  /** Minutes from the start of the day, clipped to the day. */
+  /** Minutes from midnight by the clock, clipped to the day. */
   top: number;
   height: number;
   /** Column index within its overlap group, and how many columns that group needs. */
@@ -15,17 +15,24 @@ export type Placed<T> = {
 
 const MIN_HEIGHT = 15;
 
+/** Where a time is in its day, in minutes. By the clock: on the day the clocks change, 9:00 is
+ * still at 9:00, though only 8 hours have gone by, or 10. */
+export const clockMinutes = (d: Date) => d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
+
 /**
- * Lays out events overlapping `[dayStart, dayStart + 24h)`. Events spanning midnight are
+ * Lays out events overlapping the day that starts at `dayStart`. Events spanning midnight are
  * clipped. Each cluster of transitively overlapping events shares a column count, so
  * widths line up within the cluster.
  */
 export function layoutDay<T extends Timed>(items: T[], dayStart: Date): Placed<T>[] {
-  const dayMs = dayStart.getTime();
-  const minutes = (d: Date) => (d.getTime() - dayMs) / 60_000;
-  const sorted = [...items]
-    .map((item) => ({ item, s: Math.max(0, minutes(item.start)), e: Math.min(24 * 60, minutes(item.end)) }))
-    .filter((x) => x.e > 0 && x.s < 24 * 60)
+  const next = new Date(dayStart.getFullYear(), dayStart.getMonth(), dayStart.getDate() + 1);
+  const sorted = items
+    .filter((item) => item.end > dayStart && item.start < next)
+    .map((item) => {
+      const s = item.start < dayStart ? 0 : clockMinutes(item.start);
+      // One over the hour that comes twice can end earlier by the clock than it starts.
+      return { item, s, e: item.end >= next ? 24 * 60 : Math.max(s, clockMinutes(item.end)) };
+    })
     .sort((a, b) => a.s - b.s || b.e - a.e);
 
   const out: Placed<T>[] = [];

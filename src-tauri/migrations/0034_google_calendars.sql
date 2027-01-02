@@ -5,10 +5,13 @@ CREATE TABLE calendars (
   remote_id         TEXT NOT NULL,
   name              TEXT NOT NULL,
   color             TEXT,             -- #rrggbb, as in Google Calendar
-  role              TEXT NOT NULL,    -- owner | writer | reader | freeBusyReader
+  role              TEXT NOT NULL,    -- owner | writer | writerWithoutPrivateAccess | reader | freeBusyReader
+  mine              INTEGER NOT NULL DEFAULT 0, -- it's the account's: "owner" is anyone who manages it
+  meet              INTEGER,          -- events in it can have a Google Meet; NULL when not said
   is_primary        INTEGER NOT NULL DEFAULT 0,
   shown             INTEGER NOT NULL,
   position          INTEGER NOT NULL DEFAULT 0,
+  turned            INTEGER NOT NULL DEFAULT 0, -- times turned on or off: what was asked before doesn't count
   delta_link        TEXT,
   window_start      TEXT,
   window_end        TEXT,
@@ -39,7 +42,11 @@ SELECT
   CASE WHEN e.has_details = 1 THEN e.preview ELSE COALESCE(m.preview, '') END AS preview,
   e.event_type, e.series_master_id, e.has_details,
   COALESCE(e.reminders, m.reminders) AS reminders, e.reminded_start, e.reminded_at,
-  e.calendar_id, k.name AS calendar_name, k.color AS calendar_color, k.role AS calendar_role, COALESCE(k.shown, 1) AS calendar_shown
+  e.calendar_id, k.name AS calendar_name, k.color AS calendar_color,
+  -- One that's no longer listed is nobody's, and doesn't show.
+  CASE WHEN e.calendar_id IS NULL THEN 'owner' ELSE COALESCE(k.role, 'none') END AS calendar_role,
+  CASE WHEN e.calendar_id IS NULL THEN 1 ELSE COALESCE(k.mine, 0) END AS calendar_mine,
+  COALESCE(k.shown, e.calendar_id IS NULL) AS calendar_shown
 FROM events e
 LEFT JOIN events m ON m.account_id = e.account_id AND m.remote_id = e.series_master_id
 LEFT JOIN calendars k ON k.account_id = e.account_id AND (k.remote_id = e.calendar_id OR (e.calendar_id IS NULL AND k.is_primary = 1))

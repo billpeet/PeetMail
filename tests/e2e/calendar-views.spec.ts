@@ -10,7 +10,9 @@ const at = (days: number, h: number) => {
 };
 const view = (page: Page) => page.getByTestId("week-view");
 
-test("D, W and M show a day, a week and a month, and it's remembered", async ({ inbox: page }, testInfo) => {
+test("D, W and M show a day, a week and a month, and it's remembered", async ({ inbox: page, fake }, testInfo) => {
+  for (let i = 0; i < 10; i++) await fake.control("event", { id: `evt-more-${i}`, subject: `Errand ${i}`, start: at(0, 8 + i), end: at(0, 9 + i) });
+  await syncNow(page, fake);
   await page.keyboard.press("2");
   await expect(view(page)).toHaveAttribute("data-span", "week");
   await page.keyboard.press("m");
@@ -19,8 +21,11 @@ test("D, W and M show a day, a week and a month, and it's remembered", async ({ 
   await expect(page.getByTestId("week-today")).toBeDisabled();
   await snap(page, testInfo, "calendar-month");
 
-  // Today has more than fits: its number, or "+n more", opens it.
-  await expect(page.getByTestId("month-more").first()).toBeVisible();
+  // Today has more than fits: "+n more", or its number, opens it.
+  await page.getByTestId("month-more").first().click();
+  await expect(view(page)).toHaveAttribute("data-span", "day");
+  await page.keyboard.press("t");
+  await page.keyboard.press("m");
   await page.locator('[data-testid=month-day][data-today="true"]').getByTestId("month-day-number").click();
   await expect(view(page)).toHaveAttribute("data-span", "day");
   await expect(page.getByTestId("week-column")).toHaveCount(1);
@@ -38,6 +43,8 @@ test("D, W and M show a day, a week and a month, and it's remembered", async ({ 
 
   await page.keyboard.press("Escape");
   await expect(view(page)).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("thread-row").first()).toBeVisible();
   await page.keyboard.press("2");
   await expect(page.getByTestId("month-view")).toBeVisible();
   await page.keyboard.press("w");
@@ -59,9 +66,13 @@ test("/ finds events here and further back on the server, and goes to them", asy
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("event-title")).toHaveText("Roof inspection");
+  // Its keys are for it, not for the box behind.
+  await page.keyboard.press("j");
+  await expect(page.getByTestId("event-search-input")).toHaveValue("roof");
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("event-details")).toHaveCount(0);
   await expect(results, "the search is still there").toHaveCount(2);
+  await expect(page.getByTestId("event-search-input")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("event-search")).toHaveCount(0);
   await expect(page.locator('[data-testid=week-event][data-remote-id="evt-roof-old"]')).toBeVisible();
@@ -123,6 +134,7 @@ test.describe("Google calendars", () => {
     // Somebody else's: nothing to change.
     await event(HOLIDAYS, "holiday").click();
     await expect(page.getByTestId("event-calendar")).toContainText("Holidays in Australia");
+    await expect(page.getByTestId("event-delete")).toHaveCount(0);
     await page.keyboard.press("e");
     await page.keyboard.press("#");
     await expect(page.getByTestId("event-editor")).toHaveCount(0);

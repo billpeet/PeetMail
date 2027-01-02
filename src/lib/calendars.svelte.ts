@@ -7,28 +7,23 @@ class Calendars {
   list = $state.raw<GoogleCalendar[]>([]);
   /** Google accounts that haven't let PeetMail see their calendars: the permission it takes. */
   needs = $state.raw<Record<number, string>>({});
-  #seq = 0;
+  #seq: Record<number, number> = {};
 
-  /** What's known here; `fresh` asks Google too. Returns what went wrong, by account. */
-  async load(fresh = false): Promise<Record<number, string>> {
-    const seq = ++this.#seq;
-    const google = mail.ownAccounts.filter((a) => a.provider === "google");
-    const failed: Record<number, string> = {};
-    const answers = await Promise.all(
-      google.map(async (a) => {
-        try {
-          return { id: a.id, ...(await api.listCalendars(a.id, fresh)) };
-        } catch (e) {
-          failed[a.id] = String(e);
-          return null;
-        }
-      }),
-    );
-    if (seq !== this.#seq) return failed;
-    // One that couldn't be asked keeps what was known.
-    this.list = google.flatMap((a) => answers.find((x) => x?.id === a.id)?.calendars ?? this.list.filter((c) => c.accountId === a.id));
-    this.needs = Object.fromEntries(answers.flatMap((x) => (x?.needs ? [[x.id, x.needs]] : [])));
-    return failed;
+  /** What's known here of every account's. */
+  async load() {
+    const google = mail.ownAccounts.filter((a) => a.provider === "google").map((a) => a.id);
+    if (this.list.some((c) => !google.includes(c.accountId))) this.list = this.list.filter((c) => google.includes(c.accountId));
+    await Promise.all(google.map((id) => this.loadOne(id, false).catch(() => {})));
+  }
+
+  /** One account's; `fresh` asks Google too. */
+  async loadOne(accountId: number, fresh: boolean) {
+    const seq = (this.#seq[accountId] = (this.#seq[accountId] ?? 0) + 1);
+    const answer = await api.listCalendars(accountId, fresh);
+    if (seq !== this.#seq[accountId]) return;
+    this.list = [...this.list.filter((c) => c.accountId !== accountId), ...answer.calendars];
+    const { [accountId]: _, ...others } = this.needs;
+    this.needs = answer.needs ? { ...others, [accountId]: answer.needs } : others;
   }
 
   of(accountId: number): GoogleCalendar[] {

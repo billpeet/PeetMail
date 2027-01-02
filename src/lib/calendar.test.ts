@@ -146,9 +146,10 @@ describe("a day, a week or a month", () => {
     await calendar.setSpan("day");
     expect(calendar.period.start).toEqual(today);
     expect(calendar.isNow).toBe(true);
-    await calendar.show(d(8, 15), "month");
+    const far = new Date(today.getFullYear() + 2, 7, 15);
+    await calendar.show(far, "month");
     await calendar.setSpan("week");
-    expect(calendar.period.start).toEqual(startOfWeek(d(8, 1), calendar.weekStartsOn));
+    expect(calendar.period.start).toEqual(startOfWeek(new Date(far.getFullYear(), 7, 1), calendar.weekStartsOn));
     expect(calendar.isNow).toBe(false);
     await calendar.goToNow();
     expect(calendar.isNow).toBe(true);

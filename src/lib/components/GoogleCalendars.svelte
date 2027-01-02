@@ -16,8 +16,12 @@
   let error = $state<string | null>(null);
 
   async function load() {
-    const failed = await calendars.load(true);
-    error = failed[account.id] ? "PeetMail couldn't ask Google for the list. What's here is from the last time." : null;
+    try {
+      await calendars.loadOne(account.id, true);
+      error = null;
+    } catch {
+      error = "PeetMail couldn't ask Google for the list. What's here is from the last time.";
+    }
     loading = false;
   }
   onMount(() => void load());

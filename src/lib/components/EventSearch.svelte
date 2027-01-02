@@ -5,6 +5,8 @@
   import { LoaderCircle, Repeat, Search } from "@lucide/svelte";
   import { eventTimes } from "#lib/calendar.svelte.js";
   import { eventSearch } from "#lib/eventSearch.svelte.js";
+  import { keymap } from "#lib/keys.svelte.js";
+  import { mail } from "#lib/mail.svelte.js";
   import { eventTone } from "#lib/eventTone.js";
   import { names } from "#lib/freeTimes.js";
   import type { CalendarEvent } from "#lib/api.js";
@@ -14,7 +16,21 @@
 
   let input: HTMLInputElement | undefined = $state();
   let list: HTMLDivElement | undefined = $state();
-  onMount(() => input?.focus());
+  // The box has the cursor, but not behind an event's details: their keys would be typed in it.
+  $effect(() => {
+    void eventSearch.focused;
+    if (mail.overlay === null) input?.focus();
+    else input?.blur();
+  });
+  // In the box it handles these itself; here they're for when the cursor is elsewhere.
+  onMount(() => {
+    const here = () => mail.overlay === null && !mail.composerActive;
+    return keymap.register([
+      { id: "calendar.search.down", keys: "ArrowDown", label: "Next event found", group: "Calendar", when: here, run: () => eventSearch.move(1) },
+      { id: "calendar.search.up", keys: "ArrowUp", label: "Previous event found", group: "Calendar", when: here, run: () => eventSearch.move(-1) },
+      { id: "calendar.search.open", keys: "Enter", label: "Open the event found", group: "Calendar", when: () => here() && eventSearch.results.length > 0, run: () => void open(eventSearch.results[eventSearch.active]) },
+    ]);
+  });
   $effect(() => {
     list?.querySelector(`[data-index="${eventSearch.active}"]`)?.scrollIntoView({ block: "nearest" });
   });
@@ -55,6 +71,7 @@
       onkeydown={keys}
       placeholder="Name, place or person"
       aria-label="Search events"
+      aria-describedby={eventSearch.results.length ? `event-result-${eventSearch.active}` : undefined}
       autocomplete="off"
       class="min-w-0 flex-1 bg-transparent text-sm text-ink-100 outline-none placeholder:text-ink-500"
     />
@@ -73,6 +90,9 @@
           data-testid="event-result"
           data-remote-id={e.remoteId}
           data-index={i}
+          id="event-result-{i}"
+          aria-current={i === eventSearch.active}
+          onfocus={() => (eventSearch.active = i)}
           data-active={i === eventSearch.active}
           onclick={() => open(e)}
           class={["grid w-full grid-cols-[13rem_1fr] items-baseline gap-3 rounded-md px-2 py-1.5 text-left text-sm", i === eventSearch.active ? "bg-ink-800" : "hover:bg-ink-800/60"]}

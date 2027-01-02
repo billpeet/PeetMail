@@ -144,7 +144,8 @@ export class FreeBusy {
     }, PAUSE_MS);
   }
 
-  /** From all the calendars you own, also those not showing: a shared one isn't your time. False when they couldn't be read. */
+  /** From all the calendars you own, also of accounts that don't show: a shared one isn't your time. A Google
+   * calendar that's turned off isn't here to count. False when they couldn't be read. */
   async #readOwn(seq: number): Promise<boolean> {
     const [from, until] = [this.from!, this.until!];
     const events = await api.listEvents(from.toISOString(), until.toISOString(), localDate(from), localDate(until)).catch(() => null);
@@ -156,7 +157,7 @@ export class FreeBusy {
   }
 
   /** The meeting being edited (all of its series, when that's what is), and the invitation to it
-   * in another of your accounts. */
+   * in another of your accounts or calendars. */
   #itself(events: CalendarEvent[]): Set<CalendarEvent> {
     const editing = this.#editing;
     if (!editing) return new Set();
@@ -165,6 +166,8 @@ export class FreeBusy {
     const its = events.filter((e) => e.accountId === editing.accountId && (e.remoteId === editing.remoteId || (master !== null && e.seriesMasterId === master)));
     const what = (e: CalendarEvent) => [eventTimes(e).start.getTime(), eventTimes(e).end.getTime(), e.subject, e.organizerAddress?.toLowerCase()].join("\n");
     const same = new Set(its.filter((e) => e.organizerAddress).map(what));
-    return new Set([...its, ...events.filter((e) => e.accountId !== editing.accountId && same.has(what(e)))]);
+    const where = (e: CalendarEvent) => `${e.accountId} ${e.calendarId ?? ""}`;
+    const places = new Set(its.map(where));
+    return new Set([...its, ...events.filter((e) => !places.has(where(e)) && same.has(what(e)))]);
   }
 }

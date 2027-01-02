@@ -97,6 +97,7 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
              FROM event_view
              WHERE account_id IN (SELECT id FROM accounts WHERE token_blob IS NOT NULL)
                AND start_at >= ?1 AND start_at < ?2
+               AND (calendar_id IS NULL OR calendar_shown = 1)
                AND reminders <> '[]' AND is_cancelled = 0 AND COALESCE(response, '') <> 'declined'
              ORDER BY start_at, account_id, id",
         )?;
@@ -153,14 +154,14 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
     Ok(out)
 }
 
-/// Whether the same meeting in another account has reminded about `event` already, now or
+/// Whether the same meeting in another account or calendar has reminded about `event` already, now or
 /// in an earlier check (the accounts sync separately), for a reminder due at `due`.
 fn reminded_elsewhere(conn: &Connection, event: &Event, due: &str) -> Result<bool> {
     let mut stmt = conn.prepare_cached(
         "SELECT account_id, remote_id FROM event_view
-         WHERE account_id <> ?1 AND start_at = ?2 AND reminded_start = ?2 AND reminded_at >= ?3",
+         WHERE (account_id <> ?1 OR calendar_id IS NOT ?4) AND start_at = ?2 AND reminded_start = ?2 AND reminded_at >= ?3",
     )?;
-    let rows = stmt.query_map(params![event.account_id, event.start_at, due], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map(params![event.account_id, event.start_at, due, event.calendar_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (account_id, remote_id) = row?;
         if calendar::event_by_remote(conn, account_id, &remote_id)?.is_some_and(|e| same_meeting(&e, event)) {
@@ -174,7 +175,7 @@ fn reminded_elsewhere(conn: &Connection, event: &Event, due: &str) -> Result<boo
 /// shared id, so it takes the same organizer too: one name at one time can be two meetings.
 fn same_meeting(a: &Event, b: &Event) -> bool {
     let organizer = |e: &Event| e.organizer_address.as_deref().map(str::to_lowercase);
-    a.account_id != b.account_id
+    (a.account_id, &a.calendar_id) != (b.account_id, &b.calendar_id)
         && (&a.subject, &a.start_at, &a.end_at) == (&b.subject, &b.start_at, &b.end_at)
         && organizer(a).is_some_and(|o| organizer(b) == Some(o))
 }
@@ -349,6 +350,15 @@ mod tests {
             upsert_event(c, a, &event("mine", START, END, Reminders::Default)).unwrap();
             upsert_event(c, a, &EventUpsert { calendar_id: Some("holidays".into()), ..event("holidays/theirs", START, END, Reminders::Default) }).unwrap();
             assert_eq!(due(c, "2026-10-27T02:50:00Z"), ["mine"]);
+
+            // The same meeting in both reminds once; what a calendar that's off left behind doesn't.
+            let copy = |id: &str, calendar: Option<&str>| EventUpsert { calendar_id: calendar.map(String::from), subject: "Plan".into(), organizer_address: Some("team@g".into()), ..event(id, "2026-10-28T03:00:00Z", "2026-10-28T03:30:00Z", at(&[15])) };
+            upsert_event(c, a, &copy("plan", None)).unwrap();
+            upsert_event(c, a, &copy("holidays/plan", Some("holidays"))).unwrap();
+            assert_eq!(due(c, "2026-10-28T02:50:00Z").len(), 1);
+            c.execute("UPDATE calendars SET shown = 0", []).unwrap();
+            upsert_event(c, a, &EventUpsert { calendar_id: Some("holidays".into()), ..event("holidays/late", "2026-10-29T03:00:00Z", "2026-10-29T03:30:00Z", at(&[15])) }).unwrap();
+            assert!(due(c, "2026-10-29T02:50:00Z").is_empty());
             Ok(())
         })
         .unwrap();

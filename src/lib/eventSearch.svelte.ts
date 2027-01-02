@@ -1,6 +1,7 @@
 // Searching events from the calendar (/): what's on this PC as you type, then what the services
 // have further back and ahead.
 import { api, type CalendarEvent } from "./api";
+import { visibility } from "./accounts.svelte";
 import { calendar, eventTimes, isShown } from "./calendar.svelte";
 
 /** Typing goes on for a moment before a server is asked. */
@@ -50,6 +51,8 @@ class EventSearch {
   /** In the order they show. */
   results = $derived(this.groups.flatMap((g) => g.events));
   active = $state(0);
+  /** Goes up when the box is to have the cursor. */
+  focused = $state(0);
   #seq = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -57,8 +60,10 @@ class EventSearch {
     return this.query.trim().length >= ENOUGH;
   }
 
+  /** Opens it, or goes back to its box. */
   start() {
     this.open = true;
+    this.focused++;
   }
 
   end() {
@@ -71,18 +76,20 @@ class EventSearch {
     this.active = 0;
     const seq = ++this.#seq;
     clearTimeout(this.#timer);
+    // Nor what other words found: Enter would open it.
+    this.#local = [];
     this.#server = [];
     this.failed = [];
     this.looking = this.enough;
-    if (!this.enough) {
-      this.#local = [];
-      return;
-    }
+    if (!this.enough) return;
     const q = query.trim();
     api.searchEvents(q).then((found) => seq === this.#seq && (this.#local = found), () => {});
     this.#timer = setTimeout(async () => {
-      const found = await api.searchEventsServer(q).catch(() => ({ events: [], failed: ["your accounts"] }));
+      const found = await api.searchEventsServer(q, visibility.hidden).catch(() => ({ events: [], failed: ["your accounts"] }));
+      // It may have changed, or taken out, what was here.
+      const local = await api.searchEvents(q).catch(() => null);
       if (seq !== this.#seq) return;
+      if (local) this.#local = local;
       this.#server = found.events;
       this.failed = found.failed;
       this.looking = false;
@@ -97,8 +104,9 @@ class EventSearch {
     if (!found || seq !== this.#seq) return;
     // What the server found is here too now; what's gone from here is gone.
     const ids = new Set(found.map((e) => e.id));
-    this.#server = this.#server.filter((e) => e.eventType === "seriesMaster" || ids.has(e.id));
+    this.#server = this.#server.filter((e) => ids.has(e.id));
     this.#local = found;
+    this.active = Math.max(0, Math.min(this.active, this.results.length - 1));
   }
 
   move(n: 1 | -1) {

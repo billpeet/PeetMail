@@ -38,6 +38,9 @@ test("the days the clocks change are still one day each", () => {
     const day = (n: number) => new Date(2027, 2, 8 + n);
     const [first, second] = layoutMonth([{ event: "x", start: day(6), end: day(8), allDay: true }], march, 2);
     expect([first[0], second[0]].map((p) => [p.col, p.span])).toEqual([[6, 1], [0, 1]]);
+    // Nine to nine is a whole day, though 23 hours here.
+    const nine = (n: number) => new Date(2027, 2, 8 + n, 9);
+    expect(layoutMonth([{ event: "y", start: nine(5), end: nine(6), allDay: false }], march, 1)[0][0]).toMatchObject({ col: 5, span: 2, bar: true });
   } finally {
     process.env.TZ = zone;
   }

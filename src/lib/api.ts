@@ -298,14 +298,14 @@ export type CalendarEvent = {
   calendarColor: string | null;
   /** Its calendar is turned on. */
   shown: boolean;
-  /** Its calendar is one you own, so it takes up your time. */
+  /** Its calendar is your own, so it takes up your time and its invitations are to you. */
   yours: boolean;
   /** Its calendar lets you change what's in it. */
   canEdit: boolean;
 };
 
 /** One of a Google account's calendars. */
-export type GoogleCalendar = { accountId: number; id: string; name: string; color: string | null; primary: boolean; shown: boolean; canEdit: boolean };
+export type GoogleCalendar = { accountId: number; id: string; name: string; color: string | null; primary: boolean; shown: boolean; canEdit: boolean; yours: boolean };
 /** `needs`: the permission to ask for before they can be seen. */
 export type CalendarList = { needs: string | null; calendars: GoogleCalendar[] };
 
@@ -448,7 +448,7 @@ export const api = {
   availability: (accountId: number, addresses: string[], from: string, to: string) => invoke<Availability>("availability", { accountId, addresses, from, to }),
   listRooms: (accountId: number) => invoke<RoomList>("list_rooms", { accountId }),
   /** The online meeting new events on this account can have ("teamsForBusiness", "hangoutsMeet"...), or null. */
-  meetingProvider: (accountId: number) => invoke<string | null>("meeting_provider", { accountId }),
+  meetingProvider: (accountId: number, calendar: string | null) => invoke<string | null>("meeting_provider", { accountId, calendar }),
   /** Sign a known account in again in place (new tokens, optionally extra permissions); keeps its mail. */
   outOfOffice: (accountId: number) => invoke<{ access: boolean; settings: OutOfOffice | null }>("out_of_office", { accountId }),
   /** Asks for the permission it needs, in the browser. */
@@ -457,8 +457,8 @@ export const api = {
   reconnectAccount: (accountId: number, addScopes?: string[]) => invoke<Account>("reconnect_account", { accountId, addScopes: addScopes ?? null }),
   /** Events with every word of `query`, on this PC. */
   searchEvents: (query: string) => invoke<CalendarEvent[]>("search_events", { query }),
-  /** The same from the services; `failed`: accounts that couldn't be asked. */
-  searchEventsServer: (query: string) => invoke<{ events: CalendarEvent[]; failed: string[] }>("search_events_server", { query }),
+  /** The same from the services; `failed`: accounts that couldn't be asked. `hidden` ones aren't. */
+  searchEventsServer: (query: string, hidden: number[]) => invoke<{ events: CalendarEvent[]; failed: string[] }>("search_events_server", { query, hidden }),
   listCalendars: (accountId: number, fresh: boolean) => invoke<CalendarList>("list_calendars", { accountId, fresh }),
   setCalendarShown: (accountId: number, id: string, shown: boolean) => invoke<void>("set_calendar_shown", { accountId, id, shown }),
   createEvent: (accountId: number, event: NewEvent) => invoke<CalendarEvent>("create_event", { accountId, event }),

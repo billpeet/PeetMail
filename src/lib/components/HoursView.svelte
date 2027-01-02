@@ -3,7 +3,7 @@
   // today's column.
   import { onMount, tick } from "svelte";
   import { addDays, calendar, eventTimes } from "#lib/calendar.svelte.js";
-  import { layoutDay } from "#lib/eventLayout.js";
+  import { clockMinutes, layoutDay } from "#lib/eventLayout.js";
   import { eventTone, TONE_CLASSES } from "#lib/eventTone.js";
   import type { CalendarEvent } from "#lib/api.js";
   import CalendarDot from "./CalendarDot.svelte";
@@ -134,7 +134,7 @@
           </button>
         {/each}
         {#if d.getTime() === todayMs}
-          <div data-testid="week-now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-danger" style:top="{((now.getTime() - todayMs) / 3_600_000) * HOUR}px"></div>
+          <div data-testid="week-now-line" class="pointer-events-none absolute inset-x-0 z-10 border-t-2 border-danger" style:top="{(clockMinutes(now) / 60) * HOUR}px"></div>
         {/if}
       </div>
     {/each}

@@ -25,7 +25,9 @@ function days<T>(from: Date, e: Item<T>): [number, number] {
   const first = daysFrom(from, e.start);
   if (e.allDay) return [first, Math.max(first + 1, daysFrom(from, e.end))];
   // One that ends at midnight isn't on the next day; one late at night is on the day it starts.
-  if (e.end.getTime() - e.start.getTime() < 86_400_000) return [first, first + 1];
+  const { start: s } = e;
+  const sameTimeNextDay = new Date(s.getFullYear(), s.getMonth(), s.getDate() + 1, s.getHours(), s.getMinutes());
+  if (e.end < sameTimeNextDay) return [first, first + 1];
   return [first, Math.max(first + 1, daysFrom(from, new Date(e.end.getTime() - 1)) + 1)];
 }
 

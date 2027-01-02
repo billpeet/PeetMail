@@ -249,7 +249,7 @@
       { id: "calendar.prev", keys: "ArrowLeft", label: "Previous day, week or month", group: "Calendar", when: inPeriod, run: () => calendar.shift(-1) },
       { id: "calendar.next", keys: "ArrowRight", label: "Next day, week or month", group: "Calendar", when: inPeriod, run: () => calendar.shift(1) },
       { id: "calendar.today", keys: "t", label: "Today", group: "Calendar", when: inPeriod, run: () => calendar.goToNow() },
-      { id: "calendar.search", keys: "/", label: "Search events", group: "Calendar", when: inPeriod, run: () => eventSearch.start() },
+      { id: "calendar.search", keys: "/", label: "Search events", group: "Calendar", when: () => inCalendar() && !layout.compact, run: () => eventSearch.start() },
       { id: "calendar.search.close", keys: "Escape", label: "Close the search", group: "Calendar", when: () => inCalendar() && eventSearch.open, run: () => eventSearch.end() },
       { id: "calendar.choose", keys: "", label: "Choose calendars", group: "Calendar", when: () => base() && mail.ownAccounts.some((a) => a.provider === "google"), run: () => mail.openSettings("calendar") },
       { id: "calendar.back", keys: "Escape", label: "Back to inbox", group: "Calendar", when: () => inCalendar() && !eventSearch.open, run: () => mail.back() },

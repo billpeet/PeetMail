@@ -219,10 +219,13 @@
   let meetingProvider = $state<string | null>(null);
   $effect(() => {
     const id = accountId;
+    const other = req.mode === "edit" ? req.event.calendarId : calendarId;
     meetingProvider = null;
     // A new event's tick was for the last calendar's meeting kind; this one may offer another, or none.
     if (creating) online = false;
-    api.meetingProvider(id).then((p) => accountId === id && (meetingProvider = p), () => {});
+    let current = true;
+    api.meetingProvider(id, other).then((p) => current && (meetingProvider = p), () => {});
+    return () => (current = false);
   });
   const hadOnline = $derived(!!original?.onlineMeeting);
   /** Once an event has one it stays: Outlook and Google don't take it off again. */

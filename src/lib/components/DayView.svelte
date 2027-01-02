@@ -8,7 +8,7 @@
   import CalendarDot from "./CalendarDot.svelte";
   import JoinChip from "./JoinChip.svelte";
   import { calendar, eventTimes } from "#lib/calendar.svelte.js";
-  import { layoutDay } from "#lib/eventLayout.js";
+  import { clockMinutes, layoutDay } from "#lib/eventLayout.js";
   import { eventTone, TONE_CLASSES } from "#lib/eventTone.js";
   import type { CalendarEvent } from "#lib/api.js";
 
@@ -25,7 +25,7 @@
       calendar.day,
     ),
   );
-  const nowTop = $derived(((now.getTime() - calendar.day.getTime()) / 3_600_000) * HOUR);
+  const nowTop = $derived((clockMinutes(now) / 60) * HOUR);
 
   const dayLabel = $derived.by(() => {
     const diff = Math.round((calendar.day.getTime() - calendar.todayStart.getTime()) / 86_400_000);
@@ -45,7 +45,7 @@
     // An invite in context: bring its event into view, an hour of lead-in above it.
     const focus = calendar.focus && !calendar.focus.isAllDay ? eventTimes(calendar.focus).start : null;
     const hour = focus
-      ? Math.max(0, (focus.getTime() - calendar.day.getTime()) / 3_600_000 - 1)
+      ? Math.max(0, clockMinutes(focus) / 60 - 1)
       : calendar.isToday
         ? Math.max(0, Math.min(now.getHours() - 1, 16))
         : 8;

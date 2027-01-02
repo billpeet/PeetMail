@@ -396,9 +396,11 @@
             <ExternalLink size={15} /> {account?.provider === "google" ? "Open in Google Calendar" : "Open in Outlook"}
           </button>
         {/if}
-        <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-danger/60 hover:text-danger">
-          <Trash2 size={15} /> {cancelsMeeting ? "Cancel meeting" : !e.isOrganizer && guests.length ? "Remove" : "Delete"}
-        </button>
+        {#if canDelete}
+          <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-danger/60 hover:text-danger">
+            <Trash2 size={15} /> {cancelsMeeting ? "Cancel meeting" : !e.isOrganizer && guests.length ? "Remove" : "Delete"}
+          </button>
+        {/if}
       </div>
     </div>
   </div>
