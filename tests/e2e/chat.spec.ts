@@ -166,6 +166,8 @@ test("e puts a chat in Done until somebody writes in it", async ({ inbox: _, app
   // It's still done next time, and answering from the phone doesn't undo that.
   fake.chats.receive(SAM_CHAT, "<p>Answered on the phone</p>", fake.chats.me.name);
   w = await openWindow(app);
+  // Its keys work once it knows the accounts.
+  await expect(w.getByTestId("chat-list")).toHaveAttribute("data-loaded", "true");
   await w.keyboard.press("Tab");
   await expect(chatRow(w, SAM_CHAT)).toContainText("You: Answered on the phone");
   await w.keyboard.press("Tab");

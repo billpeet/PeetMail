@@ -184,8 +184,10 @@ export function defaultCalendar(now = new Date()): GraphEvent[] {
   }));
   // On right now, with its Teams link only in the location (an external invite, like the
   // reported "National Helpdesk Team Meeting"): the app must find the join link itself.
+  // All in one day: around midnight it would otherwise be in two, with a part too short for its name.
+  const began = new Date(Math.min(Math.max(now.getTime() - 5 * 60_000, localAt(0, 0, 0, now).getTime()), localAt(0, 23, 30, now).getTime()));
   events.push(makeEvent({
-    id: "evt-helpdesk", subject: "Helpdesk team meeting", start: new Date(now.getTime() - 5 * 60_000), end: new Date(now.getTime() + 25 * 60_000),
+    id: "evt-helpdesk", subject: "Helpdesk team meeting", start: began, end: new Date(began.getTime() + 30 * 60_000),
     location: "https://teams.microsoft.com/meet/497178154226638?p=q8OarGuMU3YgdVWxcF", organizer: SAM, attendees: [ME],
   }));
   // All hands: a long guest list (collapsed in the popup).
