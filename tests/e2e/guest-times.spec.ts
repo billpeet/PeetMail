@@ -118,6 +118,8 @@ test("your own calendar counts, and a meeting isn't in its own way", async ({ in
   await edit();
   await expect(page.getByTestId("guest-times"), "nobody to look up").toHaveCount(0);
   await page.getByTestId("editor-attendee-input").fill(PRIYA);
+  // Enter before she's suggested would add the bare address, without her name.
+  await expect(page.getByTestId("editor-attendee-suggestions")).toContainText("Priya Nair");
   await page.keyboard.press("Enter");
   await expect(summary(page)).toHaveText("Everyone's free then", { timeout: 10_000 });
   // 1:1 Priya, at 3.
@@ -134,7 +136,7 @@ test("your own calendar counts, and a meeting isn't in its own way", async ({ in
   await expect(summary(page)).toHaveText("Everyone's free then", { timeout: 10_000 });
   await setTime(page, today, "13:30", "14:30");
   await expect(state(page, PRIYA)).toHaveText("Busy");
-  await expect(summary(page)).toHaveText("priya@fabrikam.io isn't free then");
+  await expect(summary(page)).toHaveText("Priya Nair isn't free then");
 });
 
 test("when calendars can't be asked, it says so, and nobody looks free", async ({ inbox: page, fake }) => {
