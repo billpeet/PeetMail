@@ -70,6 +70,8 @@ pub fn same_person(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()
     let of_lid = "acct = ?1 AND substr(url, 1, length(?2)) = ?2";
     c.execute(&format!("UPDATE OR IGNORE pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     c.execute(&format!("DELETE FROM pictures WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/")])?;
+    // Where a chat bridge stored them.
+    c.execute(&format!("UPDATE OR REPLACE bridge_pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     if known(pn)? {
         // Unread in either is unread.
         let unread: bool = c.query_row("SELECT COALESCE(json ->> '$.unread', 0) FROM chats WHERE acct = ?1 AND id = ?2", [acct, lid], |r| r.get(0))?;
@@ -240,6 +242,15 @@ pub fn insert(c: &Connection, acct: &str, r: &Row) -> Result<bool> {
 /// server has to go as well.
 pub static DROPPED: AtomicBool = AtomicBool::new(false);
 
+/// A message is gone for good. What comes later about it has no place on the sync server either.
+pub fn note_gone(c: &Connection, acct: &str, id: &str) -> Result<()> {
+    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL)")?.execute([acct, id])?;
+    if new > 0 {
+        DROPPED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 /// Takes the pictures of messages that are gone along.
 pub fn drop_picture(c: &Connection, acct: &str, chat: &str, id: &str) -> Result<()> {
     DROPPED.store(true, Ordering::SeqCst);
@@ -322,6 +333,7 @@ pub fn forget_messages(c: &Connection, which: &str, p: impl rusqlite::Params + C
         c.prepare(&format!("DELETE FROM messages WHERE {which} RETURNING acct, chat_id, id"))?.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     for (acct, chat, id) in gone {
         drop_picture(c, &acct, &chat, &id)?;
+        note_gone(c, &acct, &id)?;
         // Its words are in an answer that was begun, too.
         c.prepare_cached("UPDATE drafts SET json = json_remove(json, '$.quote') WHERE acct = ?1 AND chat_id = ?2 AND json ->> '$.quote.messageId' = ?3")?.execute([&acct, &chat, &id])?;
     }

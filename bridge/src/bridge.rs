@@ -18,7 +18,7 @@ use peetmail_bridge_protocol::say::{Code, Command, FromBridge, Head, Hello, Op, 
 use peetmail_bridge_protocol::{Error, PROTOCOL, clock};
 use ring::digest;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::account::{Account, Kept, Session, Stopped, stored};
 use crate::disk::{self, Disk, Row};
@@ -31,6 +31,17 @@ use crate::service::{self, Job, MAX_PICTURE, Told};
 const MAX_FILE: u64 = 105 * 1024 * 1024;
 /// For what's fetched without anybody waiting for it.
 const FETCH: Duration = Duration::from_secs(300);
+/// The helper tries three times to get the phone's history, and then not before it's started again.
+fn history_again() -> Duration {
+    let test = std::env::var("HISTORY_AGAIN_SECS").ok().filter(|_| cfg!(debug_assertions)).and_then(|s| s.parse().ok());
+    Duration::from_secs(test.unwrap_or(3600))
+}
+/// It only says what people are called when it starts.
+const NAMES_AGAIN: Duration = Duration::from_secs(10);
+/// For the phone to take the old device off its list.
+const LEAVE: Duration = Duration::from_secs(30);
+/// How often a record isn't taken before the PCs hear of it.
+const STUCK: u32 = 3;
 /// Between one picture from the history and the next.
 const PAUSE: Duration = Duration::from_secs(1);
 
@@ -69,7 +80,7 @@ enum Report {
     /// A picture is here.
     Fetched { n: u64, got: Result<Vec<u8>, String> },
     /// And on the server.
-    Stored { n: u64, got: Result<(), Trouble> },
+    Stored { n: u64, log: LogId, got: Result<(), Trouble> },
 }
 
 /// A phone being linked.
@@ -91,6 +102,8 @@ pub struct Bridge {
     hello: Hello,
     accounts: Vec<Account>,
     pictures: BTreeMap<u64, Job>,
+    /// Never used twice: something about an earlier one may still be on its way.
+    next_picture: u64,
     linking: Option<Linking>,
     /// A number for each run of the helper.
     runs: u64,
@@ -98,6 +111,15 @@ pub struct Bridge {
     report: mpsc::UnboundedSender<Report>,
     fetching: bool,
     fetch_after: Instant,
+    /// Only one file at a time: each is in memory a few times over, here and in the helper.
+    files: Arc<Semaphore>,
+    heard: mpsc::UnboundedReceiver<Heard>,
+    /// When it started, by `clock`.
+    began: i64,
+    /// The server is there, and doesn't store anything.
+    stuck: bool,
+    /// The live stream came back while something else was being done.
+    reconnected: bool,
 }
 
 /// Milliseconds since 1970.
@@ -179,16 +201,17 @@ async fn start(config: Config) -> Result<String, String> {
 
     let (tell, mut said) = mpsc::unbounded_channel();
     let (report, mut reports) = mpsc::unbounded_channel();
-    let mut b = Bridge::new(disk, server, config.helper, r, tell, report)?;
+    disk.clear_tmp()?;
+    let mut b = Bridge::new(disk, server, config.helper, r, tell, report, heard, began)?;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ready = true;
     loop {
-        let done = if std::mem::take(&mut ready) {
+        let done = if std::mem::take(&mut ready) || std::mem::take(&mut b.reconnected) {
             b.connected(clock::now() - began).await
         } else {
             tokio::select! {
-                w = heard.recv() => match w {
+                w = b.heard.recv() => match w {
                     Some(Heard::Ready) => b.connected(clock::now() - began).await,
                     Some(Heard::Word { from, word }) => b.word(&mut kept, from, word, clock::now() - began).await,
                     Some(Heard::SignedOut) | None => Err(Stop::SignedOut),
@@ -211,7 +234,8 @@ fn signed_out() -> String {
 }
 
 impl Bridge {
-    fn new(disk: Disk, server: Arc<Server>, helper: String, r: Running, tell: mpsc::UnboundedSender<(u64, Said)>, report: mpsc::UnboundedSender<Report>) -> Result<Self, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(disk: Disk, server: Arc<Server>, helper: String, r: Running, tell: mpsc::UnboundedSender<(u64, Said)>, report: mpsc::UnboundedSender<Report>, heard: mpsc::UnboundedReceiver<Heard>, began: i64) -> Result<Self, String> {
         let FromBridge::Hello(hello) = r.hello() else { unreachable!("that's what it is") };
         let mut accounts = vec![];
         for (row, kept) in disk.all::<Kept>(&r, "account:")? {
@@ -219,9 +243,10 @@ impl Bridge {
             let told = disk.read::<Told>(&r, &format!("told:{n}"))?.unwrap_or_default();
             accounts.push(Account::new(n, kept, told));
         }
-        let pictures = disk.all::<Job>(&r, "picture:")?.into_iter().filter_map(|(row, j)| Some((row["picture:".len()..].parse().ok()?, j))).collect();
+        let pictures: BTreeMap<u64, Job> = disk.all::<Job>(&r, "picture:")?.into_iter().filter_map(|(row, j)| Some((row["picture:".len()..].parse().ok()?, j))).collect();
+        let next_picture = pictures.last_key_value().map_or(1, |(k, _)| k + 1);
         disk.tidy(&accounts.iter().filter_map(|a| a.kept.session.as_ref().map(|s| s.n)).collect::<Vec<_>>())?;
-        Ok(Self { disk, server, helper, r, hello, accounts, pictures, linking: None, runs: 0, tell, report, fetching: false, fetch_after: Instant::now() })
+        Ok(Self { disk, server, helper, r, hello, accounts, pictures, next_picture, linking: None, runs: 0, tell, report, fetching: false, fetch_after: Instant::now(), files: Arc::new(Semaphore::new(1)), heard, began, stuck: false, reconnected: false })
     }
 
     fn find(&self, n: u64) -> Option<usize> {
@@ -252,12 +277,30 @@ impl Bridge {
 
     /// Sends what's waiting, and returns once the server has it.
     async fn send(&mut self, i: usize) -> Done {
-        let mut lost = self.push(i, false).await?;
-        while let Some(head) = lost {
-            self.mend(i, head).await?;
-            lost = self.push(i, true).await?;
+        let mut gap = false;
+        loop {
+            if let Some(head) = self.push(i, gap).await? {
+                self.mend(i, head).await?;
+                gap = true;
+                continue;
+            }
+            if self.accounts[i].kept.again.is_empty() {
+                return Ok(());
+            }
+            // What was waiting when the server turned out to have lost something: now it has what
+            // goes before, and for one that's too big the log that its file belongs to.
+            let before = self.accounts[i].kept.clone();
+            let events = std::mem::take(&mut self.accounts[i].kept.again);
+            let done = match self.put(i, &events).await {
+                Ok(()) => self.save(i, vec![]),
+                e => e,
+            };
+            if done.is_err() {
+                self.accounts[i].kept = before;
+                return done;
+            }
+            gap = false;
         }
-        Ok(())
     }
 
     fn save(&mut self, i: usize, mut rows: Vec<Row>) -> Done {
@@ -291,6 +334,7 @@ impl Bridge {
     /// has the log when it's missing something from before that.
     async fn push(&mut self, i: usize, gap: bool) -> Result<Option<u64>, Stop> {
         let mut patience = Patience::new();
+        let mut tries = 0;
         while !self.accounts[i].kept.tail.waiting().is_empty() {
             let t = &self.accounts[i].kept.tail;
             match self.server.append(t.log.as_str(), t.waiting(), &self.hello, gap).await {
@@ -303,26 +347,64 @@ impl Bridge {
                 Err(Trouble::SignedOut) => return Err(Stop::SignedOut),
                 Err(Trouble::Passing(why)) => {
                     log::say(format!("a record couldn't be stored: {why}"));
-                    patience.wait().await;
+                    tries += 1;
+                    self.meanwhile(&mut patience, tries).await?;
                 }
                 // It has other records under these numbers.
                 Err(Trouble::Refused(why)) => {
                     log::say(format!("the server won't take a record: {why}. Was the bridge's volume put back from a backup?"));
                     self.accounts[i].stop(Stopped::OldCopy);
                     self.save(i, vec![])?;
+                    self.status(None, None, self.now()).await?;
                     return Err(Stop::NotKept("the account was stopped".into()));
                 }
             }
         }
         self.accounts[i].kept.waiting.clear();
+        if std::mem::take(&mut self.stuck) {
+            self.status(None, None, self.now()).await?;
+        }
         // Not worth a write of its own: if this is lost, the server just gets them once more.
         Ok(None)
     }
 
+    fn now(&self) -> i64 {
+        clock::now() - self.began
+    }
+
+    /// Waits before trying again to store something. PCs that ask how it is still hear that, and
+    /// that nothing can be done for them.
+    async fn meanwhile(&mut self, patience: &mut Patience, tries: u32) -> Done {
+        if tries == STUCK {
+            self.stuck = true;
+            self.status(None, None, self.now()).await?;
+        }
+        let wait = patience.wait();
+        tokio::pin!(wait);
+        loop {
+            let word = tokio::select! {
+                () = &mut wait => return Ok(()),
+                word = self.heard.recv() => word,
+            };
+            let now = self.now();
+            match word {
+                Some(Heard::Ready) => self.reconnected = true,
+                Some(Heard::Word { from, word: ToBridge::Ask(asked) }) => self.status(Some(from), Some(&asked), now).await?,
+                Some(Heard::Word { from, word }) => {
+                    if let Ok(c) = self.r.take(&word, now) {
+                        self.answer(from, c.id, Err("server".into()), now).await?;
+                    }
+                }
+                Some(Heard::SignedOut) | None => return Err(Stop::SignedOut),
+            }
+        }
+    }
+
     /// The server was put back to an older copy, and has the log only up to `head`: says so in
-    /// the log. What was waiting is written again after that: a PC that has read no further than
+    /// the log. What was waiting is written again after that (`send`): a PC that has read no further than
     /// the server can't read it where it was.
     async fn mend(&mut self, i: usize, head: u64) -> Done {
+        let before = self.accounts[i].kept.clone();
         let k = &mut self.accounts[i].kept;
         let last = k.tail.seq();
         log::say(format!("the server has lost {} records", stored(&k.tail).saturating_sub(head)));
@@ -331,9 +413,20 @@ impl Bridge {
         // The first two are how a PC knows whose log it is, and where the one before ended.
         let again = |e: &Event| !matches!(e, Event::Begin { .. } | Event::Missing { .. });
         let begin = if head < 2 { Self::begin(k) } else { vec![] };
-        let events = [Event::Missing { from: head + 1, to: last }].into_iter().chain(begin).chain(waiting.into_iter().filter(again)).collect::<Vec<_>>();
-        self.put(i, &events).await?;
-        self.save(i, vec![])
+        k.again.extend(waiting.into_iter().filter(again));
+        let events = [Event::Missing { from: head + 1, to: last }].into_iter().chain(begin).collect::<Vec<_>>();
+        // What people are called may be among it. The helper says that again when it starts.
+        self.accounts[i].told = Told::default();
+        self.accounts[i].over = Some(Instant::now() + NAMES_AGAIN);
+        let rows = vec![Row::gone(&self.accounts[i].told_row())];
+        let done = match self.put(i, &events).await {
+            Ok(()) => self.save(i, rows),
+            e => e,
+        };
+        if done.is_err() {
+            self.accounts[i].kept = before;
+        }
+        done
     }
 
     /// Gets a log in order before something is added: what's left from before goes first, and
@@ -341,6 +434,7 @@ impl Bridge {
     async fn catch_up(&mut self, i: usize) -> Done {
         for t in 0..self.accounts[i].kept.ended.len() {
             let mut patience = Patience::new();
+            let mut tries = 0;
             while !self.accounts[i].kept.ended[t].waiting().is_empty() {
                 let tail = &self.accounts[i].kept.ended[t];
                 match self.server.append(tail.log.as_str(), tail.waiting(), &self.hello, false).await {
@@ -349,7 +443,10 @@ impl Bridge {
                         self.accounts[i].kept.ended[t].stored(last);
                     }
                     Err(Trouble::SignedOut) => return Err(Stop::SignedOut),
-                    Err(Trouble::Passing(_)) => patience.wait().await,
+                    Err(Trouble::Passing(_)) => {
+                        tries += 1;
+                        self.meanwhile(&mut patience, tries).await?;
+                    }
                     // Nothing can be added to this one to explain it.
                     Err(e) => {
                         log::say(format!("the end of an old log is lost: {e}"));
@@ -407,7 +504,7 @@ impl Bridge {
 
     /// Tells one PC, or all, how everything is.
     async fn status(&mut self, to: Option<i64>, asked: Option<&str>, now: i64) -> Done {
-        let head = |a: &Account| Head { log: a.kept.tail.log.clone(), service: a.kept.service.clone(), account: a.kept.account.clone(), seq: stored(&a.kept.tail), now: a.now() };
+        let head = |a: &Account| Head { log: a.kept.tail.log.clone(), service: a.kept.service.clone(), account: a.kept.account.clone(), seq: stored(&a.kept.tail), now: if self.stuck { vec![json!({ "type": "notStored" })] } else { a.now() } };
         let status = Status { protocol: PROTOCOL, version: env!("CARGO_PKG_VERSION").into(), unlocked_by: Some(self.r.unlocked_by().into()), logs: self.accounts.iter().map(head).collect() };
         // A PC that has never heard of this bridge learns its keys by it.
         let hello = self.r.hello();
@@ -469,8 +566,12 @@ impl Bridge {
             }
             Op::Link { .. } => self.answer(from, c.id, Err("unknown".into()), now).await,
             Op::Replace(new) => {
+                let before = self.r.clone();
                 self.r.renew(&new).map_err(not_kept)?;
-                self.disk.save(kept, &self.r).map_err(Stop::NotKept)?;
+                if let Err(e) = self.disk.save(kept, &self.r) {
+                    self.r = before;
+                    return Err(Stop::NotKept(e));
+                }
                 let FromBridge::Hello(hello) = self.r.hello() else { unreachable!("that's what it is") };
                 self.hello = hello;
                 self.status(None, None, now).await?;
@@ -507,8 +608,9 @@ impl Bridge {
             }
             return self.answer(from, c.id.clone(), Err("offline".into()), now).await;
         };
-        let (server, report, c, account, began) = (self.server.clone(), self.report.clone(), c.clone(), a.n, Instant::now());
+        let (server, report, c, account, began, files) = (self.server.clone(), self.report.clone(), c.clone(), a.n, Instant::now(), self.files.clone());
         tokio::spawn(async move {
+            let _turn = if op == "download" { files.acquire().await.ok() } else { None };
             let (got, what) = carry_out(&server, &h, &c, &op, what, now, began).await;
             let _ = report.send(Report::Command { from, id: c.id, account, op, what, got });
         });
@@ -536,7 +638,7 @@ impl Bridge {
 
     fn start_helper(&mut self, s: &Session, link: bool) -> (u64, Helper) {
         self.runs += 1;
-        let session = helper::Session { path: self.disk.session(s.n).to_string_lossy().into_owned(), key: s.key.clone() };
+        let session = helper::Session { path: self.disk.session(s.n).to_string_lossy().into_owned(), key: s.key.clone(), tmp: self.disk.tmp(self.runs) };
         (self.runs, helper::run(&self.helper, self.runs, session, link, self.tell.clone()))
     }
 
@@ -557,7 +659,7 @@ impl Bridge {
             Some(i) => i,
             None => {
                 let n = self.accounts.iter().map(|a| a.n).max().unwrap_or(0) + 1;
-                let kept = Kept { service: "signal".into(), account: name, me: me.into(), linked: linked.clone(), tail: self.r.log(), waiting: vec![], after: None, ended: vec![], session: None, stopped: None };
+                let kept = Kept { service: "signal".into(), account: name, me: me.into(), linked: linked.clone(), tail: self.r.log(), waiting: vec![], again: vec![], after: None, ended: vec![], session: None, stopped: None };
                 self.accounts.push(Account::new(n, kept, Told::default()));
                 self.accounts.len() - 1
             }
@@ -567,12 +669,17 @@ impl Bridge {
             // That log is spoilt. What's in it stays there to be read.
             (a.kept.tail, a.kept.after, a.kept.ended) = (self.r.log(), None, vec![]);
         }
+        let old = a.helper.take();
         a.resume();
         (a.due, a.helper, a.run, a.up, a.began) = (None, Some(h), run, false, Instant::now());
         (a.kept.linked, a.kept.session, a.kept.me) = (linked.clone(), Some(session), me.into());
         // With a new log it's in there already.
         let events = if a.kept.tail.seq() == 0 { vec![] } else { vec![Event::Service(linked)] };
         self.write(i, events, vec![]).await?;
+        if let Some(old) = old {
+            // The phone would go on listing both.
+            tokio::spawn(async move { old.ask("unlink", json!({}), LEAVE).await });
+        }
         let log = self.accounts[i].kept.tail.log.clone();
         self.live(json!({ "type": "linked", "log": log }), now).await?;
         self.linking = None;
@@ -633,6 +740,7 @@ impl Bridge {
             }
             Some("history") => {
                 let over = matches!(v["state"].as_str(), Some("done" | "none"));
+                a.over = (v["state"] == "failed").then(|| Instant::now() + history_again());
                 a.history = (!over).then_some(v);
             }
             Some("newKeys") => return self.write(i, vec![Event::Service(v)], vec![]).await,
@@ -687,7 +795,8 @@ impl Bridge {
         if about_people {
             rows.push(Row::put(&self.r, &self.accounts[i].told_row(), &self.accounts[i].told));
         }
-        let first = self.pictures.last_key_value().map_or(1, |(k, _)| k + 1);
+        let first = self.next_picture;
+        self.next_picture += jobs.len() as u64;
         // In the order they came, also by name.
         let jobs: Vec<(u64, Job)> = (first..).zip(jobs).collect();
         rows.extend(jobs.iter().map(|(k, j)| Row::put(&self.r, &format!("picture:{k}"), j)));
@@ -707,6 +816,11 @@ impl Bridge {
 
     fn tick(&mut self) {
         for i in 0..self.accounts.len() {
+            if self.accounts[i].over.is_some_and(|d| d <= Instant::now()) {
+                // It ends when nobody has a line to it any more, and then it isn't this one's.
+                let a = &mut self.accounts[i];
+                (a.helper, a.up, a.over, a.history, a.due) = (None, false, None, None, Some(Instant::now() + Duration::from_secs(2)));
+            }
             if self.accounts[i].due.is_some_and(|d| d <= Instant::now()) && let Some(s) = self.accounts[i].kept.session.clone() {
                 let (run, h) = self.start_helper(&s, false);
                 let a = &mut self.accounts[i];
@@ -725,9 +839,10 @@ impl Bridge {
         let helper = |j: &Job| self.accounts.iter().find(|a| a.n == j.account && a.up).and_then(|a| a.helper.clone());
         let next = self.pictures.iter().filter(|(_, j)| j.due <= now).filter_map(|(k, j)| Some((j.past, *k, j, helper(j)?))).min_by_key(|(past, k, ..)| (*past, *k));
         let Some((_, n, job, h)) = next else { return };
-        let (file, report) = (job.file.clone(), self.report.clone());
+        let (file, report, files) = (job.file.clone(), self.report.clone(), self.files.clone());
         self.fetching = true;
         tokio::spawn(async move {
+            let _turn = files.acquire().await.ok();
             let got = h.ask("download", json!({ "file": file }), FETCH).await.and_then(|got| STANDARD.decode(got["data"].as_str().unwrap_or_default()).map_err(|_| "other".into()));
             let _ = report.send(Report::Fetched { n, got });
         });
@@ -755,10 +870,19 @@ impl Bridge {
                 self.answer(from, id, got, now).await
             }
             Report::Fetched { n, got } => self.fetched(n, got),
-            Report::Stored { n, got } => {
+            Report::Stored { n, log, got } => {
                 self.fetching = false;
                 let Some(job) = self.pictures.get(&n).cloned() else { return Ok(()) };
                 let (Some(i), Some(file)) = (self.find(job.account), job.stored.clone()) else { return Ok(()) };
+                // The keys were replaced meanwhile. A file goes with the log it's in, or it couldn't be
+                // removed with its message.
+                let moved = self.accounts[i].kept.tail.log != log;
+                if (moved || matches!(got, Err(Trouble::Refused(_)))) && let Some(job) = self.pictures.get_mut(&n) {
+                    job.stored = None;
+                }
+                if moved {
+                    return Ok(());
+                }
                 match got {
                     Ok(()) => {
                         let kind = job.file["type"].as_str().unwrap_or_default().to_string();
@@ -803,7 +927,7 @@ impl Bridge {
         self.fetching = true;
         tokio::spawn(async move {
             let got = server.put_file(&file, &data, Some(log.as_str())).await;
-            let _ = report.send(Report::Stored { n, got });
+            let _ = report.send(Report::Stored { n, log, got });
         });
         Ok(())
     }

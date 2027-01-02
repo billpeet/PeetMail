@@ -32,6 +32,8 @@ COPY --from=signal /src/LICENSE /usr/local/share/doc/peetmail-signal/LICENSE
 COPY --from=bridge /src/target/release/peetmail-bridge /usr/local/bin/peetmail-bridge
 # Both programs start here, before anybody has to rely on it.
 RUN peetmail-signal --check
+# A file of 105 MB is in memory a few times over, and the container has a limit.
+ENV GOMEMLIMIT=500MiB
 USER 1000:1000
 VOLUME /data
 CMD ["peetmail-bridge"]

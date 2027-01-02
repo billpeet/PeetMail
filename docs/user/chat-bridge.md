@@ -35,8 +35,9 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 **Settings → Chat bridge** says how it is, when it last started, and which PC unlocked it.
 
 - **It isn't connected.** Look whether it's running, and at its log. PeetMail tells you when it's been away for a day.
+- **It can't store messages.** Your sync server has run out of room, most likely. Signal keeps your messages until it has some again.
 - **It has lost its storage, or you moved it without.** Choose **Pair again**, give it the new code, and link your phone again. Your PCs keep their messages.
-- **Someone may have broken into it.** Unlink it on your phone first, under **Settings → Linked devices**: that cuts it off at once. Then pair it again. Your PCs believe nothing the old one says after that.
+- **Someone may have broken into it.** Unlink it on your phone first, under **Settings → Linked devices**: that cuts it off at once. Then choose **Pair again**, and tick that someone may have broken in. Your PCs believe nothing the old one says from then on.
 - **You lost a PC.** Sign it out under **Settings → Sync** on another one, so it gets nothing new.
 
 Never put the bridge's storage back from a backup, or the whole machine back to an older snapshot. An older copy is out of step with Signal, and messages get lost. Pair it again instead.

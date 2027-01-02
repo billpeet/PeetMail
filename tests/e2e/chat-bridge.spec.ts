@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { Page } from "@playwright/test";
 import { expect, openSettings, snap, test, waitForSyncIdle } from "./fixtures";
 import { bubble, chatRow, open, openWindow } from "./chatWindow";
-import { launchApp, signIn, type LaunchedApp } from "../harness/app.ts";
+import { launchApp, signIn, waitForKeyboard, type LaunchedApp } from "../harness/app.ts";
 import { startChatBridge } from "../harness/chat-bridge.ts";
 import { FAMILY, ME, messageId, ROSA, startFakeSignal, TOM } from "../harness/fake-signal.ts";
 import { startSyncServer, type SyncServer } from "../harness/sync-server.ts";
@@ -271,6 +271,111 @@ it("it's unlinked for all, and paired again the chats carry on", async ({ inbox:
   expect(signal.of("unlink")).toHaveLength(2);
   await expect(w.getByTestId("chat-live-problem")).toContainText("was removed");
   await expect(chatRow(w, FAMILY)).toContainText("Back again");
+});
+
+it("a code outlives PeetMail, and what the old bridge got before the new one came is still read", async ({ inbox: a, app, fake, server, signal, addBridge }) => {
+  await turnOnSync(a, server);
+  const bridge = await addBridge(a);
+  await a.keyboard.press("Escape");
+  const w = await openWindow(app);
+  await link(w, signal);
+  await live(w);
+  await openSettings(a, "bridge");
+  await a.getByTestId("bridge-pair").click();
+  await a.getByTestId("bridge-pair-confirm").click();
+  const code = (await a.getByTestId("bridge-code").textContent())!.trim();
+  await app.kill();
+  // Nobody has this but the bridge that's about to be replaced, and Signal won't send it again.
+  await signal.receive(ROSA, ROSA, "While you were out");
+  await bridge.stop();
+  bridge.start(code);
+
+  const again = await launchApp({ fake, dataDir: app.dataDir });
+  try {
+    await expect(again.page.getByTestId("inbox")).toBeVisible({ timeout: 15_000 });
+    await waitForKeyboard(again.page);
+    await openSettings(again.page, "bridge");
+    await expect(again.page.getByTestId("bridge-section")).toHaveAttribute("data-state", "on", { timeout: 20_000 });
+    await expect(again.page.getByTestId("bridge-code")).toHaveCount(0);
+    await again.page.keyboard.press("Escape");
+    const w = await openWindow(again as unknown as typeof app);
+    await expect(chatRow(w, ROSA)).toContainText("While you were out", { timeout: 20_000 });
+  } finally {
+    await again.close();
+  }
+});
+
+it("linked without the history, it's live at once", async ({ inbox: a, app, server, signal, addBridge }) => {
+  await turnOnSync(a, server);
+  await addBridge(a);
+  await a.keyboard.press("Escape");
+  const w = await openWindow(app);
+  await w.getByTestId("chat-connect-signal").click();
+  await w.getByTestId("chat-link-start").click();
+  await signal.asked("link");
+  signal.code();
+  await expect(w.getByTestId("chat-link-code")).toBeVisible();
+  await signal.scan();
+  signal.say({ type: "history", state: "none" });
+  await expect(w.getByTestId("chat-link")).toHaveCount(0, { timeout: 15_000 });
+  await live(w);
+  await signal.receive(ROSA, ROSA, "First one");
+  await expect(chatRow(w, ROSA)).toContainText("First one");
+});
+
+it.describe("a PC that's linked itself", () => {
+  // Its own line to the phone, apart from the bridge's.
+  const own = it.extend<{ direct: Signal }>({
+    direct: async ({ signal }, use) => {
+      const direct = await startFakeSignal(signal);
+      await use(direct);
+      await direct.close();
+    },
+    appEnv: async ({ direct }, use) => use({ PEETMAIL_SIGNAL_ADDR: direct.addr }),
+  });
+
+  own("goes on through the bridge once it's unlinked, with what it had", async ({ inbox: a, app, fake, server, signal, direct, addBridge }) => {
+    own.setTimeout(150_000);
+    await turnOnSync(a, server);
+    const w = await openWindow(app);
+    await w.getByTestId("chat-connect-signal").click();
+    await w.getByTestId("chat-link-start").click();
+    await direct.asked("link");
+    direct.code();
+    await direct.link();
+    await expect(chatRow(w, ROSA)).toContainText("See you at noon", { timeout: 15_000 });
+    await direct.receive(ROSA, ROSA, "Only this PC has this");
+    await addBridge(a);
+    await a.keyboard.press("Escape");
+
+    // The other PC links the same phone to the bridge.
+    const second = await secondPc(fake, server);
+    try {
+      const onB = await openWindow(second as unknown as typeof app);
+      await link(onB, signal);
+      await signal.receive(ROSA, ROSA, "For the bridge");
+      await expect(chatRow(onB, ROSA)).toContainText("For the bridge");
+      await expect(chatRow(w, ROSA), "that's not for this PC yet").toContainText("Only this PC has this");
+
+      await w.getByTestId("chat-unlink").click();
+      await expect(w.getByTestId("chat-ask-unlink")).not.toContainText("none of your PCs");
+      await w.getByTestId("chat-ask-unlink-yes").click();
+      await expect(chatRow(w, ROSA)).toContainText("For the bridge", { timeout: 20_000 });
+      await live(w);
+      await expect(w.getByTestId("chat-live-problem")).toHaveCount(0);
+      await open(w, ROSA);
+      await expect(bubble(w, "Only this PC has this")).toHaveCount(1);
+      await expect(bubble(w, "See you at noon")).toHaveCount(1);
+      expect(direct.of("unlink")).toHaveLength(1);
+      expect(signal.of("unlink")).toHaveLength(0);
+      await input(w).fill("Through the bridge");
+      await w.keyboard.press("Enter");
+      await expect(bubble(w, "Through the bridge")).toHaveAttribute("data-state", "sent");
+      expect(signal.of("send")).toHaveLength(1);
+    } finally {
+      await second.close();
+    }
+  });
 });
 
 it("without a sync server for it, Settings says what's missing", async ({ inbox: a }) => {

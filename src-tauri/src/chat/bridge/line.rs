@@ -22,6 +22,9 @@ struct Pipe {
     acks: Turn<mpsc::UnboundedReceiver<(u64, bool)>>,
 }
 
+/// What each session was last told of how it's going: one that's just starting hears that first.
+static LAST: LazyLock<Mutex<HashMap<i64, [Option<String>; 2]>>> = LazyLock::new(Mutex::default);
+
 static PIPES: LazyLock<Mutex<HashMap<i64, Arc<Pipe>>>> = LazyLock::new(Mutex::default);
 
 fn pipes() -> std::sync::MutexGuard<'static, HashMap<i64, Arc<Pipe>>> {
@@ -34,7 +37,14 @@ pub fn end(id: i64, acct: String) -> DuplexStream {
     let (out, lines) = mpsc::unbounded_channel();
     let (settle, acks) = mpsc::unbounded_channel();
     let pipe = Arc::new(Pipe { out: out.clone(), acks: Turn::new(acks) });
-    pipes().insert(id, pipe.clone());
+    {
+        // Whatever is said meanwhile comes after this.
+        let mut pipes = pipes();
+        for line in LAST.lock().unwrap_or_else(|e| e.into_inner()).get(&id).into_iter().flatten().flatten() {
+            let _ = out.send(line.clone());
+        }
+        pipes.insert(id, pipe.clone());
+    }
     tauri::async_runtime::spawn(async move {
         carry(far, lines, out.downgrade(), &settle, &acct).await;
         drop(out);
@@ -78,9 +88,11 @@ async fn carry(far: DuplexStream, mut lines: mpsc::UnboundedReceiver<String>, ou
     }
 }
 
-/// Says something to a session that needn't be kept. False when it isn't there.
+/// Says how it's going to a session. False when it isn't there: then it hears it when it is.
 pub fn say(id: i64, v: &Value) -> bool {
-    pipes().get(&id).is_some_and(|p| p.out.send(format!("{v}\n")).is_ok())
+    let pipes = pipes();
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default()[usize::from(v["type"] == "history")] = Some(format!("{v}\n"));
+    pipes.get(&id).is_some_and(|p| p.out.send(format!("{v}\n")).is_ok())
 }
 
 /// Tells a session something it has to keep, and returns once it has.
@@ -139,6 +151,22 @@ mod tests {
             }
         }
         heard
+    }
+
+    #[tokio::test]
+    async fn a_session_that_starts_hears_how_its_going() {
+        assert!(!say(-2, &json!({ "type": "connected" })), "it isn't there yet");
+        say(-2, &json!({ "type": "history", "state": "done" }));
+        let mut lines = BufReader::new(end(-2, "signal:x".into())).lines();
+        assert!(say(-2, &json!({ "type": "bridge", "words": null })));
+        let mut heard = vec![];
+        for _ in 0..3 {
+            heard.push(serde_json::from_str::<Value>(&lines.next_line().await.unwrap().unwrap()).unwrap()["type"].as_str().unwrap().to_string());
+        }
+        assert_eq!(heard, ["connected", "history", "bridge"]);
+        drop(lines);
+        let mut lines = BufReader::new(end(-2, "signal:x".into())).lines();
+        assert!(lines.next_line().await.unwrap().unwrap().contains("bridge"), "only what was last");
     }
 
     #[tokio::test]

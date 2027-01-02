@@ -26,8 +26,8 @@ export async function startChatBridge({ server, signal, code }: { server: SyncSe
   let proc: ChildProcess;
   const bridge = {
     log: () => output,
-    /** Everything in its folder, as bytes: for the plaintext canary. */
-    bytes: () => Buffer.concat(readdirSync(dir).map((f) => join(dir, f)).filter((f) => statSync(f).isFile()).map((f) => readFileSync(f))),
+    /** Everything in its folder, as bytes: for the plaintext canary. Not SQLite's lock table, which Windows keeps to itself. */
+    bytes: () => Buffer.concat(readdirSync(dir).map((f) => join(dir, f)).filter((f) => !f.endsWith("-shm") && statSync(f).isFile()).map((f) => readFileSync(f))),
     start(pairing = code) {
       proc = spawn(EXE, { env: { ...process.env, SERVER: server.bridgeUrl, PAIRING_CODE: pairing, DATA_DIR: dir, HELPER: `tcp:${signal.addr}` }, stdio: ["ignore", "pipe", "pipe"] });
       proc.stderr?.on("data", (d) => (output += d));

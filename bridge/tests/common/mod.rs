@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,8 +36,16 @@ pub async fn until<T>(what: &str, mut ok: impl AsyncFnMut() -> Option<T>) -> T {
     }
 }
 
+/// One nobody else gets: not another of these tests, and not the system for an outgoing
+/// connection, which takes them from above 32767.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let port = 20_000 + (std::process::id() as u16).wrapping_mul(31).wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 12_000;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 /// Builds the sync server, once per run.
@@ -170,7 +179,8 @@ impl Bridge {
             .env("SERVER", &self.server)
             .env("PAIRING_CODE", &self.code)
             .env("DATA_DIR", self.dir.path().join("data"))
-            .env("HELPER", format!("tcp:{}", self.signal))
+            .env("HELPER", if self.signal.starts_with('/') { self.signal.clone() } else { format!("tcp:{}", self.signal) })
+            .env("HISTORY_AGAIN_SECS", "1")
             .stderr(log)
             .spawn()
             .unwrap();
@@ -183,6 +193,10 @@ impl Bridge {
             c.kill().unwrap();
             c.wait().unwrap();
         }
+    }
+
+    pub fn code(&self) -> &str {
+        &self.code
     }
 
     pub fn set_code(&mut self, code: &Code) {
@@ -218,10 +232,9 @@ impl Drop for Bridge {
 
 #[derive(Default)]
 struct Shared {
-    /// The line to the program that runs now.
-    out: Option<mpsc::UnboundedSender<String>>,
-    /// How many run at the moment.
-    running: usize,
+    /// The lines to the programs that run now, by when they were started.
+    out: BTreeMap<usize, mpsc::UnboundedSender<String>>,
+    started: usize,
     linked: HashSet<String>,
     calls: Vec<Value>,
     answered: BTreeMap<u64, bool>,
@@ -253,7 +266,7 @@ impl FakeSignal {
     }
 
     pub fn say(&self, v: &Value) {
-        if let Some(out) = &self.s.lock().unwrap().out {
+        if let Some((_, out)) = self.s.lock().unwrap().out.last_key_value() {
             let _ = out.send(format!("{v}\n"));
         }
     }
@@ -276,8 +289,13 @@ impl FakeSignal {
     }
 
     pub async fn told(&self, v: Value) {
-        let n = self.tell(v);
-        until("the bridge has it", async || self.answered(n).filter(|ok| *ok)).await;
+        // Turned down, it's told again, as the helper does.
+        while !{
+            let n = self.tell(v.clone());
+            until("the bridge answers", async || self.answered(n)).await
+        } {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub fn of(&self, op: &str) -> Vec<Value> {
@@ -297,11 +315,11 @@ impl FakeSignal {
     }
 
     pub fn running(&self) -> usize {
-        self.s.lock().unwrap().running
+        self.s.lock().unwrap().out.len()
     }
 
     pub fn crash(&self) {
-        self.s.lock().unwrap().out = None;
+        self.s.lock().unwrap().out.pop_last();
     }
 
     /// The phone scans the code.
@@ -321,14 +339,16 @@ async fn serve(socket: tokio::net::TcpStream, all: Arc<Mutex<Shared>>) {
     let (r, mut w) = socket.into_split();
     let (out, mut lines) = mpsc::unbounded_channel::<String>();
     let mine = out.downgrade();
-    {
+    let n = {
         let mut s = all.lock().unwrap();
         out.send(json!({ "type": "hello", "protocol": 1 }).to_string() + "\n").unwrap();
-        s.out = Some(out);
-        s.running += 1;
-    }
+        s.started += 1;
+        let n = s.started;
+        s.out.insert(n, out);
+        n
+    };
     answer(r, &mut w, &mut lines, &mine, &all).await;
-    all.lock().unwrap().running -= 1;
+    all.lock().unwrap().out.remove(&n);
 }
 
 async fn answer(r: tokio::net::tcp::OwnedReadHalf, w: &mut tokio::net::tcp::OwnedWriteHalf, lines: &mut mpsc::UnboundedReceiver<String>, mine: &mpsc::WeakUnboundedSender<String>, all: &Mutex<Shared>) {
@@ -338,7 +358,7 @@ async fn answer(r: tokio::net::tcp::OwnedReadHalf, w: &mut tokio::net::tcp::Owne
         tokio::select! {
             line = lines.recv() => match line {
                 Some(line) => if w.write_all(line.as_bytes()).await.is_err() { return },
-                // It crashed, or another runs.
+                // It crashed.
                 None => return,
             },
             line = asked.next_line() => {

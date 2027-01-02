@@ -55,7 +55,7 @@ If the server isn't open to the whole internet, Teams chat needs `POST /v1/hooks
 
 A chat bridge is the one linked Signal device that all your PCs share: see [Help's page on it](../docs/user/chat-bridge.md), and [docs/CHAT-BRIDGE.md](../docs/CHAT-BRIDGE.md) for how it works. It runs beside this server and connects to `BRIDGE_PORT`.
 
-**Never put that port on the internet.** Publish it to nobody (no `-p`, no domain), and let only the bridge's container reach it, over a Docker network. It's what stops somebody with a copy of the bridge's disk from passing for it.
+**Never put that port on the internet.** Publish it to nobody (no `-p`, no domain), and let only the bridge's container reach it, over a Docker network. It's what stops somebody with a copy of the bridge's disk from passing for it. **Without Docker, set `BRIDGE_HOST` as well,** to `127.0.0.1` or an address of a private network: otherwise the port is open wherever `HOST` is, and that's every address by default.
 
 1. Set `BRIDGE_PORT=3001` for the sync server, and put it in a network that's only for the two: `docker network create peetmail`, then `--network peetmail` when you run it. (Publishing its port 3000 goes on working.)
 2. Build the bridge, from the repository root. The first time takes about a quarter of an hour.

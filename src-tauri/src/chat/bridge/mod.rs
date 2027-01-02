@@ -13,7 +13,7 @@ mod line;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-pub use engine::{connect, link, of, on, picture, start, wake};
+pub use engine::{connect, link, of, on, picture, refresh, start, wake};
 pub use line::end;
 
 use crate::error::Result;
@@ -75,10 +75,11 @@ pub async fn chat_bridge() -> Result<Shown> {
     Ok(shown())
 }
 
-/// Adds a bridge, or pairs the one there is again. Returns the code for it.
+/// Adds a bridge, or pairs the one there is again. Returns the code for it. `broken_into`: the one
+/// there is isn't believed any more from here on.
 #[tauri::command]
-pub async fn chat_bridge_pair(app: AppHandle) -> Result<String> {
-    engine::pair(&app).await
+pub async fn chat_bridge_pair(app: AppHandle, broken_into: bool) -> Result<String> {
+    engine::pair(&app, broken_into).await
 }
 
 /// The code won't be used.
@@ -87,9 +88,10 @@ pub async fn chat_bridge_cancel(app: AppHandle) -> Result<()> {
     engine::cancel_pairing(&app).await
 }
 
-/// Removes the bridge with its logs: the messages PCs have stay there.
+/// Removes the bridge with its logs: the messages PCs have stay there. Returns what the user still
+/// has to do, if anything.
 #[tauri::command]
-pub async fn chat_bridge_remove(state: State<'_, AppState>) -> Result<()> {
+pub async fn chat_bridge_remove(state: State<'_, AppState>) -> Result<Option<String>> {
     engine::remove(&state).await
 }
 

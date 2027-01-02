@@ -148,6 +148,7 @@ impl Locked {
 ///
 /// `now` is the same everywhere: milliseconds since it started, from a clock that nobody can
 /// put forward or back, and that goes on while the machine sleeps (Linux: `CLOCK_BOOTTIME`).
+#[derive(Clone)]
 pub struct Running {
     boot: Boot,
     secrets: Secrets,

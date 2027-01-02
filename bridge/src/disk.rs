@@ -5,6 +5,7 @@
 //! - `state.db`: everything else, a row each, encrypted with a key from there. What the rows are
 //!   called says what they are and nothing about what's in them.
 //! - `signal-<n>.db`: signal-helper's own, which it encrypts itself.
+//! - `tmp/`: its temporary files.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -145,6 +146,19 @@ impl Disk {
     pub fn clear(&mut self) -> Result<()> {
         self.db.execute("DELETE FROM kept", []).map_err(text)?;
         self.tidy(&[])
+    }
+
+    /// A folder for the temporary files of one run of the helper.
+    pub fn tmp(&self, run: u64) -> PathBuf {
+        self.dir.join("tmp").join(run.to_string())
+    }
+
+    /// What was left there when the bridge was stopped.
+    pub fn clear_tmp(&self) -> Result<()> {
+        match fs::remove_dir_all(self.dir.join("tmp")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(text(e)),
+            _ => Ok(()),
+        }
     }
 
     pub fn session(&self, n: u64) -> PathBuf {

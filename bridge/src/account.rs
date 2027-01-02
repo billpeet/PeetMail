@@ -45,6 +45,8 @@ pub struct Kept {
     /// What's waiting in the tail, as it was before it was encrypted for the PCs: if the server
     /// turns out to have lost something, it has to be written again after that.
     pub waiting: Vec<Event>,
+    /// Those, until they're written again.
+    pub again: Vec<Event>,
     /// Where the log before this one ended.
     pub after: Option<End>,
     /// Logs from before, for what hasn't arrived from them yet.
@@ -64,6 +66,8 @@ pub struct Account {
     tries: u32,
     /// When to start it again.
     pub due: Option<Instant>,
+    /// When to stop it, to be started again: it only tries some things when it starts.
+    pub over: Option<Instant>,
     pub up: bool,
     /// How the phone's history is coming, as the helper says it.
     pub history: Option<Value>,
@@ -77,7 +81,7 @@ pub fn stored(t: &Tail) -> u64 {
 impl Account {
     pub fn new(n: u64, kept: Kept, told: Told) -> Self {
         let due = kept.stopped.is_none().then(Instant::now);
-        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, due, up: false, history: None }
+        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, due, over: None, up: false, history: None }
     }
 
     pub fn row(&self) -> String {
@@ -106,7 +110,7 @@ impl Account {
 
     /// The program is gone. It's started again after a while, which gets longer.
     pub fn gone(&mut self) {
-        (self.helper, self.up) = (None, false);
+        (self.helper, self.up, self.history, self.over) = (None, false, None, None);
         if self.began.elapsed() > LONG_ENOUGH {
             self.tries = 0;
         }
@@ -116,7 +120,7 @@ impl Account {
 
     pub fn stop(&mut self, why: Stopped) {
         self.kept.stopped = Some(why);
-        (self.helper, self.up, self.due, self.history) = (None, false, None, None);
+        (self.helper, self.up, self.due, self.over, self.history) = (None, false, None, None, None);
     }
 
     /// The user wants it tried again.

@@ -21,12 +21,9 @@ async fn a_bridge_is_paired_with_a_code_and_unlocked_after_that() {
     assert!(w.pc.unlocked > 0);
     assert_eq!(w.pc.status.as_ref().unwrap().unlocked_by.as_deref(), Some("desk"));
     // What came in the code is worth nothing any more: it's in the container's settings.
-    let hash: String = w.server.db().query_row("SELECT token_hash FROM devices WHERE bridge_id IS NOT NULL", [], |r| r.get(0)).unwrap();
-    until("the code's token is replaced", async || {
-        let now: String = w.server.db().query_row("SELECT token_hash FROM devices WHERE bridge_id IS NOT NULL", [], |r| r.get(0)).unwrap();
-        (now != hash || w.server.db().query_row("SELECT next_token_hash IS NULL AND last_seen_at > created_at FROM devices WHERE bridge_id IS NOT NULL", [], |r| r.get::<_, bool>(0)).unwrap()).then_some(())
-    })
-    .await;
+    let code: peetmail_bridge_protocol::say::Code = w.bridge.code().parse().unwrap();
+    let url = format!("http://127.0.0.1:{}/v1/bridge/logs", w.server.bridge_port);
+    until("the code's token is refused", async || (reqwest::Client::new().get(&url).bearer_auth(&code.token.as_ref().unwrap().0).send().await.ok()?.status() == 401).then_some(())).await;
 
     // The code is still in its settings when it's started again.
     for _ in 0..2 {
@@ -432,4 +429,169 @@ async fn what_it_cant_save_isnt_confirmed() {
     lock.execute_batch("ROLLBACK").unwrap();
     w.signal.told(message(1, "once")).await;
     assert_eq!(w.pc.texts().await, ["once"]);
+}
+
+#[tokio::test]
+async fn linked_again_the_old_device_goes() {
+    let mut w = linked().await;
+    w.pc.link(&w.signal).await;
+    w.signal.asked("unlink", 1).await;
+    until("only one runs", async || (w.signal.running() == 1).then_some(())).await;
+    assert_eq!(w.pc.now(), ["connected"]);
+    w.signal.told(message(1, "here")).await;
+    assert_eq!(w.pc.texts().await, ["here"]);
+}
+
+#[tokio::test]
+async fn a_history_that_didnt_come_is_asked_for_again() {
+    let mut w = linked().await;
+    let runs = w.signal.of("open").len();
+    w.signal.say(&json!({ "type": "history", "state": "failed" }));
+    w.signal.asked("open", runs + 1).await;
+    w.pc.until("connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    w.signal.told(message(1, "here")).await;
+}
+
+#[tokio::test]
+async fn names_the_server_has_lost_are_said_again() {
+    let mut w = linked().await;
+    w.server.down();
+    let copy = w.server.copy();
+    w.server.up().await;
+    let people = json!({ "type": "people", "people": [{ "id": SAM, "name": "Sam" }] });
+    w.signal.told(people.clone()).await;
+    w.server.down();
+    w.server.put_back(&copy);
+    w.server.up().await;
+    let log = w.pc.log();
+    let named = async |pc: &mut Pc| pc.read(&log).await.iter().any(|e| matches!(e, Event::Service(v) if v["type"] == "people"));
+    until("it's said what's missing", async || w.pc.read(&log).await.iter().any(|e| matches!(e, Event::Missing { .. })).then_some(())).await;
+    assert!(!named(&mut w.pc).await);
+    // As the helper does when it starts, which it does for this.
+    w.signal.asked("open", 2).await;
+    w.signal.told(people).await;
+    assert!(named(&mut w.pc).await);
+}
+
+#[tokio::test]
+async fn while_the_server_cant_store_anything_it_says_so() {
+    let mut w = linked().await;
+    // As if its disk were full.
+    let lock = w.server.db();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let n = w.signal.tell(message(1, "waiting"));
+    w.pc.until("it says so", |pc| (pc.now() == ["notStored"]).then_some(())).await;
+    // Asked, it answers, and nothing is done that couldn't be kept.
+    w.pc.meet().await;
+    assert_eq!(w.pc.now(), ["notStored"]);
+    assert_eq!(w.pc.service("send", send(2, "no")).await, Err("server".into()));
+    assert_eq!(w.signal.answered(n), None);
+    lock.execute_batch("ROLLBACK").unwrap();
+    until("it's confirmed", async || w.signal.answered(n)).await;
+    w.pc.until("connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    assert_eq!(w.pc.texts().await, ["waiting"]);
+    assert!(w.signal.of("send").is_empty());
+}
+
+/// The phone's history is a file of gigabytes, and a container's /tmp is memory.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_helpers_temporary_files_are_on_the_disk_and_dont_stay() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = SyncServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (program, said) = (dir.path().join("helper"), dir.path().join("said"));
+    std::fs::write(&program, format!("#!/bin/sh\ntouch \"$TMPDIR/archive\"\necho \"$TMPDIR $PAIRING_CODE\" >> {}\ncat >/dev/null\n", said.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut signal = FakeSignal::start().await;
+    signal.addr = program.to_string_lossy().into_owned();
+    let mut pc = Pc::new(&server, "pmd_desk").await;
+    let code = pc.code().await;
+    let mut bridge = Bridge::new(&server, &signal, &code);
+    pc.meet().await;
+    pc.ask(Op::Link { service: "signal".into(), stop: false }).await.unwrap();
+    let tmp = until("it runs", async || std::fs::read_to_string(&said).ok().filter(|t| t.ends_with('\n'))).await;
+    let tmp = std::path::PathBuf::from(tmp.trim_end());
+    assert!(tmp.starts_with(bridge.data()) && tmp.join("archive").exists(), "{tmp:?}");
+    pc.ask(Op::Link { service: "signal".into(), stop: true }).await.unwrap();
+    until("they're gone", async || (!tmp.exists()).then_some(())).await;
+    // Also when it was stopped in the middle.
+    std::fs::create_dir_all(&tmp).unwrap();
+    bridge.kill();
+    bridge.up();
+    pc.meet().await;
+    assert!(!tmp.exists());
+}
+
+/// One that doesn't fit in a record has a file, which belongs to the log: and that's lost as well.
+#[tokio::test]
+async fn a_long_message_waits_for_a_log_thats_lost_too() {
+    let mut w = paired().await;
+    w.pc.meet().await;
+    w.server.down();
+    let copy = w.server.copy();
+    w.server.up().await;
+    w.pc.meet().await;
+    w.pc.link(&w.signal).await;
+    w.server.down();
+    let long = "long ".repeat(60_000);
+    let n = w.signal.tell(message(1, "first"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    w.server.put_back(&copy);
+    w.server.up().await;
+    until("it's confirmed", async || w.signal.answered(n).filter(|ok| *ok)).await;
+    w.pc.meet().await;
+    assert_eq!(w.pc.texts().await, ["first"]);
+
+    // And with that one on its way.
+    w.server.down();
+    w.server.put_back(&copy);
+    let n = w.signal.tell(message(2, &long));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    w.server.up().await;
+    until("it gets an answer", async || w.signal.answered(n)).await;
+    w.signal.told(message(2, &long)).await;
+    w.signal.told(message(3, "after")).await;
+    w.pc.meet().await;
+    let log = w.pc.log();
+    let all = w.pc.read(&log).await;
+    assert!(all.iter().any(|e| matches!(e, Event::Big(_))) && all.iter().any(|e| matches!(e, Event::Begin { .. })), "{all:?}");
+    assert_eq!(w.pc.texts().await, ["after"]);
+
+    // And with that one the last it had written when it was stopped.
+    w.signal.told(message(4, &long)).await;
+    w.bridge.kill();
+    w.server.down();
+    w.server.put_back(&copy);
+    w.server.up().await;
+    w.bridge.up();
+    w.pc.meet().await;
+    w.signal.told(message(5, "last")).await;
+    w.pc.meet().await;
+    let all = w.pc.read(&log).await;
+    assert!(all.iter().any(|e| matches!(e, Event::Big(_))) && all.iter().any(|e| matches!(e, Event::Begin { .. })), "{all:?}");
+    assert_eq!(w.pc.texts().await, ["last"]);
+}
+
+#[tokio::test]
+async fn a_bridge_put_back_to_an_older_copy_says_so_and_goes_on_once_its_linked_again() {
+    let mut w = linked().await;
+    w.bridge.kill();
+    let copy: Vec<_> = std::fs::read_dir(w.bridge.data()).unwrap().flatten().filter(|f| f.path().is_file()).map(|f| (f.path(), std::fs::read(f.path()).unwrap())).collect();
+    w.bridge.up();
+    w.pc.meet().await;
+    w.pc.until("connected", |pc| (pc.now() == ["connected"]).then_some(())).await;
+    w.signal.told(message(1, "one")).await;
+    let old = w.pc.log();
+    w.bridge.kill();
+    std::fs::read_dir(w.bridge.data()).unwrap().flatten().filter(|f| f.path().is_file()).for_each(|f| std::fs::remove_file(f.path()).unwrap());
+    copy.iter().for_each(|(path, data)| std::fs::write(path, data).unwrap());
+    w.bridge.up();
+    w.pc.meet().await;
+    w.pc.until("it says so", |pc| (pc.now() == ["oldCopy"]).then_some(())).await;
+    w.pc.link(&w.signal).await;
+    w.signal.told(message(2, "two")).await;
+    assert_eq!(w.pc.texts().await, ["two"]);
+    assert_ne!(w.pc.log(), old);
+    assert_eq!(w.pc.read(&old).await.len(), 3, "what there was can still be read");
 }

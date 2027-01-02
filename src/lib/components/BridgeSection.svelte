@@ -12,7 +12,9 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let notice = $state<string | null>(null);
   let asking = $state<"pair" | "remove" | null>(null);
+  let brokenInto = $state(false);
 
   onMount(() => {
     const off = listen<ChatBridge>("chat-bridge", (e) => (bridge = e.payload));
@@ -22,7 +24,7 @@
 
   async function act(what: () => Promise<unknown>) {
     busy = true;
-    error = null;
+    error = notice = null;
     try {
       // How it is then comes as an event.
       await what();
@@ -48,6 +50,10 @@
 <div class="space-y-7" data-testid="bridge-section" data-state={bridge?.state ?? "loading"}>
   {#if error}
     <p data-testid="bridge-error" class="rounded-md border border-danger/40 bg-danger-surface px-3 py-2 text-sm text-danger select-text">{error}</p>
+  {/if}
+
+  {#if notice}
+    <p data-testid="bridge-notice" class="rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-sm text-warning select-text">{notice}</p>
   {/if}
 
   {#if !bridge || (bridge.state === "connecting" && !bridge.paired)}
@@ -95,7 +101,7 @@
               <p class="rounded-md border border-ink-700 bg-ink-950 p-3">Your sync server can't read them, but whoever controls the bridge can: it has to open each message to pass it on. So only run it on a machine that's yours.</p>
               <div class="flex justify-end gap-2">
                 <button class={button} onclick={() => mail.openHelp("chat-bridge")}>How to set it up</button>
-                <button data-testid="bridge-add" class={primary} disabled={busy} onclick={() => act(bridgeApi.pair)}>{busy ? "Adding…" : "Add a bridge"}</button>
+                <button data-testid="bridge-add" class={primary} disabled={busy} onclick={() => act(() => bridgeApi.pair())}>{busy ? "Adding…" : "Add a bridge"}</button>
               </div>
             </div>
           {/snippet}
@@ -115,17 +121,25 @@
           {#if asking === "pair"}
             <span class="flex gap-2">
               <button class={button} onclick={() => (asking = null)}>Cancel</button>
-              <button data-testid="bridge-pair-confirm" class={primary} disabled={busy} onclick={() => act(bridgeApi.pair)}>{busy ? "Making a code…" : "Get a new code"}</button>
+              <button data-testid="bridge-pair-confirm" class={primary} disabled={busy} onclick={() => act(() => bridgeApi.pair(brokenInto))}>{busy ? "Making a code…" : "Get a new code"}</button>
             </span>
           {:else}
-            <button data-testid="bridge-pair" class={button} disabled={busy || !!bridge.code} onclick={() => (asking = "pair")}>Pair again…</button>
+            <button data-testid="bridge-pair" class={button} disabled={busy || !!bridge.code} onclick={() => ((asking = "pair"), (brokenInto = false))}>Pair again…</button>
           {/if}
+          {#snippet block()}
+            {#if asking === "pair"}
+              <label class="flex items-start gap-2 text-sm text-ink-300">
+                <input data-testid="bridge-broken-into" type="checkbox" bind:checked={brokenInto} class="mt-0.5" />
+                <span>Someone may have broken into it. Your PCs believe nothing it says from now on. Unlink it on your phone first.</span>
+              </label>
+            {/if}
+          {/snippet}
         </SettingRow>
         <SettingRow label="Remove it" hint="Unlinks your phone, and deletes the messages on your sync server. Each PC keeps the ones it has. A PC that hasn't got them all by then won't get the rest.">
           {#if asking === "remove"}
             <span class="flex gap-2">
               <button class={button} onclick={() => (asking = null)}>Keep it</button>
-              <button data-testid="bridge-remove-confirm" class={danger} disabled={busy} onclick={() => act(bridgeApi.remove)}>{busy ? "Removing…" : "Remove"}</button>
+              <button data-testid="bridge-remove-confirm" class={danger} disabled={busy} onclick={() => act(async () => (notice = await bridgeApi.remove()))}>{busy ? "Removing…" : "Remove"}</button>
             </span>
           {:else}
             <button data-testid="bridge-remove" class={button} disabled={busy} onclick={() => (asking = "remove")}>Remove…</button>

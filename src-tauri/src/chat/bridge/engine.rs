@@ -19,6 +19,7 @@ use peetmail_bridge_protocol::line::{Heard, Line};
 use peetmail_bridge_protocol::log::{End, Entry, Event, LogId, Mark, Read};
 use peetmail_bridge_protocol::say::{FromBridge, Op, Said, Status, ToBridge};
 use peetmail_bridge_protocol::{clock, Error, PROTOCOL};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot, Mutex as Turn, Notify};
@@ -48,6 +49,7 @@ const MISSED_MS: i64 = 24 * 3_600_000;
 const LOOKED_FOR: Duration = Duration::from_secs(300);
 /// Records asked for at once, and removed.
 const PAGE: usize = 500;
+const MOST_GONE: usize = 50_000;
 /// The pictures a picture message may have weigh 16 MB, and a file 105 MB.
 const MAX_FILE: u64 = 105 * 1024 * 1024;
 
@@ -206,7 +208,8 @@ struct Known {
     trouble: Option<&'static str>,
 }
 
-/// A code that's waiting for its bridge.
+/// A code that's waiting for its bridge. It's kept in `chat.db`, sealed.
+#[derive(Serialize, Deserialize)]
 struct Pairing {
     code: String,
     set: KeyId,
@@ -316,6 +319,17 @@ impl Engine {
             (known.there, known.version) = (theirs, there.version);
         }
         self.upload().await?;
+        if self.inner().pairing.is_none()
+            && let Some(sealed) = state.chats.pairing(&there.id)?
+        {
+            let p: Option<Pairing> = crate::secure::unprotect(&sealed).ok().and_then(|raw| serde_json::from_slice(&raw).ok());
+            // Another PC may have made one since. If the bridge came meanwhile, that shows when it's heard.
+            let good = p.filter(|p| self.with(|k| k.keys.waits(p.set) || k.keys.stands(p.set)).unwrap_or(false));
+            if good.is_none() {
+                state.chats.save_pairing(&there.id, None)?;
+            }
+            self.inner().pairing = good;
+        }
         Ok(true)
     }
 
@@ -522,6 +536,7 @@ impl Engine {
         let state = self.state();
         let api = self.joined.client(&state.http);
         let id = self.with(|k| k.id.clone())?;
+        state.chats.save_pairing(&id, None)?;
         for d in api.bridges().await?.into_iter().filter(|b| b.id == id).flat_map(|b| b.devices).filter(|d| d.id != p.device) {
             api.revoke(d.id).await?;
         }
@@ -558,7 +573,9 @@ impl Engine {
     fn tell(&self) {
         let (now, words) = {
             let inner = self.inner();
-            let code = inner.pairing.as_ref().map(|p| p.code.clone());
+            // Another PC may have cancelled it since.
+            let waits = |p: &&Pairing| inner.known.as_ref().is_some_and(|k| k.keys.waits(p.set));
+            let code = inner.pairing.as_ref().filter(waits).map(|p| p.code.clone());
             match &inner.known {
                 None => (Shown { state: Phase::None, ..Shown::default() }, None),
                 Some(k) => {
@@ -613,7 +630,7 @@ impl Engine {
             let head = status.logs.iter().find(|h| h.account == a.acct);
             let now = head.map(|h| h.now.as_slice()).unwrap_or_default();
             let what = now.first().and_then(|v| v["type"].as_str());
-            let linked = head.is_some() && what != Some("loggedOut");
+            let linked = head.is_some() && !matches!(what, Some("loggedOut" | "oldCopy"));
             if a.linked != linked {
                 changed = true;
                 state.chats.link_stopped(a.id, linked, (!linked).then_some(("unlinked", NOT_LINKED)))?;
@@ -630,6 +647,7 @@ impl Engine {
                 }
                 Some("refused") => say_of(&self.app, a.id, Some("Signal refused your chat bridge. It may need updating: do that, then connect again.")),
                 Some("oldCopy") => say_of(&self.app, a.id, Some("Your chat bridge was put back to an older copy, and can't go on from that. Unlink it on your phone, then link it again.")),
+                Some("notStored") => say_of(&self.app, a.id, Some("Your sync server can't store messages at the moment, so none arrive. Its disk may be full.")),
                 Some("loggedOut") | None => say_of(&self.app, a.id, Some(NOT_LINKED)),
                 Some(_) => say_of(&self.app, a.id, None),
             }
@@ -753,17 +771,22 @@ impl Engine {
     /// Reads whose log it is, and where the one before it ended.
     async fn first(&self, bridge: &str, log: &LogId) -> Result<()> {
         let state = self.state();
-        let page = self.joined.client(&state.http).log::<Entry>(log.as_str(), 0, 1).await?;
-        let Some(entry) = page.entries.first() else { return Ok(()) };
-        let read = self.with(|k| k.keys.read(log, &Mark::default(), entry).or_else(|e| if e == Error::NotClosed { k.keys.read_unclosed(log, &Mark::default(), entry) } else { Err(e) }))?;
-        match read {
-            Ok((Read::Record(r), _)) => self.begun(bridge, log, &r.event).await,
-            Ok((Read::Removed, _)) => Ok(()),
-            Err(e) => {
-                odd("the first of a log", &e);
-                Ok(())
+        // If the server lost the first, the bridge says so, and then whose it is once more.
+        let page = self.joined.client(&state.http).log::<Entry>(log.as_str(), 0, 3).await?;
+        let mut at = Mark::default();
+        for entry in &page.entries {
+            let read = self.with(|k| k.keys.read(log, &at, entry).or_else(|e| if e == Error::NotClosed { k.keys.read_unclosed(log, &at, entry) } else { Err(e) }))?;
+            match read {
+                Ok((Read::Record(r), _)) if matches!(r.event, Event::Begin { .. }) => return self.begun(bridge, log, &r.event).await,
+                Ok((_, after)) => at = after,
+                Err(Error::Gap { .. }) => {}
+                Err(e) => {
+                    odd("the first of a log", &e);
+                    return Ok(());
+                }
             }
         }
+        Ok(())
     }
 
     async fn begun(&self, bridge: &str, log: &LogId, event: &Event) -> Result<()> {
@@ -774,7 +797,10 @@ impl Engine {
         match self.change(|k| k.keys.begun(log, event)).await? {
             Ok(()) => {}
             // It isn't known yet whether that can be believed: it's looked at again the next time.
-            Err(Error::Replaced) => return Ok(()),
+            // A bridge from before another was paired is believed up to where its logs are closed,
+            // and those before this one are closed as well.
+            Err(Error::Replaced) if self.with(|k| !k.keys.should_close(log))? => return Ok(()),
+            Err(Error::Replaced) => {}
             Err(e) => odd("where a log ends", &e),
         }
         self.state().chats.log_of(bridge, log, account)
@@ -839,7 +865,12 @@ impl Engine {
 
     /// Deals with one entry. False when the log can't be read any further.
     async fn entry(&self, r: &mut Reader, entry: &Entry, bridge: &str) -> Result<bool> {
-        let read = |k: &mut Known| k.keys.read(&r.log, &r.at, entry);
+        // Another bridge was paired, and nobody has closed this log yet. Its container has been signed
+        // out, so what's there is all there is: it's read to the end, and closed there.
+        let read = |k: &mut Known| match k.keys.read(&r.log, &r.at, entry) {
+            Err(Error::NotClosed) if k.keys.should_close(&r.log) => k.keys.read_unclosed(&r.log, &r.at, entry),
+            read => read,
+        };
         let mut got = self.with(read)?;
         if matches!(got, Err(Error::UnknownKey | Error::NotClosed | Error::PastEnd)) && !r.asked {
             // Another PC may know more. Asking once per log is enough.
@@ -905,6 +936,15 @@ impl Engine {
     /// Passes an event on to where it belongs. False to leave the log alone.
     async fn take(&self, r: &mut Reader, seq: u64, event: Event, file: Option<String>, after: Mark, bridge: &str) -> Result<bool> {
         let state = self.state();
+        if !r.held.is_empty() && !goes_on(&r.held, &event) {
+            // The rest of that part is lost. What there is of it is still wanted.
+            let at = r.at;
+            if let Some((noted, v)) = cut_off(&mut r.held)
+                && !self.pass_on(&r.log, &noted, v, at).await?
+            {
+                return Ok(false);
+            }
+        }
         match event {
             Event::Begin { .. } => {
                 self.begun(bridge, &r.log, &event).await?;
@@ -919,6 +959,8 @@ impl Engine {
                     state.chats.save_bridge_picture(&acct, &p.chat, &p.message, p.n, &p.file)?;
                     let about = signal::parse::target(&p.message).map(|(from, at)| super::db::About { from, at, itself: false });
                     state.chats.log_read(&r.log, &after, &[Noted { seq, about, file: Some(p.file.id) }])?;
+                    // It may have come after its message went.
+                    DROPPED.store(true, Ordering::SeqCst);
                 }
             }
             // It has been read already.
@@ -932,15 +974,22 @@ impl Engine {
                     return Ok(true);
                 }
                 r.held.push((Noted { seq, about: about(&v), file }, v));
-                let Some(whole) = together(&mut r.held) else { return Ok(true) };
-                let (noted, v) = whole;
-                let acct = state.chats.log_place(&r.log)?.and_then(|p| p.acct);
-                let Some(a) = bridged(&state).into_iter().find(|a| Some(&a.acct) == acct.as_ref()) else { return Ok(false) };
-                session_of::connect(&self.app, a.id);
-                line::tell(a.id, v, seq).await?;
-                state.chats.log_read(&r.log, &after, &noted)?;
+                let Some((noted, v)) = together(&mut r.held) else { return Ok(true) };
+                return self.pass_on(&r.log, &noted, v, after).await;
             }
         }
+        Ok(true)
+    }
+
+    /// Gives something to the account's session, and remembers it once that has it. False when
+    /// the account isn't here any more.
+    async fn pass_on(&self, log: &LogId, noted: &[Noted], v: Value, after: Mark) -> Result<bool> {
+        let state = self.state();
+        let acct = state.chats.log_place(log)?.filter(|p| !p.ignored).and_then(|p| p.acct);
+        let Some(a) = bridged(&state).into_iter().find(|a| Some(&a.acct) == acct.as_ref()) else { return Ok(false) };
+        session_of::connect(&self.app, a.id);
+        line::tell(a.id, v, noted.last().map_or(after.seq, |n| n.seq)).await?;
+        state.chats.log_read(log, &after, noted)?;
         Ok(true)
     }
 
@@ -1015,10 +1064,13 @@ impl Engine {
         if !self.inner().caught_up || !DROPPED.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
+        // One log that nothing can be removed from yet doesn't keep the others waiting.
+        let mut later: HashSet<String> = HashSet::new();
         loop {
-            let gone = state.chats.gone_records(PAGE)?;
-            if gone.is_empty() || !self.remove(&gone).await? {
-                return Ok(());
+            let gone: Vec<Gone> = state.chats.gone_records(MOST_GONE)?.into_iter().filter(|g| !later.contains(&g.log)).take(PAGE).collect();
+            let Some(log) = gone.first().map(|g| g.log.clone()) else { return Ok(()) };
+            if !self.remove(&gone).await? {
+                later.insert(log);
             }
         }
     }
@@ -1032,7 +1084,8 @@ impl Engine {
         let Ok(id) = serde_json::from_value::<LogId>(log.clone().into()) else { return Ok(false) };
         let (mut proofs, mut i) = (vec![], 0);
         while i < these.len() {
-            // Those that follow one another come in one go.
+            // Those that follow one another come in one go. A page can end before all of them are in
+            // it: then the rest is asked for again. Any the server doesn't have are gone already.
             let run = (i..these.len()).take_while(|j| these[*j].seq == these[i].seq + (*j - i) as u64).count();
             let page = api.log::<Entry>(log, these[i].seq - 1, run).await?;
             for e in page.entries.iter().filter(|e| these[i..i + run].iter().any(|g| g.seq == e.seq) && !e.removed) {
@@ -1046,7 +1099,8 @@ impl Engine {
                     }
                 }
             }
-            i += run.max(1);
+            let through = page.entries.last().map_or(u64::MAX, |e| e.seq);
+            i += these[i..i + run].iter().take_while(|g| g.seq <= through).count().max(1);
         }
         let files: Vec<String> = these.iter().filter_map(|g| g.file.clone()).collect();
         api.remove_records(log, &proofs, &files).await?;
@@ -1067,11 +1121,30 @@ struct Reader {
     asked: bool,
 }
 
+fn part(v: &Value) -> bool {
+    v["type"] == "past" && v["more"] == true
+}
+
+/// Whether this belongs to the part of the history that's being put together.
+fn goes_on(held: &[(Noted, Value)], event: &Event) -> bool {
+    let Event::Service(v) = event else { return false };
+    v["type"] == "past" && held.last().is_none_or(|(_, h)| h["past"]["chat"] == v["past"]["chat"])
+}
+
+/// A part of the history that lacks its end: its messages, without how the chat was.
+fn cut_off(held: &mut Vec<(Noted, Value)>) -> Option<(Vec<Noted>, Value)> {
+    let chat = held.last()?.1["past"]["chat"].clone();
+    held.push((Noted { seq: held.last()?.0.seq, about: None, file: None }, json!({ "type": "past", "past": { "chat": chat, "messages": [] } })));
+    let (mut noted, v) = together(held)?;
+    noted.pop();
+    Some((noted, v))
+}
+
 /// A part of the phone's history came as a record for each message, and one for the rest: puts
 /// those together again. None while there's more to come.
 fn together(held: &mut Vec<(Noted, Value)>) -> Option<(Vec<Noted>, Value)> {
     let (_, last) = held.last()?;
-    if last["type"] == "past" && last["more"] == true {
+    if part(last) {
         return None;
     }
     let (noted, mut all): (Vec<Noted>, Vec<Value>) = std::mem::take(held).into_iter().unzip();
@@ -1137,6 +1210,13 @@ pub async fn picture(state: &AppState, acct: &str, url: &str) -> Result<Option<V
     engine.fetch(&file).await
 }
 
+/// An account that this PC was linked to itself may go on through the bridge now.
+pub fn refresh() {
+    if let Some(engine) = now() {
+        engine.read.notify_one();
+    }
+}
+
 /// Tries again after the service refused the bridge.
 pub async fn connect(acct: &str) -> Result<()> {
     wake_if_off();
@@ -1193,7 +1273,8 @@ pub async fn cancel_link(id: i64) {
 /// Held while a bridge is added, paired again or removed.
 static SETTLING: Turn<()> = Turn::const_new(());
 
-pub async fn pair(app: &AppHandle) -> Result<String> {
+/// `broken_into`: nothing the bridge writes from now on is believed.
+pub async fn pair(app: &AppHandle, broken_into: bool) -> Result<String> {
     let _one = SETTLING.lock().await;
     let engine = now().ok_or_else(|| other("PeetMail can't reach your sync server at the moment. Try again in a while."))?;
     let state = app.state::<AppState>();
@@ -1202,7 +1283,17 @@ pub async fn pair(app: &AppHandle) -> Result<String> {
         // Whatever isn't read by now won't be believed later.
         engine.read_logs().await?;
         drop_pairing(&engine).await?;
-        api.add_container(&engine.with(|k| k.id.clone())?).await?
+        if broken_into {
+            engine.close_all().await?;
+        }
+        let id = engine.with(|k| k.id.clone())?;
+        match api.add_container(&id).await {
+            Err(e) if e.code() == Some("too_many_devices") => {
+                engine.sign_out_spares(&id).await?;
+                api.add_container(&id).await?
+            }
+            made => made?,
+        }
     } else {
         let made = api.create_bridge().await?;
         engine.look().await?;
@@ -1213,7 +1304,9 @@ pub async fn pair(app: &AppHandle) -> Result<String> {
         // Unless another PC made keys at the same moment.
         if engine.with(|k| k.keys.stands(code.set()))? {
             let text = code.to_string();
-            engine.inner().pairing = Some(Pairing { code: text.clone(), set: code.set(), device: token.device_id });
+            let p = Pairing { code: text.clone(), set: code.set(), device: token.device_id };
+            state.chats.save_pairing(&engine.with(|k| k.id.clone())?, Some(&crate::secure::protect(&serde_json::to_vec(&p)?)?))?;
+            engine.inner().pairing = Some(p);
             engine.tell();
             return Ok(text);
         }
@@ -1229,8 +1322,35 @@ async fn drop_pairing(engine: &Engine) -> Result<()> {
         engine.change(|k| k.keys.cancel_pairing()).await?;
         let state = engine.state();
         engine.joined.client(&state.http).revoke(old.device).await?;
+        state.chats.save_pairing(&engine.with(|k| k.id.clone())?, None)?;
     }
     Ok(())
+}
+
+impl Engine {
+    /// Closes every log where this PC has read it to.
+    async fn close_all(&self) -> Result<()> {
+        let state = self.state();
+        let bridge = self.with(|k| k.id.clone())?;
+        for l in self.joined.client(&state.http).logs().await?.into_iter().filter(|l| l.bridge == bridge && l.writer == "bridge") {
+            let Ok(log) = serde_json::from_value::<LogId>(l.id.into()) else { continue };
+            if let Some(p) = state.chats.log_place(&log)?.filter(|p| p.mark.seq > 0) {
+                self.change(|k| k.keys.close(End { log, at: p.mark })).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Signs out containers that were made for a code nobody used: they never wrote anything.
+    async fn sign_out_spares(&self, id: &str) -> Result<()> {
+        let state = self.state();
+        let api = self.joined.client(&state.http);
+        let wrote: Vec<i64> = api.logs().await?.into_iter().map(|l| l.device).collect();
+        for d in api.bridges().await?.into_iter().filter(|b| b.id == id).flat_map(|b| b.devices).filter(|d| !d.connected && !wrote.contains(&d.id)) {
+            api.revoke(d.id).await?;
+        }
+        Ok(())
+    }
 }
 
 pub async fn cancel_pairing(app: &AppHandle) -> Result<()> {
@@ -1248,12 +1368,14 @@ pub async fn cancel_pairing(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
-pub async fn remove(state: &AppState) -> Result<()> {
+/// Returns what the user still has to do, if anything.
+pub async fn remove(state: &AppState) -> Result<Option<String>> {
     let _one = SETTLING.lock().await;
     let engine = now().ok_or_else(|| other("PeetMail can't reach your sync server at the moment. Try again in a while."))?;
     // The phone would keep listing a device that isn't there.
+    let mut confirmed = true;
     for a in bridged(state).into_iter().filter(|a| a.linked) {
-        let _ = tokio::time::timeout(Duration::from_secs(20), carry_out(&a.acct, "unlink", json!({}))).await;
+        confirmed &= matches!(tokio::time::timeout(Duration::from_secs(20), carry_out(&a.acct, "unlink", json!({}))).await, Ok(Ok(_)));
     }
     // What had been written by then, this PC still gets.
     engine.read_logs().await?;
@@ -1263,7 +1385,7 @@ pub async fn remove(state: &AppState) -> Result<()> {
     engine.tell();
     log::info!(target: "bridge", "the chat bridge was removed");
     wake();
-    Ok(())
+    Ok((!confirmed).then(|| "Signal didn't confirm that it let go of the bridge. On your phone, look under Settings → Linked devices, and unlink it if it's still there.".into()))
 }
 
 /// The account a session belongs to comes through a bridge: its name in the store.
@@ -1291,6 +1413,13 @@ mod tests {
         assert_eq!(all, [noted(1), noted(3), noted(4)]);
         assert_eq!(v, json!({ "type": "past", "past": { "chat": "c", "messages": [{ "at": 1 }, { "at": 3 }], "last": true, "done": 1 } }));
         assert!(held.is_empty());
+        // The server lost the end of one: its messages are still wanted.
+        let message = Event::Service(json!({ "type": "message" }));
+        held.extend([(noted(1), one(1)), (noted(2), one(2))]);
+        assert!(goes_on(&held, &Event::Service(one(3))) && !goes_on(&held, &message) && !goes_on(&held, &Event::Missing { from: 3, to: 4 }));
+        assert!(!goes_on(&held, &Event::Service(json!({ "type": "past", "more": true, "past": { "chat": "d", "messages": [] } }))), "another chat's");
+        assert_eq!(cut_off(&mut held), Some((vec![noted(1), noted(2)], json!({ "type": "past", "past": { "chat": "c", "messages": [{ "at": 1 }, { "at": 2 }] } }))));
+        assert!(held.is_empty() && cut_off(&mut held).is_none());
         held.push((noted(5), json!({ "type": "message" })));
         assert_eq!(together(&mut held), Some((vec![noted(5)], json!({ "type": "message" }))));
     }

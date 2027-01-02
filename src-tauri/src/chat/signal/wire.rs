@@ -303,6 +303,7 @@ pub fn words(code: &str) -> &'static str {
         "unregistered" => "This person isn't on Signal any more, so it wasn't delivered.",
         "away" => "Your chat bridge isn't connected at the moment.",
         "files" => "That couldn't be passed on by your sync server. Try again.",
+        "server" => "Your sync server can't store anything at the moment, so your chat bridge didn't do it.",
         "unkept" => "It was sent, but your chat bridge couldn't save it. Try again to keep it: nobody gets it twice.",
         "linking" => "Your phone is still being linked. Wait a moment, then try again.",
         "unlinked" => "Your chat bridge isn't linked to your phone.",

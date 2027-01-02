@@ -112,7 +112,7 @@ What replacing doesn't do:
 2. The code goes into the container's `PAIRING_CODE`, and the container is started.
 3. The bridge makes its half and says `hello`, and that it's locked. The PC checks it and sends the unlock key, as below. The bridge saves its keys.
 4. The bridge says how it is, which shows the PCs that it's there. From then on the code is worthless, and can stay in the container's settings.
-5. If there was a bridge before, every PC closes its logs where it had read them to, as soon as it hears of the new one, and the furthest counts (`should_close`). Nothing that bridge adds after that is believed. The PC that shows the code reads every log to the end before it does.
+5. If there was a bridge before, every PC closes its logs where it had read them to, as soon as it hears of the new one, and the furthest counts (`should_close`). Nothing that bridge adds after that is believed. The PC that shows the code reads every log to the end before it does. What the old one still gets until the new one is there is read as well, by whichever PC comes first: by then its container has been signed out. If somebody may have broken into it, the user says so, and its logs are closed at once.
 6. **Link Signal** then works as now. The QR code comes from the bridge over the same encrypted line.
 
 Until step 3 is done the bridge has nothing on disk. If it's stopped, it starts over with the same code. So the code's token has to keep working until the bridge has saved another and used it: it asks for that once it's unlocked.
@@ -171,7 +171,8 @@ Signal drops files after about 45 days, and a PC that's added later would never 
 A message that's deleted or has disappeared must not stay on the server.
 
 - PCs remember which records a message came in, its edits and reactions included (`bridge_records` in `chat.db`). The first PC that drops the message has the server remove them and its pictures (`gone_records`). Deleting an account's messages from one PC isn't dropping them.
-- Something about a message that was never here isn't dropped either: another PC may have it from before the bridge.
+- **Only on evidence** (`gone`): the message disappeared or was deleted or cleared, here or before it got here. That it isn't here says nothing. This PC may not have understood it, or lost it on the way, and the server has the only whole copy.
+- What comes later about a message that's gone, such as its picture, goes as well.
 - In the record's place comes a proof, signed with the command key, that a PC removed it. It has the record's hash, so the server can't use it for another, and the record after it can still be checked. A key from before the log has no say in it.
 - A proof can turn out not to count: two PCs made keys at once, and one's were void. The PCs say so and read on (`skip_removed`), or one such proof would keep them from everything after it.
 - A picture's name stays on the server when it's removed, so that the bridge sending it again doesn't bring it back.
@@ -189,6 +190,7 @@ A PC encrypts a command to the bridge's session key, signs it and posts it. The 
 - **What the bridge says** has a number that goes up, so nothing old passes for new. A PC that has just connected, or connected again, asks with a random word, and believes nothing before the answer with that in it.
 
 - **When the bridge isn't connected,** messages wait in the app's outbox with the error it shows now.
+- **One file at a time** is fetched from Signal: each is in memory a few times over.
 - **Time left** goes along to the helper (`within`), which gives up by then.
 
 **Pictures to send** don't fit in a command. The PC puts them on the server as files, and the command says where.
@@ -264,6 +266,9 @@ No `ports`, and no domain for 3001. That connection is plain HTTP, but everythin
 - **Keep it up to date.** Signal turns old clients away, so a new `signal-helper` means a new bridge image, for the one place instead of every PC. A bridge that speaks another protocol version than the app says so, and the app says which of the two to update.
 - **Logs:** what happened and what went wrong, without names, numbers, ids or text (`log.rs`).
 - **Noticing trouble.** When the bridge is down, chat is down everywhere. The chat window says whether it's away, unlinked or refused, Settings says more, and PeetMail notifies after a day without it. Left for long enough, the link itself goes: after 30 days on WhatsApp, 45 on Signal.
+- **When the sync server can't store anything,** a full disk for one, nothing is confirmed to Signal. The bridge tries on, still says how it is, and the chat window says why nothing arrives.
+- **The phone's history** is tried three times by the helper, and by the bridge again every hour after that.
+- **Temporary files** of the helper are in `/data/tmp`, and go with each run. The phone's history is one, still encrypted, and can be gigabytes. A container's `/tmp` is memory.
 - **An older copy of its volume** shows when the server has more of a log than the bridge wrote. Then it stops that account and says so, and goes on in a new log once the phone is linked again.
 
 The bridge keeps to the rules in CHAT.md about only doing what a person would: nothing goes out that the user didn't do, no presence, no typing, and no reconnecting after being refused. It's connected all day where a PC isn't. Whether that makes WhatsApp more or less suspicious isn't known. It connects from home like the PCs there do, and replaces several links with one.

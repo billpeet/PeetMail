@@ -2,7 +2,7 @@
 //! same way (src-tauri/src/chat/signal/wire.rs).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,9 @@ pub enum Said {
 pub struct Session {
     pub path: String,
     pub key: String,
+    /// For its temporary files. The phone's history is one, encrypted, and can be gigabytes: in a
+    /// container /tmp is memory. It's the run's own, and goes with it.
+    pub tmp: PathBuf,
 }
 
 impl Helper {
@@ -75,13 +78,13 @@ impl Helper {
 
 type Ends = (Box<dyn AsyncRead + Send + Unpin>, Box<dyn AsyncWrite + Send + Unpin>, Option<tokio::process::Child>);
 
-async fn ends(program: &str) -> Result<Ends, String> {
+async fn ends(program: &str, tmp: &Path) -> Result<Ends, String> {
     // Tests have a stand-in for it (tests/harness/fake-signal.ts).
     if let Some(addr) = program.strip_prefix("tcp:").filter(|_| cfg!(debug_assertions)) {
         let (r, w) = tokio::net::TcpStream::connect(addr).await.map_err(|e| e.to_string())?.into_split();
         return Ok((Box::new(r), Box::new(w), None));
     }
-    let mut child = Command::new(Path::new(program)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("PAIRING_CODE").kill_on_drop(true).spawn().map_err(|e| e.to_string())?;
+    let mut child = Command::new(Path::new(program)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).env_remove("PAIRING_CODE").env("TMPDIR", tmp).kill_on_drop(true).spawn().map_err(|e| e.to_string())?;
     let (Some(r), Some(w), Some(err)) = (child.stdout.take(), child.stdin.take(), child.stderr.take()) else { return Err("there's no line to it".into()) };
     tokio::spawn(async move {
         let mut lines = BufReader::new(err).lines();
@@ -97,11 +100,12 @@ pub fn run(program: &str, n: u64, session: Session, link: bool, tell: mpsc::Unbo
     let (out, lines) = mpsc::unbounded_channel();
     let helper = Helper { out, waiting: Waiting::default(), last: Arc::default() };
     // Not a whole one: it mustn't keep the program going by itself.
-    let (program, waiting, line) = (program.to_string(), helper.waiting.clone(), helper.clone_weak());
+    let (program, waiting, line, tmp) = (program.to_string(), helper.waiting.clone(), helper.clone_weak(), session.tmp.clone());
     tokio::spawn(async move {
         if let Err(e) = talk(&program, n, session, link, &tell, lines, &waiting, line).await {
             log::say(format!("the Signal program: {e}"));
         }
+        let _ = std::fs::remove_dir_all(tmp);
         // Whoever still waits for an answer won't get one.
         waiting.lock().expect("nobody panics with it").clear();
         let _ = tell.send((n, Said::Gone));
@@ -129,7 +133,8 @@ impl Weak {
 
 #[allow(clippy::too_many_arguments)]
 async fn talk(program: &str, n: u64, session: Session, link: bool, tell: &mpsc::UnboundedSender<(u64, Said)>, mut lines: mpsc::UnboundedReceiver<String>, waiting: &Waiting, line: Weak) -> Result<(), String> {
-    let (r, mut w, mut child) = ends(program).await?;
+    std::fs::create_dir_all(&session.tmp).map_err(|e| e.to_string())?;
+    let (r, mut w, mut child) = ends(program, &session.tmp).await?;
     let mut said = BufReader::new(r).lines();
     let done = loop {
         tokio::select! {

@@ -3,11 +3,11 @@
 
 use peetmail_bridge_protocol::file::StoredFile;
 use peetmail_bridge_protocol::log::{LogId, Mark};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
 use crate::chat::kept::canon;
-use crate::chat::signal::parse::{id_of, PICTURE};
+use crate::chat::signal::parse::{id_of, target, PICTURE};
 use crate::chat::store::Store;
 use crate::error::Result;
 
@@ -45,6 +45,20 @@ pub fn about(v: &Value) -> Option<About> {
         of(&m["react"]["from"], &m["react"]["at"], false)
     } else {
         None
+    }
+}
+
+/// Who somebody is now. The bridge names a picture's message without saying what kind of id its
+/// author's is, so that may have been one that stands for another.
+fn author(c: &Connection, acct: &str, from: &str) -> Result<String> {
+    let now = canon(c, acct, from)?;
+    match from.strip_suffix("@signal") {
+        Some(id) if now == from => {
+            let hidden = format!("{id}@pni");
+            let known = canon(c, acct, &hidden)?;
+            Ok(if known == hidden { now } else { known })
+        }
+        _ => Ok(now),
     }
 }
 
@@ -96,6 +110,18 @@ impl Store {
         })
     }
 
+    /// A code that's waiting for its bridge, sealed: PeetMail may be closed meanwhile.
+    pub fn save_pairing(&self, id: &str, pairing: Option<&[u8]>) -> Result<()> {
+        self.with_care(|c| {
+            c.execute("UPDATE bridges SET pairing = ?2 WHERE id = ?1", params![id, pairing])?;
+            Ok(())
+        })
+    }
+
+    pub fn pairing(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        self.with(|c| Ok(c.query_row("SELECT pairing FROM bridges WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten()))
+    }
+
     pub fn bridge_seen(&self, id: &str) -> Result<()> {
         self.with(|c| {
             c.execute("UPDATE bridges SET seen_at = ?2, missed = 0 WHERE id = ?1", params![id, crate::chat::now()])?;
@@ -132,12 +158,14 @@ impl Store {
     pub fn log_read(&self, log: &LogId, mark: &Mark, noted: &[Noted]) -> Result<()> {
         self.with(|c| {
             let tx = c.transaction()?;
-            let acct: Option<String> = tx.query_row("SELECT acct FROM bridge_logs WHERE log = ?1", [log.as_str()], |r| r.get(0)).optional()?.flatten();
+            // Not for an account whose messages were just deleted from this PC.
+            let sql = "SELECT acct FROM bridge_logs b WHERE log = ?1 AND NOT ignored AND EXISTS (SELECT 1 FROM links l WHERE l.acct = b.acct AND l.bridge IS NOT NULL)";
+            let acct: Option<String> = tx.query_row(sql, [log.as_str()], |r| r.get(0)).optional()?.flatten();
             if let Some(acct) = &acct {
                 let mut put = tx.prepare_cached("INSERT OR REPLACE INTO bridge_records (log, seq, acct, message_id, itself, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
                 for n in noted {
                     let Some(a) = &n.about else { continue };
-                    let id = id_of(&canon(&tx, acct, &a.from)?, a.at);
+                    let id = id_of(&author(&tx, acct, &a.from)?, a.at);
                     put.execute(params![log.as_str(), n.seq as i64, acct, id, a.itself, n.file])?;
                 }
             }
@@ -161,8 +189,12 @@ impl Store {
     pub fn save_bridge_picture(&self, acct: &str, chat: &str, message: &str, n: usize, file: &StoredFile) -> Result<()> {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
-            let now: Option<String> = c.query_row("SELECT message_id FROM versions WHERE acct = ?1 AND id = ?2", [acct, message], |r| r.get(0)).optional()?;
-            let url = format!("{PICTURE}{chat}/{}/{n}", now.as_deref().unwrap_or(message));
+            let message = match target(message) {
+                Some((from, at)) => id_of(&author(c, acct, &from)?, at),
+                None => message.into(),
+            };
+            let now: Option<String> = c.query_row("SELECT message_id FROM versions WHERE acct = ?1 AND id = ?2", [acct, &message], |r| r.get(0)).optional()?;
+            let url = format!("{PICTURE}{chat}/{}/{n}", now.as_deref().unwrap_or(&message));
             c.execute("INSERT OR REPLACE INTO bridge_pictures (acct, url, file) VALUES (?1, ?2, ?3)", params![acct, url, json(file)?])?;
             Ok(())
         })
@@ -175,20 +207,23 @@ impl Store {
         })
     }
 
-    /// Records of messages that are gone: deleted, disappeared or cleared. What was done to them
-    /// included, by whichever of their names.
+    /// Records of messages that are known to be gone: deleted, disappeared or cleared. What was done
+    /// to them included, by whichever of their names.
+    ///
+    /// The sync server has the only whole copy. So a message that isn't here doesn't count: it may
+    /// not have been understood, or been lost on the way.
     pub fn gone_records(&self, limit: usize) -> Result<Vec<Gone>> {
         self.with(|c| {
             let mut q = c.prepare_cached(
-                // A message that was there and isn't any more; one that's there, but empty; and one
-                // that was never here, and was deleted on the phone.
-                "WITH named AS (SELECT r.log, r.seq, r.acct, r.file, r.itself, COALESCE(v.message_id, r.message_id) AS id
+                // One that went while it was here, or was too late to be; one that's here, but empty;
+                // and one that was deleted on the phone, whether it was ever here or not.
+                "WITH named AS (SELECT r.log, r.seq, r.acct, r.file, COALESCE(v.message_id, r.message_id) AS id
                                   FROM bridge_records r LEFT JOIN versions v ON v.acct = r.acct AND v.id = r.message_id),
-                      gone AS (SELECT DISTINCT acct, id FROM named n
-                                WHERE (itself AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id))
+                      lost AS (SELECT DISTINCT acct, id FROM named n
+                                WHERE EXISTS (SELECT 1 FROM gone g WHERE g.acct = n.acct AND g.message_id = n.id)
                                    OR EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id AND m.raw = x'')
                                    OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id))
-                 SELECT n.log, n.seq, n.file FROM named n JOIN gone g ON g.acct = n.acct AND g.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
+                 SELECT n.log, n.seq, n.file FROM named n JOIN lost l ON l.acct = n.acct AND l.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
             )?;
             let row = |r: &rusqlite::Row| Ok(Gone { log: r.get(0)?, seq: r.get::<_, i64>(1)? as u64, file: r.get(2)? });
             Ok(q.query_map([limit as i64], row)?.collect::<rusqlite::Result<_>>()?)
@@ -229,6 +264,7 @@ mod tests {
         let s = Store::beside(None);
         let id = s.new_link("signal").unwrap();
         s.sg_linked(id, ME, None, "+61400000001").unwrap();
+        s.link_through(id, Some("b1")).unwrap();
         let log: LogId = serde_json::from_value(json!("log")).unwrap();
         s.save_bridge("b1", "keys").unwrap();
         s.log_of("b1", &log, ACCT).unwrap();
@@ -312,9 +348,33 @@ mod tests {
         assert_eq!(gone(&s), [1]);
         s.expire(now + 61_000).unwrap();
         assert_eq!(gone(&s), [1, 2]);
+        s.records_removed(&s.gone_records(100).unwrap()).unwrap();
+        // A picture of it that was still on its way, and a change that came late.
+        let late = |seq, from: &str, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { from: from.into(), at, itself: false }), file: None }]).unwrap();
+        late(4, ME, now);
+        late(5, ME, now - 120_000);
+        assert_eq!(gone(&s), [4, 5]);
         // Deleting everything from this PC isn't deleting it.
         s.forget(ACCT).unwrap();
         assert!(gone(&s).is_empty());
+    }
+
+    /// The sync server has the only whole copy of what this PC didn't understand, or lost.
+    #[test]
+    fn a_message_that_just_isnt_here_is_never_removed() {
+        let (s, log) = store();
+        let now = crate::chat::now();
+        let note = |seq, at| s.log_read(&log, &mark(seq), &[Noted { seq, about: Some(About { from: SAM.into(), at, itself: true }), file: None }]).unwrap();
+        note(1, now);
+        assert!(gone(&s).is_empty());
+        // Its messages are deleted from this PC while one is still on its way here.
+        s.ignore_logs(ACCT, true).unwrap();
+        note(2, now + 1);
+        s.forget(ACCT).unwrap();
+        note(3, now + 2);
+        assert!(gone(&s).is_empty());
+        let noted: i64 = s.with(|c| Ok(c.query_row("SELECT count(*) FROM bridge_records", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(noted, 0);
     }
 
     #[test]
@@ -329,6 +389,22 @@ mod tests {
         let url = html.split('"').nth(1).unwrap();
         assert_eq!(s.bridge_picture(ACCT, url).unwrap(), Some(file));
         assert_eq!(s.bridge_picture(ACCT, "signal:x/y/0").unwrap(), None);
+
+        // Somebody who was only known by their number turns out to be Kim, before or after.
+        let (pni, kim) = ("00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-000000000003@signal");
+        let from_pni = |at| Msg { chat: format!("{pni}@pni"), from: format!("{pni}@pni"), at, said: Some(Said { files: vec![File { kind: "image".into(), pointer: "p".into(), ..File::default() }], ..Said::default() }), ..Msg::default() };
+        for (n, at) in [(2, now + 1), (4, now + 2)] {
+            hear(&s, &log, n, &from_pni(at));
+            let (file, _) = StoredFile::of(b"y");
+            s.save_bridge_picture(ACCT, &format!("{pni}@pni"), &format!("{at}.{pni}"), 0, &file).unwrap();
+            s.log_read(&log, &mark(n + 1), &[Noted { seq: n + 1, about: Some(About { from: format!("{pni}@signal"), at, itself: false }), file: Some(file.id.clone()) }]).unwrap();
+            s.sg_same(ACCT, &format!("{pni}@pni"), kim).unwrap();
+            let all = s.window(ACCT, kim, None).unwrap().messages;
+            let url = all.last().unwrap().html.split('"').nth(1).unwrap().to_string();
+            assert_eq!(s.bridge_picture(ACCT, &url).unwrap(), Some(file), "{url}");
+        }
+        s.sg_cleared(ACCT, kim, &[Target { from: kim.into(), at: now + 2, admin: false }], true).unwrap();
+        assert_eq!(gone(&s), [2, 3, 4, 5]);
     }
 
     #[test]

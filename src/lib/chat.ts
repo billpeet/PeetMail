@@ -90,9 +90,10 @@ export type ChatBridge = {
 export const bridgeApi = {
   status: () => invoke<ChatBridge>("chat_bridge"),
   /** Adds one, or makes a code to pair it again. */
-  pair: () => invoke<string>("chat_bridge_pair"),
+  pair: (brokenInto = false) => invoke<string>("chat_bridge_pair", { brokenInto }),
   cancel: () => invoke<void>("chat_bridge_cancel"),
-  remove: () => invoke<void>("chat_bridge_remove"),
+  /** Returns what's left for the user to do, if anything. */
+  remove: () => invoke<string | null>("chat_bridge_remove"),
 };
 /** What there is to say of a bridge that's there. */
 export function bridgeLine(b: ChatBridge, locale?: string): string {

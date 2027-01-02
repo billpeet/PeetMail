@@ -418,7 +418,7 @@ impl Store {
         }
         self.with(|c| {
             let tx = c.transaction()?;
-            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed", "versions", "bridge_records", "bridge_pictures"] {
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed", "versions", "bridge_records", "bridge_pictures", "gone"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
             }
             tx.commit()?;

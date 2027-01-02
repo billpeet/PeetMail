@@ -98,10 +98,8 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
         tauri::async_runtime::spawn(async move { phone::delete_file(&files, SERVICE, id).await });
     }
     if forget {
-        if bridged {
-            // Or they'd all come back from there.
-            state.chats.ignore_logs(&acct, true)?;
-        }
+        // Or they'd all come back from the chat bridge, if that has the same phone.
+        state.chats.ignore_logs(&acct, true)?;
         // The row first: without it nothing more can be stored under the account.
         state.chats.link_gone(id)?;
         state.chats.forget(&acct)?;
@@ -109,6 +107,10 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
     } else {
         state.chats.link_stopped(id, false, Some(("unlinked", link::UNLINKED)))?;
         live::set_status(app, account(id), Phase::Problem, Some(link::UNLINKED.into()));
+        if !bridged {
+            // If the chat bridge has that phone too, it goes on from there.
+            bridge::refresh();
+        }
     }
     Ok((!confirmed).then(|| "Signal didn't confirm it. On your phone, look under Settings → Linked devices, and unlink PeetMail if it's still there.".into()))
 }

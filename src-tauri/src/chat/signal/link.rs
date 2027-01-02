@@ -412,7 +412,8 @@ impl Session {
                 "fetching" => Some("Getting your messages from your phone…".into()),
                 "failed" => {
                     log::warn!(target: "signal", "the history didn't come");
-                    Some("Some of your older messages didn't arrive from your phone. PeetMail tries again the next time it starts.".into())
+                    let again = if bridge::of(&self.state(), self.id).is_some() { "Your chat bridge tries again within the hour." } else { "PeetMail tries again the next time it starts." };
+                    Some(format!("Some of your older messages didn't arrive from your phone. {again}"))
                 }
                 "unanswered" => Some("Your phone didn't send your older messages. To get them, unlink PeetMail and link it again.".into()),
                 _ => None,
