@@ -45,6 +45,7 @@ import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
 import { formatSendAt, senderName } from "./format";
+import { bareSubject, guestsOf } from "./meeting";
 
 const PAGE = 200;
 /** Most rows `list_threads` returns for one query. */
@@ -2052,35 +2053,40 @@ class MailStore {
     if (existing) return this.openDraft(existing);
     // In the list alone, what's loaded can be from before its newest reply came.
     const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
-    // Reply to the newest message someone else sent, if there is one.
-    const me = account.email.toLowerCase();
-    const ref = focused ?? [...msgs].reverse().find((m) => m.fromAddress?.toLowerCase() !== me) ?? msgs.at(-1);
+    const ref = focused ?? msgs.find((m) => m.answerThis);
     if (!ref) return;
-    const notMe = (a: string | null | undefined): a is string => !!a && a.toLowerCase() !== me;
-    const fromIsMe = !notMe(ref.fromAddress);
-    let to: string[] = [];
-    let cc: string[] = [];
-    if (kind === "reply") to = fromIsMe ? ref.to.map((r) => r.address).filter(notMe) : [ref.fromAddress!];
-    if (kind === "replyAll") {
-      to = [...new Set([ref.fromAddress, ...ref.to.map((r) => r.address)].filter(notMe))];
-      cc = ref.cc.map((r) => r.address).filter(notMe);
-    }
-    const bare = ref.subject.replace(/^((re|fw|fwd):\s*)+/i, "");
     this.composer = {
       accountId: account.id,
       kind,
       referenceMessageId: ref.id,
       conversationId: t.conversationId,
-      to: to.join(", "),
-      cc: cc.join(", "),
+      ...ref[kind],
       bcc: "",
-      subject: (kind === "forward" ? "FW: " : "RE: ") + bare,
       body: "",
       html: withSignature("", this.startingSignature(account.id, kind)),
       attachments: [],
       droppedAttachments: [],
       draftId: null,
     };
+  }
+
+  /** E: a meeting with the people of the message you're on, else of the conversation's newest from
+   * someone else: who wrote it and who it's to, and those in Cc as optional. */
+  async startMeeting() {
+    const t = this.current;
+    if (!t || t.draftId !== undefined) return;
+    const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+    if (!same(this.current, t) || this.overlay !== null) return; // you've gone on
+    const isMe = (a: string | null) => this.isMe(a, t.accountId);
+    const ref = (this.#shows(t) ? this.focusedMessage : undefined) ?? [...msgs].reverse().find((m) => !isMe(m.fromAddress)) ?? msgs.at(-1);
+    if (!ref) return;
+    calendar.editing = {
+      mode: "create",
+      // A shared mailbox has no calendar here: it's in yours.
+      accountId: this.accountOf(t.accountId)?.sharedVia ?? t.accountId,
+      meeting: { subject: bareSubject(ref.subject), guests: guestsOf(ref, isMe) },
+    };
+    this.overlay = "editevent";
   }
 
   /** Sends the composer's message after the undo delay, or at `sendAt` when scheduling. */

@@ -189,6 +189,10 @@ export type FakeConfig = {
   failDownload: string;
   /** Every Graph request's connection drops. */
   offline: boolean;
+  /** getSchedule: when people are busy (UTC instants). Whoever isn't here can't be seen. */
+  schedules: Record<string, { start: string; end: string; status?: string }[]>;
+  /** getSchedule fails. */
+  failSchedule: boolean;
   /** The account is a personal one (Outlook.com): a short id, and no Teams. */
   personal?: boolean;
 };
@@ -222,7 +226,7 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     authorizations: [] as Record<string, string>[],
     refreshTokens: new Set<string>(),
     throttle: [] as { status: number; retryAfter: number }[],
-    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, loseAttachmentAnswer: 0, busyAttachment: 0, slowAttachment: 0, attachmentPage: 0, failDownload: "", offline: false } as FakeConfig,
+    config: { rejectDeltaFilter: false, expireDelta: false, unlisted: [], deltaCap: 0, tidyWhileListing: 0, failDelta: "", throttleBatched: 0, tokenTtl: 3600, latencyMs: 0, failBody: false, failInvite: false, meetingProviders: { allowedOnlineMeetingProviders: ["teamsForBusiness"], defaultOnlineMeetingProvider: "teamsForBusiness" }, failWrites: 0, dropWrites: 0, expireCalendarDelta: false, failCalendarView: false, omitODataType: false, rejectMeetingSelect: false, failAttachments: 0, dropSendResponse: 0, busySend: 0, refuseSend: 0, editRefused: "", slowSend: 0, throttleSend: 0, sentMeanwhile: 0, failDraftLookup: 0, loseSend: 0, offlineAtAttachment: 0, loseAttachmentAnswer: 0, busyAttachment: 0, slowAttachment: 0, attachmentPage: 0, failDownload: "", schedules: {}, failSchedule: false, offline: false } as FakeConfig,
     requests: [] as RequestRecord[],
     events: new Map<string, GraphEvent>(),
     /** mailboxSettings.automaticRepliesSetting. */
@@ -650,6 +654,24 @@ export async function startFakeGraph({ port = 0, mailbox, count, seed, verbose =
     // The calendar's online meeting providers (the editor's Teams toggle).
     if (p === "/me/calendar" && method === "GET") {
       return reply(200, { id: "cal-default", ...state.config.meetingProviders });
+    }
+
+    if (p === "/me/calendar/getSchedule" && method === "POST") {
+      const b = await readBody(req);
+      if (state.config.personal) return graphError(reply, 403, "ErrorAccessDenied", "Access is denied. Check credentials and try again.");
+      if (state.config.failSchedule) return graphError(reply, 500, "InternalServerError", "Schedule lookup failed (test)");
+      if (b.schedules.length > 20) return graphError(reply, 400, "ErrorInvalidParameter", "At most 20 schedules at once");
+      const [from, to] = [`${b.startTime.dateTime}Z`, `${b.endTime.dateTime}Z`];
+      if (Date.parse(to) - Date.parse(from) > 62 * 86_400_000) return graphError(reply, 400, "ErrorInvalidParameter", "The period is too long");
+      const at = (iso: string) => ({ dateTime: `${new Date(iso).toISOString().slice(0, 19)}.0000000`, timeZone: "UTC" });
+      return reply(200, {
+        value: (b.schedules as string[]).map((scheduleId) => {
+          const theirs = state.config.schedules[scheduleId.toLowerCase()];
+          if (!theirs) return { scheduleId, error: { message: "Unable to resolve e-mail address to an Active Directory object.", responseCode: "ErrorMailRecipientNotFound" } };
+          const items = theirs.filter((x) => Date.parse(x.start) < Date.parse(to) && Date.parse(x.end) > Date.parse(from));
+          return { scheduleId, availabilityView: "0", scheduleItems: items.map((x) => ({ status: x.status ?? "busy", start: at(x.start), end: at(x.end) })) };
+        }),
+      });
     }
 
     if (p === "/me/events" && method === "POST") {

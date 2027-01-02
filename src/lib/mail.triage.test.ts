@@ -27,7 +27,13 @@ vi.mock("./api", () => ({
     recentOpens: () => Promise.resolve([]),
     recordOpen: () => Promise.resolve(),
     clearServerSearch: () => Promise.resolve(),
-    getThread: (_a: number, id: string) => Promise.resolve([...(threads[id] ?? [])]),
+    // Which is answered, and who that goes to, is the core's to say (ops/compose.rs); here it's
+    // the newest unless a test says another, and the sender.
+    getThread: (_a: number, id: string) => {
+      const all = threads[id] ?? [];
+      const answered = all.find((m) => m.answerThis) ?? all.at(-1);
+      return Promise.resolve(all.map((m) => ({ ...m, answerThis: m === answered })));
+    },
     unsubscribeWay: () => Promise.resolve(null),
     mailRules: () => Promise.resolve({ blocked: [], blockedIn: [], images: ["news@x.com"], muted: [] }),
     threadAction: (_a: number, id: string, action: string) => act(action, [id]),
@@ -44,11 +50,15 @@ vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve
 vi.mock("./accounts.svelte", () => ({ visibility: { among: () => [] } }));
 
 const { mail } = await import("./mail.svelte");
+const { calendar } = await import("./calendar.svelte");
 const { find } = await import("./find.svelte");
 
 const row = (id: string, messageId = 1) => ({ accountId: 1, conversationId: id, messageId, sortAt: "2026-10-28T00:00:00Z", receivedAt: "2026-10-28T00:00:00Z", unreadCount: 0 }) as unknown as ThreadRow;
 const message = (id: number, from: string, folderRole = "inbox") =>
-  ({ id, fromAddress: from, fromName: null, folderRole, subject: "Hi", to: [], cc: [], isRead: true, receivedAt: `2026-10-0${id}T00:00:00Z` }) as unknown as MessageRow;
+  ({
+    id, fromAddress: from, fromName: null, folderRole, subject: "Hi", to: [], cc: [], isRead: true, receivedAt: `2026-10-0${id}T00:00:00Z`,
+    reply: { to: from, cc: "", subject: "RE: Hi" }, replyAll: { to: from, cc: "ana@x.com", subject: "RE: Hi" }, forward: { to: "", cc: "", subject: "FW: Hi" },
+  }) as unknown as MessageRow;
 const ME = "me@x.com";
 const last = () => mail.current?.conversationId;
 
@@ -88,6 +98,30 @@ describe("which message is meant", () => {
     threads.a = [...threads.a, message(3, "carol@x.com")];
     await mail.respond("reply");
     expect(mail.composer).toMatchObject({ referenceMessageId: 3, to: "carol@x.com" });
+  });
+
+  it("R, A and F each start as the core says", async () => {
+    for (const [kind, filledIn] of [["reply", { to: "bob@x.com", cc: "", subject: "RE: Hi" }], ["replyAll", { to: "bob@x.com", cc: "ana@x.com", subject: "RE: Hi" }], ["forward", { to: "", cc: "", subject: "FW: Hi" }]] as const) {
+      await start();
+      await mail.open();
+      await mail.respond(kind);
+      expect(mail.composer).toMatchObject({ kind, referenceMessageId: 2, conversationId: "a", bcc: "", body: "", ...filledIn });
+    }
+  });
+
+  it("the message answered is the one the core picks", async () => {
+    threads.a = [{ ...message(1, "alice@x.com"), answerThis: true, reply: { to: "list@x.com", cc: "", subject: "RE: Hi" } }, message(2, "bob@x.com")];
+    await start();
+    await mail.open();
+    await mail.respond("reply");
+    expect(mail.composer).toMatchObject({ referenceMessageId: 1, to: "list@x.com" });
+  });
+
+  it("in the reader the reply opens at once: what you type next is for it", async () => {
+    await start();
+    await mail.open();
+    mail.respond("reply"); // not awaited
+    expect(mail.composer?.to).toBe("bob@x.com");
   });
 
   it("a message you were on is forgotten once you go to another mailbox", async () => {
@@ -234,5 +268,36 @@ describe("find", () => {
     expect(find.loading, "its text isn't there yet").toBe(true);
     find.close();
     expect(mail.expanded.size).toBe(0);
+  });
+});
+
+describe("a meeting with a conversation's people", () => {
+  const accounts = [
+    { id: 1, provider: "microsoft", email: ME, displayName: null, signedIn: true },
+    { id: 2, provider: "microsoft", email: "support@x.com", displayName: null, signedIn: true, sharedVia: 1 },
+  ];
+  const guests = () => (calendar.editing as unknown as { meeting: { guests: { address: string }[] } }).meeting.guests.map((g) => g.address);
+  const to = (...all: string[]) => ({ to: all.map((address) => ({ name: null, address })) });
+
+  it("a shared mailbox's address is a guest in your own mail", async () => {
+    await start();
+    mail.boot = { ...mail.boot, accounts } as never;
+    threads.a = [{ ...message(1, "alice@x.com"), ...to(ME) }, { ...message(2, "support@x.com"), ...to(ME, "bob@x.com") }, { ...message(3, ME), ...to("carol@x.com") }];
+    await mail.startMeeting();
+    expect(mail.overlay).toBe("editevent");
+    expect(calendar.editing).toMatchObject({ mode: "create", accountId: 1, meeting: { subject: "Hi" } });
+    expect(guests()).toEqual(["support@x.com", "bob@x.com"]);
+    mail.overlay = null;
+  });
+
+  it("in its own mail it's you, and the meeting goes in the calendar of the account that opens it", async () => {
+    list = [{ ...row("a"), accountId: 2 }];
+    await start();
+    mail.boot = { ...mail.boot, accounts } as never;
+    threads.a = [{ ...message(1, "alice@x.com"), ...to("support@x.com", "bob@x.com") }, { ...message(2, "support@x.com"), ...to("alice@x.com") }];
+    await mail.startMeeting();
+    expect(calendar.editing).toMatchObject({ accountId: 1 });
+    expect(guests()).toEqual(["alice@x.com", "bob@x.com"]);
+    mail.overlay = null;
   });
 });

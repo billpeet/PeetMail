@@ -19,6 +19,9 @@ pub struct Core {
     inner: Inner,
     /// A background run: notifications collect here instead of showing.
     toasts: Option<Arc<Mutex<Vec<Toast>>>>,
+    /// What a unit test's core was asked to tell the window and the outbox (`told`).
+    #[cfg(test)]
+    told: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
 }
 
 /// The running app, behind a trait object: unit tests build headless cores only, and this
@@ -54,13 +57,13 @@ impl Core {
     /// (so the list is current when it comes back), but notifications are collected.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn background(app: &AppHandle) -> Self {
-        Self { inner: Inner::App(Arc::new(app.clone())), toasts: Some(Arc::default()) }
+        Self { inner: Inner::App(Arc::new(app.clone())), toasts: Some(Arc::default()), #[cfg(test)] told: Arc::default() }
     }
 
     /// A background run with no app in the process.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
     pub fn headless(state: AppState) -> Self {
-        Self { inner: Inner::Headless(Arc::new(state)), toasts: Some(Arc::default()) }
+        Self { inner: Inner::Headless(Arc::new(state)), toasts: Some(Arc::default()), #[cfg(test)] told: Arc::default() }
     }
 
     pub fn state(&self) -> &AppState {
@@ -73,8 +76,23 @@ impl Core {
     pub fn emit<S: Serialize + Clone>(&self, event: &str, payload: S) -> tauri::Result<()> {
         match &self.inner {
             Inner::App(app) => app.emit(event, serde_json::to_value(payload)?),
-            Inner::Headless(_) => Ok(()),
+            Inner::Headless(_) => {
+                #[cfg(test)]
+                self.note(event, serde_json::to_value(payload)?);
+                Ok(())
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub fn note(&self, what: &str, payload: serde_json::Value) {
+        self.told.lock().unwrap().push((what.into(), payload));
+    }
+
+    /// The events since this was last asked, and "kick" for each time the outbox was started.
+    #[cfg(test)]
+    pub fn told(&self) -> Vec<(String, serde_json::Value)> {
+        std::mem::take(&mut *self.told.lock().unwrap())
     }
 
     /// True for a background job's run: it does what's needed and stops, rather than keep
@@ -104,7 +122,7 @@ impl Core {
 
 impl From<&AppHandle> for Core {
     fn from(app: &AppHandle) -> Self {
-        Self { inner: Inner::App(Arc::new(app.clone())), toasts: None }
+        Self { inner: Inner::App(Arc::new(app.clone())), toasts: None, #[cfg(test)] told: Arc::default() }
     }
 }
 

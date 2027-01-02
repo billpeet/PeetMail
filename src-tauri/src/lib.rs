@@ -5,6 +5,7 @@ mod actions;
 #[cfg(target_os = "android")]
 mod android;
 mod auth;
+mod availability;
 mod background;
 mod calendar;
 mod chat;
@@ -37,6 +38,7 @@ mod mail;
 mod mail_folders;
 mod meeting_links;
 mod notify;
+mod ops;
 mod out_of_office;
 mod outbox;
 mod people;
@@ -650,6 +652,7 @@ pub fn run() {
             commands::event_detail,
             commands::event_for_edit,
             commands::list_rooms,
+            commands::availability,
             commands::meeting_provider,
             commands::reconnect_account,
             commands::out_of_office,

@@ -75,6 +75,7 @@ Everything has a keyboard shortcut. The ones to start with:
 | **Ctrl+P** | Print, or save as PDF |
 | **Ctrl+=** / **Ctrl+-** | Larger / smaller messages (**Ctrl+0** puts them back) |
 | **W** | Open in Outlook or Gmail on the web |
+| **E** | Make a meeting with the people of the conversation |
 | **Ctrl+U** | Mark everything in the view as read |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
@@ -173,6 +174,10 @@ Closing the window keeps PeetMail running in the tray, so you still get new-mail
 Your calendar from a month back to about four months ahead is kept on your PC, so it works offline. Go further and PeetMail fetches the days as you open them, and says so if it can't.
 
 To give an event an online meeting, tick **Teams meeting** (**Google Meet** on a Google calendar) in the event editor, or press **Ctrl+M** there. The join link is added when you save.
+
+To meet with the people of a conversation, press **E** (Shift+E) on it, or choose **Schedule a meeting** in its menu. The event editor opens with them as guests, anyone in Cc as optional, and the subject as the title. The invitation goes out when you save.
+
+Under the guests of a meeting you see the day, with when you, they and the room are busy. PeetMail offers the next times on a weekday between 9 and 5 that suit everyone; **Ctrl+Shift+F** goes to the first, and again to the one after. You can also click in the day. Optional guests don't hold up a suggestion. **Can't tell** means PeetMail can't see that person's calendar, which is usual outside your organisation: they may be busy, so the suggestions name whoever they don't count. For a repeating meeting it looks at the first time only. On Google Calendar, allow it once when PeetMail asks, or later with **See when your guests are free**. Personal Outlook.com accounts can't see when others are free.
 
 PeetMail reminds you about calendar events at the time set on each one, even while you're using it. Click the reminder to open the event, or **Join** to go straight to an online meeting. Open an event to see its reminder, and press **e** there to change it. If your PC was asleep when a reminder was due, it shows when you're back, unless the event is over or started more than an hour ago. If Outlook or another app reminds you too, turn off **Event reminders** under **Settings → Notifications & startup**.
 

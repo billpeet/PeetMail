@@ -9,7 +9,7 @@
   import FindBar from "./FindBar.svelte";
   import { untrack } from "svelte";
   import { find } from "#lib/find.svelte.js";
-  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, ChevronDown, ChevronUp, Ellipsis, Flag, ExternalLink, FolderInput, Forward, Image, ImageOff, Inbox, Link, Mail, Maximize2, Printer, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
+  import { AlarmClock, Archive, ArchiveRestore, ArrowLeft, Ban, BellOff, BellRing, CalendarPlus, ChevronDown, ChevronUp, Ellipsis, Flag, ExternalLink, FolderInput, Forward, Image, ImageOff, Inbox, Link, Mail, Maximize2, Printer, Reply, ReplyAll, Search, ShieldAlert, ShieldCheck, TextQuote, Trash2 } from "@lucide/svelte";
   import { layout } from "#lib/layout.svelte.js";
   import { pageSwipe } from "#lib/gestures.js";
   import { isForward } from "#lib/quotes.js";
@@ -211,6 +211,7 @@
       {#if more}
         <div role="presentation" onclick={() => (more = false)} class="fixed inset-0 z-10"></div>
         <div data-testid="reader-menu" role="menu" class="absolute top-full left-0 z-20 mt-1 w-80 overflow-hidden rounded-lg border border-ink-700 bg-ink-900 py-1 shadow-2xl">
+          {@render menuItem("reader-meeting", "Schedule a meeting", () => mail.startMeeting(), CalendarPlus, "", "E")}
           {@render menuItem("reader-find", "Find in this conversation", () => find.start(), Search, "", "Ctrl F")}
           {@render elsewhereItems()}
           {@render senderItems()}
@@ -342,6 +343,7 @@
         <div data-testid="reader-menu" role="menu" class="absolute right-2 bottom-full z-20 mb-2 max-h-[70vh] w-72 overflow-y-auto rounded-xl border border-ink-700 bg-ink-900 py-1 shadow-2xl">
           {@render menuItem("reader-reply-all", "Reply all", () => mail.respond("replyAll"), ReplyAll)}
           {@render menuItem("reader-forward", "Forward", () => mail.respond("forward"), Forward)}
+          {@render menuItem("reader-meeting", "Schedule a meeting", () => mail.startMeeting(), CalendarPlus)}
           {@render menuItem("reader-remind", "Remind me if no reply", () => mail.startRemind(), BellRing)}
           {@render menuItem("reader-move", "Move to folder", () => mail.startMove(), FolderInput)}
           {@render menuItem("reader-flag", flagged ? "Unflag" : "Flag", () => mail.toggleFlag(), Flag, flagged ? "[&_svg]:text-warning" : "")}

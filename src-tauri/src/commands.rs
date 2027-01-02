@@ -7,10 +7,12 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::actions::{self, Action, ActionOutcome};
 use crate::{draft_files, drafts};
-use crate::db::{self, Account, Contact, Cursor, Folder, Mailbox, MessageRow, RecentOpen, Scope, ThreadRow};
+use crate::db::{self, Account, Contact, Cursor, Folder, Mailbox, RecentOpen, Scope, ThreadRow};
+use crate::context::Core;
 use crate::error::{AppError, Result};
-use crate::outbox::{self, Draft, DraftKind, Op, OutboxStatus};
+use crate::outbox::{self, Op, OutboxStatus};
 use crate::items;
+use crate::ops::{self, compose::{Answerable, SendInput, SendOutcome}};
 use crate::state::{AppState, CacheLimits, Preferences, KEY_BODY_CACHE_MB, KEY_CACHE_DAYS, KEY_CLIENT_ID};
 use crate::{auth, mail, query, server_search};
 
@@ -467,8 +469,8 @@ pub fn clear_server_search(app: AppHandle, state: State<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-pub fn get_thread(state: State<'_, AppState>, account_id: i64, conversation_id: String, from: Option<Mailbox>) -> Result<Vec<MessageRow>> {
-    state.db.with(|c| db::get_thread(c, account_id, &conversation_id, from))
+pub fn get_thread(app: AppHandle, account_id: i64, conversation_id: String, from: Option<Mailbox>) -> Result<Vec<Answerable>> {
+    ops::compose::thread(&Core::from(&app), account_id, &conversation_id, from)
 }
 
 #[tauri::command]
@@ -506,30 +508,6 @@ pub async fn set_cache_limits(app: AppHandle, state: State<'_, AppState>, limits
 
 // ---------- triage ----------
 
-fn mail_changed(app: &AppHandle, account_id: i64) {
-    let _ = app.emit(mail::EVENT_MAIL_CHANGED, serde_json::json!({ "accountId": account_id, "folderId": null }));
-}
-
-/// Adds a step to the undo stack (keeping the last 50).
-fn push_undo(state: &AppState, group: actions::UndoGroup) {
-    let mut undo = state.undo.lock().expect("undo mutex");
-    undo.push(group);
-    let excess = undo.len().saturating_sub(50);
-    undo.drain(..excess);
-}
-
-/// Tells the UI and the outbox that local mail changed in these accounts.
-fn after_triage(app: &AppHandle, state: &AppState, accounts: impl IntoIterator<Item = i64>) {
-    outbox::emit_status(app, state);
-    outbox::kick(app);
-    let mut seen = std::collections::HashSet::new();
-    for a in accounts {
-        if seen.insert(a) {
-            mail_changed(app, a);
-        }
-    }
-}
-
 /// A conversation named by the UI.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -558,10 +536,10 @@ pub fn thread_action(
     let changed = entry.before.len() + entry.followup.is_some() as usize;
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
-        push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry], rules: vec![] });
+        ops::triage::push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry], rules: vec![] });
     }
     if changed > 0 {
-        after_triage(&app, &state, [account_id]);
+        ops::triage::changed(&Core::from(&app), [account_id]);
     }
     Ok(ActionOutcome { label, changed })
 }
@@ -569,17 +547,8 @@ pub fn thread_action(
 /// Applies a triage action to several conversations at once (a selection), as one undo
 /// step. `changed` counts the conversations that changed.
 #[tauri::command]
-pub fn threads_action(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
-    let targets = thread_refs(targets);
-    let entries = state.db.with(|c| actions::apply_many(c, &targets, action, folder_id))?;
-    let changed = entries.len();
-    // Named after what was done to mail, if some of them only lost a reminder.
-    let Some(first) = entries.iter().find(|e| !e.before.is_empty()).or(entries.first()) else { return Ok(ActionOutcome { label: None, changed: 0 }) };
-    let label = actions::batch_label(&first.label, changed);
-    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
-    after_triage(&app, &state, accounts);
-    Ok(ActionOutcome { label: Some(label), changed })
+pub fn threads_action(app: AppHandle, targets: Vec<ThreadRef>, action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
+    ops::triage::apply(&Core::from(&app), &thread_refs(targets), action, folder_id)
 }
 
 /// Marks everything in a view (see `list_threads`) as read, as one undo step. Only what the
@@ -607,8 +576,8 @@ pub fn mark_view_read(
     }
     let label = if changed == 1 { "Marked as read".to_string() } else { format!("Marked {changed} conversations as read") };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
-    after_triage(&app, &state, accounts);
+    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
+    ops::triage::changed(&Core::from(&app), accounts);
     Ok(ActionOutcome { label: Some(label), changed })
 }
 
@@ -629,8 +598,8 @@ pub fn mute_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<Thr
         return Ok(ActionOutcome { label: None, changed });
     }
     let label = actions::batch_label(if on { "Muted" } else { "Unmuted" }, changed);
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules });
-    after_triage(&app, &state, targets.iter().map(|t| t.0));
+    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules });
+    ops::triage::changed(&Core::from(&app), targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label: Some(label), changed })
 }
 
@@ -639,8 +608,8 @@ pub fn mute_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<Thr
 pub fn block_sender(app: AppHandle, state: State<'_, AppState>, account_id: i64, message_id: i64) -> Result<String> {
     let (address, entry, rule) = state.db.with(|c| crate::screen::block(c, account_id, message_id))?;
     let entries = if entry.is_empty() { vec![] } else { vec![entry] };
-    push_undo(&state, actions::UndoGroup { label: format!("Blocked {address}"), entries, rules: vec![rule] });
-    after_triage(&app, &state, [account_id]);
+    ops::triage::push_undo(&state, actions::UndoGroup { label: format!("Blocked {address}"), entries, rules: vec![rule] });
+    ops::triage::changed(&Core::from(&app), [account_id]);
     Ok(address)
 }
 
@@ -663,86 +632,50 @@ pub fn list_mail_folders(state: State<'_, AppState>) -> Result<Vec<db::MailFolde
 /// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or
 /// Junk, when that's where they were picked.
 #[tauri::command]
-pub fn move_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
-    let targets = thread_refs(targets);
-    let (name, entries) = state.db.with(|c| actions::move_many(c, &targets, folder_id, from))?;
-    let changed = entries.len();
-    let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
-    let label = if changed == 1 { first.label.clone() } else { format!("Moved {changed} conversations to {name}") };
-    let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
-    after_triage(&app, &state, accounts);
-    Ok(ActionOutcome { label: Some(label), changed })
-}
-
-fn parse_snooze_time(until: &str) -> Result<chrono::DateTime<chrono::Utc>> {
-    let until = chrono::DateTime::parse_from_rfc3339(until).map_err(|_| AppError::Other(format!("\"{until}\" isn't a time")))?.with_timezone(&chrono::Utc);
-    if until <= chrono::Utc::now() {
-        return Err(AppError::Other("that time has already passed".into()));
-    }
-    Ok(until)
+pub fn move_threads(app: AppHandle, targets: Vec<ThreadRef>, folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    ops::triage::move_to(&Core::from(&app), &thread_refs(targets), folder_id, from)
 }
 
 /// Snoozes a conversation until `until` (RFC 3339). Undoable like any triage action.
 #[tauri::command]
 pub fn snooze_thread(
     app: AppHandle,
-    state: State<'_, AppState>,
     account_id: i64,
     conversation_id: String,
     until: String,
     folder_id: Option<i64>,
     in_snoozed: Option<bool>,
 ) -> Result<ActionOutcome> {
-    snooze_threads(app, state, vec![ThreadRef { account_id, conversation_id }], until, folder_id, in_snoozed)
+    snooze_threads(app, vec![ThreadRef { account_id, conversation_id }], until, folder_id, in_snoozed)
 }
 
 /// Snoozes several conversations until `until`, as one undo step. `in_snoozed`: they were
 /// picked in the Snoozed view.
 #[tauri::command]
-pub fn snooze_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>, in_snoozed: Option<bool>) -> Result<ActionOutcome> {
-    let until = parse_snooze_time(&until)?;
-    let targets = thread_refs(targets);
-    let entries = state.db.with(|c| {
-        if in_snoozed.unwrap_or(false) { actions::snooze_again(c, &targets, until) } else { actions::snooze_many(c, &targets, until, folder_id) }
-    })?;
-    let changed = entries.len();
-    let label = (changed > 0).then(|| actions::batch_label("Snoozed", changed));
-    if let Some(label) = &label {
-        push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
-    }
-    after_triage(&app, &state, targets.iter().map(|t| t.0));
-    Ok(ActionOutcome { label, changed })
+pub fn snooze_threads(app: AppHandle, targets: Vec<ThreadRef>, until: String, folder_id: Option<i64>, in_snoozed: Option<bool>) -> Result<ActionOutcome> {
+    let until = ops::future_time(&until)?;
+    ops::triage::snooze(&Core::from(&app), &thread_refs(targets), until, folder_id, in_snoozed.unwrap_or(false))
 }
 
 /// Sets a "no reply" reminder on conversations for `until` (RFC 3339), or removes it (None),
 /// as one undo step.
 #[tauri::command]
 pub fn remind_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: Option<String>) -> Result<ActionOutcome> {
-    let until = until.as_deref().map(parse_snooze_time).transpose()?;
+    let until = until.as_deref().map(ops::future_time).transpose()?;
     let targets = thread_refs(targets);
     let entries = state.db.with(|c| crate::followups::set_many(c, &targets, until))?;
     let changed = entries.len();
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = first.label.clone();
-    push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
-    after_triage(&app, &state, targets.iter().map(|t| t.0));
+    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
+    ops::triage::changed(&Core::from(&app), targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label: Some(label), changed })
 }
 
 /// Brings a snoozed conversation, or one waiting for a reply, back to the inbox now.
 #[tauri::command]
-pub fn unsnooze_thread(app: AppHandle, state: State<'_, AppState>, account_id: i64, conversation_id: String) -> Result<()> {
-    state.db.with(|c| {
-        if actions::wake(c, Some((account_id, &conversation_id)))?.is_empty() {
-            crate::followups::fire(c, account_id, &conversation_id)?;
-        }
-        Ok(())
-    })?;
-    outbox::emit_status(&app, &state);
-    outbox::kick(&app);
-    mail_changed(&app, account_id);
-    Ok(())
+pub fn unsnooze_thread(app: AppHandle, account_id: i64, conversation_id: String) -> Result<()> {
+    ops::triage::unsnooze(&Core::from(&app), account_id, &conversation_id)
 }
 
 // ---------- mailing lists ----------
@@ -1217,11 +1150,8 @@ pub fn list_snoozed(state: State<'_, AppState>) -> Result<Vec<actions::SnoozedTh
 
 /// Undoes the most recent action. Returns its label ("Archived") or None if nothing to undo.
 #[tauri::command]
-pub fn undo(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>> {
-    let Some(group) = state.undo.lock().expect("undo mutex").pop() else { return Ok(None) };
-    state.db.with(|c| actions::undo_group(c, &group))?;
-    after_triage(&app, &state, group.entries.iter().map(|e| e.account_id));
-    Ok(Some(group.label))
+pub fn undo(app: AppHandle) -> Result<Option<String>> {
+    ops::triage::undo(&Core::from(&app))
 }
 
 #[tauri::command]
@@ -1231,170 +1161,11 @@ pub fn outbox_status(state: State<'_, AppState>) -> Result<OutboxStatus> {
 
 // ---------- compose ----------
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendInput {
-    account_id: i64,
-    kind: DraftKind,
-    /// Message being replied to or forwarded.
-    reference_message_id: Option<i64>,
-    #[serde(default)]
-    to: Vec<String>,
-    #[serde(default)]
-    cc: Vec<String>,
-    #[serde(default)]
-    bcc: Vec<String>,
-    #[serde(default)]
-    subject: String,
-    /// The text as plain text.
-    body: String,
-    /// The text as the composer's rich text (HTML).
-    #[serde(default)]
-    html: String,
-    /// Send later, at this time (RFC 3339). None: after the undo delay.
-    #[serde(default)]
-    send_at: Option<String>,
-    /// Ids of files added with `add_draft_file`.
-    #[serde(default)]
-    attachments: Vec<i64>,
-    /// Forwards: names of the original's attachments to leave out.
-    #[serde(default)]
-    dropped_attachments: Vec<String>,
-    /// The saved draft this is, which sending removes.
-    #[serde(default)]
-    draft_id: Option<i64>,
-    /// The files it had when the composer last saved or opened it.
-    #[serde(default)]
-    had: Option<Vec<i64>>,
-    /// The conversation it answers, for the draft it's kept as until it has gone.
-    #[serde(default)]
-    conversation_id: Option<String>,
-    /// Remind me then (RFC 3339) if nobody has replied.
-    #[serde(default)]
-    remind_at: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendOutcome {
-    /// Outbox id, for undo / cancel.
-    id: i64,
-    /// When it goes out (UTC).
-    send_at: String,
-    scheduled: bool,
-}
-
 /// Queues a message for sending and returns immediately. It waits out the undo delay,
 /// or until `send_at` when scheduled.
 #[tauri::command]
-pub fn send_message(app: AppHandle, state: State<'_, AppState>, input: SendInput) -> Result<SendOutcome> {
-    let reference = match input.reference_message_id {
-        Some(id) => Some(state.db.with(|c| db::answered_message(c, input.account_id, id, input.conversation_id.as_deref()))?.ok_or_else(|| AppError::Other("original message not found".into()))?),
-        None => None,
-    };
-    if input.kind != DraftKind::New && reference.is_none() {
-        return Err(AppError::Other("replies and forwards need the original message".into()));
-    }
-    let clean = |v: Vec<String>| v.into_iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect::<Vec<_>>();
-    let when = match &input.send_at {
-        Some(s) => {
-            let t = chrono::DateTime::parse_from_rfc3339(s).map_err(|_| AppError::Other(format!("\"{s}\" isn't a time")))?.with_timezone(&chrono::Utc);
-            if t <= chrono::Utc::now() {
-                return Err(AppError::Other("that time has already passed".into()));
-            }
-            Some(t)
-        }
-        None => None,
-    };
-    let remind_at = input.remind_at.as_deref().map(parse_snooze_time).transpose()?;
-    if let (Some(remind), Some(goes)) = (remind_at, when)
-        && remind <= goes {
-        return Err(AppError::Other("the reminder is set for before the message goes".into()));
-    }
-    let mut attachments = state.db.with(|c| draft_files::describe(c, &input.attachments))?;
-    // Pictures taken out of the text again don't go (and don't count).
-    attachments.retain(|f| f.content_id.as_ref().is_none_or(|cid| crate::pictures::reference(&input.html, cid).is_some()));
-    let total: i64 = attachments.iter().map(|f| f.size).sum();
-    if total > draft_files::MAX_TOTAL {
-        return Err(AppError::Other(format!(
-            "the attachments add up to {}; the most a message can carry is {}",
-            draft_files::megabytes(total),
-            draft_files::megabytes(draft_files::MAX_TOTAL)
-        )));
-    }
-    let draft = Draft {
-        kind: input.kind,
-        to: clean(input.to),
-        cc: clean(input.cc),
-        bcc: clean(input.bcc),
-        subject: input.subject,
-        body: input.body,
-        html: input.html,
-        send_at: when.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        reference_message_id: input.reference_message_id,
-        attachments,
-        dropped_attachments: if input.kind == DraftKind::Forward { input.dropped_attachments } else { vec![] },
-        draft_id: input.draft_id,
-        remind_at: remind_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-    };
-    if matches!(draft.kind, DraftKind::New | DraftKind::Forward) && draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
-        return Err(AppError::Other("add at least one recipient".into()));
-    }
-    if let Some(bad) = draft.to.iter().chain(&draft.cc).chain(&draft.bcc).find(|a| !a.contains('@')) {
-        return Err(AppError::Other(format!("\"{bad}\" isn't an email address")));
-    }
-    let delay = state.preferences()?.undo_send_secs;
-    let at = when.unwrap_or_else(|| chrono::Utc::now() + chrono::Duration::seconds(delay));
-    let mut draft = draft;
-    let id = state.db.with(|conn| {
-        // Kept as a draft until it has gone, out of the Drafts list meanwhile: back there if
-        // the send is taken back or fails for good, removed (with its server copy) once it
-        // has gone. One not saved as a draft yet is saved now. All or nothing: never a hidden
-        // draft without its send.
-        let tx = conn.transaction()?;
-        let c = &tx;
-        if let (Some(id), Some(had)) = (draft.draft_id, &input.had) {
-            let (came, went) = drafts::files_since(c, id, input.account_id, had, &draft.attachments)?;
-            if let Some((f, what)) = came.first().map(|f| (f, "attached to")).or(went.first().map(|f| (f, "taken out of"))) {
-                return Err(AppError::Other(format!("{} was {what} this draft somewhere else just now. Check it, then send again.", f.name)));
-            }
-        }
-        draft.draft_id = Some(keep_as_draft(c, input.account_id, input.conversation_id.clone(), &draft)?);
-        let id = outbox::enqueue_at(c, input.account_id, reference.as_deref(), &Op::Send(draft.clone()), at)?;
-        tx.commit()?;
-        Ok(id)
-    })?;
-    outbox::emit_status(&app, &state);
-    outbox::kick(&app);
-    let _ = app.emit(EVENT_SCHEDULED, ());
-    Ok(SendOutcome { id, send_at: at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), scheduled: when.is_some() })
-}
-
-/// Saves a message about to be sent as a hidden draft, exactly as it goes: what was last
-/// typed may not have been saved yet. Returns the draft's id.
-fn keep_as_draft(c: &rusqlite::Connection, account_id: i64, conversation_id: Option<String>, d: &Draft) -> Result<i64> {
-    let before = d.draft_id.map(|id| drafts::get(c, id)).transpose()?.flatten();
-    let doc = drafts::DraftDoc {
-        kind: d.kind,
-        reference_message_id: d.reference_message_id,
-        conversation_id: conversation_id.or(before.as_ref().and_then(|b| b.doc.conversation_id.clone())),
-        to: d.to.join(", "),
-        cc: d.cc.join(", "),
-        bcc: d.bcc.join(", "),
-        subject: d.subject.clone(),
-        body: d.body.clone(),
-        html: d.html.clone(),
-        attachments: d.attachments.clone(),
-        dropped_attachments: d.dropped_attachments.clone(),
-        remind_at: d.remind_at.clone(),
-        imported: before.is_some_and(|b| b.doc.imported),
-    };
-    let saved = drafts::save(c, d.draft_id, account_id, &doc)?;
-    if let Some((old_account, remote_id)) = saved.moved_from {
-        outbox::enqueue(c, old_account, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
-    }
-    drafts::set_hidden(c, saved.id, true)?;
-    Ok(saved.id)
+pub fn send_message(app: AppHandle, input: SendInput) -> Result<SendOutcome> {
+    ops::compose::send(&Core::from(&app), input)
 }
 
 /// Takes a file the composer picked, dropped or pasted. The bytes are the raw request body
@@ -1447,27 +1218,8 @@ fn body_bytes(body: &tauri::ipc::InvokeBody) -> Option<std::borrow::Cow<'_, [u8]
 /// Saves the composer's message as a draft (as it's typed, and when it's closed). Returns
 /// the draft's id, which later saves pass back.
 #[tauri::command]
-pub fn save_draft(app: AppHandle, state: State<'_, AppState>, id: Option<i64>, account_id: i64, mut draft: drafts::DraftDoc, had: Option<Vec<i64>>) -> Result<i64> {
-    let id = state.db.with(|conn| {
-        let tx = conn.transaction()?;
-        let c = &tx;
-        if let (Some(id), Some(had)) = (id, had) {
-            let (came, went) = drafts::files_since(c, id, account_id, &had, &draft.attachments)?;
-            draft.attachments.retain(|f| !went.contains(f));
-            draft.attachments.extend(came);
-        }
-        let saved = drafts::save(c, id, account_id, &draft)?;
-        // Up to the server a moment later (one push for a burst of typing).
-        outbox::enqueue_push_draft(c, account_id, saved.id)?;
-        // Moved to another account (From changed): its copy in the old one goes.
-        if let Some((old_account, remote_id)) = saved.moved_from {
-            outbox::enqueue(c, old_account, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
-        }
-        tx.commit()?;
-        Ok(saved.id)
-    })?;
-    outbox::kick(&app);
-    Ok(id)
+pub fn save_draft(app: AppHandle, id: Option<i64>, account_id: i64, draft: drafts::DraftDoc, had: Option<Vec<i64>>) -> Result<i64> {
+    ops::compose::save_draft(&Core::from(&app), id, account_id, draft, had)
 }
 
 /// Saved drafts, most recently edited first.
@@ -1480,21 +1232,8 @@ pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>
 /// can bring a picture back). `had`: it's only that nothing is left in the composer, which had
 /// these files. With one attached elsewhere since, the draft stays, with that. Returns whether it went.
 #[tauri::command]
-pub fn delete_draft(app: AppHandle, state: State<'_, AppState>, id: i64, keep_files: Option<bool>, had: Option<Vec<i64>>) -> Result<bool> {
-    let gone = state.db.with(|conn| {
-        let tx = conn.transaction()?;
-        let c = &tx;
-        let kept = had.map(|had| drafts::keep_for_files(c, id, &had)).transpose()?.flatten();
-        if let Some(account_id) = kept {
-            outbox::enqueue_push_draft(c, account_id, id)?;
-        } else if let Some((account_id, remote_id)) = drafts::delete(c, id, keep_files.unwrap_or(false))? {
-            outbox::enqueue(c, account_id, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
-        }
-        tx.commit()?;
-        Ok(kept.is_none())
-    })?;
-    outbox::kick(&app);
-    Ok(gone)
+pub fn delete_draft(app: AppHandle, id: i64, keep_files: Option<bool>, had: Option<Vec<i64>>) -> Result<bool> {
+    ops::compose::delete_draft(&Core::from(&app), id, keep_files.unwrap_or(false), had)
 }
 
 /// Forgets files the composer no longer wants (removed, or the message discarded).
@@ -1503,27 +1242,11 @@ pub fn remove_draft_files(state: State<'_, AppState>, ids: Vec<i64>) -> Result<(
     state.db.with(|c| draft_files::remove(c, &ids))
 }
 
-/// Fired when the set of queued sends changes (scheduled list).
-pub const EVENT_SCHEDULED: &str = "scheduled-changed";
-
 /// Takes a send back before it goes (undo send, or cancelling a scheduled one).
 /// Returns the draft so the composer can reopen, or None if it has already gone.
 #[tauri::command]
-pub fn cancel_send(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<Option<outbox::QueuedSend>> {
-    let taken = state.db.with(|conn| {
-        let tx = conn.transaction()?;
-        let taken = outbox::take_send(&tx, id)?;
-        // Its draft is back (the composer reopens on it).
-        if let Some(d) = taken.as_ref().and_then(|q| q.draft.draft_id) {
-            outbox::restore_draft(&tx, d)?;
-        }
-        tx.commit()?;
-        Ok(taken)
-    })?;
-    outbox::emit_status(&app, &state);
-    outbox::kick(&app); // what it had made on the server goes
-    let _ = app.emit(EVENT_SCHEDULED, ());
-    Ok(taken)
+pub fn cancel_send(app: AppHandle, id: i64) -> Result<Option<outbox::QueuedSend>> {
+    ops::compose::cancel_send(&Core::from(&app), id)
 }
 
 /// Messages scheduled to send later, soonest first.
@@ -1905,6 +1628,12 @@ pub async fn meeting_provider(state: State<'_, AppState>, account_id: i64) -> Re
     crate::event_edit::meeting_provider(&state, account_id).await
 }
 
+/// When people and rooms are busy in `[from, to)` (UTC), as this account may see it.
+#[tauri::command]
+pub async fn availability(state: State<'_, AppState>, account_id: i64, addresses: Vec<String>, from: String, to: String) -> Result<crate::availability::Availability> {
+    crate::availability::lookup(&state, account_id, &addresses, &from, &to).await
+}
+
 /// Meeting rooms of a Microsoft 365 account (location suggestions); none for others.
 #[tauri::command]
 pub async fn list_rooms(state: State<'_, AppState>, account_id: i64) -> Result<crate::rooms::RoomList> {
@@ -2098,33 +1827,6 @@ mod tests {
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!([1, 2, 255]))).as_deref(), Some(&[1u8, 2, 255][..]));
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!([1, 256]))), None, "not bytes");
         assert_eq!(super::body_bytes(&InvokeBody::Json(serde_json::json!({ "a": 1 }))), None);
-    }
-
-    #[test]
-    fn a_send_keeps_exactly_what_goes_out_in_its_draft() {
-        use crate::drafts::{self, DraftDoc};
-        use crate::outbox::{Draft, DraftKind};
-        let db = crate::db::Db::open_in_memory().unwrap();
-        db.with(|c| {
-            let a = crate::db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
-            // Written in Outlook, opened here, and changed after the last save.
-            let doc = DraftDoc { subject: "Plan".into(), body: "old".into(), imported: true, conversation_id: Some("c1".into()), ..Default::default() };
-            let id = drafts::apply_remote(c, a, "R1", "v1", &Default::default(), &doc)?.unwrap();
-            let going = Draft { kind: DraftKind::New, to: vec!["p@x.com".into(), "s@x.com".into()], subject: "Plan B".into(), body: "new".into(), draft_id: Some(id), ..Default::default() };
-            assert_eq!(super::keep_as_draft(c, a, None, &going)?, id);
-            let row = drafts::get(c, id)?.unwrap();
-            assert_eq!((row.hidden, row.dirty, row.remote_id.as_deref()), (true, true, Some("R1")));
-            assert_eq!((row.doc.to.as_str(), row.doc.subject.as_str(), row.doc.body.as_str()), ("p@x.com, s@x.com", "Plan B", "new"));
-            assert_eq!((row.doc.imported, row.doc.conversation_id.as_deref()), (true, Some("c1")), "still sent through Outlook's copy");
-
-            // One that was discarded meanwhile, or never saved, gets a draft of its own.
-            drafts::delete(c, id, true)?;
-            let again = super::keep_as_draft(c, a, Some("c2".into()), &going)?;
-            assert_ne!(again, id);
-            assert_eq!(drafts::list(c)?, [], "out of the list while it's on its way");
-            Ok(())
-        })
-        .unwrap();
     }
 
     #[test]
