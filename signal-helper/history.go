@@ -64,8 +64,13 @@ func (c *client) history(ctx context.Context) error {
 	}
 	kept := c.cli.Store.BackupStore
 	chats, err := kept.GetBackupChats(ctx)
-	if err != nil || len(chats) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(chats) == 0 {
+		// PeetMail only lets go of the phone once it knows that it has everything.
+		c.pipe.say(map[string]any{"type": "history", "state": "done"})
+		return nil
 	}
 	b := &book{ctx: ctx, kept: kept, me: c.cli.Store.ACI, known: map[uint64]*backuppb.Recipient{}}
 	// Who everybody is comes first: messages only have ids.

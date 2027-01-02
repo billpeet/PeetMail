@@ -47,6 +47,38 @@ async function both(inTeams: AccountChat[], onPhone: AccountChat[]) {
 }
 const listed = () => chat.visible.map((c) => c.key);
 
+it("a message that got there while the chat was loading stays in it", async () => {
+  await both([unread("a")], [unread("b")]);
+  const old = { id: "m", createdAt: "2026-12-01T00:00:00Z" } as ChatMessage;
+  const mine = { id: "mine", createdAt: "2026-12-01T00:01:00Z" } as ChatMessage;
+  let answer = (_: { messages: ChatMessage[]; more: boolean }) => {};
+  const slow = () => new Promise<{ messages: ChatMessage[]; more: boolean }>((done) => (answer = done));
+  const shown = () => chat.thread?.messages.map((m) => m.id);
+
+  // Opened, and written in before the service has said what there is.
+  vi.mocked(chatApi.sync).mockImplementationOnce(slow);
+  const opened = chat.openChat("whatsapp:1/b");
+  await vi.waitFor(() => expect(chatApi.sync).toHaveBeenCalled());
+  chat.sent({ accountId: "whatsapp:1", chatId: "b", id: "x", message: mine });
+  expect(shown()).toEqual(["m", "mine"]);
+  answer({ messages: [old], more: false });
+  await opened;
+  expect(shown()).toEqual(["m", "mine"]);
+
+  // The same when something else arrives in it.
+  const next = { id: "next", createdAt: "2026-12-01T00:02:00Z" } as ChatMessage;
+  vi.mocked(chatApi.cached).mockClear().mockImplementationOnce(slow);
+  chat.arrived({ accountId: "whatsapp:1", chats: [unread("b")], changed: ["b"] });
+  await vi.waitFor(() => expect(chatApi.cached).toHaveBeenCalled());
+  chat.sent({ accountId: "whatsapp:1", chatId: "b", id: "y", message: next });
+  answer({ messages: [old, mine], more: false });
+  await vi.waitFor(() => expect(shown()).toEqual(["m", "mine", "next"]));
+
+  // What's loaded after that is how it is: it may have been deleted on the phone.
+  await chat.openChat("whatsapp:1/b");
+  expect(shown()).toEqual(["m"]);
+});
+
 it("every account's chats are in one list, latest first", async () => {
   await both([at("a", "2026-12-01T00:00:00Z"), at("b", "2026-12-03T00:00:00Z")], [at("a", "2026-12-02T00:00:00Z")]);
   expect(listed()).toEqual(["teams:1/b", "whatsapp:1/a", "teams:1/a"]);

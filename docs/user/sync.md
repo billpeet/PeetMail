@@ -63,7 +63,7 @@ PeetMail syncs a moment after you change something, when you come back to the wi
 
 ## Devices and turning it off
 
-**Settings → Sync → Devices** lists the PCs that sync. **Sign out** stops one syncing; it keeps the settings it has. Use it for a PC you no longer have.
+**Settings → Sync → Devices** lists the PCs that sync. **Sign out** stops one syncing; it keeps the settings it has. Use it for a PC you no longer have. If it was lost or stolen, end its sign-in at your mail providers first, or it can sign in again. If you use a [chat bridge](chat-bridge.md), replace the keys to that as well.
 
 **Turn off** stops sync on this PC only. **Delete** removes your settings from the server and stops sync on every PC. Each PC keeps its own copy of your settings either way.
 

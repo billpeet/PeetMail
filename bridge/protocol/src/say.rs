@@ -117,6 +117,13 @@ pub struct NewKeys {
     pub(crate) unlock: Key,
 }
 
+impl NewKeys {
+    /// Which set they are.
+    pub fn set(&self) -> KeyId {
+        self.code.set()
+    }
+}
+
 /// Something the bridge says, and when.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Saying {

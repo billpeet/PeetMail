@@ -3,6 +3,7 @@
   // passphrase or create a sync account), and once on, its status, linked accounts, devices,
   // passphrase and turning it off.
   import { settingsSyncApi, type SyncConnected, type SyncDevice, type SyncIdentity } from "#lib/api.js";
+  import { bridgeApi } from "#lib/chat.js";
   import { mail } from "#lib/mail.svelte.js";
   import { settingsSync } from "#lib/settingsSync.svelte.js";
   import SettingRow from "./SettingRow.svelte";
@@ -16,11 +17,14 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  /** A PC was signed out that knows the keys to the chat bridge. */
+  let knewKeys = $state<string | null>(null);
 
   async function act(fn: () => Promise<unknown>) {
     busy = true;
     error = null;
     notice = null;
+    knewKeys = null;
     try {
       await fn();
     } catch (e) {
@@ -111,7 +115,9 @@
   function revoke(d: SyncDevice) {
     act(async () => {
       await settingsSyncApi.revoke(d.id);
-      if (!d.current) await loadLists();
+      if (d.current) return;
+      await loadLists();
+      if ((await bridgeApi.status().catch(() => null))?.paired) knewKeys = d.name;
     });
   }
 
@@ -309,6 +315,12 @@
               </li>
             {/each}
           </ul>
+          {#if knewKeys}
+            <p data-testid="sync-knew-keys" class="mt-3 rounded-md border border-warning/40 bg-warning-surface px-3 py-2 text-sm text-warning">
+              Is {knewKeys} lost or stolen? Then replace the keys to your chat bridge as well.
+              <button data-testid="sync-to-bridge" class="underline" onclick={() => mail.openSettings("bridge")}>Go to Chat bridge</button>
+            </p>
+          {/if}
         {/snippet}
       </SettingRow>
     </SettingsCard>

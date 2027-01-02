@@ -86,6 +86,8 @@ export type ChatBridge = {
   version: string | null;
   startedAt: number | null;
   fingerprint: string | null;
+  /** New keys have been made that it hasn't heard of yet. */
+  replacing: boolean;
 };
 export const bridgeApi = {
   status: () => invoke<ChatBridge>("chat_bridge"),
@@ -94,6 +96,11 @@ export const bridgeApi = {
   cancel: () => invoke<void>("chat_bridge_cancel"),
   /** Returns what's left for the user to do, if anything. */
   remove: () => invoke<string | null>("chat_bridge_remove"),
+  /** New chat keys, after losing a PC. */
+  replace: () => invoke<void>("chat_bridge_replace"),
+  /** Has an account this PC is linked to itself go on through the bridge. False: that has to be
+   * linked to the phone first. */
+  use: (accountId: AccountId) => invoke<boolean>("chat_bridge_use", { accountId }),
 };
 /** What there is to say of a bridge that's there. */
 export function bridgeLine(b: ChatBridge, locale?: string): string {
@@ -106,9 +113,11 @@ export function bridgeLine(b: ChatBridge, locale?: string): string {
 export type AccountId = `${Provider}:${number}`;
 /** `name`: what the user knows it by, an address say. `connected`: there's something to show.
  * `unlinked`: connecting starts from scratch. `unread`: chats in the inbox with something new.
- * `bridged`: it comes through the chat bridge, for all the user's PCs. */
-export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean; unlinked: boolean; unread: number; bridged?: boolean };
-export const serviceOf = (id: AccountId): Service => SERVICES[id.slice(0, id.indexOf(":")) as Provider];
+ * `bridged`: it comes through the chat bridge, for all the user's PCs; `bridgeable`: this PC is
+ * linked itself, and could use it. */
+export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean; unlinked: boolean; unread: number; bridged?: boolean; bridgeable?: boolean };
+export const providerOf = (id: AccountId) => id.slice(0, id.indexOf(":")) as Provider;
+export const serviceOf = (id: AccountId): Service => SERVICES[providerOf(id)];
 /** What a chat, its draft and its messages go by in the window: two accounts can be in the same
  * chat, and then it's there twice. */
 export type ChatKey = `${AccountId}/${string}`;

@@ -243,8 +243,9 @@ pub fn insert(c: &Connection, acct: &str, r: &Row) -> Result<bool> {
 pub static DROPPED: AtomicBool = AtomicBool::new(false);
 
 /// A message is gone for good. What comes later about it has no place on the sync server either.
+/// Also when this PC is linked itself, and could use the bridge later: it would come again.
 pub fn note_gone(c: &Connection, acct: &str, id: &str) -> Result<()> {
-    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL)")?.execute([acct, id])?;
+    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL) OR EXISTS (SELECT 1 FROM bridge_logs WHERE acct = ?1)")?.execute([acct, id])?;
     if new > 0 {
         DROPPED.store(true, Ordering::SeqCst);
     }
@@ -260,10 +261,11 @@ pub fn drop_picture(c: &Connection, acct: &str, chat: &str, id: &str) -> Result<
     Ok(())
 }
 
-/// A message that was cleared or deleted on the phone, whichever got here first. `at` in
+/// A message that was cleared or deleted on the phone, whichever got here first, or that
+/// disappeared here and comes again from the chat bridge. `at` in
 /// milliseconds.
 pub fn is_gone(c: &Connection, acct: &str, chat: &str, id: &str, at: i64) -> Result<bool> {
-    let sql = "SELECT EXISTS (SELECT 1 FROM cleared WHERE acct = ?1 AND chat_id = ?2 AND through >= ?4) OR EXISTS (SELECT 1 FROM removed WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3)";
+    let sql = "SELECT EXISTS (SELECT 1 FROM cleared WHERE acct = ?1 AND chat_id = ?2 AND through >= ?4) OR EXISTS (SELECT 1 FROM removed WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3) OR EXISTS (SELECT 1 FROM gone WHERE acct = ?1 AND message_id = ?3)";
     Ok(c.prepare_cached(sql)?.query_row(params![acct, chat, id, at], |r| r.get(0))?)
 }
 

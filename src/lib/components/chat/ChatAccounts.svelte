@@ -17,7 +17,8 @@
         {@const on = a.connected && chat.shown.some((x) => x.id === a.id)}
         {@const hidden = a.connected && !on}
         {@const service = SERVICES[a.provider].name}
-        <li class="flex items-center rounded-md text-ink-500 hover:text-ink-100">
+        <li>
+          <div class="flex items-center rounded-md text-ink-500 hover:text-ink-100">
           {#if a.connected}
             <button
               data-testid="chat-account"
@@ -45,6 +46,10 @@
           {/if}
           {#if SERVICES[a.provider].phone}
             <button data-testid="chat-unlink" title="Unlink this phone" aria-label="Unlink {a.name}" onclick={() => chat.askUnlink(a.id)} class="icon-btn size-7"><Unplug size={13} /></button>
+          {/if}
+          </div>
+          {#if a.bridgeable}
+            <button data-testid="chat-use-bridge" onclick={() => chat.askBridge(a.id)} class="mb-1 ml-6 rounded-md text-left text-[11px] text-accent hover:underline">Use your chat bridge</button>
           {/if}
         </li>
       {/each}
