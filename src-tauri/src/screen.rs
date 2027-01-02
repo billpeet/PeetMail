@@ -35,7 +35,7 @@ struct Since {
 }
 
 /// A rule that was made or removed, for undo.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     key: String,
     before: Option<String>,
@@ -94,9 +94,14 @@ fn change(conn: &Connection, key: String, after: Option<String>) -> Result<Chang
     Ok(Change { key, before, after })
 }
 
+/// Whether a rule is still as a change left it.
+pub fn is_as_left(conn: &Connection, c: &Change) -> Result<bool> {
+    Ok(db::get_setting(conn, &c.key)? == c.after)
+}
+
 /// Puts a rule back as it was, unless it has been changed again since.
 pub fn undo(conn: &Connection, c: &Change) -> Result<()> {
-    if db::get_setting(conn, &c.key)? == c.after {
+    if is_as_left(conn, c)? {
         change(conn, c.key.clone(), c.before.clone())?;
     }
     Ok(())
@@ -155,18 +160,20 @@ pub fn is_muted(conn: &Connection, email: &str, conversation_id: &str) -> Result
 
 /// You've moved a message back to the inbox: rules start after it from now on. They sync, so
 /// your other devices, which may not have seen it yet, leave it there too.
-pub fn let_back(conn: &Connection, message_id: i64) -> Result<()> {
+/// Gives what undoes it.
+pub fn let_back(conn: &Connection, message_id: i64) -> Result<Vec<Change>> {
     let (from, conversation_id, received_at, email, account_id): (Option<String>, String, String, String, i64) = conn.query_row(
         "SELECT m.from_address, m.conversation_id, m.received_at, a.email, a.id FROM messages m JOIN accounts a ON a.id = m.account_id WHERE m.id = ?1",
         [message_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    let mut out = Vec::new();
     for key in [blocked_key(conn, account_id, from.as_deref().unwrap_or_default())?, muted_key(&email, &conversation_id)] {
         if applies(conn, &key, &received_at)? {
-            db::set_setting(conn, &key, &serde_json::to_string(&Since { since: received_at.clone() })?)?;
+            out.push(change(conn, key, Some(serde_json::to_string(&Since { since: received_at.clone() })?))?);
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Stores a message a sync brought in, and if it's new, takes it out of the inbox when its
@@ -238,6 +245,7 @@ pub fn mute(conn: &mut Connection, targets: &[(i64, String)], on: bool, view: Op
             entries.push(entry);
         }
     }
+    actions::note_after(&tx, &mut entries)?;
     tx.commit()?;
     changes.retain(|c| c.before != c.after);
     Ok((entries, changes))
@@ -261,7 +269,8 @@ pub fn block(conn: &mut Connection, account_id: i64, message_id: i64) -> Result<
     }
     let since = from_now(&tx)?;
     let rule = change(&tx, blocked_key(&tx, account_id, &from)?, Some(since))?;
-    let entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
+    let mut entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
+    actions::note_after(&tx, std::slice::from_mut(&mut entry))?;
     tx.commit()?;
     Ok((from, entry, rule))
 }

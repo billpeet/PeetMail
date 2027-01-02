@@ -4,11 +4,14 @@
 
 mod access;
 mod chats;
+mod drafts;
 mod mail;
 pub mod program;
 pub mod settings;
 mod socket;
+pub mod steps;
 mod text;
+mod triage;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,10 +23,12 @@ use peetmail_cli::client::Left;
 use peetmail_cli::{Code, Failure, Request};
 use serde_json::{json, Value};
 
+use crate::actions::Action;
 use crate::context::Core;
 use crate::error::{AppError, Result};
 use crate::telemetry::{attr, count, Key};
 use access::Access;
+use triage::Change;
 
 /// About how long an answer gets, in characters. Agents' shells cut off what's longer than some
 /// 30,000, which leaves JSON that can't be read.
@@ -144,6 +149,11 @@ fn installed() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
 }
 
+/// Forgets what agents did too long ago to undo.
+pub fn forget_old_steps(c: &rusqlite::Connection) -> Result<()> {
+    steps::forget_old(c)
+}
+
 /// Does what an agent asks. The log and telemetry get the operation's name and how it went.
 pub async fn answer(core: &Core, request: &Request) -> Answered {
     let started = Instant::now();
@@ -162,9 +172,57 @@ pub async fn answer(core: &Core, request: &Request) -> Answered {
     answered.map(text::seen)
 }
 
+/// What an operation can do. Worked out here, and never taken from the other end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Read,
+    /// A step that can be undone.
+    Undoable,
+}
+
+fn kind(request: &Request) -> Kind {
+    match request {
+        Request::Accounts
+        | Request::Search(_)
+        | Request::Thread(_)
+        | Request::Drafts(_)
+        | Request::People(_)
+        | Request::Folders(_)
+        | Request::Chats(_)
+        | Request::Chat(_)
+        | Request::ChatSearch(_) => Kind::Read,
+        Request::Archive(_)
+        | Request::Inbox(_)
+        | Request::Read(_)
+        | Request::Unread(_)
+        | Request::Flag(_)
+        | Request::Unflag(_)
+        | Request::Snooze(_)
+        | Request::Move(_)
+        | Request::Label(_)
+        | Request::Unlabel(_)
+        | Request::Trash(_)
+        | Request::DraftNew(_)
+        | Request::DraftReply(_)
+        | Request::DraftForward(_)
+        | Request::DraftEdit(_)
+        | Request::DraftDelete(_)
+        | Request::ChatDone(_)
+        | Request::ChatSnooze(_)
+        | Request::ChatInbox(_)
+        | Request::Undo(_) => Kind::Undoable,
+    }
+}
+
 async fn checked(core: &Core, request: &Request) -> Answered {
     let allowed = || Access::load(core.state())?.ok_or_else(|| Failure::new(Code::Off, "Agent access was turned off in PeetMail."));
     let access = allowed()?;
+    if kind(request) == Kind::Undoable {
+        // It looks at that again as it changes something (`Access::still`). After that it's done,
+        // and the answer has to say so.
+        access.changes()?;
+        return perform(core, &access, request).await;
+    }
     let answered = perform(core, &access, request).await;
     // Fetching a message's text can take a while, and the user can untick its account meanwhile.
     if allowed()? != access {
@@ -173,12 +231,29 @@ async fn checked(core: &Core, request: &Request) -> Answered {
     answered
 }
 
+/// A time to come: with its offset, or else as this PC's clock shows it.
+fn a_time(text: &str) -> std::result::Result<chrono::DateTime<chrono::Utc>, Failure> {
+    let bad = |why: &str| Failure::new(Code::Usage, format!("--until: {why}. Give a time like 2026-10-05T09:00, on this PC's clock."));
+    let here = ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(text, f).ok());
+    let at = match here {
+        // The first of the two when the clocks go back, and the next one there is when they go forward.
+        Some(t) => t.and_local_timezone(chrono::Local).earliest().or_else(|| (t + chrono::Duration::hours(1)).and_local_timezone(chrono::Local).earliest()).map(|t| t.to_utc()),
+        None => chrono::DateTime::parse_from_rfc3339(text).ok().map(|t| t.to_utc()),
+    };
+    match at {
+        None => Err(bad("that isn't a time")),
+        Some(t) if t <= chrono::Utc::now() => Err(bad("that time has passed")),
+        Some(t) => Ok(t),
+    }
+}
+
 async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
     let state = core.state();
+    let apply = |messages: &[peetmail_cli::ids::Message], action| triage::change(core, access, messages, |_| Ok(Change::Apply(action)));
     match request {
         Request::Accounts => {
             let (mail, since) = mail::accounts(state, access)?;
-            let mut all = json!({ "mail": mail, "chat": chats::accounts(state, access)?, "since": since });
+            let mut all = json!({ "mail": mail, "chat": chats::accounts(state, access)?, "since": since, "mayChange": access.changes().is_ok() });
             if access.is_empty() {
                 all["note"] = "No accounts are ticked for agents in PeetMail, under Settings → Agents.".into();
             }
@@ -188,6 +263,35 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
         Request::Thread(r) => mail::thread(core, access, r).await,
         Request::Drafts(r) => mail::drafts(state, access, r),
         Request::People(r) => mail::people(state, access, r),
+        Request::Folders(r) => triage::folders(state, access, r),
+        Request::Archive(r) => apply(&r.messages, Action::Archive),
+        Request::Inbox(r) => triage::change(core, access, &r.messages, |_| Ok(Change::ToInbox)),
+        Request::Read(r) => apply(&r.messages, Action::MarkRead),
+        Request::Unread(r) => apply(&r.messages, Action::MarkUnread),
+        Request::Flag(r) => apply(&r.messages, Action::Flag),
+        Request::Unflag(r) => apply(&r.messages, Action::Unflag),
+        Request::Trash(r) => apply(&r.messages, Action::Trash),
+        Request::Snooze(r) => {
+            let until = a_time(&r.until)?;
+            triage::change(core, access, &r.messages, |_| Ok(Change::Snooze(until)))
+        }
+        Request::Move(r) => triage::change(core, access, &r.messages, |c| access.place(c, &r.to).map(Change::Move)),
+        Request::Label(r) | Request::Unlabel(r) => {
+            let on = matches!(request, Request::Label(_));
+            triage::change(core, access, &r.messages, |c| match access.place(c, &r.label)? {
+                place @ access::Place::Label { .. } => Ok(Change::Label(place, on)),
+                access::Place::Folder { .. } => Err(Failure::new(Code::Usage, "That's a folder. Use `move` for it.")),
+            })
+        }
+        Request::DraftNew(r) => drafts::new(core, access, r),
+        Request::DraftReply(r) => drafts::reply(core, access, r),
+        Request::DraftForward(r) => drafts::forward(core, access, r),
+        Request::DraftEdit(r) => drafts::edit(core, access, r),
+        Request::DraftDelete(r) => drafts::delete(core, access, r),
+        Request::ChatDone(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Done),
+        Request::ChatSnooze(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Until(a_time(&r.until)?)),
+        Request::ChatInbox(r) => chats::put(core, access, &r.chat, None, chats::Put::Inbox),
+        Request::Undo(r) => triage::undo(core, access, &r.step),
         Request::Chats(r) => chats::list(state, access, r),
         Request::Chat(r) => chats::read(state, access, r),
         Request::ChatSearch(r) => chats::search(state, access, r),
@@ -196,3 +300,7 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod triage_tests;
+#[cfg(test)]
+mod writing_tests;

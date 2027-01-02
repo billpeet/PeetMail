@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { letAgentsIn, test, expect, openSettings, row, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
+import { letAgentsIn, test, expect, openSettings, row, selectWithKeys, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
 import { chatRequests, closeWindow, connected } from "./chatWindow";
 import { agentCli, connect, waitForCdp, waitForFreeProfile } from "../harness/app.ts";
 import { WORK_ACCOUNT } from "../harness/fake-pair.ts";
@@ -68,6 +68,79 @@ test("somebody else's peetmail-cli is left alone, and Settings says so", async (
   await page.getByTestId("agents-on").uncheck();
   await expect(page.getByTestId("agents")).toHaveAttribute("data-on", "false");
   expect(await readFile(copy, "utf8")).toBe("theirs");
+});
+
+test("an agent sorts mail once that's on too, and what it did is undone from the toast and from Settings", async ({ inbox: page, app, fake }, testInfo) => {
+  await letAgentsIn(page, "mail:1");
+  const ask = async (...args: string[]) => (await agentCli(app, ...args)).answer;
+  const { conversations } = await ask("search", "", "--in", "inbox", "--limit", "3");
+  const [first, second, third] = conversations as { newest: string; subject: string }[];
+  const inInbox = async (newest: string) => ((await ask("search", "", "--in", "inbox", "--limit", "5")).conversations as { newest: string }[]).some((c) => c.newest === newest);
+  // Reading is all that was turned on.
+  expect((await ask("archive", first.newest)).error.code).toBe("read_only");
+  await openSettings(page, "agents");
+  await page.getByTestId("agents-changes").check();
+  await expect(page.getByTestId("agents-changes")).toBeEnabled();
+  await page.keyboard.press("Escape");
+
+  await ask("flag", third.newest);
+  await expect(page.getByTestId("toast")).toContainText("Agent: flagged");
+  const did = await ask("archive", first.newest, second.newest);
+  expect(did).toMatchObject({ did: "Archived 2 conversations", changed: 2 });
+  await expect(page.getByTestId("toast")).toContainText("Agent: archived 2 conversations");
+  expect(await inInbox(first.newest)).toBe(false);
+
+  // `z` is for what you did, and that's nothing.
+  await page.keyboard.press("z");
+  await expect(page.getByTestId("toast")).toContainText("Nothing to undo");
+  expect(await inInbox(first.newest)).toBe(false);
+
+  await openSettings(page, "agents");
+  const steps = page.getByTestId("agents-steps");
+  await expect(steps).toContainText("Archived 2 conversations");
+  await expect(steps).toContainText(first.subject);
+  await steps.scrollIntoViewIfNeeded();
+  await snap(page, testInfo, "settings-agents-steps");
+  await steps.getByTestId("agents-step-undo").first().click();
+  await expect(steps.getByTestId("agents-step-undone")).toHaveCount(1);
+  expect([await inInbox(first.newest), await inInbox(second.newest)]).toEqual([true, true]);
+  expect((await ask("undo", did.step)).note).toContain("undone before");
+  await page.keyboard.press("Escape");
+
+  // A reply, which is in Drafts to look over. While you write in it, it's yours.
+  const weekend = (await ask("search", "Weekend plans", "--in", "inbox")).conversations[0];
+  const wrote = await ask("draft-reply", weekend.newest, "--text", "Tuesday works.\n\nSee you then");
+  expect(wrote.draft.text).toContain("Tuesday works.\n\nSee you then");
+  await expect(page.getByTestId("toast")).toContainText("Agent: wrote a reply");
+  const { draft, version } = wrote.draft;
+  const shorter = (await ask("draft-edit", draft, "--version", String(version), "--text", "Tuesday works.")).draft;
+  expect(shorter.text).not.toContain("See you");
+  expect((await ask("draft-edit", draft, "--version", String(version), "--text", "Late")).error.code).toBe("changed");
+  await expect(row(page, "conv-plain").getByTestId("thread-draft-badge")).toBeVisible();
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("Enter");
+  const composer = page.getByTestId("composer");
+  await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", /^Tuesday works\./);
+  await page.keyboard.press("r");
+  await expect(page.getByTestId("compose-body")).toBeFocused();
+  const late = ["draft-edit", draft, "--version", String(shorter.version), "--text", "Late"];
+  await expect.poll(async () => (await ask(...late)).error?.message).toContain("writing in that draft");
+  await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", /^Tuesday works\./);
+  // You leave it, and it still shows. Once it's discarded it doesn't.
+  await page.keyboard.press("Escape");
+  expect((await ask("draft-delete", draft, "--version", String(shorter.version))).did).toBe("Discarded a draft");
+  await expect(composer).toHaveCount(0);
+  expect((await ask("drafts")).drafts.map((d: { draft: string }) => d.draft)).not.toContain(draft);
+  await page.keyboard.press("Escape");
+
+  // From the toast, and then the server has it as it was.
+  await ask("trash", second.newest);
+  await page.getByTestId("toast-undo-step").click();
+  await expect(page.getByTestId("toast")).toContainText("Undid: deleted");
+  expect(await inInbox(second.newest)).toBe(true);
+  await waitForSyncIdle(page);
+  await waitForQuiet(fake);
+  expect(await inInbox(second.newest)).toBe(true);
 });
 
 test.describe("with a second account", () => {

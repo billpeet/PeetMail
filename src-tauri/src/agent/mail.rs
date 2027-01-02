@@ -188,15 +188,20 @@ pub async fn thread(core: &Core, access: &Access, r: &Thread) -> Answered {
     Ok(json!({ "account": account_id(at.account), "subject": super::start_of(&last, LINE), "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
 }
 
+/// Trash or Junk, if that's the role of this folder.
+pub fn hidden_mailbox(role: Option<&str>) -> Option<db::Mailbox> {
+    match role {
+        Some("deleteditems") => Some(db::Mailbox::Trash),
+        Some(db::JUNK_ROLE) => Some(db::Mailbox::Junk),
+        _ => None,
+    }
+}
+
 /// The messages a request is about, oldest first, and the newest one of the conversation.
 fn conversation(c: &Connection, access: &Access, r: &Thread) -> std::result::Result<(Message, Vec<MessageRow>, i64), Failure> {
     let at = access.message(c, &r.message)?;
     // As the view it's in shows it: with what's in Trash or Junk, if that's where it is.
-    let from = match at.folder.as_deref() {
-        Some("deleteditems") => Some(db::Mailbox::Trash),
-        Some(db::JUNK_ROLE) => Some(db::Mailbox::Junk),
-        _ => None,
-    };
+    let from = hidden_mailbox(at.folder.as_deref());
     let mut messages = db::get_thread(c, at.account, &at.conversation, from)?;
     let newest = messages.last().map_or(at.id, |m| m.id);
     if r.only {
@@ -313,9 +318,15 @@ pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
     Ok(json!({ "drafts": found, "next": places.get(found.len().saturating_sub(1)).filter(|_| more) }))
 }
 
+/// The one an agent has just written.
+pub fn one_draft(c: &Connection, access: &Access, id: i64) -> Result<Value> {
+    let d = drafts::list(c)?.into_iter().find(|d| d.id == id).ok_or_else(|| AppError::Other("the draft is gone".into()))?;
+    draft(c, access, d, Some(0))
+}
+
 /// `alone`: it's the only one, from this far into its text.
 fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> Result<Value> {
-    let DraftDoc { kind, reference_message_id, to, cc, bcc, subject, body, html, attachments, .. } = d.draft;
+    let DraftDoc { kind, reference_message_id, to, cc, bcc, subject, body, html, attachments, imported, .. } = d.draft;
     // The one it answers can be in another account, when its From was changed.
     let answers = reference_message_id.and_then(|id| db::message_remote(c, id).transpose()).transpose()?.filter(|(account, _)| access.allows_mail(*account)).and(reference_message_id);
     let mut out = Map::new();
@@ -327,6 +338,7 @@ fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> 
         ("kind", serde_json::to_value(kind)?),
         ("answers", answers.map(message_id).into()),
         ("savedAt", d.updated_at.into()),
+        ("version", d.seq.into()),
         ("subject", super::start_of(&subject, LINE).into()),
         ("files", files.into()),
     ] {
@@ -342,7 +354,17 @@ fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> 
     if files_in_all > FILES {
         out.insert("filesCount".into(), files_in_all.into());
     }
-    let text = if html.is_empty() { text::Text { text: body, ..text::Text::default() } } else { text::read(&html, true) };
+    let (text, signature) = if html.is_empty() {
+        (text::Text { text: body, ..text::Text::default() }, String::new())
+    } else if imported {
+        (text::read(&html, true), String::new())
+    } else {
+        super::drafts::without_signature(&html)
+    };
+    // By itself: an agent that changes the text gives all of it back, and it would be in there twice.
+    if !signature.is_empty() {
+        out.insert("signature".into(), super::start_of(&signature, DRAFT_TEXT).into());
+    }
     let most = if alone.is_some() { TEXT_ALONE } else { DRAFT_TEXT };
     put_text(&mut out, text, alone.unwrap_or(0), most);
     Ok(out.into())

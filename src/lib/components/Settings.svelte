@@ -462,7 +462,7 @@
       {@render heading("Chat bridge", "One linked device for Signal and WhatsApp on your own server, shared by all your PCs.")}
       <BridgeSection />
     {:else if page === "agents"}
-      {@render heading("Agents", "Let coding agents on this PC, such as Claude Code, read your mail and chats.")}
+      {@render heading("Agents", "Let coding agents on this PC, such as Claude Code, work with your mail and chats.")}
       <AgentsSection />
     {:else if page === "apps"}
       <div data-testid="advanced-apps" class="space-y-7">

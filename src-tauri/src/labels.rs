@@ -311,49 +311,71 @@ pub fn label_many(conn: &mut Connection, targets: &[(i64, String)], label_id: i6
     let tx = conn.transaction()?;
     let mut out = Labelled::default();
     for (account_id, conversation_id) in targets {
-        let (remote, name) = by_id(&tx, *account_id, label_id)?.ok_or_else(|| AppError::Other("that label isn't in this conversation's account".into()))?;
-        let has: HashSet<i64> = {
-            let mut stmt = tx.prepare_cached("SELECT message_id FROM message_labels ml JOIN messages m ON m.id = ml.message_id WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND ml.label = ?3")?;
-            let ids = stmt.query_map(params![account_id, conversation_id, remote], |r| r.get(0))?;
-            ids.collect::<rusqlite::Result<_>>()?
-        };
-        let hidden: HashSet<i64> = db::list_folders(&tx, *account_id)?
-            .into_iter()
-            .filter(|f| matches!(f.role.as_deref(), Some("deleteditems" | db::JUNK_ROLE)) && f.role.as_deref() != from.and_then(Mailbox::hidden_role))
-            .map(|f| f.id)
-            .collect();
-        let op = |on: bool| if on { Op::Label { add: vec![remote.clone()], remove: vec![] } } else { Op::Label { add: vec![], remove: vec![remote.clone()] } };
-        let mut entry = UndoEntry { label: format!("{} {name}", if on { "Added" } else { "Removed" }), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: None };
-        for m in db::conversation_states(&tx, *account_id, conversation_id, None)? {
-            if hidden.contains(&m.folder_id) || has.contains(&m.id) == on {
-                continue;
-            }
-            apply(&tx, *account_id, &m.remote_id, &op(on))?;
-            let id = outbox::enqueue(&tx, *account_id, Some(&m.remote_id), &op(on), GRACE)?;
-            // Nothing about the message but its labels goes back with an undo (`actions::undo_in`).
-            entry.ops.push((id, m.remote_id.clone(), op(!on)));
-        }
-        let moved = if on && archive {
-            let done = db::ensure_local_folder(&tx, *account_id, "archive", "Archive")?.id;
-            let moved = actions::move_in(&tx, *account_id, conversation_id, done, from)?.1;
-            // Turned down with its label, a message stays where it was.
-            for (id, remote_id, back) in moved.iter().flat_map(|m| &m.ops) {
-                if let Op::Move { destination, .. } = back
-                    && entry.ops.iter().any(|(_, labelled, _)| labelled == remote_id)
-                {
-                    outbox::move_only_if_labelled(&tx, *id, destination)?;
-                }
-            }
-            moved
-        } else {
-            None
-        };
-        out.changed += usize::from(!entry.is_empty() || moved.is_some());
-        out.entries.extend([Some(entry).filter(|e| !e.is_empty()), moved].into_iter().flatten());
+        let (name, entries) = label_in(&tx, *account_id, conversation_id, label_id, on, archive, from)?;
+        out.changed += usize::from(!entries.is_empty());
+        out.entries.extend(entries);
         out.name = name;
     }
+    actions::note_after(&tx, &mut out.entries)?;
     tx.commit()?;
     Ok(out)
+}
+
+/// `label_many` for one conversation, inside the caller's transaction: the label's name, and
+/// what undoes it.
+pub fn label_in(tx: &Connection, account_id: i64, conversation_id: &str, label_id: i64, on: bool, archive: bool, from: Option<Mailbox>) -> Result<(String, Vec<UndoEntry>)> {
+    let (remote, name) = by_id(tx, account_id, label_id)?.ok_or_else(|| AppError::Other("that label isn't in this conversation's account".into()))?;
+    let has: HashSet<i64> = {
+        let mut stmt = tx.prepare_cached("SELECT message_id FROM message_labels ml JOIN messages m ON m.id = ml.message_id WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND ml.label = ?3")?;
+        let ids = stmt.query_map(params![account_id, conversation_id, remote], |r| r.get(0))?;
+        ids.collect::<rusqlite::Result<_>>()?
+    };
+    let hidden: HashSet<i64> = db::list_folders(tx, account_id)?
+        .into_iter()
+        .filter(|f| matches!(f.role.as_deref(), Some("deleteditems" | db::JUNK_ROLE)) && f.role.as_deref() != from.and_then(Mailbox::hidden_role))
+        .map(|f| f.id)
+        .collect();
+    let op = |on: bool| if on { Op::Label { add: vec![remote.clone()], remove: vec![] } } else { Op::Label { add: vec![], remove: vec![remote.clone()] } };
+    let mut entry = UndoEntry { label: format!("{} {name}", if on { "Added" } else { "Removed" }), account_id, before: vec![], ops: vec![], snooze: None, followup: None, ..UndoEntry::default() };
+    for m in db::conversation_states(tx, account_id, conversation_id, None)? {
+        if hidden.contains(&m.folder_id) || has.contains(&m.id) == on {
+            continue;
+        }
+        apply(tx, account_id, &m.remote_id, &op(on))?;
+        let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &op(on), GRACE)?;
+        // Nothing about the message but its labels goes back with an undo (`actions::undo_in`).
+        entry.ops.push((id, m.remote_id.clone(), op(!on)));
+    }
+    let moved = if on && archive {
+        let done = db::ensure_local_folder(tx, account_id, "archive", "Archive")?.id;
+        let moved = actions::move_in(tx, account_id, conversation_id, done, from)?.1;
+        // Turned down with its label, a message stays where it was.
+        for (id, remote_id, back) in moved.iter().flat_map(|m| &m.ops) {
+            if let Op::Move { destination, .. } = back
+                && entry.ops.iter().any(|(_, labelled, _)| labelled == remote_id)
+            {
+                outbox::move_only_if_labelled(tx, *id, destination)?;
+            }
+        }
+        moved
+    } else {
+        None
+    };
+    Ok((name, [Some(entry).filter(|e| !e.is_empty()), moved].into_iter().flatten().collect()))
+}
+
+/// Whether a message's labels are as an op that `back` takes back left them.
+pub fn is_as_left(conn: &Connection, account_id: i64, remote_id: &str, back: &Op) -> Result<bool> {
+    let Op::Label { add, remove } = back else { return Ok(true) };
+    let mut has = conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM message_labels ml JOIN messages m ON m.id = ml.message_id WHERE m.account_id = ?1 AND m.remote_id = ?2 AND ml.label = ?3)")?;
+    for (labels, there) in [(add, false), (remove, true)] {
+        for label in labels {
+            if has.query_row(params![account_id, remote_id, label], |r| r.get::<_, bool>(0))? != there {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Makes an op's change to a message's labels here, if that's what it is.

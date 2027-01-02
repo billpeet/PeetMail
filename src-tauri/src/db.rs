@@ -45,6 +45,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0033_shared_mailboxes.sql"),
     include_str!("../migrations/0034_google_calendars.sql"),
     include_str!("../migrations/0035_gmail_labels.sql"),
+    include_str!("../migrations/0036_agent_steps.sql"),
+    include_str!("../migrations/0037_agent_step_chats.sql"),
 ];
 
 pub struct Db {
@@ -965,15 +967,24 @@ pub fn finish_removals(
     Ok(n > 0)
 }
 
+/// Whether a message (`m`: its table's name in the query) is in a conversation an agent changed
+/// and that can still be undone (agent/steps.rs), as SQL.
+pub fn kept_for_undo(m: &str) -> String {
+    format!(
+        "({m}.account_id, {m}.conversation_id) IN (SELECT p.account_id, json_extract(p.part, '$.mail.conversation') FROM agent_step_parts p JOIN agent_steps s ON s.id = p.step_id
+           WHERE s.undone_at IS NULL AND p.account_id IS NOT NULL AND json_extract(p.part, '$.mail.conversation') IS NOT NULL)"
+    )
+}
+
 /// Drops cached messages older than the configured window. Not ones an open server search
-/// found (see `search_cache`), in a conversation with a "no reply" reminder, or with something on its way to the server: if that fails, the
+/// found (see `search_cache`), in a conversation with a "no reply" reminder or that an agent changed, or with something on its way to the server: if that fails, the
 /// message has to be put back.
 pub fn prune_older_than(conn: &Connection, folder_id: i64, cutoff_iso: &str) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)
+        &format!("DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache) AND NOT {}
            AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)
            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = messages.account_id AND o.remote_id = messages.remote_id
-                             AND o.status IN ('pending', 'inflight'))",
+                             AND o.status IN ('pending', 'inflight'))", kept_for_undo("messages")),
         params![folder_id, cutoff_iso],
     )?)
 }
@@ -1041,6 +1052,9 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
     if has("drafts", "dirty")? {
         conn.execute("UPDATE drafts SET dirty = 0", [])?;
     }
+    if has("agent_steps", "id")? {
+        conn.execute("DELETE FROM agent_steps", [])?;
+    }
     // Agents were let in to the other one (agent/), and turning that off wouldn't reach this copy.
     if has("settings", "key")? {
         conn.execute("DELETE FROM settings WHERE substr(key, 1, 6) = 'agent_'", [])?;
@@ -1049,12 +1063,12 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
 }
 
 /// Ends a server search: what it added leaves the cache again (snoozed mail and mail with a
-/// "no reply" reminder stay: those need it) and the rest goes back to normal pruning. Returns how many messages went.
+/// "no reply" reminder or an agent's step to undo stay: those need it) and the rest goes back to normal pruning. Returns how many messages went.
 pub fn clear_search_cache(conn: &Connection) -> Result<usize> {
     let n = conn.execute(
-        "DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1)
+        &format!("DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1) AND NOT {}
            AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')
-           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)",
+           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)", kept_for_undo("messages")),
         [],
     )?;
     conn.execute("DELETE FROM search_cache", [])?;
@@ -1357,7 +1371,7 @@ pub fn get_thread(conn: &Connection, account_id: i64, conversation_id: &str, fro
 }
 
 /// Local state of one message, captured before an action so it can be undone.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MessageState {
     pub id: i64,
     pub remote_id: String,
@@ -1382,6 +1396,13 @@ pub fn conversation_states(
         Ok(MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One message as it is now. None: it isn't here any more.
+pub fn message_state(conn: &Connection, account_id: i64, remote_id: &str) -> Result<Option<MessageState>> {
+    let mut stmt = conn.prepare_cached("SELECT id, remote_id, folder_id, is_read, is_flagged FROM messages WHERE account_id = ?1 AND remote_id = ?2")?;
+    let row = stmt.query_row(params![account_id, remote_id], |r| Ok(MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? }));
+    Ok(row.optional()?)
 }
 
 /// Notes that a sync which began at `at` got all of an account's mail.
@@ -1683,6 +1704,20 @@ pub fn newest_message(conn: &Connection, account_id: i64, conversation_id: &str,
          ORDER BY m.received_at DESC, m.id DESC LIMIT 1"
     ))?;
     Ok(stmt.query_row(params![account_id, conversation_id, from.and_then(Mailbox::hidden_role)], |r| r.get(0)).optional()?)
+}
+
+/// The messages `newest_message` chooses from, oldest first, each with its folder's role.
+#[cfg(desktop)]
+pub fn shown_messages(conn: &Connection, account_id: i64, conversation_id: &str, from: Option<Mailbox>) -> Result<Vec<(MessageState, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.id, m.remote_id, m.folder_id, m.is_read, m.is_flagged, f.role FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND (f.role IS ?3 OR NOT {HIDDEN_ROLES})
+         ORDER BY m.received_at, m.id"
+    ))?;
+    let rows = stmt.query_map(params![account_id, conversation_id, from.and_then(Mailbox::hidden_role)], |r| {
+        Ok((MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? }, r.get(5)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The server id of the message a reply or forward answers. None if it's gone, or if the id

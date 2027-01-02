@@ -1,10 +1,11 @@
 //! Settings → Agents: whether they may use PeetMail, and which accounts.
 
 use serde::Serialize;
-use tauri::AppHandle;
+use tauri::{AppHandle, State};
 
 use super::access::Access;
 use super::program::{self, Program};
+use super::steps;
 use crate::chat::{self, AccountId};
 use crate::context::Core;
 use crate::db;
@@ -15,6 +16,8 @@ use crate::state::AppState;
 #[serde(rename_all = "camelCase")]
 pub struct Agents {
     on: bool,
+    /// They may change things, not only read.
+    changes: bool,
     accounts: Vec<Account>,
     /// None while it's off.
     program: Option<Program>,
@@ -53,6 +56,31 @@ pub async fn set_agents(app: AppHandle, on: bool) -> Result<Agents> {
 }
 
 #[tauri::command]
+pub async fn let_agents_change(app: AppHandle, on: bool) -> Result<Agents> {
+    let core = Core::from(&app);
+    core.state().db.with(|c| Access::let_change(c, on))?;
+    look(&core).await
+}
+
+/// What they changed lately, up to `most` of it.
+#[tauri::command]
+pub fn agent_steps(state: State<'_, AppState>, most: u32) -> Result<steps::Listed> {
+    steps::list(&state, most)
+}
+
+#[tauri::command]
+pub fn undo_agent_step(app: AppHandle, id: i64) -> Result<steps::Undone> {
+    undo(&Core::from(&app), id)
+}
+
+/// Whatever is ticked now: it's yours to undo.
+fn undo(core: &Core, id: i64) -> Result<steps::Undone> {
+    let undone = steps::together(core.state(), |tx, moved| steps::undo_in(core.state(), tx, moved, id)?.ok_or_else(|| AppError::Other("That's too long ago to undo.".into())))?;
+    super::triage::tell_undone(core, &undone);
+    Ok(undone)
+}
+
+#[tauri::command]
 pub async fn tick_agents(app: AppHandle, id: String, on: bool) -> Result<Agents> {
     let core = Core::from(&app);
     tick(core.state(), &id, on)?;
@@ -69,7 +97,8 @@ async fn look(core: &Core) -> Result<Agents> {
     });
     // After those, which can take a while: whether it's on now.
     let program = program::settle(state);
-    Ok(Agents { on: state.db.with(|c| Access::is_on(c))?, accounts, program, problem })
+    let (on, changes) = state.db.with(|c| Ok((Access::is_on(c)?, Access::may_change(c)?)))?;
+    Ok(Agents { on, changes, accounts, program, problem })
 }
 
 /// The ones to tick, and every one that is ticked, whether it can be reached now or not.

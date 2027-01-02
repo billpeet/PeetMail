@@ -65,6 +65,14 @@ fn answerable(me: &str, messages: Vec<MessageRow>) -> Vec<Answerable> {
         .collect()
 }
 
+/// How answering one message of a conversation starts. `from`: Trash or Junk, when it's there.
+/// None: it isn't here any more.
+#[cfg(desktop)]
+pub fn start_of(c: &Connection, account_id: i64, conversation_id: &str, message_id: i64, from: Option<Mailbox>, kind: DraftKind) -> Result<Option<Start>> {
+    let me: String = c.query_row("SELECT lower(email) FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?;
+    Ok(db::get_thread(c, account_id, conversation_id, from)?.iter().find(|m| m.id == message_id).map(|m| start(&me, m, kind)))
+}
+
 /// How answering `m` from the address `me` (lowercase) starts.
 fn start(me: &str, m: &MessageRow, kind: DraftKind) -> Start {
     static PREFIXES: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^((re|fw|fwd):[\s\x{feff}]*)+").expect("regex"));
@@ -101,18 +109,24 @@ pub fn save_draft(core: &Core, id: Option<i64>, account_id: i64, mut draft: draf
             draft.attachments.retain(|f| !went.contains(f));
             draft.attachments.extend(came);
         }
-        let saved = drafts::save(c, id, account_id, &draft)?;
-        // Up to the server a moment later (one push for a burst of typing).
-        outbox::enqueue_push_draft(c, account_id, saved.id)?;
-        // Moved to another account (From changed): its copy in the old one goes.
-        if let Some((old_account, remote_id)) = saved.moved_from {
-            outbox::enqueue(c, old_account, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
-        }
+        let id = save_in(c, id, account_id, &draft)?;
         tx.commit()?;
-        Ok(saved.id)
+        Ok(id)
     })?;
     outbox::kick(core);
     Ok(id)
+}
+
+/// Saves a draft and has it go up to the server, in the caller's transaction.
+pub fn save_in(c: &Connection, id: Option<i64>, account_id: i64, draft: &drafts::DraftDoc) -> Result<i64> {
+    let saved = drafts::save(c, id, account_id, draft)?;
+    // Up to the server a moment later (one push for a burst of typing).
+    outbox::enqueue_push_draft(c, account_id, saved.id)?;
+    // Moved to another account (From changed): its copy in the old one goes.
+    if let Some((old_account, remote_id)) = saved.moved_from {
+        outbox::enqueue(c, old_account, Some(&remote_id), &Op::DeleteDraft, std::time::Duration::ZERO)?;
+    }
+    Ok(saved.id)
 }
 
 /// Discards a draft and its attached files. `keep_files`: the composer still has them (Ctrl+Z
@@ -481,7 +495,7 @@ mod tests {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             // Written in Outlook, opened here, and changed after the last save.
             let doc = DraftDoc { subject: "Plan".into(), body: "old".into(), imported: true, conversation_id: Some("c1".into()), ..Default::default() };
-            let id = drafts::apply_remote(c, a, "R1", "v1", &Default::default(), &doc)?.unwrap();
+            let id = drafts::apply_remote(c, a, None, "R1", "v1", &Default::default(), &doc)?.unwrap();
             let going = Draft { kind: DraftKind::New, to: vec!["p@x.com".into(), "s@x.com".into()], subject: "Plan B".into(), body: "new".into(), draft_id: Some(id), ..Default::default() };
             assert_eq!(keep_as_draft(c, a, None, &going)?, id);
             let row = drafts::get(c, id)?.unwrap();

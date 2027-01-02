@@ -116,8 +116,13 @@ pub struct AppState {
     /// Changes that reached the server lately, which an older answer mustn't undo (per
     /// process, as above).
     pub settled: &'static crate::outbox::Settled,
+    /// The draft you're writing in just now, which nobody else may change meanwhile.
+    pub writing: std::sync::Mutex<Option<i64>>,
     /// Most recent undoable actions, newest last.
-    pub undo: std::sync::Mutex<Vec<crate::actions::UndoGroup>>,
+    /// Each with what `agent_changes` was then.
+    pub undo: std::sync::Mutex<Vec<(u64, crate::actions::UndoGroup)>>,
+    /// Goes up whenever an agent changes something, or that's taken back (`agent::steps::together`).
+    pub agent_changes: AtomicU64,
     /// Held while bodies are prefetched in the background, so runs don't pile up.
     pub prefetch_lock: tokio::sync::Mutex<()>,
     /// Settings sync's state in memory: a sign-in waiting for its passphrase, the last run.
@@ -218,6 +223,8 @@ impl AppState {
             sign_in_cancel: Default::default(),
             outbox_lock: &OUTBOX_LOCK,
             settled: &SETTLED,
+            writing: Default::default(),
+            agent_changes: Default::default(),
             undo: Default::default(),
             prefetch_lock: Default::default(),
             woke: Default::default(),

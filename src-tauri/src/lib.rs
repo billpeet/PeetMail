@@ -528,6 +528,10 @@ pub fn run() {
             }) {
                 log::warn!("queueing draft pushes: {e}");
             }
+            #[cfg(desktop)]
+            if let Err(e) = db.with(|c| agent::forget_old_steps(c)) {
+                log::warn!("forgetting agents' old steps: {e}");
+            }
             match db.with(|c| draft_files::purge_orphans(c)) {
                 Ok(n) if n > 0 => log::info!("dropped {n} attached files no send needs"),
                 Ok(_) => {}
@@ -724,6 +728,7 @@ pub fn run() {
             commands::remove_draft_files,
             commands::save_draft,
             commands::list_drafts,
+            commands::writing_draft,
             commands::delete_draft,
             commands::scheduled_sends,
             commands::thread_action,
@@ -803,6 +808,12 @@ pub fn run() {
             agent::settings::set_agents,
             #[cfg(desktop)]
             agent::settings::tick_agents,
+            #[cfg(desktop)]
+            agent::settings::let_agents_change,
+            #[cfg(desktop)]
+            agent::settings::agent_steps,
+            #[cfg(desktop)]
+            agent::settings::undo_agent_step,
             #[cfg(desktop)]
             chat::chat_linkable,
             #[cfg(desktop)]

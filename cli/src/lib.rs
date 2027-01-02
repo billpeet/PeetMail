@@ -14,7 +14,7 @@ pub mod windows;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use ids::{Chat, ChatAccount, ChatMessage, Draft, Mail, Message};
+use ids::{Chat, ChatAccount, ChatMessage, Draft, Folder, Mail, Message, Step};
 
 /// Goes up when an older `peetmail-cli` or PeetMail would misunderstand the other.
 pub const PROTOCOL: u32 = 1;
@@ -45,6 +45,55 @@ pub enum Request {
     Drafts(Drafts),
     /// Find somebody's address among the people in your mail and contacts.
     People(People),
+    /// The folders mail can be moved to, and Gmail's labels.
+    Folders(Folders),
+    /// Archive conversations: out of the inbox, into Done.
+    ///
+    /// Each is named by its newest message, as `search` (`newest`) and `thread` gave it. If
+    /// something has come since, nothing is changed and the answer is `changed`: read it, then
+    /// decide again. All of them are one step, which `undo` takes back. That goes for every command
+    /// that changes mail.
+    Archive(Messages),
+    /// Put conversations back in the inbox, from Done, Trash, Junk, Snoozed or a folder.
+    Inbox(Messages),
+    /// Mark conversations as read.
+    Read(Messages),
+    /// Mark conversations as unread (their newest message). One that's unread already stays as it is.
+    Unread(Messages),
+    /// Flag conversations.
+    Flag(Messages),
+    /// Take the flag off conversations.
+    Unflag(Messages),
+    /// Snooze conversations: away until a time, then back in the inbox.
+    Snooze(Snooze),
+    /// Move conversations to a folder. With a Gmail label they get it and leave the inbox.
+    Move(Move),
+    /// Put a Gmail label on conversations, and leave them where they are.
+    Label(Label),
+    /// Take a Gmail label off conversations.
+    Unlabel(Label),
+    /// Move conversations to Trash.
+    Trash(Messages),
+    /// Write a new email, as a draft. The user looks it over and sends it.
+    ///
+    /// Drafts are plain text. The user's signature is added. The answer has the draft as it's
+    /// saved: show it to the user.
+    DraftNew(DraftNew),
+    /// Write a reply, as a draft. Who it goes to and its subject are filled in.
+    DraftReply(DraftReply),
+    /// Write a forward, as a draft. The message and its files go along when the user sends it.
+    DraftForward(DraftForward),
+    /// Change a draft: only what you give.
+    ///
+    /// --text takes the place of all of its text. Formatting, pictures in the text and anything
+    /// below the signature go, so give back what should stay.
+    DraftEdit(DraftEdit),
+    /// Discard a draft. One that was written in Outlook can't be: it wouldn't come back whole.
+    DraftDelete(DraftDelete),
+    /// Take back a step: something a command here changed.
+    ///
+    /// What was changed again since, by anybody, is left alone (`leftAlone`).
+    Undo(Undo),
     /// List chats (Teams, WhatsApp, Signal), latest first.
     ///
     /// Chats are read from this PC only. For each account, `live` says whether new messages
@@ -59,11 +108,17 @@ pub enum Request {
     Chat(ChatRead),
     /// Find chat messages by their words, newest first.
     ChatSearch(ChatSearch),
+    /// Put a chat in Done, until somebody writes in it. Nobody is told.
+    ChatDone(ChatDone),
+    /// Snooze a chat: in Done until a time, or until somebody writes in it.
+    ChatSnooze(ChatSnooze),
+    /// Put a chat back in the inbox.
+    ChatInbox(ChatInbox),
 }
 
 impl Request {
     /// Every operation, as it's called on the command line.
-    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "chats", "chat", "chat-search"];
+    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "draft-new", "draft-reply", "draft-forward", "draft-edit", "draft-delete", "undo", "chats", "chat", "chat-search", "chat-done", "chat-snooze", "chat-inbox"];
 
     /// For the log and telemetry, which get nothing else of a request.
     pub fn name(&self) -> &'static str {
@@ -73,9 +128,30 @@ impl Request {
             Self::Thread(_) => "thread",
             Self::Drafts(_) => "drafts",
             Self::People(_) => "people",
+            Self::Folders(_) => "folders",
+            Self::Archive(_) => "archive",
+            Self::Inbox(_) => "inbox",
+            Self::Read(_) => "read",
+            Self::Unread(_) => "unread",
+            Self::Flag(_) => "flag",
+            Self::Unflag(_) => "unflag",
+            Self::Snooze(_) => "snooze",
+            Self::Move(_) => "move",
+            Self::Label(_) => "label",
+            Self::Unlabel(_) => "unlabel",
+            Self::Trash(_) => "trash",
+            Self::DraftNew(_) => "draft-new",
+            Self::DraftReply(_) => "draft-reply",
+            Self::DraftForward(_) => "draft-forward",
+            Self::DraftEdit(_) => "draft-edit",
+            Self::DraftDelete(_) => "draft-delete",
+            Self::Undo(_) => "undo",
             Self::Chats(_) => "chats",
             Self::Chat(_) => "chat",
             Self::ChatSearch(_) => "chat-search",
+            Self::ChatDone(_) => "chat-done",
+            Self::ChatSnooze(_) => "chat-snooze",
+            Self::ChatInbox(_) => "chat-inbox",
         }
     }
 }
@@ -84,6 +160,17 @@ impl Request {
 #[cfg(feature = "cli")]
 fn query(text: &str) -> Result<String, String> {
     if text.starts_with("--") { Err("there's no such flag. For unread mail and the like, see `search --help`".into()) } else { Ok(text.into()) }
+}
+
+/// A message's text. `-` is what comes in, for one that's long or has quotes in it.
+#[cfg(feature = "cli")]
+fn text(given: &str) -> Result<String, String> {
+    if given != "-" {
+        return Ok(given.into());
+    }
+    let mut all = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut all).map_err(|e| format!("what came in can't be read: {e}"))?;
+    Ok(all)
 }
 
 /// How many to answer with: what was asked for, within reason. Left out, it's 0.
@@ -255,6 +342,202 @@ pub struct ChatSearch {
     pub cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(default, rename_all = "camelCase")]
+pub struct Folders {
+    /// One account, as `accounts` names it (mail:1).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub account: Option<Mail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Messages {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Snooze {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// When they come back: 2026-10-05T09:00, on this PC's clock.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub until: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Move {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// A folder or label of the same account, as `folders` names it (folder:4, label:2).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub to: Folder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Label {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// A label of the same account, as `folders` names it (label:2).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub label: Folder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Undo {
+    /// The `step` of the answer that made it (step:7).
+    pub step: Step,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftNew {
+    /// The account it's from, as `accounts` names it (mail:1).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub account: Mail,
+    /// An address it goes to. Repeat it, or put commas in between, for more.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// An address in Cc.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub cc: Vec<String>,
+    /// An address in Bcc.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    /// Its subject.
+    #[cfg_attr(feature = "cli", arg(long, default_value = "", allow_hyphen_values = true))]
+    #[serde(default)]
+    pub subject: String,
+    /// What it says, as plain text, without a signature. `-` reads it from standard input.
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true, value_parser = text))]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftReply {
+    /// The message it answers (msg:12).
+    pub message: Message,
+    /// To everybody the message went to, not only who wrote it.
+    #[cfg_attr(feature = "cli", arg(long))]
+    #[serde(default)]
+    pub all: bool,
+    /// What it says, as plain text, without a signature. `-` reads it from standard input.
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true, value_parser = text))]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftForward {
+    /// The message to forward (msg:12).
+    pub message: Message,
+    /// An address it goes to. Repeat it, or put commas in between, for more.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// What it says above the message, as plain text. `-` reads it from standard input.
+    #[cfg_attr(feature = "cli", arg(long, default_value = "", allow_hyphen_values = true, value_parser = text))]
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftEdit {
+    /// Which one (draft:3).
+    pub draft: Draft,
+    /// Its `version`, as you read it. If it has changed since, nothing is done.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub version: i64,
+    /// Who it goes to now, in place of who was there.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub to: Option<Vec<String>>,
+    /// Who is in Cc now.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub cc: Option<Vec<String>>,
+    /// Who is in Bcc now.
+    #[cfg_attr(feature = "cli", arg(long, value_delimiter = ','))]
+    #[serde(default)]
+    pub bcc: Option<Vec<String>>,
+    /// Its new subject.
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Its new text, all of it, as plain text. Leave out the draft's `signature`: it stays. `-` reads the text from standard input.
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true, value_parser = text))]
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct DraftDelete {
+    /// Which one (draft:3).
+    pub draft: Draft,
+    /// Its `version`, as you read it. If it has changed since, nothing is done.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub version: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDone {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+    /// The chat's `last`, as `chats` or `chat` gave it. If something was written since, nothing is done.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub last: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSnooze {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+    /// The chat's `last`, as `chats` or `chat` gave it. If something was written since, nothing is done.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub last: String,
+    /// When it comes back: 2026-10-05T09:00, on this PC's clock.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub until: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatInbox {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+}
+
 /// A line from `peetmail-cli`. The request is read after the protocol's number, as a newer
 /// one may have operations this PeetMail has never heard of.
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,6 +581,10 @@ pub enum Code {
     Version,
     /// Not a request PeetMail understands.
     Usage,
+    /// Agents may read, and not change anything.
+    ReadOnly,
+    /// A conversation isn't as the agent saw it. Nothing was done.
+    Changed,
     /// What agents may use changed while PeetMail was looking. Ask again.
     TryAgain,
     Failed,
@@ -360,7 +647,7 @@ mod tests {
         let line = |o| serde_json::to_string(&Answer { protocol: 1, outcome: o }).unwrap();
         assert_eq!(line(Outcome::Answer(serde_json::json!({ "a": 1 }))), r#"{"protocol":1,"answer":{"a":1}}"#);
         assert_eq!(line(Outcome::Error(Failure::new(Code::NotFound, "No"))), r#"{"protocol":1,"error":{"code":"not_found","message":"No"}}"#);
-        let newer: Answer = serde_json::from_str(r#"{"protocol":1,"error":{"code":"changed","message":"m"}}"#).unwrap();
+        let newer: Answer = serde_json::from_str(r#"{"protocol":1,"error":{"code":"from_later","message":"m"}}"#).unwrap();
         assert!(matches!(newer.outcome, Outcome::Error(Failure { code: Code::Unknown, .. })));
     }
 }

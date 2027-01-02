@@ -535,11 +535,12 @@ pub fn thread_action(
     undoable: Option<bool>,
     folder_id: Option<i64>,
 ) -> Result<ActionOutcome> {
+    let agents = ops::triage::agents_so_far(&state);
     let entry = state.db.with(|c| actions::apply_from(c, account_id, &conversation_id, action, folder_id))?;
     let changed = entry.before.len() + entry.followup.is_some() as usize;
     let label = (changed > 0).then(|| entry.label.clone());
     if changed > 0 && undoable.unwrap_or(true) {
-        ops::triage::push_undo(&state, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry], rules: vec![] });
+        ops::triage::push_undo(&state, agents, actions::UndoGroup { label: entry.label.clone(), entries: vec![entry], rules: vec![] });
     }
     if changed > 0 {
         ops::triage::changed(&Core::from(&app), [account_id]);
@@ -570,6 +571,7 @@ pub fn mark_view_read(
     with_server: Option<bool>,
 ) -> Result<ActionOutcome> {
     let (scope, filter) = View { folder_id, label_id, mailbox, query, split, hidden, with_server }.resolve(&state)?;
+    let agents = ops::triage::agents_so_far(&state);
     let entries = state.db.with(|c| {
         let unread = db::unread_messages(c, scope, &filter)?;
         actions::mark_read(c, unread)
@@ -580,7 +582,7 @@ pub fn mark_view_read(
     }
     let label = if changed == 1 { "Marked as read".to_string() } else { format!("Marked {changed} conversations as read") };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
+    ops::triage::push_undo(&state, agents, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     ops::triage::changed(&Core::from(&app), accounts);
     Ok(ActionOutcome { label: Some(label), changed })
 }
@@ -596,13 +598,14 @@ pub fn mail_rules(state: State<'_, AppState>) -> Result<crate::screen::Rules> {
 #[tauri::command]
 pub fn mute_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, on: bool, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let targets = thread_refs(targets);
+    let agents = ops::triage::agents_so_far(&state);
     let (entries, rules) = state.db.with(|c| crate::screen::mute(c, &targets, on, folder_id))?;
     let changed = rules.len();
     if changed == 0 && entries.is_empty() {
         return Ok(ActionOutcome { label: None, changed });
     }
     let label = actions::batch_label(if on { "Muted" } else { "Unmuted" }, changed);
-    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules });
+    ops::triage::push_undo(&state, agents, actions::UndoGroup { label: label.clone(), entries, rules });
     ops::triage::changed(&Core::from(&app), targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label: Some(label), changed })
 }
@@ -610,9 +613,10 @@ pub fn mute_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<Thr
 /// Blocks a message's sender. Returns their address. Undoable.
 #[tauri::command]
 pub fn block_sender(app: AppHandle, state: State<'_, AppState>, account_id: i64, message_id: i64) -> Result<String> {
+    let agents = ops::triage::agents_so_far(&state);
     let (address, entry, rule) = state.db.with(|c| crate::screen::block(c, account_id, message_id))?;
     let entries = if entry.is_empty() { vec![] } else { vec![entry] };
-    ops::triage::push_undo(&state, actions::UndoGroup { label: format!("Blocked {address}"), entries, rules: vec![rule] });
+    ops::triage::push_undo(&state, agents, actions::UndoGroup { label: format!("Blocked {address}"), entries, rules: vec![rule] });
     ops::triage::changed(&Core::from(&app), [account_id]);
     Ok(address)
 }
@@ -689,11 +693,12 @@ pub fn snooze_threads(app: AppHandle, targets: Vec<ThreadRef>, until: String, fo
 pub fn remind_threads(app: AppHandle, state: State<'_, AppState>, targets: Vec<ThreadRef>, until: Option<String>) -> Result<ActionOutcome> {
     let until = until.as_deref().map(ops::future_time).transpose()?;
     let targets = thread_refs(targets);
+    let agents = ops::triage::agents_so_far(&state);
     let entries = state.db.with(|c| crate::followups::set_many(c, &targets, until))?;
     let changed = entries.len();
     let Some(first) = entries.first() else { return Ok(ActionOutcome { label: None, changed: 0 }) };
     let label = first.label.clone();
-    ops::triage::push_undo(&state, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
+    ops::triage::push_undo(&state, agents, actions::UndoGroup { label: label.clone(), entries, rules: vec![] });
     ops::triage::changed(&Core::from(&app), targets.iter().map(|t| t.0));
     Ok(ActionOutcome { label: Some(label), changed })
 }
@@ -1174,9 +1179,9 @@ pub fn list_snoozed(state: State<'_, AppState>) -> Result<Vec<actions::SnoozedTh
     state.db.with(|c| actions::list_snoozed(c))
 }
 
-/// Undoes the most recent action. Returns its label ("Archived") or None if nothing to undo.
+/// Undoes the most recent thing you did. None: nothing to undo.
 #[tauri::command]
-pub fn undo(app: AppHandle) -> Result<Option<String>> {
+pub fn undo(app: AppHandle) -> Result<Option<ops::triage::Undone>> {
     ops::triage::undo(&Core::from(&app))
 }
 
@@ -1248,6 +1253,12 @@ pub fn save_draft(app: AppHandle, id: Option<i64>, account_id: i64, draft: draft
     ops::compose::save_draft(&Core::from(&app), id, account_id, draft, had)
 }
 
+/// The draft you're writing in just now, or none. Agents leave that one alone.
+#[tauri::command]
+pub fn writing_draft(state: State<'_, AppState>, id: Option<i64>) {
+    *state.writing.lock().unwrap_or_else(|e| e.into_inner()) = id;
+}
+
 /// Saved drafts, most recently edited first.
 #[tauri::command]
 pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>> {
@@ -1262,10 +1273,11 @@ pub fn delete_draft(app: AppHandle, id: i64, keep_files: Option<bool>, had: Opti
     ops::compose::delete_draft(&Core::from(&app), id, keep_files.unwrap_or(false), had)
 }
 
-/// Forgets files the composer no longer wants (removed, or the message discarded).
+/// Forgets files the composer no longer wants (removed, or the message discarded), unless
+/// something else has them still.
 #[tauri::command]
 pub fn remove_draft_files(state: State<'_, AppState>, ids: Vec<i64>) -> Result<()> {
-    state.db.with(|c| draft_files::remove(c, &ids))
+    state.db.with(|c| draft_files::purge_these(c, &ids)).map(|_| ())
 }
 
 /// Takes a send back before it goes (undo send, or cancelling a scheduled one).
@@ -1481,6 +1493,14 @@ fn clean_signatures(signatures: Vec<Signature>) -> Vec<Signature> {
         }
     }
     out
+}
+
+/// The signature of one account.
+#[cfg(desktop)]
+pub fn signature_of(c: &rusqlite::Connection, account_id: i64) -> Result<Option<Signature>> {
+    let address: String = c.query_row("SELECT lower(email) FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?;
+    let stored = items::load::<StoredSignature>(c, SIGNATURE_PREFIX)?.into_iter().find(|(a, _)| *a == address);
+    Ok(stored.map(|(address, s)| Signature { address, html: s.html, replies: s.replies, managed: s.managed }))
 }
 
 #[tauri::command]

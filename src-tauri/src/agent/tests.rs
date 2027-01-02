@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use peetmail_cli::client::{self, Left};
-use peetmail_cli::{ChatRead, ChatSearch, Chats, Drafts, Mailbox, People, Search, Thread};
+use peetmail_cli::{ChatDone, ChatInbox, ChatRead, ChatSearch, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Search, Snooze, Thread, Undo};
 
 use super::*;
 use crate::chat::{AccountId, Chat, Message};
@@ -19,6 +19,7 @@ const HERS: &str = "ana@zanzibar.example";
 /// Turns it on, with these accounts ticked.
 fn ticked(c: &rusqlite::Connection, mail: &[i64], chats: &[(AccountId, &str)]) -> crate::error::Result<()> {
     Access::switch(c, true)?;
+    Access::let_change(c, true)?;
     mail.iter().try_for_each(|id| Access::tick_mail(c, *id, true))?;
     chats.iter().try_for_each(|(id, acct)| Access::tick_chat(c, *id, Some(acct)))
 }
@@ -63,6 +64,8 @@ fn mailboxes(db: Db) -> Mailboxes {
             mail(c, a, sent, "m2", "c1", "2026-12-02T10:00:00Z", word)?;
             mail(c, a, inbox, "m3", "c2", "2026-12-03T10:00:00Z", word)?;
             mail(c, a, trash, "m4", "c3", "2026-12-04T10:00:00Z", word)?;
+            c.execute("INSERT INTO folders (account_id, remote_id, name) VALUES (?1, ?2, ?3)", rusqlite::params![a, format!("F{a}"), format!("Old {word}")])?;
+            c.execute("INSERT INTO labels (account_id, remote_id, name) VALUES (?1, 'L', ?2)", rusqlite::params![a, format!("Label {word}")])?;
             db::replace_saved_contacts(c, a, &[(format!("lee@{word}.example"), Some(format!("Lee {word}")))])?;
             let doc = DraftDoc { to: format!("lee@{word}.example"), subject: format!("Draft on {word}"), html: format!("<p>{word} budget</p>"), ..DraftDoc::default() };
             crate::drafts::save(c, None, a, &doc)?;
@@ -112,6 +115,15 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
     let (mail, teams, chat) = (format!("mail:{n}"), format!("teams:{n}"), format!("teams:{n}/19:{word}@thread.v2"));
     let msg = |remote: &str| format!("msg:{}", if n > 90 { n } else { m.id_of(n, remote) });
     let draft = m.core.state().db.with(|c| Ok(crate::drafts::list(c)?.into_iter().find(|d| d.account_id == n).map_or(n, |d| d.id))).unwrap();
+    // Something an agent did there while it was ticked.
+    let step = m.core.state().db.with(|c| if n > 90 { Ok(n) } else { Ok(steps::record(c, &format!("Archived {word}"), &[(steps::Whose::Mail(n), steps::Part::Mail { conversation: "c2".into(), undo: Box::new(crate::actions::apply_in(c, n, "c2", Action::Flag, None)?) })])?.id) }).unwrap();
+    let place = |kind: &str| -> peetmail_cli::ids::Folder {
+        let table = format!("{kind}s");
+        let id: Option<i64> = m.core.state().db.with(|c| Ok(c.query_row(&format!("SELECT MAX(id) FROM {table} WHERE account_id = ?1"), [n], |r| r.get(0))?)).unwrap();
+        format!("{kind}:{}", id.unwrap_or(n)).parse().unwrap()
+    };
+    let these = || Messages { messages: vec![msg("m3").parse().unwrap()] };
+    let messages = || these().messages;
     let thread = |id: &str, only| Request::Thread(Thread { message: id.parse().unwrap(), before: None, only, offset: 0, quotes: false });
     vec![
         Request::Accounts,
@@ -122,6 +134,27 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Drafts(Drafts { account: Some(mail.parse().unwrap()), ..Drafts::default() }),
         Request::Drafts(Drafts { draft: Some(format!("draft:{draft}").parse().unwrap()), ..Drafts::default() }),
         Request::People(People { text: word.into() }),
+        Request::Folders(Folders { account: Some(mail.parse().unwrap()) }),
+        Request::Archive(these()),
+        Request::Inbox(these()),
+        Request::Read(these()),
+        Request::Unread(these()),
+        Request::Flag(these()),
+        Request::Unflag(these()),
+        Request::Trash(these()),
+        Request::Snooze(Snooze { messages: messages(), until: "2099-01-01T09:00".into() }),
+        Request::Move(Move { messages: messages(), to: place("folder") }),
+        Request::Label(Label { messages: messages(), label: place("label") }),
+        Request::Unlabel(Label { messages: messages(), label: place("label") }),
+        Request::DraftNew(DraftNew { account: mail.parse().unwrap(), to: vec![], cc: vec![], bcc: vec![], subject: "x".into(), text: "x".into() }),
+        Request::DraftReply(DraftReply { message: msg("m3").parse().unwrap(), all: true, text: "x".into() }),
+        Request::DraftForward(DraftForward { message: msg("m3").parse().unwrap(), to: vec![], text: "x".into() }),
+        Request::DraftEdit(DraftEdit { draft: format!("draft:{draft}").parse().unwrap(), version: 1, to: None, cc: None, bcc: None, subject: Some("x".into()), text: None }),
+        Request::DraftDelete(DraftDelete { draft: format!("draft:{draft}").parse().unwrap(), version: 1 }),
+        Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into() }),
+        Request::ChatSnooze(ChatSnooze { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into(), until: "2099-01-01T09:00".into() }),
+        Request::ChatInbox(ChatInbox { chat: chat.parse().unwrap() }),
+        Request::Undo(Undo { step: format!("step:{step}").parse().unwrap() }),
         Request::Chats(Chats { account: Some(teams.parse().unwrap()), ..Chats::default() }),
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }),
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None, after: None, only: None, offset: 0 }),
@@ -132,7 +165,7 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
 
 /// What names no account, and so could find anybody's.
 fn open_ended(query: &str) -> Vec<Request> {
-    let mut all = vec![Request::Accounts, Request::Drafts(Drafts::default()), Request::People(People { text: query.into() }), Request::Chats(Chats::default())];
+    let mut all = vec![Request::Accounts, Request::Folders(Folders::default()), Request::Drafts(Drafts::default()), Request::People(People { text: query.into() }), Request::Chats(Chats::default())];
     all.push(Request::Chats(Chats { name: Some(query.into()), ..Chats::default() }));
     all.push(Request::ChatSearch(ChatSearch { words: query.into(), account: None, limit: 100, cursor: None }));
     for mailbox in [Mailbox::All, Mailbox::Inbox, Mailbox::Done, Mailbox::Sent, Mailbox::Snoozed, Mailbox::Trash, Mailbox::Junk] {
@@ -183,7 +216,9 @@ async fn in_a_ticked_account_everything_is_found_and_nothing_changes() {
         })
     };
     let before = (snapshot().unwrap(), m.core.state().chats.unread(MINE).unwrap());
-    for r in every_operation(&m, m.mine, "apples").into_iter().chain(open_ended("apples")) {
+    let all = every_operation(&m, m.mine, "apples");
+    let before = (snapshot().unwrap(), before.1);
+    for r in all.into_iter().chain(open_ended("apples")).filter(|r| kind(r) == Kind::Read) {
         let got = m.ask(r.clone()).await.unwrap();
         let empty = matches!(&r, Request::Search(s) if matches!(s.mailbox, Mailbox::Done | Mailbox::Snoozed | Mailbox::Junk));
         assert!(empty || got.to_string().contains("apples"), "{r:?}: {got}");
@@ -436,7 +471,9 @@ async fn a_chat_that_isnt_all_here_says_so() {
     let m = in_memory();
     m.tick_mine();
     let read = || m.ask(Request::Chat(ChatRead { chat: format!("teams:{}/19:apples@thread.v2", m.mine).parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }));
-    assert!(read().await.unwrap().get("note").is_none());
+    // The list has a message of 10:00, and the last one here is from 9. Nobody can say they saw it.
+    let got = read().await.unwrap();
+    assert!(got.get("last").is_none() && got["note"].as_str().unwrap().starts_with("There's a newer message") && !got["note"].as_str().unwrap().contains("older"), "{got}");
     m.core.state().chats.replace(MINE, "19:apples@thread.v2", &[], None, false).unwrap();
     let got = read().await.unwrap();
     assert!(got["messages"] == json!([]) && got["note"].as_str().unwrap().contains("aren't on this PC"), "{got}");

@@ -12,7 +12,10 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
-- Coding agents on your PC, such as Claude Code, can read your mail, saved contacts and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do, and they can't change or send anything. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
+- Coding agents on your PC, such as Claude Code, can read your mail, saved contacts and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do, and they can't send anything. With **Let them sort your mail and write drafts** on they can archive, snooze, move, label, flag and delete too, and write drafts for you to look over and send. You can undo what they did, days later as well. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
+- Undoing a delete of a snoozed Gmail conversation takes it out of Gmail's Trash, also when Gmail had heard of the delete already.
+- Undoing **Not spam** blocks the sender as before.
+- If a draft you have open is deleted in Outlook or Gmail, closing it keeps your text as a new draft.
 - A chat message you send right after opening the chat no longer vanishes from it until the next refresh.
 - A chat bridge for Signal and WhatsApp: if you run your own sync server, one linked device there can serve all your PCs, instead of each taking one of Signal's five places and one of WhatsApp's four. What you send or read on one PC shows on the others. The chat list says **via chat bridge** under your number on a PC that uses it. A PC that's linked itself changes over with **Use your chat bridge**, and keeps its messages. If you lose a PC, **Settings → Chat bridge → Replace the keys** keeps new messages from it, once you have signed it out. **Help → Chat bridge** has how to set it up, and what to know first.
 - On Hyprland, Sway and other tiling desktops, PeetMail fits its tile instead of looking squashed when the tile is narrow or short.

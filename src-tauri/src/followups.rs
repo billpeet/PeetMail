@@ -14,7 +14,7 @@ use crate::db;
 use crate::error::Result;
 use crate::outbox::{Draft, DraftKind};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Followup {
     pub until: String,
     /// The conversation's newest message when it was set, or when the message it was set on
@@ -25,7 +25,7 @@ pub struct Followup {
 }
 
 /// What an action did to a conversation's reminder, for undo.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     pub conversation_id: String,
     pub before: Option<Followup>,
@@ -35,16 +35,20 @@ pub struct Change {
 /// Puts a reminder back as it was before `change`, unless it has been changed again since
 /// (by a message you sent, say). That it came up meanwhile doesn't count.
 pub fn undo(conn: &Connection, account_id: i64, change: &Change) -> Result<()> {
-    let same = |a: &Followup, b: &Followup| a.until == b.until && a.since == b.since;
-    let ours = match (get(conn, account_id, &change.conversation_id)?, &change.after) {
-        (Some(now), Some(after)) => same(&now, after),
-        (None, None) => true,
-        _ => false,
-    };
-    if ours {
+    if is_as_left(conn, account_id, change)? {
         replace(conn, account_id, &change.conversation_id, change.before.as_ref())?;
     }
     Ok(())
+}
+
+/// Nobody has changed the reminder since.
+pub fn is_as_left(conn: &Connection, account_id: i64, change: &Change) -> Result<bool> {
+    let same = |a: &Followup, b: &Followup| a.until == b.until && a.since == b.since;
+    Ok(match (get(conn, account_id, &change.conversation_id)?, &change.after) {
+        (Some(now), Some(after)) => same(&now, after),
+        (None, None) => true,
+        _ => false,
+    })
 }
 
 pub const REMOVED: &str = "Reminder removed";
@@ -122,9 +126,10 @@ pub fn set_many(conn: &mut Connection, targets: &[(i64, String)], until: Option<
         let before = replace(&tx, *account_id, conversation_id, f.as_ref())?;
         if f.is_some() || before.is_some() {
             let label = if f.is_some() { "Reminder set" } else { REMOVED };
-            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some(Change { conversation_id: conversation_id.clone(), before, after: f }) });
+            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some(Change { conversation_id: conversation_id.clone(), before, after: f }), ..UndoEntry::default() });
         }
     }
+    crate::actions::note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok(out)
 }
