@@ -493,8 +493,9 @@ mod tests {
         db.with(|c| {
             let a = crate::db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
             let meta = RemoteMeta { thread_id: Some("t1".into()), in_reply_to: Some("<a@x.com>".into()), ..RemoteMeta::default() };
-            for (id, imported, has) in [(1, true, Some("t1".to_string())), (2, false, None)] {
-                drafts::put_back(c, id, a, 1, &drafts::DraftDoc { imported, ..Default::default() }, None, &meta)?;
+            for (copy, imported, has) in [("r1", true, Some("t1".to_string())), ("r2", false, None)] {
+                let id = drafts::apply_remote(c, a, None, copy, "v1", &meta, &drafts::DraftDoc { imported, ..Default::default() })?.unwrap();
+                c.execute("UPDATE drafts SET remote_id = NULL WHERE id = ?1", [id])?;
                 assert_eq!(own_threading(c, id)?.thread_id, has);
             }
             Ok(())
