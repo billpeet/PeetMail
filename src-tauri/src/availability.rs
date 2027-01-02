@@ -40,6 +40,8 @@ pub struct Person {
     /// Their calendar could be seen: they're free whenever `busy` doesn't say otherwise.
     pub known: bool,
     pub busy: Vec<Busy>,
+    /// `busy` is stretches of time, with meetings that touch joined up, rather than each event.
+    pub joined: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -70,7 +72,7 @@ pub async fn lookup(state: &AppState, account_id: i64, addresses: &[String], fro
         match answer {
             Ok(v) => people.extend(some.iter().map(|a| if google { google_person(a, &v) } else { graph_person(a, &v, from) })),
             // Google lets you leave out single permissions, whatever was asked for.
-            Err(AppError::Graph { status: 403, .. }) if google => return Ok(Availability { needs: Some(GOOGLE_SCOPE), ..Default::default() }),
+            Err(AppError::Graph { status: 403, message }) if google && lacks_permission(&message) => return Ok(Availability { needs: Some(GOOGLE_SCOPE), ..Default::default() }),
             Err(e @ AppError::Graph { status: 400..=499, .. }) if !google => {
                 return if crate::people::in_organisation(state, account_id).await.unwrap_or(true) { Err(e) } else { Ok(Availability { unsupported: true, ..Default::default() }) };
             }
@@ -85,17 +87,22 @@ fn schedule_request(addresses: &[String], from: &str, to: &str) -> Value {
     json!({ "schedules": addresses, "startTime": at(from), "endTime": at(to), "availabilityViewInterval": VIEW_MINUTES })
 }
 
+/// Whether Google's 403 is about the permission: it also answers that when it's asked too much.
+fn lacks_permission(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("insufficient")
+}
+
 fn unknown(address: &str) -> Person {
-    Person { address: address.into(), known: false, busy: vec![] }
+    Person { address: address.into(), known: false, busy: vec![], joined: false }
 }
 
 /// Graph's name for a status. None: they can be invited then.
 fn busy_status(s: &str) -> Option<&'static str> {
     match s.to_ascii_lowercase().as_str() {
-        "tentative" => Some("tentative"),
+        "free" | "workingelsewhere" => None,
         "busy" => Some("busy"),
         "oof" => Some("oof"),
-        _ => None, // free, workingElsewhere, unknown
+        _ => Some("tentative"), // and "unknown": they may be busy
     }
 }
 
@@ -111,14 +118,22 @@ fn graph_person(address: &str, v: &Value, from: &str) -> Person {
         return unknown(address);
     }
     let items = s["scheduleItems"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let view = s["availabilityView"].as_str();
-    let busy = if items.is_empty() {
-        // Some calendars give out only this: when, not what.
-        view.map(|view| from_view(view, from)).unwrap_or_default()
-    } else {
-        items.iter().filter_map(|i| Some(Busy { start: instant(&i["start"])?, end: instant(&i["end"])?, status: busy_status(i["status"].as_str()?)? })).collect()
-    };
-    Person { address: address.into(), known: view.is_some() || !items.is_empty(), busy }
+    // Some calendars give out only the view: when, not what.
+    if items.is_empty() {
+        return match s["availabilityView"].as_str() {
+            Some(view) if !view.is_empty() => Person { address: address.into(), known: true, busy: from_view(view, from), joined: true },
+            _ => unknown(address),
+        };
+    }
+    // One that can't be read could be at any time.
+    let busy: Option<Vec<Option<Busy>>> = items
+        .iter()
+        .map(|i| {
+            let Some(status) = busy_status(i["status"].as_str().unwrap_or_default()) else { return Some(None) };
+            Some(Some(Busy { start: instant(&i["start"])?, end: instant(&i["end"])?, status }))
+        })
+        .collect();
+    busy.map_or_else(|| unknown(address), |busy| Person { address: address.into(), known: true, busy: busy.into_iter().flatten().collect(), joined: false })
 }
 
 /// A digit for each quarter of an hour: 0 free, 1 tentative, 2 busy, 3 away.
@@ -152,7 +167,7 @@ fn google_person(address: &str, v: &Value) -> Person {
     }
     let utc = |t: &Value| chrono::DateTime::parse_from_rfc3339(t.as_str()?).ok().map(|d| d.with_timezone(&chrono::Utc).format("%Y-%m-%dT%H:%M:%SZ").to_string());
     let busy = c["busy"].as_array().into_iter().flatten().filter_map(|b| Some(Busy { start: utc(&b["start"])?, end: utc(&b["end"])?, status: "busy" })).collect();
-    Person { address: address.into(), known: true, busy }
+    Person { address: address.into(), known: true, busy, joined: true }
 }
 
 #[cfg(test)]
@@ -169,16 +184,19 @@ mod tests {
     fn outlook_says_when_someone_is_busy_and_who_it_cant_see() {
         let item = |status: &str, start: &str, end: &str| json!({ "status": status, "start": { "dateTime": format!("2027-01-04T{start}:00.0000000"), "timeZone": "UTC" }, "end": { "dateTime": format!("2027-01-04T{end}:00.0000000"), "timeZone": "UTC" } });
         let v = json!({ "value": [
-            { "scheduleId": "Priya@x.com", "availabilityView": "0", "scheduleItems": [item("busy", "09:00", "10:00"), item("free", "10:00", "11:00"), item("workingElsewhere", "11:00", "12:00"), item("Tentative", "13:00", "14:00"), item("oof", "15:00", "17:00")] },
+            { "scheduleId": "Priya@x.com", "availabilityView": "0", "scheduleItems": [item("busy", "09:00", "10:00"), item("free", "10:00", "11:00"), item("workingElsewhere", "11:00", "12:00"), item("Tentative", "13:00", "14:00"), item("oof", "15:00", "17:00"), item("unknown", "18:00", "19:00")] },
+            { "scheduleId": "odd@x.com", "availabilityView": "0", "scheduleItems": [{ "status": "busy", "start": {}, "end": {} }] },
+            { "scheduleId": "empty@x.com", "availabilityView": "", "scheduleItems": [] },
             { "scheduleId": "free@x.com", "availabilityView": "0000", "scheduleItems": [] },
             { "scheduleId": "ana@y.com", "error": { "message": "The recipient's address wasn't found.", "responseCode": "ErrorMailRecipientNotFound" } },
             { "scheduleId": "hidden@x.com" },
         ] });
         let p = graph_person("priya@x.com", &v, FROM);
         assert_eq!((p.address.as_str(), p.known), ("priya@x.com", true));
-        assert_eq!(p.busy, [busy("09:00", "10:00", "busy"), busy("13:00", "14:00", "tentative"), busy("15:00", "17:00", "oof")]);
-        assert_eq!(graph_person("free@x.com", &v, FROM), Person { address: "free@x.com".into(), known: true, busy: vec![] });
-        for who in ["ana@y.com", "hidden@x.com", "missing@x.com"] {
+        assert_eq!(p.busy, [busy("09:00", "10:00", "busy"), busy("13:00", "14:00", "tentative"), busy("15:00", "17:00", "oof"), busy("18:00", "19:00", "tentative")]);
+        assert!(!p.joined);
+        assert_eq!(graph_person("free@x.com", &v, FROM), Person { address: "free@x.com".into(), known: true, busy: vec![], joined: true });
+        for who in ["odd@x.com", "empty@x.com", "ana@y.com", "hidden@x.com", "missing@x.com"] {
             assert!(!graph_person(who, &v, FROM).known, "{who} mustn't look free");
         }
     }
@@ -195,9 +213,18 @@ mod tests {
             "a@x.com": { "busy": [{ "start": "2027-01-04T10:00:00+01:00", "end": "2027-01-04T11:30:00+01:00" }] },
             "b@y.com": { "errors": [{ "domain": "global", "reason": "notFound" }], "busy": [] },
         } });
-        assert_eq!(google_person("A@x.com", &v), Person { address: "A@x.com".into(), known: true, busy: vec![busy("09:00", "10:30", "busy")] });
+        assert_eq!(google_person("A@x.com", &v), Person { address: "A@x.com".into(), known: true, busy: vec![busy("09:00", "10:30", "busy")], joined: true });
         assert!(!google_person("b@y.com", &v).known);
         assert!(!google_person("c@y.com", &v).known);
+    }
+
+    #[test]
+    fn google_asked_too_much_is_no_missing_permission() {
+        assert!(lacks_permission("Request had insufficient authentication scopes."));
+        assert!(lacks_permission("Insufficient Permission"));
+        for other in ["Rate Limit Exceeded", "Quota exceeded for quota metric 'Queries'", "Google Calendar API has not been used in project 1 before or it is disabled."] {
+            assert!(!lacks_permission(other), "{other}");
+        }
     }
 
     #[test]

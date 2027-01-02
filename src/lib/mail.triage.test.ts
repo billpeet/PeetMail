@@ -50,6 +50,7 @@ vi.mock("./calendar.svelte", () => ({ calendar: { refresh: () => Promise.resolve
 vi.mock("./accounts.svelte", () => ({ visibility: { among: () => [] } }));
 
 const { mail } = await import("./mail.svelte");
+const { calendar } = await import("./calendar.svelte");
 const { find } = await import("./find.svelte");
 
 const row = (id: string, messageId = 1) => ({ accountId: 1, conversationId: id, messageId, sortAt: "2026-10-28T00:00:00Z", receivedAt: "2026-10-28T00:00:00Z", unreadCount: 0 }) as unknown as ThreadRow;
@@ -267,5 +268,36 @@ describe("find", () => {
     expect(find.loading, "its text isn't there yet").toBe(true);
     find.close();
     expect(mail.expanded.size).toBe(0);
+  });
+});
+
+describe("a meeting with a conversation's people", () => {
+  const accounts = [
+    { id: 1, provider: "microsoft", email: ME, displayName: null, signedIn: true },
+    { id: 2, provider: "microsoft", email: "support@x.com", displayName: null, signedIn: true, sharedVia: 1 },
+  ];
+  const guests = () => (calendar.editing as unknown as { meeting: { guests: { address: string }[] } }).meeting.guests.map((g) => g.address);
+  const to = (...all: string[]) => ({ to: all.map((address) => ({ name: null, address })) });
+
+  it("a shared mailbox's address is a guest in your own mail", async () => {
+    await start();
+    mail.boot = { ...mail.boot, accounts } as never;
+    threads.a = [{ ...message(1, "alice@x.com"), ...to(ME) }, { ...message(2, "support@x.com"), ...to(ME, "bob@x.com") }, { ...message(3, ME), ...to("carol@x.com") }];
+    await mail.startMeeting();
+    expect(mail.overlay).toBe("editevent");
+    expect(calendar.editing).toMatchObject({ mode: "create", accountId: 1, meeting: { subject: "Hi" } });
+    expect(guests()).toEqual(["support@x.com", "bob@x.com"]);
+    mail.overlay = null;
+  });
+
+  it("in its own mail it's you, and the meeting goes in the calendar of the account that opens it", async () => {
+    list = [{ ...row("a"), accountId: 2 }];
+    await start();
+    mail.boot = { ...mail.boot, accounts } as never;
+    threads.a = [{ ...message(1, "alice@x.com"), ...to("support@x.com", "bob@x.com") }, { ...message(2, "support@x.com"), ...to("alice@x.com") }];
+    await mail.startMeeting();
+    expect(calendar.editing).toMatchObject({ accountId: 1 });
+    expect(guests()).toEqual(["alice@x.com", "bob@x.com"]);
+    mail.overlay = null;
   });
 });

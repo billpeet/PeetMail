@@ -5,9 +5,10 @@
   // front whether you're editing one occurrence or the whole series. Guests of a meeting
   // can only change their own show-as and reminder. Ctrl+Enter saves; Esc closes (twice
   // when there are unsaved changes).
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { DoorOpen, Repeat, Users, Video } from "@lucide/svelte";
   import { api, type Contact, type EditAttendee, type EditableEvent, type EventChanges, type EventTimes, type Room, type RoomList } from "#lib/api.js";
+  import { FreeBusy } from "#lib/availability.svelte.js";
   import { calendar, localDate } from "#lib/calendar.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
@@ -129,12 +130,15 @@
   }
 
   // ----- when everyone's free -----
-  /** The time chosen, while it's one whose people can be looked up: a timed event, a day at most. */
+  const freeBusy = new FreeBusy();
+  onDestroy(() => freeBusy.stop());
+  /** The time chosen, while it's one whose people can be looked up: a timed event, a day at most.
+   * Typing 2027 goes past the years 2, 20 and 202. */
   const chosen = $derived.by(() => {
     if (allDay || loading) return null;
     const [start, end] = [new Date(`${startDate}T${startTime}`), new Date(`${endDate}T${endTime}`)];
     const long = end.getTime() - start.getTime();
-    return long > 0 && long <= 86_400_000 ? { start, end } : null;
+    return start.getFullYear() >= 2000 && long > 0 && long <= 86_400_000 ? { start, end } : null;
   });
   const saved = $derived.by(() => {
     if (!original || original.times.allDay) return null;
@@ -170,6 +174,7 @@
         setTimes({ start, end: new Date(start.getTime() + 30 * 60_000), allDay: false });
       }
       lastStart = `${startDate}T${startTime}`;
+      untouched = schedule();
       // A meeting from a conversation has its title and people: what's left is when.
       queueMicrotask(() => (req.focus === "location" ? locationInput : req.meeting ? startInput : titleInput)?.focus());
     } else {
@@ -421,10 +426,15 @@
     return c;
   }
 
+  /** The rest of the form that a meeting from a conversation starts with. */
+  const schedule = () => JSON.stringify([allDay, startDate, startTime, endDate, endTime, recurrence, showAs, reminder, isPrivate, accountId]);
+  let untouched = $state<string | null>(null);
   const dirty = $derived.by(() => {
     if (req.mode === "create") {
       // What a conversation filled in is nothing you'd lose.
       const given = req.meeting ?? { subject: "", guests: [] };
+      // For a meeting from one, when it is was the work.
+      if (req.meeting && untouched && schedule() !== untouched) return true;
       const list = (a: EditAttendee[]) => a.map((x) => `${x.address} ${x.optional}`).join();
       return subject.trim() !== given.subject.trim() || descriptionDirty || list(attendees) !== list(given.guests) || location !== "" || online;
     }
@@ -744,11 +754,13 @@
           {#if chosen && attendees.length && !guestMode}
             <span class="self-start">Availability</span>
             <GuestTimes
+              found={freeBusy}
               {accountId}
               guests={attendees}
               start={chosen.start}
               end={chosen.end}
-              editing={req.mode === "edit" ? { remoteId: req.event.remoteId, seriesMasterId: req.event.seriesMasterId, series: req.series } : null}
+              repeats={!!recurrence && canEditRepeat}
+              editing={req.mode === "edit" ? { accountId: req.event.accountId, remoteId: req.event.remoteId, seriesMasterId: req.event.seriesMasterId, series: req.series } : null}
               was={saved}
               onpick={moveTo}
             />

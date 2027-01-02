@@ -2077,14 +2077,14 @@ class MailStore {
     if (!t || t.draftId !== undefined) return;
     const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
     if (!same(this.current, t) || this.overlay !== null) return; // you've gone on
-    const mine = this.accounts.map((a) => a.email.toLowerCase());
-    const ref = (this.#shows(t) ? this.focusedMessage : undefined) ?? [...msgs].reverse().find((m) => !mine.includes(m.fromAddress?.toLowerCase() ?? "")) ?? msgs.at(-1);
+    const isMe = (a: string | null) => this.isMe(a, t.accountId);
+    const ref = (this.#shows(t) ? this.focusedMessage : undefined) ?? [...msgs].reverse().find((m) => !isMe(m.fromAddress)) ?? msgs.at(-1);
     if (!ref) return;
     calendar.editing = {
       mode: "create",
       // A shared mailbox has no calendar here: it's in yours.
       accountId: this.accountOf(t.accountId)?.sharedVia ?? t.accountId,
-      meeting: { subject: bareSubject(ref.subject), guests: guestsOf(ref, mine) },
+      meeting: { subject: bareSubject(ref.subject), guests: guestsOf(ref, isMe) },
     };
     this.overlay = "editevent";
   }

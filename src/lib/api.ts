@@ -294,8 +294,9 @@ export type CalendarEvent = {
 };
 
 export type Availability = {
-  /** `known` false: their calendar can't be seen, so they may be busy. */
-  people: { address: string; known: boolean; busy: { start: string; end: string; status: "tentative" | "busy" | "oof" }[] }[];
+  /** `known` false: their calendar can't be seen, so they may be busy. `joined`: meetings that
+   * touch are one stretch in `busy`. */
+  people: { address: string; known: boolean; joined: boolean; busy: { start: string; end: string; status: "tentative" | "busy" | "oof" }[] }[];
   /** The permission to ask for first. */
   needs: string | null;
   /** This kind of account can't see when others are free. */

@@ -30,11 +30,13 @@ export function ownBusy(e: CalendarEvent, times: { start: Date; end: Date }): Bu
 
 /**
  * Someone's busy times without the meeting being edited, which is in their calendar already:
- * moving it by half an hour isn't a clash with itself. Outlook gives each event by itself, so one
- * with exactly its times goes. Google joins what touches, so its time is cut out of that.
+ * moving it by half an hour isn't a clash with itself. Outlook gives each event by itself, so only
+ * one with exactly its times goes: whatever else is then is something else. Google joins what
+ * touches (`joined`), so its time is cut out of that, but never out of an absence.
  */
-export function withoutMeeting(busy: Busy[], start: number, end: number): Busy[] {
-  const it = busy.find((b) => b.start === start && b.end === end) ?? busy.find((b) => b.start <= start && b.end >= end);
+export function withoutMeeting(busy: Busy[], start: number, end: number, joined: boolean): Busy[] {
+  const exact = busy.filter((b) => b.start === start && b.end === end);
+  const it = exact.find((b) => b.status !== "oof") ?? exact[0] ?? (joined ? busy.find((b) => b.status !== "oof" && b.start <= start && b.end >= end) : undefined);
   if (!it) return busy;
   return busy.flatMap((b) => (b === it ? [{ ...b, end: start }, { ...b, start: end }].filter((x) => x.end > x.start) : [b]));
 }

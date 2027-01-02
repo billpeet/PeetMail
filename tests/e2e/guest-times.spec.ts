@@ -84,6 +84,10 @@ test("E makes a meeting with a conversation's people, and shows who's free and w
   await page.mouse.click(box.x + (box.width * 2.55) / 10, box.y + box.height / 2); // 8 to 18: 10:33
   await expect(page.getByTestId("editor-start-time")).toHaveValue("10:30");
 
+  // The time is worth asking about.
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("editor-discard")).toBeVisible();
+
   await page.keyboard.press("Control+Enter");
   await closed(page, "event-editor");
   await expect.poll(() => fake.state.sent.filter((s: any) => s.kind === "create-event").length, { timeout: 10_000 }).toBe(1);
@@ -97,6 +101,9 @@ test("E makes a meeting with a conversation's people, and shows who's free and w
 test("your own calendar counts, and a meeting isn't in its own way", async ({ inbox: page, fake }) => {
   const today = new Date();
   fake.state.config.schedules = { [PRIYA]: [] };
+  // One is around now, whenever that is; the other's on Wednesdays at 2.
+  for (const id of ["evt-helpdesk", "evt-sync-2"]) await fake.control("event-remove", { id });
+  await syncNow(page, fake);
   await showCalendarPane(page);
   const edit = async () => {
     const lunch = page.locator(`[data-testid=cal-event][data-remote-id="evt-lunch"]`);
@@ -124,7 +131,8 @@ test("your own calendar counts, and a meeting isn't in its own way", async ({ in
   await edit();
   await expect(summary(page)).toHaveText("Everyone's free then", { timeout: 10_000 });
   await setTime(page, today, "13:30", "14:30");
-  await expect(summary(page)).toHaveText(/isn't free then/);
+  await expect(state(page, PRIYA)).toHaveText("Busy");
+  await expect(summary(page)).toHaveText("priya@fabrikam.io isn't free then");
 });
 
 test("when calendars can't be asked, it says so, and nobody looks free", async ({ inbox: page, fake }) => {

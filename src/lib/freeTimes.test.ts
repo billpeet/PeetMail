@@ -35,16 +35,25 @@ describe("ownBusy", () => {
 describe("withoutMeeting", () => {
   test("Outlook's own entry for it goes, once: another meeting at that time stays", () => {
     const it = busy(at(4, 10), at(4, 11));
-    expect(withoutMeeting([it, busy(at(4, 14), at(4, 15))], it.start, it.end)).toEqual([busy(at(4, 14), at(4, 15))]);
-    expect(withoutMeeting([it, { ...it }], it.start, it.end)).toEqual([it]);
+    expect(withoutMeeting([it, busy(at(4, 14), at(4, 15))], it.start, it.end, false)).toEqual([busy(at(4, 14), at(4, 15))]);
+    expect(withoutMeeting([it, { ...it }], it.start, it.end, false)).toEqual([it]);
   });
   test("it's cut out of a stretch Google joined together", () => {
-    expect(withoutMeeting([busy(at(4, 9), at(4, 12))], at(4, 10), at(4, 11))).toEqual([busy(at(4, 9), at(4, 10)), busy(at(4, 11), at(4, 12))]);
-    expect(withoutMeeting([busy(at(4, 10), at(4, 12))], at(4, 10), at(4, 11))).toEqual([busy(at(4, 11), at(4, 12))]);
+    expect(withoutMeeting([busy(at(4, 9), at(4, 12))], at(4, 10), at(4, 11), true)).toEqual([busy(at(4, 9), at(4, 10)), busy(at(4, 11), at(4, 12))]);
+    expect(withoutMeeting([busy(at(4, 10), at(4, 12))], at(4, 10), at(4, 11), true)).toEqual([busy(at(4, 11), at(4, 12))]);
   });
   test("someone who doesn't have it is as busy as before", () => {
     const theirs = [busy(at(4, 10, 30), at(4, 11))];
-    expect(withoutMeeting(theirs, at(4, 10), at(4, 11))).toBe(theirs);
+    expect(withoutMeeting(theirs, at(4, 10), at(4, 11), true)).toBe(theirs);
+  });
+  test("an absence, or another meeting around it in Outlook, is not the meeting", () => {
+    const away = [busy(at(4, 0), at(9, 0), "oof")];
+    for (const joined of [true, false]) expect(withoutMeeting(away, at(4, 10), at(4, 11), joined)).toBe(away);
+    const workshop = [busy(at(4, 9), at(4, 12))];
+    expect(withoutMeeting(workshop, at(4, 10), at(4, 11), false)).toBe(workshop);
+    // Away for just that hour, and in the meeting: the meeting is what goes.
+    const both = [busy(at(4, 10), at(4, 11), "oof"), busy(at(4, 10), at(4, 11))];
+    expect(withoutMeeting(both, at(4, 10), at(4, 11), false)).toEqual([both[0]]);
   });
 });
 
