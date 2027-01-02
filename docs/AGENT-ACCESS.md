@@ -2,7 +2,7 @@
 
 Coding agents such as Claude Code can use PeetMail for you. They search and read your mail and chats, archive, snooze and write drafts. They can ask to send, and you approve each message in PeetMail.
 
-They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stages 1 and 2 are built: agents can read, sort mail and write drafts. The help for it is [`docs/user/agents.md`](user/agents.md).
+They do it with `peetmail-cli`, a command-line program that talks to the PeetMail running on the same PC. Stages 1 to 3 are built: agents can read, sort mail, write drafts, and ask you to send an email or a chat message. The help for it is [`docs/user/agents.md`](user/agents.md).
 
 To try it with `pnpm tauri dev`, build the program first, so that it's beside the app. Then turn it on under Settings → Agents, which shows where it is:
 
@@ -116,7 +116,7 @@ To add one: a variant, its `Kind`, and a function in `ops/`.
 | `draft-new`, `draft-reply`, `draft-forward`, `draft-edit`, `draft-delete` | Undoable | 2 |
 | `chat-done`, `chat-snooze`, `chat-inbox` | Undoable | 2 |
 | `undo` (a step an agent made) | Undoable | 2 |
-| `send`, `chat-send`, `chat-react`, `chat-read` | Sends | 3 |
+| `send`, `chat-send`, `chat-react`, `chat-mark-read` | Sends | 3 |
 | `request`, `wait`, `withdraw` (by the request's id) | Read | 3 |
 | `events`, `attachment` | Read | 4 |
 | `rsvp`, `event-create` and `event-edit` with other people in it, before or after | Sends | 4 |
@@ -124,7 +124,7 @@ To add one: a variant, its `Kind`, and a function in `ops/`.
 
 Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, settings, linking phones, editing or deleting sent chat messages.
 
-**`chat-read` counts as sending.** On WhatsApp and Signal it can tell the other person you've read their message, and that can't be taken back. Use `chat-done` to put a chat away without telling anybody. It only exists in PeetMail.
+**`chat-mark-read` counts as sending.** On WhatsApp and Signal it can tell the other person you've read their message, and that can't be taken back. Use `chat-done` to put a chat away without telling anybody. That only exists in PeetMail. It isn't called `chat-read`, which an agent could take for reading the chat.
 
 **An event's `Kind` comes from the event as it's stored,** not only from what the agent asks for. Taking the last guest out leaves nobody in it, but that guest gets a cancellation. Moving it to another time names no guests at all, and they all hear of it.
 
@@ -185,7 +185,15 @@ The rules:
 - **One request per draft**, and the same chat message isn't asked for twice while it waits. At most 10 wait at once.
 - Requests are kept in memory. When PeetMail quits they're gone, and an email's draft is still in Drafts. Their ids are random, so after a restart an old one doesn't name somebody else's request. Whoever has the id can ask about it or withdraw it, as `peetmail-cli` is a new process each time and PeetMail can't tell agents apart.
 
-**While the agent waits.** Agents' shells give up on a command after a while, two minutes by default in Claude Code. So `peetmail-cli send` waits for 100 seconds and then answers `waiting` with the request's id. `peetmail-cli wait k4f9x2` carries on. The answer is `approved`, `declined`, `taken_over` or `withdrawn`. Approved isn't sent yet, so `peetmail-cli request k4f9x2` says later whether it has gone, failed or was taken back.
+**In a chat** (`agent/chat_cards.rs`) the rules are the same, and these are different:
+
+- **There's no draft.** The request holds the text, so it's gone when PeetMail quits. It goes as soon as you approve it, as what you type in the chat window does.
+- **The card shows which chat it is:** the account, its name, everybody in it, the message that's answered or reacted to, and how the chat ends. Another chat can have the same name. A chat you've never written in is marked.
+- **The agent names the chat's `last`,** so it can't ask about a chat it hasn't read to the end. Once it has asked, a new message in the chat doesn't undo that: in a busy group you'd never get to press **Send**. The card shows the new message and says it came later. To mark a chat as read the new messages are what it's about, so there you look again.
+- **Edit** puts the text in the chat window's box, after what you were typing in that chat. A reaction and marking as read have no Edit.
+- **If it fails,** the message waits in the chat like one of yours, and a notification says so, as the chat window may be closed.
+
+**While the agent waits.** Agents' shells give up on a command after a while, two minutes by default in Claude Code. So `peetmail-cli send` waits for 100 seconds and then answers `waiting` with the request's id. `peetmail-cli wait k4f9x2` carries on. `chat-send`, `chat-react` and `chat-mark-read` wait the same way. The answer is `approved`, `declined`, `taken_over` or `withdrawn`. Approved isn't sent yet, so `peetmail-cli request k4f9x2` says later whether it has gone, failed or was taken back.
 
 Email always goes through a draft, so there's one way to write a message and one to send it. You can also skip the request and send the draft yourself.
 

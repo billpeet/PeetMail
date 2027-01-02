@@ -1,6 +1,7 @@
 //! What agents ask you to send (docs/AGENT-ACCESS.md, Approvals). You see the whole message on a
 //! card and decide there, and what the card showed is what goes. Nothing on the socket can
-//! approve: only the main window's commands at the end of this file can.
+//! approve: only the main window's commands at the end of this file can. This has the requests
+//! themselves and the card for an email. Those for chats are in chat_cards.rs.
 //!
 //! Requests are kept in memory. When PeetMail quits they're gone, and a draft is still a draft.
 
@@ -19,6 +20,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::access::{not_found, Access};
+use super::chat_cards::{self, Act, Ask};
+use super::steps::Whose;
 use super::{drafts, text, Answered};
 use crate::context::Core;
 use crate::db;
@@ -28,6 +31,7 @@ use crate::error::{AppError, Result};
 use crate::notify::Toast;
 use crate::ops::compose::{self, SendInput, SendOutcome};
 use crate::outbox::{Approved, DraftKind};
+use crate::state::AppState;
 
 /// What's waiting has changed.
 pub const EVENT: &str = "agent-requests";
@@ -46,8 +50,7 @@ const FETCH: Duration = Duration::from_secs(25);
 #[derive(Debug, Clone, PartialEq)]
 enum State {
     Waiting,
-    /// Queued in the outbox, as this row.
-    Approved(i64, Went),
+    Approved(Row, Went),
     Declined,
     /// You're finishing it yourself, or have sent it.
     TakenOver,
@@ -55,25 +58,93 @@ enum State {
     Withdrawn(&'static str),
 }
 
-/// What came of a message that was approved.
+/// Where something approved is done.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Row {
+    /// In the outbox, as this row.
+    Mail(i64),
+    /// In the chats' own outbox.
+    Chat(String),
+    /// There and then: a reaction, or marking a chat as read.
+    Now,
+}
+
+impl From<i64> for Row {
+    fn from(row: i64) -> Self {
+        Self::Mail(row)
+    }
+}
+
+impl From<&str> for Row {
+    fn from(id: &str) -> Self {
+        Self::Chat(id.into())
+    }
+}
+
+/// What came of something that was approved.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Went {
     Waiting,
     Sent,
-    /// It's back in Drafts.
+    /// An email is back in Drafts, and a chat message still in the chat.
     Failed(String),
     TakenBack,
+}
+
+/// What an agent asks for.
+#[derive(Debug, Clone)]
+enum What {
+    Mail { account: i64, draft: i64 },
+    Chat(Ask),
+}
+
+impl What {
+    fn whose(&self) -> Whose {
+        match self {
+            Self::Mail { account, .. } => Whose::Mail(*account),
+            Self::Chat(ask) => Whose::Chat(ask.account.clone()),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            // A draft is asked about once, whatever became of it since.
+            (Self::Mail { draft, .. }, Self::Mail { draft: other, .. }) => draft == other,
+            (Self::Chat(ask), Self::Chat(other)) => ask.same(other),
+            _ => false,
+        }
+    }
+
+    fn draft(&self) -> Option<i64> {
+        match self {
+            Self::Mail { draft, .. } => Some(*draft),
+            Self::Chat(_) => None,
+        }
+    }
+
+    fn chat(&self) -> Option<&Ask> {
+        match self {
+            Self::Chat(ask) => Some(ask),
+            Self::Mail { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Entry {
     id: String,
-    account: i64,
-    draft: i64,
+    what: What,
     asked_at: String,
     state: State,
-    /// What the card showed last, which is what can be approved.
+    /// What an email's card showed last, which is what can be approved. A chat's is made anew.
     shown: Option<Shown>,
+}
+
+impl Entry {
+    /// The agent goes on waiting: for the user, or for something that takes a moment.
+    fn undecided(&self) -> bool {
+        matches!(self.state, State::Waiting | State::Approved(Row::Now, Went::Waiting))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -103,23 +174,25 @@ impl Requests {
     }
 
     /// The account a request is for, if there's one by this id. Only for `Access::request`.
-    pub fn account(&self, id: &str, _: &impl Gate) -> Option<i64> {
-        self.lock().iter().find(|e| e.id == id).map(|e| e.account)
+    pub fn whose(&self, id: &str, _: &impl Gate) -> Option<Whose> {
+        self.lock().iter().find(|e| e.id == id).map(|e| e.what.whose())
     }
 
-    /// What became of outbox row `row`, if an agent asked for it.
-    pub fn went(&self, core: &Core, row: i64, how: Went) {
-        let mut changed = false;
-        for e in self.lock().iter_mut() {
-            if let State::Approved(r, went) = &mut e.state
-                && *r == row
-            {
-                *went = how.clone();
-                changed = true;
-            }
-        }
-        if changed {
-            tell(core);
+    /// What became of something in an outbox, if an agent asked for it.
+    pub fn went(&self, core: &Core, row: impl Into<Row>, how: Went) {
+        let row = row.into();
+        let found = {
+            let mut all = self.lock();
+            let found = all.iter_mut().find(|e| matches!(&e.state, State::Approved(r, _) if *r == row));
+            found.map(|e| {
+                e.state = State::Approved(row, how.clone());
+                e.what.clone()
+            })
+        };
+        let Some(what) = found else { return };
+        tell(core);
+        if let (What::Chat(ask), Went::Failed(why)) = (what, how) {
+            core.notify(vec![ask.failed(core.state(), &why)]);
         }
     }
 }
@@ -160,14 +233,17 @@ fn look(core: &Core) -> Result<()> {
     let access = Access::load(state)?;
     let mut changed = false;
     for e in all.iter_mut().filter(|e| e.state == State::Waiting) {
-        let now = if !access.as_ref().is_some_and(|a| a.changes().is_ok() && a.allows_mail(e.account)) {
+        let now = if !access.as_ref().is_some_and(|a| a.changes().is_ok() && a.allows(&e.what.whose())) {
             Some(State::Withdrawn("Agents may not send from that account any more."))
         } else {
-            match state.db.with(|c| crate::drafts::get(c, e.draft))? {
-                None => Some(State::Withdrawn("Its draft is gone.")),
-                Some(d) if d.account_id != e.account => Some(State::Withdrawn("Its draft was moved to another account.")),
-                Some(d) if d.hidden => Some(State::TakenOver),
-                Some(_) => None,
+            match &e.what {
+                What::Mail { account, draft } => match state.db.with(|c| crate::drafts::get(c, *draft))? {
+                    None => Some(State::Withdrawn("Its draft is gone.")),
+                    Some(d) if d.account_id != *account => Some(State::Withdrawn("Its draft was moved to another account.")),
+                    Some(d) if d.hidden => Some(State::TakenOver),
+                    Some(_) => None,
+                },
+                What::Chat(ask) => ask.settled(state)?.map(State::Withdrawn),
             }
         };
         if let Some(now) = now {
@@ -191,22 +267,8 @@ pub async fn send(core: &Core, access: &Access, r: &Send) -> Answered {
     let (id, asked) = {
         let mut all = state.requests.lock();
         let row = state.db.with(|c| Ok(access.still(c).and_then(|()| drafts::as_seen(state, c, access, &r.draft, r.version)).and_then(|row| can_go(c, &row).map(|()| row))))??;
-        // One request for a draft: a second agent waits for the same answer.
-        if let Some(e) = all.iter().find(|e| e.draft == row.id && e.state == State::Waiting) {
-            (e.id.clone(), None)
-        } else {
-            if all.iter().filter(|e| e.state == State::Waiting).count() >= MOST {
-                return Err(Failure::new(Code::Failed, format!("{MOST} messages are waiting for the user already. Ask them to look at those in PeetMail first.")));
-            }
-            let id = new_id(&all);
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            all.push(Entry { id: id.clone(), account: row.account_id, draft: row.id, asked_at: now, state: State::Waiting, shown: None });
-            while all.len() > KEPT {
-                let Some(oldest) = all.iter().position(|e| e.state != State::Waiting) else { break };
-                all.remove(oldest);
-            }
-            (id, Some(row.doc))
-        }
+        let (id, new) = enter(&mut all, What::Mail { account: row.account_id, draft: row.id })?;
+        (id, new.then_some(row.doc))
     };
     if let Some(doc) = asked {
         tell(core);
@@ -217,6 +279,41 @@ pub async fn send(core: &Core, access: &Access, r: &Send) -> Answered {
         core.notify(vec![Toast { title: "An agent asks you to send an email".into(), body: format!("To {to}\n{subject}"), open: None, join: false, always: false }]);
     }
     answer_when_decided(core, &id).await
+}
+
+/// The same, for something in a chat.
+pub async fn in_chat(core: &Core, access: &Access, ask: Ask) -> Answered {
+    look(core)?;
+    let state = core.state();
+    let (id, new) = {
+        let mut all = state.requests.lock();
+        state.db.with(|c| Ok(access.still(c)))??;
+        enter(&mut all, What::Chat(ask.clone()))?
+    };
+    if new {
+        tell(core);
+        core.notify(vec![ask.toast(state)]);
+    }
+    answer_when_decided(core, &id).await
+}
+
+/// Has it wait for the user, unless it does: a second agent waits for the same answer. Its id,
+/// and whether it's new.
+fn enter(all: &mut Vec<Entry>, what: What) -> std::result::Result<(String, bool), Failure> {
+    if let Some(e) = all.iter().find(|e| e.state == State::Waiting && e.what.same(&what)) {
+        return Ok((e.id.clone(), false));
+    }
+    if all.iter().filter(|e| e.state == State::Waiting).count() >= MOST {
+        return Err(Failure::new(Code::Failed, format!("{MOST} messages are waiting for the user already. Ask them to look at those in PeetMail first.")));
+    }
+    let id = new_id(all);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    all.push(Entry { id: id.clone(), what, asked_at: now, state: State::Waiting, shown: None });
+    while all.len() > KEPT {
+        let Some(oldest) = all.iter().position(|e| e.state != State::Waiting) else { break };
+        all.remove(oldest);
+    }
+    Ok((id, true))
 }
 
 /// Whether a draft can be approved at all. Said to the agent now, and not to the user later.
@@ -270,7 +367,7 @@ async fn answer_when_decided(core: &Core, id: &str) -> Answered {
     loop {
         changed.mark_unchanged();
         look(core)?;
-        let waiting = core.state().requests.lock().iter().any(|e| e.id == id && e.state == State::Waiting);
+        let waiting = core.state().requests.lock().iter().any(|e| e.id == id && e.undecided());
         let left = until.saturating_duration_since(Instant::now());
         if !waiting || left.is_zero() {
             return answer(core, id);
@@ -286,13 +383,16 @@ fn answer(core: &Core, id: &str) -> Answered {
     let allowed = Access::load(state)?;
     let all = state.requests.lock();
     let Some(e) = all.iter().find(|e| e.id == id) else { return Err(not_found("request")) };
-    let allowed = allowed.is_some_and(|a| a.allows_mail(e.account));
+    let allowed = allowed.is_some_and(|a| a.allows(&e.what.whose()));
     if !allowed && !matches!(e.state, State::Withdrawn(_)) {
         return Err(not_found("request"));
     }
     let mut out = json!({ "request": e.id });
     if allowed {
-        out["draft"] = format!("draft:{}", e.draft).into();
+        match &e.what {
+            What::Mail { draft, .. } => out["draft"] = format!("draft:{draft}").into(),
+            What::Chat(ask) => out["chat"] = ask.chat_id().into(),
+        }
     }
     out["state"] = match &e.state {
         State::Waiting => "waiting",
@@ -315,7 +415,7 @@ fn answer(core: &Core, id: &str) -> Answered {
             if let Went::Failed(why) = went {
                 out["problem"] = why.as_str().into();
             }
-            if *went == Went::Waiting {
+            if let (Went::Waiting, Row::Mail(row)) = (went, row) {
                 out["goesAt"] = state.db.with(|c| goes_at(c, *row))?.into();
             }
         }
@@ -345,11 +445,18 @@ fn decide(core: &Core, id: &str, how: State) -> bool {
 
 /// One that waits, for the bar.
 #[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Waiting {
-    id: String,
-    to: Vec<String>,
-    subject: String,
+#[serde(tag = "what", rename_all = "camelCase")]
+pub enum Waiting {
+    Mail { id: String, to: Vec<String>, subject: String },
+    Chat { id: String, chat: String, act: &'static str, text: String },
+}
+
+/// What the window shows.
+#[derive(Debug, Serialize)]
+#[serde(tag = "what", rename_all = "camelCase")]
+pub enum AnyCard {
+    Mail(Card),
+    Chat(chat_cards::Card),
 }
 
 /// All of a message, as it would go.
@@ -422,14 +529,19 @@ pub fn list(core: &Core) -> Result<Vec<Waiting>> {
     let all = state.requests.lock();
     let mut out = Vec::new();
     for e in all.iter().filter(|e| e.state == State::Waiting) {
-        let Some(row) = state.db.with(|c| crate::drafts::get(c, e.draft))? else { continue };
-        out.push(Waiting { id: e.id.clone(), to: addresses(&format!("{},{},{}", row.doc.to, row.doc.cc, row.doc.bcc)), subject: row.doc.subject });
+        match &e.what {
+            What::Mail { draft, .. } => {
+                let Some(row) = state.db.with(|c| crate::drafts::get(c, *draft))? else { continue };
+                out.push(Waiting::Mail { id: e.id.clone(), to: addresses(&format!("{},{},{}", row.doc.to, row.doc.cc, row.doc.bcc)), subject: row.doc.subject });
+            }
+            What::Chat(ask) => out.extend(ask.in_bar(state, &e.id)?),
+        }
     }
     Ok(out)
 }
 
 /// A digest of something that was shown.
-fn digest(of: &Value) -> String {
+pub fn digest(of: &Value) -> String {
     Sha256::digest(of.to_string().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -438,12 +550,20 @@ fn saved(row: &DraftRow) -> Result<String> {
     Ok(digest(&json!([row.account_id, row.doc])))
 }
 
-/// What the message says now. None: it isn't waiting any more.
-pub async fn card(core: &Core, id: &str) -> Result<Option<Card>> {
+/// What's asked for, as it is now. None: it isn't waiting any more.
+pub async fn card(core: &Core, id: &str) -> Result<Option<AnyCard>> {
     look(core)?;
     let state = core.state();
-    let found = state.requests.lock().iter().find(|e| e.id == id && e.state == State::Waiting).map(|e| (e.draft, e.asked_at.clone()));
-    let Some((draft, asked_at)) = found else { return Ok(None) };
+    let found = state.requests.lock().iter().find(|e| e.id == id && e.state == State::Waiting).map(|e| (e.what.clone(), e.asked_at.clone()));
+    match found {
+        None => Ok(None),
+        Some((What::Mail { draft, .. }, asked_at)) => Ok(mail_card(state, id, draft, asked_at).await?.map(AnyCard::Mail)),
+        Some((What::Chat(ask), asked_at)) => Ok(chat_cards::card(state, id, &asked_at, &ask)?.map(AnyCard::Chat)),
+    }
+}
+
+/// What the message says now.
+async fn mail_card(state: &AppState, id: &str, draft: i64, asked_at: String) -> Result<Option<Card>> {
     let Some(row) = state.db.with(|c| crate::drafts::get(c, draft))? else { return Ok(None) };
     let (account, about) = state.db.with(|c| {
         let account = db::list_accounts(c)?.into_iter().find(|a| a.id == row.account_id).ok_or_else(|| AppError::Other("That account isn't here any more.".into()))?;
@@ -572,7 +692,7 @@ fn envelope(c: &Connection, id: i64) -> Result<Envelope> {
 const DECIDED: &str = "This isn't waiting for you any more.";
 const CHANGED: &str = "The message has changed since you looked at it. Look at it again.";
 
-/// Sends the message the card with this token showed, and no other.
+/// Sends the email the card with this token showed, and no other.
 pub fn approve(core: &Core, id: &str, token: &str) -> Result<SendOutcome> {
     look(core)?;
     let state = core.state();
@@ -580,7 +700,8 @@ pub fn approve(core: &Core, id: &str, token: &str) -> Result<SendOutcome> {
     let mut all = state.requests.lock();
     let e = all.iter_mut().find(|e| e.id == id && e.state == State::Waiting).ok_or_else(|| AppError::Other(DECIDED.into()))?;
     let shown = e.shown.clone().filter(|s| s.token == token).ok_or_else(|| AppError::Other(CHANGED.into()))?;
-    let (account, draft, doc) = (e.account, e.draft, shown.doc);
+    let What::Mail { account, draft } = e.what else { return Err(AppError::Other(DECIDED.into())) };
+    let doc = shown.doc;
     let access = Access::load(state)?.filter(|a| a.allows_mail(account)).ok_or_else(|| AppError::Other(DECIDED.into()))?;
     let input = SendInput {
         account_id: account,
@@ -607,21 +728,67 @@ pub fn approve(core: &Core, id: &str, token: &str) -> Result<SendOutcome> {
             _ => Err(AppError::Other(CHANGED.into())),
         }
     })?;
-    e.state = State::Approved(sent.id, Went::Waiting);
+    e.state = State::Approved(Row::Mail(sent.id), Went::Waiting);
     drop(all);
     tell(core);
     Ok(sent)
+}
+
+/// Does what the card with this token showed, in a chat. A message is on its way then. Of anything
+/// else it returns why it didn't work, if it didn't: it isn't asked again.
+pub async fn approve_chat(core: &Core, id: &str, token: &str) -> Result<Option<String>> {
+    look(core)?;
+    let state = core.state();
+    let ask = {
+        let mut all = state.requests.lock();
+        let e = all.iter_mut().find(|e| e.id == id && e.state == State::Waiting).ok_or_else(|| AppError::Other(DECIDED.into()))?;
+        let What::Chat(ask) = e.what.clone() else { return Err(AppError::Other(DECIDED.into())) };
+        let now = chat_cards::card(state, id, &e.asked_at, &ask)?;
+        now.filter(|c| c.problem.is_none() && c.token == token).ok_or_else(|| AppError::Other(CHANGED.into()))?;
+        let access = Access::load(state)?.filter(|a| a.allows(&e.what.whose())).ok_or_else(|| AppError::Other(DECIDED.into()))?;
+        // Unticking waits for the database, so it's before this or after.
+        let row = state.db.with(|c| {
+            access.still(c).map_err(|e| AppError::Other(e.message))?;
+            match ask.act {
+                Act::Send { .. } => chat_cards::queue(core, &ask)?.map(Row::Chat).ok_or_else(|| AppError::Other(CHANGED.into())),
+                _ => Ok(Row::Now),
+            }
+        })?;
+        e.state = State::Approved(row, Went::Waiting);
+        ask
+    };
+    tell(core);
+    if matches!(ask.act, Act::Send { .. }) {
+        crate::chat::send_queued(core, ask.account.id);
+        return Ok(None);
+    }
+    let failed = chat_cards::act(core, &ask).await.err().map(|e| e.to_string());
+    if let Some(e) = state.requests.lock().iter_mut().find(|e| e.id == id) {
+        e.state = State::Approved(Row::Now, failed.clone().map_or(Went::Sent, Went::Failed));
+    }
+    tell(core);
+    Ok(failed)
 }
 
 pub fn decline(core: &Core, id: &str) -> Result<()> {
     if decide(core, id, State::Declined) { Ok(()) } else { Err(AppError::Other(DECIDED.into())) }
 }
 
-/// You finish it yourself. Returns its draft.
-pub fn take_over(core: &Core, id: &str) -> Result<i64> {
+/// You finish it yourself. Returns an email's draft. A chat message goes to the chat window.
+pub fn take_over(core: &Core, id: &str) -> Result<Option<i64>> {
     look(core)?;
-    let draft = core.state().requests.lock().iter().find(|e| e.id == id).map(|e| e.draft);
-    draft.filter(|_| decide(core, id, State::TakenOver)).ok_or_else(|| AppError::Other(DECIDED.into()))
+    let what = core.state().requests.lock().iter().find(|e| e.id == id).map(|e| e.what.clone());
+    let what = what.ok_or_else(|| AppError::Other(DECIDED.into()))?;
+    if what.chat().is_some_and(|ask| !matches!(ask.act, Act::Send { .. })) {
+        return Err(AppError::Other("There's nothing to edit.".into()));
+    }
+    if !decide(core, id, State::TakenOver) {
+        return Err(AppError::Other(DECIDED.into()));
+    }
+    if let Some(ask) = what.chat() {
+        chat_cards::hand_over(core, ask)?;
+    }
+    Ok(what.draft())
 }
 
 /// Only you, in the window that shows the card.
@@ -635,7 +802,7 @@ pub async fn agent_requests(app: AppHandle) -> Result<Vec<Waiting>> {
 }
 
 #[tauri::command]
-pub async fn agent_request(app: AppHandle, window: WebviewWindow, id: String) -> Result<Option<Card>> {
+pub async fn agent_request(app: AppHandle, window: WebviewWindow, id: String) -> Result<Option<AnyCard>> {
     by_hand(&window)?;
     card(&Core::from(&app), &id).await
 }
@@ -653,16 +820,32 @@ pub async fn decline_agent_request(app: AppHandle, window: WebviewWindow, id: St
 }
 
 #[tauri::command]
-pub async fn take_over_agent_request(app: AppHandle, window: WebviewWindow, id: String) -> Result<i64> {
+pub async fn approve_agent_request_in_chat(app: AppHandle, window: WebviewWindow, id: String, token: String) -> Result<Option<String>> {
+    by_hand(&window)?;
+    approve_chat(&Core::from(&app), &id, &token).await
+}
+
+#[tauri::command]
+pub async fn take_over_agent_request(app: AppHandle, window: WebviewWindow, id: String) -> Result<Option<i64>> {
     by_hand(&window)?;
     take_over(&Core::from(&app), &id)
 }
 
 /// Something that waits, for an account and a draft by any number.
 #[cfg(test)]
-pub fn in_test(state: &crate::state::AppState, account: i64, draft: i64) -> String {
+pub fn in_test(state: &AppState, account: i64, draft: i64) -> String {
+    waiting_in_test(state, What::Mail { account, draft })
+}
+
+#[cfg(test)]
+pub fn chat_in_test(state: &AppState, account: super::access::ChatAccount, chat: &str) -> String {
+    waiting_in_test(state, What::Chat(chat_cards::in_test(account, chat)))
+}
+
+#[cfg(test)]
+fn waiting_in_test(state: &AppState, what: What) -> String {
     let mut all = state.requests.lock();
     let id = new_id(&all);
-    all.push(Entry { id: id.clone(), account, draft, asked_at: String::new(), state: State::Waiting, shown: None });
+    all.push(Entry { id: id.clone(), what, asked_at: String::new(), state: State::Waiting, shown: None });
     id
 }

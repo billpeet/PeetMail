@@ -48,11 +48,15 @@ pub fn place(lat: f64, lon: f64, name: &str) -> String {
     format!(r#"📍 <a href="https://www.google.com/maps/search/?api=1&amp;query={lat},{lon}" rel="noopener noreferrer">{}</a>"#, escape(name))
 }
 
+/// What somebody hid isn't given away before it's looked at. No span is ever inside another.
+pub fn concealed(html: &str) -> std::borrow::Cow<'_, str> {
+    static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"<span data-spoiler="">.*?</span>"#).expect("regex"));
+    HIDDEN.replace_all(html, "■■■■")
+}
+
 /// A line for the list of chats, a notification or a quote.
 pub fn summary(c: &Content) -> String {
-    // What somebody hid isn't given away before it's looked at. No span is ever inside another.
-    static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"<span data-spoiler="">.*?</span>"#).expect("regex"));
-    let words = c.event.clone().unwrap_or_else(|| crate::sanitize::html_to_text(&HIDDEN.replace_all(&c.html, "■■■■")));
+    let words = c.event.clone().unwrap_or_else(|| crate::sanitize::html_to_text(&concealed(&c.html)));
     let text: String = words.split_whitespace().collect::<Vec<_>>().join(" ");
     let text = match (text.is_empty(), c.attachments.first()) {
         (true, Some(a)) => a.name.clone(),

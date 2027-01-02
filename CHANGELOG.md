@@ -12,7 +12,7 @@ Unreleased into that version's section when cutting a stable release.
 
 ## Unreleased
 
-- Coding agents on your PC, such as Claude Code, can read your mail, saved contacts and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do. With **Let them sort your mail and write drafts** on they can archive, snooze, move, label, flag and delete too, and write drafts. They can ask you to send one: PeetMail shows you the whole message, and it only goes if you say so. You can undo what they did, days later as well. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
+- Coding agents on your PC, such as Claude Code, can read your mail, saved contacts and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do. With **Let them sort your mail and write drafts** on they can archive, snooze, move, label, flag and delete too, and write drafts. They can ask you to send one, or a message in Teams, WhatsApp or Signal: PeetMail shows you the whole message, and it only goes if you say so. The same goes for a reaction, and for marking a chat as read. You can undo what they did, days later as well. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
 - Undoing a delete of a snoozed Gmail conversation takes it out of Gmail's Trash, also when Gmail had heard of the delete already.
 - Undoing **Not spam** blocks the sender as before.
 - If a draft you have open is deleted in Outlook or Gmail, closing it keeps your text as a new draft.

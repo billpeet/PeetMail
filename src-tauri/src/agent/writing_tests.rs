@@ -486,7 +486,7 @@ fn of_a_phones_chats_the_window_is_told_all() {
     // In WhatsApp and Signal a chat that isn't told of has gone, with what you were writing in it.
     for (id, n) in [("whatsapp:1", 2), ("signal:1", 2), ("teams:1", 1)] {
         m.core.told();
-        super::chats::tell(&m.core, &ChatAccount { id: id.parse().unwrap(), acct: ACCT.into() }, "19:crew");
+        super::chats::tell(&m.core, &ChatAccount { id: id.parse().unwrap(), acct: ACCT.into() }, "19:crew", false);
         assert_eq!(m.core.told()[0].1["chats"].as_array().unwrap().len(), n, "{id}");
     }
 }

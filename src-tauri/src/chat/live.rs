@@ -104,6 +104,35 @@ pub async fn chat_wanted() -> Result<Option<AccountId>> {
     Ok(WANTED.lock().unwrap_or_else(|e| e.into_inner()).take())
 }
 
+/// A message an agent wrote, for the user to finish in the chat's text box.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handed {
+    pub account_id: AccountId,
+    pub chat_id: String,
+    pub text: String,
+    pub quote: Option<super::model::Quote>,
+}
+
+/// Until the window has taken them.
+static HANDED: std::sync::Mutex<Vec<Handed>> = std::sync::Mutex::new(Vec::new());
+
+/// `chat_handed` has something.
+#[cfg(desktop)]
+const EVENT_HANDED: &str = "chat-handed";
+
+#[cfg(desktop)]
+pub fn hand(core: &crate::context::Core, message: Handed) {
+    HANDED.lock().unwrap_or_else(|e| e.into_inner()).push(message);
+    let _ = core.emit(EVENT_HANDED, ());
+}
+
+/// What was handed over since the last call.
+#[tauri::command]
+pub async fn chat_handed() -> Result<Vec<Handed>> {
+    Ok(std::mem::take(&mut *HANDED.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 /// True when the user is looking at the chat window: its list says it all.
 fn in_front(app: &AppHandle) -> bool {
     app.get_webview_window("chat").is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))

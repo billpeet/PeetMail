@@ -141,20 +141,20 @@ pub fn put(core: &Core, access: &Access, chat: &ids::Chat, last: Option<&str>, p
         Ok(Some(steps::record(tx, label, &[(Whose::Chat(account.clone()), part)])?))
     })?;
     if let Some(made) = &made {
-        tell(core, &account, &id);
+        tell(core, &account, &id, false);
         steps::tell(core, Some(made));
     }
     Ok(json!({ "step": made.as_ref().map(|m| format!("step:{}", m.id)), "changed": usize::from(made.is_some()), "did": made.map(|m| m.label) }))
 }
 
-/// Shows the chat window how a chat is now.
-pub fn tell(core: &Core, account: &ChatAccount, id: &str) {
+/// Shows the chat window how a chat is now, and with `messages` has it read those again too.
+pub fn tell(core: &Core, account: &ChatAccount, id: &str, messages: bool) {
     let store = &core.state().chats;
     // Of WhatsApp and Signal it's always told all of them: any that isn't there has gone, and what
     // was being written in it too (`whole` in src/lib/chat.ts).
     let chats = if account.id == AccountId::teams(account.id.id) { store.chat(&account.acct, id).map(|c| c.into_iter().collect()) } else { store.chats(&account.acct) };
     match chats {
-        Ok(chats) => drop(core.emit(chat::live::EVENT_LIVE, json!({ "accountId": account.id, "chats": chats, "changed": [] }))),
+        Ok(chats) => drop(core.emit(chat::live::EVENT_LIVE, json!({ "accountId": account.id, "chats": chats, "changed": if messages { vec![id] } else { vec![] } }))),
         Err(e) => log::warn!("agents: showing a chat they changed: {e}"),
     }
 }

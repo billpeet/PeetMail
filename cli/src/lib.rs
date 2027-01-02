@@ -104,7 +104,7 @@ pub enum Request {
     Request(Requested),
     /// Wait for the user's answer, up to another 100 seconds.
     Wait(Requested),
-    /// Don't ask the user any more. The draft stays.
+    /// Don't ask the user any more. An email's draft stays.
     Withdraw(Requested),
     /// Take back a step: something a command here changed.
     ///
@@ -130,11 +130,23 @@ pub enum Request {
     ChatSnooze(ChatSnooze),
     /// Put a chat back in the inbox.
     ChatInbox(ChatInbox),
+    /// Ask the user to send a message in a chat. They see it in PeetMail, and decide there.
+    ///
+    /// Show them the text first. This waits for their answer, as `send` does, and answers the same.
+    /// It goes at once when they approve it.
+    ChatSend(ChatSend),
+    /// Ask the user to put a reaction on a chat message, or take theirs off. Waits like `send`.
+    ChatReact(ChatReact),
+    /// Ask the user to mark a chat as read. Waits like `send`.
+    ///
+    /// The people who wrote can see that it was read. Reading it with `chat` doesn't do this. To
+    /// get it out of the inbox use `chat-done`, which nobody is told of.
+    ChatMarkRead(ChatMarkRead),
 }
 
 impl Request {
     /// Every operation, as it's called on the command line.
-    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "draft-new", "draft-reply", "draft-forward", "draft-edit", "draft-delete", "send", "request", "wait", "withdraw", "undo", "chats", "chat", "chat-search", "chat-done", "chat-snooze", "chat-inbox"];
+    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "draft-new", "draft-reply", "draft-forward", "draft-edit", "draft-delete", "send", "request", "wait", "withdraw", "undo", "chats", "chat", "chat-search", "chat-done", "chat-snooze", "chat-inbox", "chat-send", "chat-react", "chat-mark-read"];
 
     /// For the log and telemetry, which get nothing else of a request.
     pub fn name(&self) -> &'static str {
@@ -172,6 +184,9 @@ impl Request {
             Self::ChatDone(_) => "chat-done",
             Self::ChatSnooze(_) => "chat-snooze",
             Self::ChatInbox(_) => "chat-inbox",
+            Self::ChatSend(_) => "chat-send",
+            Self::ChatReact(_) => "chat-react",
+            Self::ChatMarkRead(_) => "chat-mark-read",
         }
     }
 }
@@ -183,7 +198,7 @@ pub const WAIT: std::time::Duration = std::time::Duration::from_secs(100);
 impl Request {
     /// It's the user who answers, and not PeetMail.
     pub fn waits(&self) -> bool {
-        matches!(self, Self::Send(_) | Self::Wait(_))
+        matches!(self, Self::Send(_) | Self::Wait(_) | Self::ChatSend(_) | Self::ChatReact(_) | Self::ChatMarkRead(_))
     }
 }
 
@@ -586,6 +601,51 @@ pub struct ChatSnooze {
 pub struct ChatInbox {
     /// The chat, as `chats` names it.
     pub chat: Chat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSend {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+    /// The chat's `last`, as `chats` or `chat` gave it. If something was written since, the user isn't asked.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub last: String,
+    /// What to say, in plain text. `-` reads it from standard input.
+    #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true, value_parser = text))]
+    pub text: String,
+    /// The `id` of a message in it to answer. It's quoted above the text.
+    #[cfg_attr(feature = "cli", arg(long))]
+    #[serde(default)]
+    pub answer: Option<ChatMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReact {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+    /// The message's `id`.
+    pub message: ChatMessage,
+    /// One emoji. WhatsApp and Signal keep one from each person, so it replaces theirs there.
+    pub emoji: String,
+    /// Take it off.
+    #[cfg_attr(feature = "cli", arg(long))]
+    #[serde(default)]
+    pub off: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMarkRead {
+    /// The chat, as `chats` names it.
+    pub chat: Chat,
+    /// The chat's `last`, as `chats` or `chat` gave it. If something was written since, the user isn't asked.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub last: String,
 }
 
 /// A line from `peetmail-cli`. The request is read after the protocol's number, as a newer

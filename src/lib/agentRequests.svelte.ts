@@ -2,11 +2,19 @@
 // you open the card yourself: it never comes up while you're typing. What's on the card is what
 // goes, so once it says something else you look again first.
 
-import { onAgentRequests, onDraftsChanged, requestsApi, type AgentCard, type AgentWaiting } from "./api";
+import { onAgentRequests, onChatsArrived, onDraftsChanged, requestsApi, type AgentCard, type AgentWaiting } from "./api";
+import { chatApi } from "./chat";
 import { mail } from "./mail.svelte";
 
-/** What you read on a card. */
-const says = (c: AgentCard) => JSON.stringify({ ...c, token: null, problem: null });
+/** What you read on a card, and agree to. A chat can go on meanwhile, unless it's to be marked as
+ * read: then that is what you agree to. */
+function says(c: AgentCard) {
+  const beside = c.what === "chat" && c.act !== "read" ? { recent: null, moreUnread: null, writtenSince: null } : {};
+  return JSON.stringify({ ...c, token: null, problem: null, ...beside });
+}
+
+/** What it's called once it has been done. */
+const done = { send: "Sending…", react: "Reaction changed", read: "Marked as read" };
 
 class AgentRequests {
   waiting = $state.raw<AgentWaiting[]>([]);
@@ -29,7 +37,8 @@ class AgentRequests {
   }
 
   async init() {
-    const stops = await Promise.all([onAgentRequests(() => void this.refresh()), onDraftsChanged(() => void (this.waiting.length && this.refresh()))]);
+    const again = () => void (this.waiting.length && this.refresh());
+    const stops = await Promise.all([onAgentRequests(() => void this.refresh()), onDraftsChanged(again), onChatsArrived(again)]);
     await this.refresh();
     return () => stops.forEach((stop) => stop());
   }
@@ -118,22 +127,34 @@ class AgentRequests {
   approve() {
     const { card } = this;
     if (!card || !this.canSend) return;
-    return this.#decide(async (id) => mail.agentSent(await requestsApi.approve(id, card.token), card.draft));
+    if (card.what === "mail") return this.#decide(async (id) => mail.agentSent(await requestsApi.approve(id, card.token), card.draft));
+    return this.#decide(async (id) => {
+      const failed = await requestsApi.approveInChat(id, card.token);
+      mail.showToast(failed === null ? { text: done[card.act] } : { text: `That didn't work: ${failed}`, error: true });
+    });
   }
 
   decline() {
+    const { card } = this;
     return this.#decide(async (id) => {
       await requestsApi.decline(id);
-      mail.showToast({ text: "Not sent. It's still in your Drafts." });
+      mail.showToast({ text: card?.what === "chat" ? "Nothing was done" : "Not sent. It's still in your Drafts." });
     });
+  }
+
+  /** There's something to write. */
+  get canEdit() {
+    return !!this.card && (this.card.what === "mail" || this.card.act === "send");
   }
 
   /** You finish it yourself. */
   edit() {
+    if (!this.canEdit) return;
     return this.#decide(async (id) => {
       const draft = await requestsApi.takeOver(id);
       this.#close();
-      await mail.openSavedDraft(draft);
+      if (draft === null) await chatApi.open();
+      else await mail.openSavedDraft(draft);
     });
   }
 }

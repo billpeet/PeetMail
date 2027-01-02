@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use peetmail_cli::client::{self, Left};
-use peetmail_cli::{ChatDone, ChatInbox, ChatRead, ChatSearch, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Requested, Search, Send, Snooze, Thread, Undo};
+use peetmail_cli::{ChatDone, ChatInbox, ChatMarkRead, ChatReact, ChatRead, ChatSearch, ChatSend, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Requested, Search, Send, Snooze, Thread, Undo};
 
 use super::*;
 use crate::chat::{AccountId, Chat, Message};
@@ -124,6 +124,8 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
     };
     // Something it asked the user to send from there.
     let asked = || Requested { request: if n > 90 { "zzzzzz".into() } else { requests::in_test(m.core.state(), n, draft) }.parse().unwrap() };
+    let asked_in_chat = || Requested { request: if n > 90 { "zzzzzz".into() } else { requests::chat_in_test(m.core.state(), access::ChatAccount { id: AccountId::teams(n), acct: if n == m.mine { MINE } else { HERS }.into() }, &format!("19:{word}@thread.v2")) }.parse().unwrap() };
+    let last = || m.core.state().chats.last(if n == m.mine { MINE } else { HERS }, &format!("19:{word}@thread.v2")).unwrap().unwrap_or_default();
     let version = m.core.state().db.with(|c| Ok(crate::drafts::get(c, draft)?.map_or(1, |d| d.seq))).unwrap();
     let these = || Messages { messages: vec![msg("m3").parse().unwrap()] };
     let messages = || these().messages;
@@ -158,6 +160,12 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Request(asked()),
         Request::Wait(asked()),
         Request::Withdraw(asked()),
+        Request::Request(asked_in_chat()),
+        Request::Wait(asked_in_chat()),
+        Request::Withdraw(asked_in_chat()),
+        Request::ChatSend(ChatSend { chat: chat.parse().unwrap(), last: last(), text: "x".into(), answer: Some("30".parse().unwrap()) }),
+        Request::ChatReact(ChatReact { chat: chat.parse().unwrap(), message: "30".parse().unwrap(), emoji: "👍".into(), off: false }),
+        Request::ChatMarkRead(ChatMarkRead { chat: chat.parse().unwrap(), last: last() }),
         Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into() }),
         Request::ChatSnooze(ChatSnooze { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into(), until: "2099-01-01T09:00".into() }),
         Request::ChatInbox(ChatInbox { chat: chat.parse().unwrap() }),
@@ -224,7 +232,12 @@ async fn nothing_an_agent_can_ask_sends_anything() {
         let _ = m.ask(r.clone()).await;
         let sends: i64 = m.core.state().db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE json_extract(op, '$.type') = 'send'", [], |r| r.get(0))?)).unwrap();
         assert_eq!((sends, about().await), (0, json!("waiting")), "{}", r.name());
+        let chats = serde_json::to_value(m.core.state().chats.start(MINE).unwrap()).unwrap();
+        assert_eq!((&chats["outbox"], &chats["chats"][0]["unread"]), (&json!([]), &json!(true)), "{}", r.name());
     }
+    // They were asked, so it isn't for want of trying.
+    let waiting = serde_json::to_string(&requests::list(&m.core).unwrap()).unwrap();
+    assert!(["send", "react", "read"].iter().all(|act| waiting.contains(&format!(r#""act":"{act}""#))), "{waiting}");
 }
 
 #[tokio::test]

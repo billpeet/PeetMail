@@ -1,14 +1,15 @@
 // @vitest-environment happy-dom
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { AgentCard } from "../api";
+import type { AgentCard, AgentChatCard, AgentMailCard } from "../api";
 
 const fake = vi.hoisted(() => ({ cards: {} as Record<string, unknown>, calls: [] as unknown[][], fails: "", changed: () => {} }));
 vi.mock("#lib/api.js", () => ({
   onAgentRequests: async (cb: () => void) => ((fake.changed = cb), () => {}),
   onDraftsChanged: async () => () => {},
+  onChatsArrived: async () => () => {},
   requestsApi: {
-    waiting: async () => Object.values(fake.cards as Record<string, AgentCard>).map((c) => ({ id: c.id, to: c.to.map((r) => r.address), subject: c.subject })),
+    waiting: async () => Object.values(fake.cards as Record<string, AgentCard>).map((c) => (c.what === "mail" ? { what: c.what, id: c.id, to: c.to.map((r) => r.address), subject: c.subject } : { what: c.what, id: c.id, chat: c.chat, act: c.act, text: c.text ?? "" })),
     card: async (id: string) => structuredClone(fake.cards[id] ?? null),
     approve: async (id: string, token: string) => {
       if (fake.fails) throw fake.fails;
@@ -16,10 +17,17 @@ vi.mock("#lib/api.js", () => ({
       delete fake.cards[id];
       return { id: 1, sendAt: "", scheduled: false };
     },
+    approveInChat: async (id: string, token: string) => (fake.calls.push(["in chat", id, token]), delete fake.cards[id], fake.fails || null),
     decline: async (id: string) => (fake.calls.push(["decline", id]), void delete fake.cards[id]),
-    takeOver: async (id: string) => (fake.calls.push(["edit", id]), delete fake.cards[id], 7),
+    takeOver: async (id: string) => {
+      fake.calls.push(["edit", id]);
+      const { what } = fake.cards[id] as AgentCard;
+      delete fake.cards[id];
+      return what === "mail" ? 7 : null;
+    },
   },
 }));
+vi.mock("#lib/chat.js", async (original) => ({ ...(await original<object>()), chatApi: { open: async () => void fake.calls.push(["chat window"]) } }));
 vi.mock("#lib/mail.svelte.js", () => {
   const mail = { overlay: null as string | null, toasts: [] as string[], showToast: (t: { text: string }) => mail.toasts.push(t.text), agentSent: () => {}, openSavedDraft: async (id: number) => void fake.calls.push(["open", id]) };
   return { mail };
@@ -31,7 +39,9 @@ import { mail } from "../mail.svelte";
 import AgentRequest from "./AgentRequest.svelte";
 
 const person = (address: string, over = {}) => ({ address, neverWritten: false, added: false, ...over });
-const card = (id: string, over: Partial<AgentCard> = {}): AgentCard => ({ id, draft: 7, kind: "new", askedAt: "", account: "ana@x.com", shared: false, to: [person("sam@x.com")], cc: [], bcc: [], subject: "Lunch", text: "Tuesday?", hidden: false, unsure: false, files: [], remindAt: null, original: null, problem: null, token: `${id}1`, ...over });
+const card = (id: string, over: Partial<AgentMailCard> = {}): AgentMailCard => ({ what: "mail", id, draft: 7, kind: "new", askedAt: "", account: "ana@x.com", shared: false, to: [person("sam@x.com")], cc: [], bcc: [], subject: "Lunch", text: "Tuesday?", hidden: false, unsure: false, files: [], remindAt: null, original: null, problem: null, token: `${id}1`, ...over });
+const line = (text: string, over = {}) => ({ from: "Sam", mine: false, at: "2026-10-01T10:00:00Z", text, event: false, unread: false, ...over });
+const inChat = (id: string, over: Partial<AgentChatCard> = {}): AgentChatCard => ({ what: "chat", id, askedAt: "", act: "send", accountId: "whatsapp:1", account: "+61 400", chat: "The crew", group: true, people: [{ name: "Sam", address: null }, { name: "Lee", address: "lee@x.com" }], peopleCount: 4, neverWritten: false, text: "Friday\u200b", emoji: null, on: true, insteadOf: null, about: null, recent: [line("Tuesday?")], moreUnread: false, writtenSince: false, problem: null, token: `${id}1`, ...over });
 const box = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid=${id}]`)!;
 const text = () => document.body.textContent!.replace(/\s+/g, " ");
 const press = (key: string, over: KeyboardEventInit = {}) => {
@@ -56,6 +66,7 @@ beforeEach(() => {
   Object.assign(fake, { calls: [], fails: "" });
   Object.assign(mail, { overlay: null, toasts: [] });
 });
+const toasts = () => (mail as unknown as { toasts: string[] }).toasts;
 afterEach(async () => {
   if (shown) await unmount(shown);
   shown = null;
@@ -152,5 +163,54 @@ test("one that's withdrawn while you look at it goes, and says so", async () => 
   fake.changed();
   await settled();
   expect(mail.overlay).toBeNull();
-  expect((mail as unknown as { toasts: string[] }).toasts.at(-1)).toContain("isn't asking for that any more");
+  expect(toasts().at(-1)).toContain("isn't asking for that any more");
+});
+
+test("a chat's card shows who's in it and how it goes, and a new message is no reason to look again", async () => {
+  await show(inChat("a", { neverWritten: true, about: line("Tuesday or Friday?") }));
+  for (const said of ["send this message", "WhatsApp +61 400", "The crew", "haven't written in it before", "4 people", "Sam, Lee <lee@x.com> and 2 more", "zero-width space", "there's no Undo", "Tuesday or Friday?", "Tuesday?"]) expect(text()).toContain(said);
+  fake.cards.a = inChat("a", { neverWritten: true, about: line("Tuesday or Friday?"), recent: [line("Tuesday?"), line("Hello?")], writtenSince: true });
+  fake.changed();
+  await settled();
+  expect(text()).toContain("Hello?");
+  expect(text()).toContain("after the agent had read it");
+  press("Enter", { ctrlKey: true });
+  await settled();
+  expect(fake.calls).toEqual([["in chat", "a", "a1"]]);
+  expect(toasts()).toEqual(["Sending…"]);
+});
+
+test("a chat to be marked as read has to be seen as it is now", async () => {
+  await show(inChat("a", { act: "read", text: null }));
+  expect([box("request-edit"), box("request-send").textContent!.includes("Mark as read")]).toEqual([null, true]);
+  press("e");
+  fake.cards.a = inChat("a", { act: "read", text: null, recent: [line("Tuesday?"), line("Hello?", { unread: true })], token: "a2" });
+  fake.changed();
+  await settled();
+  press("Enter", { ctrlKey: true });
+  await settled();
+  expect(fake.calls).toEqual([]);
+  expect(text()).not.toContain("Hello?");
+  box("request-again").click();
+  flushSync();
+  expect(text()).toContain("Hello?");
+  press("Enter", { ctrlKey: true });
+  await settled();
+  expect(fake.calls).toEqual([["in chat", "a", "a2"]]);
+});
+
+test("it says what a reaction replaces, and why one didn't work", async () => {
+  await show(inChat("a", { act: "react", text: null, emoji: "👍", insteadOf: "😡", about: line("Tuesday?") }));
+  expect(text()).toContain("👍goes on this message, and your 😡 comes off");
+  fake.fails = "PeetMail isn't connected";
+  box("request-send").click();
+  await settled();
+  expect([mail.overlay, toasts()]).toEqual([null, ["That didn't work: PeetMail isn't connected"]]);
+});
+
+test("editing a chat message goes on in the chat window", async () => {
+  await show(inChat("a"));
+  press("e");
+  await settled();
+  expect(fake.calls).toEqual([["edit", "a"], ["chat window"]]);
 });
