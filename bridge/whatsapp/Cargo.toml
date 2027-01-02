@@ -29,7 +29,7 @@ log = "0.4"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
 # The tests' stand-in for WhatsApp is only in debug builds (fake.rs), but a dependency can't be.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 
 [dev-dependencies]
 tempfile = "3"
