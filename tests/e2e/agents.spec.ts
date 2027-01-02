@@ -19,6 +19,8 @@ test.describe("turned on", () => {
   test.use({ secondAccount: true, appEnv: { PEETMAIL_AGENTS: "mail:1,teams:1" } });
 
   test("an agent reads the mail and chats of a ticked account, and nobody notices", async ({ inbox: page, app, fake, pair }) => {
+    const w = await connected(app);
+    await closeWindow(w, app);
     pair.signInAs("b");
     await openSettings(page, "accounts");
     await page.getByTestId("account-add").click();
@@ -26,8 +28,6 @@ test.describe("turned on", () => {
     await page.keyboard.press("Escape");
     await waitForSyncIdle(page);
     await expect(row(page, "work-conv-contract")).toBeVisible({ timeout: 15_000 });
-    const w = await connected(app);
-    await closeWindow(w, app);
     await waitForQuiet(fake);
     const before = fake.state.requests.length;
 

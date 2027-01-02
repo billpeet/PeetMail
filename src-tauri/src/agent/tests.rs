@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use peetmail_cli::client::{self, Left};
-use peetmail_cli::{Ask, ChatRead, ChatSearch, Chats, Drafts, Mailbox, People, Search, Thread, PROTOCOL};
+use peetmail_cli::{ChatRead, ChatSearch, Chats, Drafts, Mailbox, People, Search, Thread};
 
 use super::*;
 use crate::chat::{AccountId, Chat, Message};
@@ -422,6 +422,7 @@ fn connect(p: &Running) -> std::io::BufReader<std::os::unix::net::UnixStream> {
 #[test]
 #[cfg(unix)]
 fn a_connection_can_ask_again_and_ends_when_its_turned_off() {
+    use peetmail_cli::{Ask, PROTOCOL};
     use std::io::{BufRead, Write};
     let p = Running::new("raw");
     p.m.tick_mine();
