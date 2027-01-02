@@ -284,12 +284,14 @@ impl Look {
         self.0[property as usize] == Some(true)
     }
 
-    /// Gone, with everything in it.
-    fn gone(&self) -> bool {
+    /// Gone, with everything in it. A table grows with what's in it whatever size it's given, and so
+    /// does a part of a line, unless it's made something else.
+    fn gone(&self, tag: &str) -> bool {
+        let sized = !["table", "tbody", "thead", "tr", "td", "th"].contains(&tag) && (!INLINE.contains(&tag) || self.0[P::Display as usize].is_some() || self.is(P::Position));
         let any = |of: &[Property]| of.iter().any(|p| self.is(*p));
         any(&[P::Display, P::Opacity, P::Filter, P::ClipPath, P::Transform, P::Indent, P::MarginLeft, P::MarginTop])
             || self.is(P::Position) && any(&[P::Left, P::Right, P::Top, P::Bottom, P::Clip])
-            || self.is(P::Overflow) && any(&[P::Height, P::MaxHeight, P::Width, P::MaxWidth])
+            || sized && self.is(P::Overflow) && any(&[P::Height, P::MaxHeight, P::Width, P::MaxWidth])
     }
 
     /// Not seen, though what's inside may be.
@@ -298,7 +300,7 @@ impl Look {
     }
 
     fn hides(&self) -> bool {
-        self.gone() || self.unseen()
+        self.gone("") || self.unseen()
     }
 
     /// Only what's passed on to what's inside.
@@ -350,7 +352,7 @@ fn said(property: &str, value: &str) -> Vec<(Property, Said)> {
         "filter" => one(P::Filter, when(true, value.contains("opacity(0)") || value.contains("opacity(0%)"))),
         "clip" => one(P::Clip, when(reset || value.starts_with("rect("), clipped_away(value))),
         "clip-path" => one(P::ClipPath, when(true, ["inset(100%", "inset(50%", "circle(0"].iter().any(|c| value.contains(c)))),
-        "transform" => one(P::Transform, when(true, value.contains("scale(0)") || value.contains("scale(0,") || value.contains("translate") && lengths(value).any(far_off))),
+        "transform" => one(P::Transform, when(true, ["scale(0)", "scale(0,", "scalex(0)", "scaley(0)"].iter().any(|s| value.contains(s)) || value.contains("translate") && lengths(value).any(far_off))),
         "position" => one(P::Position, when(reset || matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky"), matches!(value, "relative" | "absolute" | "fixed" | "sticky"))),
         "left" => length(P::Left, far_off),
         "right" => length(P::Right, far_off),
@@ -626,16 +628,20 @@ fn query(query: &str) -> Option<bool> {
     let parts: Vec<Option<bool>> = query
         .split(" and ")
         .map(|part| {
-            let part = part.trim().trim_start_matches("only ").replace("-device-width", "-width");
-            match part.as_str() {
+            let part = part.trim().trim_start_matches("only ");
+            match part {
                 "" | "all" | "screen" => return Some(true),
                 "print" | "speech" | "tty" | "tv" | "handheld" | "projection" => return Some(false),
                 _ => {}
             }
             let (name, value) = part.strip_prefix('(')?.strip_suffix(')')?.split_once(':')?;
             match (name.trim(), value.trim()) {
-                ("min-width", w) => pixels(w).map(|w| w <= 700.0),
-                ("max-width", w) => pixels(w).map(|w| w >= 1_000.0),
+                // A message is as wide as the reader: some 820 pixels at most, less in a smaller window. Up to 650 is for phones.
+                ("min-width", w) => pixels(w).and_then(|w| if w <= 600.0 { Some(true) } else if w > 820.0 { Some(false) } else { None }),
+                ("max-width", w) => pixels(w).and_then(|w| if w >= 820.0 { Some(true) } else if w <= 650.0 { Some(false) } else { None }),
+                // The whole screen's. A phone's isn't this one.
+                ("max-device-width", w) => pixels(w).filter(|w| *w < 1_000.0).map(|_| false),
+                ("min-device-width", w) => pixels(w).filter(|w| *w <= 1_000.0).map(|_| true),
                 // Somebody with a light screen sees what it hides.
                 ("prefers-color-scheme", "dark") => Some(false),
                 _ => None,
@@ -709,7 +715,13 @@ impl Page {
             let (own, own_important, depends) = Look::of(node.attribute("style"));
             unsure |= depends;
             let own = usual.then(own).then(important).then(own_important);
-            looks.push((around.then(own.passed_on()), own.gone()));
+            // `<font color size>` counts for less than any style.
+            let mut plain = Look::default();
+            if node.tag == "font" {
+                plain.0[P::Color as usize] = (!node.attribute("color").is_empty()).then_some(false);
+                plain.0[P::FontSize as usize] = (!node.attribute("size").is_empty()).then_some(false);
+            }
+            looks.push((around.then(plain).then(own.passed_on()), own.gone(&node.tag)));
         }
         (looks.into_iter().map(|(look, gone)| gone || look.unseen()).collect(), unsure || steps == 0)
     }
@@ -1314,6 +1326,8 @@ mod tests {
             "position:fixed;clip: rect(1px 1px 1px 1px)",
             "clip-path:inset(100%)",
             "transform:translateX(-9999px)",
+            "transform:scaleY(0)",
+            "display:inline-block;width:0;overflow:hidden",
             "position:relative;right:-9999px",
             "position:absolute;left:-100em",
             "margin:-9999px 0 0 0",
@@ -1342,8 +1356,8 @@ mod tests {
             "html > body table .x{display:none}",
             "tr > td > .x{display:none}",
             ".x{display:none} .w{color:red} span{display:inline}",
-            "@media (min-width:1px){.x{display:none}}",
-            "@media only screen and (max-width:5000px){.x{display:none}}",
+            "@media (min-width:600px){.x{display:none}}",
+            "@media only screen and (max-width:900px){.x{display:none}}",
         ] {
             let t = mail(&format!(r#"<style>{css}</style><table><tr><td>Hello <span class="w x">secret</span></td></tr></table>"#));
             assert_eq!(t, Text { text: "Hello".into(), hidden: true, ..Text::default() }, "{css}");
@@ -1365,6 +1379,9 @@ mod tests {
             "@media (min-height:1px){.x{display:none}}",
             "@media (width>=1px){.x{display:none}}",
             "@media not print{.x{display:none}}",
+            "@media (min-width:768px){.x{display:none!important}}",
+            "@media (max-width:700px){.x{display:none}}",
+            "@media (max-device-width:1024px){.x{display:none}}",
             "@media (prefers-color-scheme:light){.x{display:none}}",
             "@supports (display:grid){.x{display:none}}",
             ".x{display:var(--a)}",
@@ -1398,6 +1415,10 @@ mod tests {
             "<style>.x{display:none} p.x{display:block}</style><p class=x>Hello</p>",
             "<style>.x{display:block!important}</style><p class=x style='display:none'>Hello</p>",
             "<style>.y > p{display:none} td > .x{display:none}</style><div class=y><div><p class=x>Hello</p></div></div>",
+            "<style>@media (min-width:1000px){.x{display:none}} @media (max-width:480px){.x{display:none}}</style><p class=x>Hello</p>",
+            r#"<table><tr><td style="width:1px;height:1px;overflow:hidden">Hello</td></tr></table>"#,
+            r#"<span style="width:1px;overflow:hidden">Hello</span>"#,
+            r##"<div style="color:transparent;font-size:0"><font color="#333333" size="2">Hello</font></div>"##,
             r#"<p style="margin:0 0 -9999px;padding:0 0 9999px">Hello</p>"#,
             r#"<p style="left:-9999px;clip:rect(0,0,0,0);zoom:0;height:1;overflow:hidden">Hello</p>"#,
             r#"<p style="position:absolute;clip:rect(0px,300px,100px,0px)">Hello</p>"#,
