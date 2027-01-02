@@ -511,3 +511,98 @@ async fn every_step_of_the_last_thirty_days_is_there_to_undo() {
     m.db(|c| steps::forget_old(c));
     assert_eq!((m.count("agent_steps"), m.count("agent_step_parts")), (0, 0));
 }
+
+#[tokio::test]
+async fn a_step_isnt_undone_if_its_mail_was_moved_and_the_folder_it_went_to_has_gone() {
+    let m = Mail::new();
+    let step = m.step(Request::Move(Move { messages: m.these(&["m3"]).messages, to: m.place("folder", m.a).parse().unwrap() })).await;
+    m.yours("c2", Action::Trash);
+    m.db(|c| Ok(c.execute("DELETE FROM folders WHERE account_id = ?1 AND name = 'Travel'", [m.a])?));
+    let before = m.count("outbox");
+    assert_eq!((&m.undo(&step).await["undone"], m.where_is("m3"), m.count("outbox")), (&json!(0), "deleteditems:u".into(), before));
+}
+
+#[tokio::test]
+async fn what_an_agent_does_just_after_you_isnt_undone_with_yours() {
+    let m = Mail::new();
+    // Yours is done, and not yet noted for `z`, when the agent's comes.
+    let agents = triage::agents_so_far(m.core.state());
+    let yours = m.db(|c| crate::actions::apply_many(c, &[(m.a, "c2".into())], Action::Flag, None));
+    m.step(Request::Archive(m.these(&["m3"]))).await;
+    triage::push_undo(m.core.state(), agents, crate::actions::UndoGroup { label: "Flagged".into(), entries: yours, rules: vec![] });
+    triage::undo(&m.core).unwrap();
+    assert_eq!(m.where_is("m3"), "archive:u");
+}
+
+#[tokio::test]
+async fn a_conversation_is_one_also_if_its_label_and_its_move_were_of_different_messages() {
+    let m = Mail::new();
+    let label: i64 = m.place("label", m.a).split_once(':').unwrap().1.parse().unwrap();
+    // One is in Done without the label, and one in the inbox with it.
+    m.db(|c| {
+        c.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND role = 'archive') WHERE remote_id = 'm1'", [m.a])?;
+        Ok(c.execute("INSERT INTO message_labels (message_id, label) SELECT id, 'L' FROM messages WHERE remote_id = 'm2'", [])?)
+    });
+    triage::label(&m.core, &[(m.a, "c1".into())], label, true, true, None).unwrap();
+    assert_eq!((m.where_is("m1"), m.where_is("m2")), ("archive:l".into(), "archive:u:l".into()));
+    m.step(Request::Trash(m.these(&["m2"]))).await;
+    let before = m.now();
+    assert_eq!((triage::undo(&m.core).unwrap().unwrap().kept, m.now()), (1, before));
+}
+
+#[tokio::test]
+async fn a_rule_is_as_it_was_whichever_is_undone_first() {
+    let rule = |m: &Mail| m.db(|c| db::get_setting(c, "blocked_sender:spam@x.com"));
+    let two_in_junk = || {
+        let m = Mail::new();
+        m.db(|c| {
+            let junk = db::folder_by_role(c, m.a, db::JUNK_ROLE)?.unwrap().id;
+            put(c, m.a, junk, "m9", "junk2", "2026-10-09T10:00:00Z", true);
+            c.execute("UPDATE messages SET from_address = 'spam@x.com' WHERE remote_id IN ('m7', 'm9')", [])?;
+            db::set_setting(c, "blocked_sender:spam@x.com", r#"{"since":"2026-10-01T00:00:00.000Z"}"#)
+        });
+        m
+    };
+    let m = two_in_junk();
+    let before = (rule(&m), m.now());
+    let first = m.step(Request::Inbox(m.these(&["m7"]))).await;
+    let second = m.step(Request::Inbox(m.these(&["m9"]))).await;
+    // The rule is the second one's now, so that has to go back first.
+    let undone = m.undo(&first).await;
+    assert_eq!((&undone["undone"], &undone["leftAlone"], m.where_is("m7")), (&json!(0), &json!([m.id("m7")]), "inbox".into()));
+    for step in [&second, &first] {
+        assert_eq!(m.undo(step).await["undone"], 1);
+    }
+    assert_eq!((rule(&m), m.now()), before);
+    // Both in one step.
+    let m = two_in_junk();
+    let step = m.step(Request::Inbox(m.these(&["m7", "m9"]))).await;
+    assert_eq!(m.undo(&step).await["undone"], 2);
+    assert_eq!((rule(&m), m.now()), before);
+}
+
+#[tokio::test]
+async fn old_mail_an_agent_changed_stays_here_as_long_as_that_can_be_undone() {
+    let m = Mail::new();
+    let here = || m.db(|c| Ok(c.query_row("SELECT group_concat(remote_id, ' ') FROM (SELECT remote_id FROM messages WHERE remote_id IN ('m3', 'm5') ORDER BY 1)", [], |r| r.get::<_, Option<String>>(0))?)).unwrap_or_default();
+    // m3 is here for a search only, and the mail window has passed both.
+    let clean_up = |m: &Mail| {
+        m.db(|c| {
+            c.execute("INSERT INTO search_cache (message_id, added) SELECT id, 1 FROM messages WHERE remote_id IN ('m3', 'm5')", [])?;
+            db::clear_search_cache(c)?;
+            for folder in ["archive", "deleteditems", "inbox"] {
+                let id = db::folder_by_role(c, m.a, folder)?.unwrap().id;
+                db::prune_older_than(c, id, "2027-01-01T00:00:00Z")?;
+            }
+            Ok(())
+        })
+    };
+    let step = m.step(Request::Trash(m.these(&["m3"]))).await;
+    m.db(|c| Ok(c.execute("DELETE FROM outbox", [])?));
+    clean_up(&m);
+    assert_eq!(here(), "m3");
+    assert_eq!((&m.undo(&step).await["undone"], m.where_is("m3")), (&json!(1), "inbox:u".into()));
+    m.db(|c| Ok(c.execute("DELETE FROM outbox", [])?));
+    clean_up(&m);
+    assert_eq!(here(), "");
+}

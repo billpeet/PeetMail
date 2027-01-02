@@ -495,7 +495,7 @@ mod tests {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             // Written in Outlook, opened here, and changed after the last save.
             let doc = DraftDoc { subject: "Plan".into(), body: "old".into(), imported: true, conversation_id: Some("c1".into()), ..Default::default() };
-            let id = drafts::apply_remote(c, a, "R1", "v1", &Default::default(), &doc)?.unwrap();
+            let id = drafts::apply_remote(c, a, None, "R1", "v1", &Default::default(), &doc)?.unwrap();
             let going = Draft { kind: DraftKind::New, to: vec!["p@x.com".into(), "s@x.com".into()], subject: "Plan B".into(), body: "new".into(), draft_id: Some(id), ..Default::default() };
             assert_eq!(keep_as_draft(c, a, None, &going)?, id);
             let row = drafts::get(c, id)?.unwrap();

@@ -213,7 +213,7 @@ pub fn undo(core: &Core, access: &Access, step: &ids::Step) -> Answered {
     }
     if undone.kept > 0 {
         out["leftAlone"] = kept.into();
-        out["note"] = format!("{} changed since, so that wasn't undone.", if undone.kept == 1 { "1 of them has".into() } else { format!("{} of them have", undone.kept) }).into();
+        out["note"] = format!("{} changed since, or can't be found in PeetMail any more, so that wasn't undone.", if undone.kept == 1 { "1 of them has".into() } else { format!("{} of them have", undone.kept) }).into();
     }
     Ok(out)
 }

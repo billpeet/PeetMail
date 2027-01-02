@@ -967,15 +967,24 @@ pub fn finish_removals(
     Ok(n > 0)
 }
 
+/// Whether a message (`m`: its table's name in the query) is in a conversation an agent changed
+/// and that can still be undone (agent/steps.rs), as SQL.
+pub fn kept_for_undo(m: &str) -> String {
+    format!(
+        "({m}.account_id, {m}.conversation_id) IN (SELECT p.account_id, json_extract(p.part, '$.mail.conversation') FROM agent_step_parts p JOIN agent_steps s ON s.id = p.step_id
+           WHERE s.undone_at IS NULL AND p.account_id IS NOT NULL AND json_extract(p.part, '$.mail.conversation') IS NOT NULL)"
+    )
+}
+
 /// Drops cached messages older than the configured window. Not ones an open server search
-/// found (see `search_cache`), in a conversation with a "no reply" reminder, or with something on its way to the server: if that fails, the
+/// found (see `search_cache`), in a conversation with a "no reply" reminder or that an agent changed, or with something on its way to the server: if that fails, the
 /// message has to be put back.
 pub fn prune_older_than(conn: &Connection, folder_id: i64, cutoff_iso: &str) -> Result<usize> {
     Ok(conn.execute(
-        "DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache)
+        &format!("DELETE FROM messages WHERE folder_id = ?1 AND received_at < ?2 AND id NOT IN (SELECT message_id FROM search_cache) AND NOT {}
            AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)
            AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.account_id = messages.account_id AND o.remote_id = messages.remote_id
-                             AND o.status IN ('pending', 'inflight'))",
+                             AND o.status IN ('pending', 'inflight'))", kept_for_undo("messages")),
         params![folder_id, cutoff_iso],
     )?)
 }
@@ -1054,12 +1063,12 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
 }
 
 /// Ends a server search: what it added leaves the cache again (snoozed mail and mail with a
-/// "no reply" reminder stay: those need it) and the rest goes back to normal pruning. Returns how many messages went.
+/// "no reply" reminder or an agent's step to undo stay: those need it) and the rest goes back to normal pruning. Returns how many messages went.
 pub fn clear_search_cache(conn: &Connection) -> Result<usize> {
     let n = conn.execute(
-        "DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1)
+        &format!("DELETE FROM messages WHERE id IN (SELECT message_id FROM search_cache WHERE added = 1) AND NOT {}
            AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'snoozed')
-           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)",
+           AND NOT EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = messages.account_id AND fu.conversation_id = messages.conversation_id)", kept_for_undo("messages")),
         [],
     )?;
     conn.execute("DELETE FROM search_cache", [])?;

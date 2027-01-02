@@ -932,13 +932,14 @@ async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
     state.db.with(|c| {
         let mut busy = outbox::busy_remote_ids(c, account_id)?;
         busy.extend(state.settled.since(account_id, asked));
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT m.remote_id FROM messages m JOIN folders f ON f.id = m.folder_id
              WHERE m.account_id = ?1 AND f.role IN ('inbox', 'sentitems', 'archive', 'deleteditems', 'junkemail')
                AND m.id NOT IN (SELECT message_id FROM search_cache)
-               -- Older than the listing goes: kept for its \"no reply\" reminder, not unlisted.
-               AND NOT (m.received_at < ?2 AND EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = m.account_id AND fu.conversation_id = m.conversation_id))",
-        )?;
+               -- Older than the listing goes: kept for its \"no reply\" reminder or to undo what an agent did, not unlisted.
+               AND NOT (m.received_at < ?2 AND (EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = m.account_id AND fu.conversation_id = m.conversation_id) OR {}))",
+            db::kept_for_undo("m"),
+        ))?;
         let oldest = chrono::DateTime::from_timestamp(after, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let local: Vec<String> = stmt.query_map(rusqlite::params![account_id, oldest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for id in local.iter().filter(|id| !seen_set.contains(*id) && !busy.contains(*id)) {

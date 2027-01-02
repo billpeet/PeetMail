@@ -248,12 +248,22 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     for (key, value) in [("chat", chat_id(&account, &id).into()), ("title", title.into()), ("earlier", earlier.into()), ("later", later.into()), ("messages", shown.into())] {
         out.insert(key.into(), value);
     }
-    // Only to somebody who has read up to there.
+    let mut notes = Vec::new();
+    // Only to somebody who has read up to there. The list of chats can be ahead of the messages.
     if !later && r.only.is_none() && r.before.is_none() {
-        out.insert("last".into(), last.into());
+        let time = |last: &str| last.split('/').next().and_then(chat::millis);
+        let newest = messages.last().and_then(|m| chat::millis(&m.created_at));
+        if last.as_deref().and_then(time) <= newest {
+            out.insert("last".into(), last.into());
+        } else {
+            notes.push("There's a newer message that isn't on this PC yet: `chats` shows how it starts.");
+        }
     }
     if elsewhere {
-        out.insert("note".into(), "There may be older messages that aren't on this PC. Opening the chat in PeetMail can fetch them.".into());
+        notes.push("There may be older messages that aren't on this PC. Opening the chat in PeetMail can fetch them.");
+    }
+    if !notes.is_empty() {
+        out.insert("note".into(), notes.join(" ").into());
     }
     Ok(out.into())
 }

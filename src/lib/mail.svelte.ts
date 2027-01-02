@@ -2134,7 +2134,14 @@ class MailStore {
   /** The open draft was discarded by an agent, or in Outlook or Gmail. It closes, or it would look
    * as if it's still there. With something of yours in it, it stays and is saved anew. */
   #closeGone() {
-    if (this.#untouched) this.#composer = null;
+    const c = this.#composer;
+    if (!c || this.#sending === c) return;
+    if (this.#untouched) {
+      this.#composer = null;
+      return;
+    }
+    c.draftId = null;
+    lastSaved.delete(c);
   }
 
   /** The open draft was changed by an agent, or in Outlook or Gmail. While it's untouched, it shows

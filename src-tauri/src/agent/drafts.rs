@@ -34,6 +34,8 @@ pub struct Before {
     doc: DraftDoc,
     /// Its version.
     seq: i64,
+    /// What it answers, if it was started in Gmail, whether or not its copy is there just now.
+    meta: RemoteMeta,
     /// Discarded: the server's copy, and the op that deletes it there.
     remote: Option<Remote>,
 }
@@ -48,7 +50,6 @@ impl Before {
 struct Remote {
     id: String,
     version: Option<String>,
-    meta: RemoteMeta,
     op: i64,
 }
 
@@ -207,7 +208,7 @@ pub fn edit(core: &Core, access: &Access, r: &DraftEdit) -> Answered {
         }
         compose::save_in(tx, Some(old.id), old.account_id, &doc)?;
         let row = saved(tx, old.id)?;
-        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, remote: None })), after: Some(Box::new(row.doc)) };
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, meta: old.meta, remote: None })), after: Some(Box::new(row.doc)) };
         let made = steps::record(tx, "Changed a draft", &[(steps::Whose::Mail(old.account_id), part)])?;
         Ok((made, super::mail::one_draft(tx, access, old.id)?))
     })?;
@@ -223,8 +224,8 @@ pub fn delete(core: &Core, access: &Access, r: &DraftDelete) -> Answered {
         // Its files stay, for undo.
         let gone = drafts::delete(tx, old.id, true)?;
         let op = gone.map(|(account, remote)| outbox::enqueue(tx, account, Some(&remote), &Op::DeleteDraft, std::time::Duration::ZERO)).transpose()?;
-        let remote = old.remote_id.zip(op).map(|(id, op)| Remote { id, version: old.remote_version, meta: old.meta, op });
-        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, remote })), after: None };
+        let remote = old.remote_id.zip(op).map(|(id, op)| Remote { id, version: old.remote_version, op });
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, meta: old.meta, remote })), after: None };
         Ok(steps::record(tx, "Discarded a draft", &[(steps::Whose::Mail(old.account_id), part)])?)
     })?;
     done(core, access, &made, None)
@@ -258,16 +259,21 @@ fn done(core: &Core, access: &Access, made: &steps::Made, draft: Option<Value>) 
 /// Whether two would send the same message. What PeetMail keeps beside it can change by itself.
 fn same(a: &DraftDoc, b: &DraftDoc) -> bool {
     let files = |d: &DraftDoc| d.attachments.iter().map(|f| f.id).collect::<Vec<_>>();
+    // Without HTML (from before there was any), the plain text is the message.
+    let text = |d: &DraftDoc| if d.html.is_empty() { d.body.clone() } else { String::new() };
     (a.kind, a.reference_message_id, &a.dropped_attachments) == (b.kind, b.reference_message_id, &b.dropped_attachments)
         && (&a.to, &a.cc, &a.bcc, &a.subject, &a.html, &a.remind_at) == (&b.to, &b.cc, &b.bcc, &b.subject, &b.html, &b.remind_at)
         && files(a) == files(b)
+        && text(a) == text(b)
 }
 
 /// Whether a draft is still as a step left it, in the account it was in then, and neither open nor
-/// on its way.
-pub fn as_left(state: &AppState, tx: &Connection, account: i64, id: i64, after: Option<&DraftDoc>) -> Result<bool> {
+/// on its way. One that was new goes, so nothing may have been added to it in Outlook.
+pub fn as_left(state: &AppState, tx: &Connection, account: i64, id: i64, before: Option<&Before>, after: Option<&DraftDoc>) -> Result<bool> {
     Ok(match (drafts::get(tx, id)?, after) {
-        (Some(now), Some(after)) => now.account_id == account && !now.hidden && !is_open(state, id) && same(&now.doc, after),
+        (Some(now), Some(after)) => {
+            now.account_id == account && !now.hidden && !is_open(state, id) && same(&now.doc, after) && (before.is_some() || comes_back(tx, &now)?)
+        }
         // Discarded, and nobody has brought it back.
         (None, None) => true,
         _ => false,
@@ -293,8 +299,8 @@ pub fn undo(tx: &Connection, account: i64, id: i64, before: Option<&Before>) -> 
                 _ => None,
             };
             // A new one still belongs to the conversation it answers. Its attachments there are others.
-            let meta = before.remote.as_ref().map(|r| if kept.is_some() { r.meta.clone() } else { RemoteMeta { files: None, ..r.meta.clone() } });
-            drafts::put_back(tx, id, account, before.seq, &before.doc, kept, meta.as_ref())?;
+            let meta = RemoteMeta { files: before.meta.files.clone().filter(|_| kept.is_some()), ..before.meta.clone() };
+            drafts::put_back(tx, id, account, before.seq, &before.doc, kept, &meta)?;
             outbox::enqueue_push_draft(tx, account, id)?;
         }
     }

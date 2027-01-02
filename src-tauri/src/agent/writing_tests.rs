@@ -226,6 +226,11 @@ async fn a_reply_started_in_gmail_still_answers_its_conversation_once_its_back()
     m.undo(got["step"].as_str().unwrap()).await;
     let now = m.db(|c| drafts::get(c, id)).unwrap();
     assert_eq!((now.remote_id, now.meta.thread_id.as_deref(), now.meta.in_reply_to.as_deref()), (None, Some("t1"), Some("<a@x.com>")));
+    // The same again, before its new copy is there.
+    let draft = m.ask(Request::Drafts(Drafts::default())).await.unwrap()["drafts"][0].clone();
+    let got = m.ask(delete(&draft)).await.unwrap();
+    m.undo(got["step"].as_str().unwrap()).await;
+    assert_eq!(m.db(|c| drafts::get(c, id)).unwrap().meta, now.meta);
 }
 
 #[tokio::test]
@@ -295,6 +300,44 @@ async fn files_of_a_draft_go_with_the_step_that_kept_them() {
     m.db(|c| Ok(c.execute("UPDATE agent_steps SET at = '2020-01-01T00:00:00.000Z'", [])?));
     m.db(|c| steps::forget_old(c));
     assert!(!there());
+}
+
+#[tokio::test]
+async fn a_draft_with_something_attached_in_outlook_isnt_undone_away() {
+    let m = Mail::new();
+    m.db(|c| Access::tick_mail(c, m.b, true));
+    let (step, _) = m.wrote(Request::DraftNew(DraftNew { account: format!("mail:{}", m.b).parse().unwrap(), to: vec![], cc: vec![], bcc: vec![], subject: "Plan".into(), text: "One".into() })).await;
+    m.db(|c| Ok(c.execute("UPDATE drafts SET remote_id = 'r1', dirty = 0, remote_meta = ?1", [json!({ "files": { "ids": [], "others": ["a1"] } }).to_string()])?));
+    assert_eq!((&m.undo(&step).await["undone"], m.drafts().len()), (&json!(0), 1));
+}
+
+#[tokio::test]
+async fn a_file_two_drafts_have_stays_until_neither_does() {
+    let m = Mail::new();
+    let file = m.db(|c| draft_files::add(c, "plan.pdf", "application/pdf", b"%PDF"));
+    let (id, draft) = on_the_server(&m, m.a, DraftDoc { attachments: vec![file.clone()], ..DraftDoc::default() }, json!({})).await;
+    let doc = m.drafts().pop().unwrap().1;
+    let got = m.ask(delete(&draft)).await.unwrap();
+    // What you'd typed is saved a moment later, as another draft. Then the first comes back.
+    let yours = ops::compose::save_draft(&m.core, Some(id), m.a, doc, None).unwrap();
+    m.undo(got["step"].as_str().unwrap()).await;
+    m.db(|c| Ok(c.execute("DELETE FROM agent_steps", [])?));
+    let there = || m.db(|c| draft_files::data(c, file.id)).is_some();
+    assert_ne!(yours, id);
+    ops::compose::delete_draft(&m.core, id, false, None).unwrap();
+    assert!(there());
+    ops::compose::delete_draft(&m.core, yours, false, None).unwrap();
+    assert!(!there());
+}
+
+#[tokio::test]
+async fn a_plain_text_draft_changed_since_is_left_alone() {
+    let m = Mail::new();
+    let (id, draft) = on_the_server(&m, m.a, DraftDoc { body: "One".into(), ..DraftDoc::default() }, json!({})).await;
+    let (step, _) = m.wrote(Request::DraftEdit(DraftEdit { subject: Some("Plan".into()), ..edit(&draft) })).await;
+    let doc = m.drafts().pop().unwrap().1;
+    ops::compose::save_draft(&m.core, Some(id), m.a, DraftDoc { body: "One, and more".into(), ..doc }, None).unwrap();
+    assert_eq!((&m.undo(&step).await["undone"], m.drafts()[0].1.body.as_str()), (&json!(0), "One, and more"));
 }
 
 // ---------- chats ----------
@@ -393,8 +436,14 @@ async fn nothing_passes_unseen_in_a_chat() {
     // In the same second, which is as far as WhatsApp tells them apart.
     write(&m, "2", "2026-12-05T09:00:00Z");
     assert_eq!(m.ask(done(&last)).await.unwrap_err().code, Code::Changed);
-    let now = m.ask(Request::Chats(Chats::default())).await.unwrap()["chats"][0]["last"].as_str().unwrap().to_string();
-    m.step(done(&now)).await;
+    let last = || async { m.ask(Request::Chats(Chats::default())).await.unwrap()["chats"][0]["last"].as_str().unwrap().to_string() };
+    // The list can have a message before the chat does.
+    let seen = last().await;
+    let mut chat = m.core.state().chats.chat(ACCT, "19:crew").unwrap().unwrap();
+    chat.preview = "And bring the contract".into();
+    m.core.state().chats.save_list(ACCT, &[chat], &[], 0).unwrap();
+    assert_eq!(m.ask(done(&seen)).await.unwrap_err().code, Code::Changed);
+    m.step(done(&last().await)).await;
 }
 
 #[tokio::test]

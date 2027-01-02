@@ -612,6 +612,8 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             if given_up {
                 delete_leftover(c, row.account_id, handoff.as_ref().filter(|h| !h.hands_off()))?;
             }
+            // A send's files, once it has gone.
+            let mut done_with: Vec<i64> = Vec::new();
             if let (Op::Send(d), true) = (&row.op, finished) {
                 // Failed for good: back in Drafts, files and all, to fix and send again.
                 let back_to_drafts = result.is_err() && d.draft_id.map(|id| crate::drafts::get(c, id)).transpose()?.flatten().is_some();
@@ -623,9 +625,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     restore_draft(c, d.draft_id.unwrap_or_default())?;
                     drafts_touched = true;
                 } else {
-                    // A send's files are done with once it has gone.
-                    let ids: Vec<i64> = d.attachments.iter().map(|f| f.id).collect();
-                    crate::draft_files::remove(c, &ids)?;
+                    done_with = d.attachments.iter().map(|f| f.id).collect();
                     if let Some(id) = d.draft_id {
                         crate::drafts::delete(c, id, true)?;
                     }
@@ -696,6 +696,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     )?;
                 }
             }
+            crate::draft_files::purge_these(c, &done_with)?;
             tx.commit()?;
             Ok(())
         })?;

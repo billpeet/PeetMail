@@ -198,7 +198,7 @@ pub fn undo_in(state: &AppState, tx: &Connection, moved: &mut Moved, step: i64) 
     for (whose, part, _) in &parts {
         let as_left = match (part, whose) {
             (Part::Mail { undo, .. }, _) => actions::as_left(tx, undo)?.is_some(),
-            (Part::Draft { id, after, .. }, Whose::Mail(account)) => drafts::as_left(state, tx, *account, *id, after.as_deref())?,
+            (Part::Draft { id, before, after }, Whose::Mail(account)) => drafts::as_left(state, tx, *account, *id, before.as_deref(), after.as_deref())?,
             (Part::Chat { acct, chat, after, .. }, _) => state.chats.away(acct, chat)?.as_ref() == Some(after),
             _ => false,
         };
@@ -214,7 +214,11 @@ pub fn undo_in(state: &AppState, tx: &Connection, moved: &mut Moved, step: i64) 
             continue;
         }
         match (part, whose) {
-            (Part::Mail { undo, .. }, _) => drop(actions::undo_unless_changed(tx, undo)?),
+            (Part::Mail { undo, .. }, _) => {
+                if !actions::undo_unless_changed(tx, undo)? {
+                    out.kept_ones.push(one);
+                }
+            }
             (Part::Draft { id, before, .. }, Whose::Mail(account)) => drafts::undo(tx, *account, *id, before.as_deref())?,
             (Part::Chat { acct, chat, before, after }, Whose::Chat(account)) => {
                 if state.chats.set_away(acct, chat, after, before)? {

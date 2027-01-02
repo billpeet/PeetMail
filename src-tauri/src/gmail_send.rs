@@ -8,6 +8,7 @@ use base64::Engine;
 use reqwest::Method;
 use serde_json::{json, Value};
 
+use crate::drafts::{self, RemoteMeta};
 use crate::error::{AppError, Result};
 use crate::gmail::{self, base};
 use crate::outbox::{Draft, DraftKind};
@@ -299,6 +300,11 @@ pub fn draft_parts(state: &AppState, content: &pictures::Content) -> Result<(Vec
     Ok((shown, files))
 }
 
+/// What a draft started in Gmail answers.
+fn own_threading(c: &rusqlite::Connection, draft: i64) -> Result<RemoteMeta> {
+    Ok(drafts::get(c, draft)?.filter(|r| r.doc.imported).map(|r| r.meta).unwrap_or_default())
+}
+
 /// Sends a draft from a Gmail account. `reply_to` is the original's Gmail id for replies
 /// and forwards.
 pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: &Draft) -> Result<Value> {
@@ -333,15 +339,20 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
     let subject = subject_for(d.kind, &d.subject, original.as_ref().map(|o| o.subject.as_str()).unwrap_or(""));
     let (text, html) = compose_bodies(d.kind, &d.body, content.html, original.as_ref());
     let threading = original.as_ref().filter(|_| d.kind != DraftKind::Forward);
-    let in_reply_to = threading.and_then(|o| o.message_id.clone());
+    // A reply started in Gmail whose copy there has gone: what it answers is noted with the draft.
+    let own = match d.draft_id {
+        Some(id) if original.is_none() => state.db.with(|c| own_threading(c, id))?,
+        _ => RemoteMeta::default(),
+    };
+    let in_reply_to = threading.and_then(|o| o.message_id.clone()).or(own.in_reply_to);
     let references = threading.and_then(|o| match (&o.references, &o.message_id) {
         (Some(r), Some(id)) => Some(format!("{r} {id}")),
         (None, Some(id)) => Some(id.clone()),
         _ => None,
-    });
+    }).or(own.references);
     let raw = build(&Outgoing { from, to: &to, cc: &d.cc, bcc: &d.bcc, subject: &subject, text, html, in_reply_to, references, inline, attachments });
     // Replies stay in the original's Gmail thread; forwards start a new one, like Gmail does.
-    let thread_id = threading.and_then(|o| o.thread_id.clone());
+    let thread_id = threading.and_then(|o| o.thread_id.clone()).or(own.thread_id);
 
     if raw.len() <= JSON_LIMIT {
         let mut body = json!({ "raw": URL_SAFE_NO_PAD.encode(raw.as_bytes()) });
@@ -474,5 +485,20 @@ mod tests {
         assert!(body.contains(&STANDARD.encode("<p>Yes</p>")));
         assert!(!raw.contains("\n\n") || raw.matches("\r\n\r\n").count() > 0);
         assert!(raw.lines().all(|l| l.len() <= 998));
+    }
+
+    #[test]
+    fn a_reply_started_in_gmail_is_sent_in_its_conversation_without_its_copy_there() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
+            let meta = RemoteMeta { thread_id: Some("t1".into()), in_reply_to: Some("<a@x.com>".into()), ..RemoteMeta::default() };
+            for (id, imported, has) in [(1, true, Some("t1".to_string())), (2, false, None)] {
+                drafts::put_back(c, id, a, 1, &drafts::DraftDoc { imported, ..Default::default() }, None, &meta)?;
+                assert_eq!(own_threading(c, id)?.thread_id, has);
+            }
+            Ok(())
+        })
+        .unwrap();
     }
 }

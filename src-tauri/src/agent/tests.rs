@@ -471,7 +471,9 @@ async fn a_chat_that_isnt_all_here_says_so() {
     let m = in_memory();
     m.tick_mine();
     let read = || m.ask(Request::Chat(ChatRead { chat: format!("teams:{}/19:apples@thread.v2", m.mine).parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }));
-    assert!(read().await.unwrap().get("note").is_none());
+    // The list has a message of 10:00, and the last one here is from 9. Nobody can say they saw it.
+    let got = read().await.unwrap();
+    assert!(got.get("last").is_none() && got["note"].as_str().unwrap().starts_with("There's a newer message") && !got["note"].as_str().unwrap().contains("older"), "{got}");
     m.core.state().chats.replace(MINE, "19:apples@thread.v2", &[], None, false).unwrap();
     let got = read().await.unwrap();
     assert!(got["messages"] == json!([]) && got["note"].as_str().unwrap().contains("aren't on this PC"), "{got}");

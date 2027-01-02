@@ -548,6 +548,10 @@ it("a reply that's discarded elsewhere closes, unless you're in it or it has som
   expect(await left(false, "")).toEqual([null, null]);
   expect([saved, deleted.includes(7)]).toEqual([[], false]);
   expect(await left(true, "")).toEqual(["as it was", "as it was"]);
+  // The draft it was saved as has gone, so closing it saves another, also with nothing typed since.
+  saved.length = 0;
+  mail.composer = null;
+  await vi.waitFor(() => expect(saved.length).toBe(1));
   expect(await left(false, "and more")).toEqual(["and more", "and more"]);
   // A list from before it was first saved doesn't have it either, and it hasn't gone.
   mail.composer = null;

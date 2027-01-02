@@ -70,6 +70,9 @@ pub struct UndoEntry {
     /// Rules that start later now, as mail they had moved came back to the inbox.
     #[serde(default)]
     pub rules: Vec<screen::Change>,
+    /// The conversation it was done to (`note_after`).
+    #[serde(default)]
+    pub conversation: Option<String>,
 }
 
 /// How an action left the messages it touched, in the order of `UndoEntry::before`, and the
@@ -114,6 +117,11 @@ pub fn note_after(tx: &Connection, entries: &mut [UndoEntry]) -> Result<()> {
             None => None,
         };
         e.after = Some(After { messages, snoozed_until });
+        e.conversation = match (e.before.first().map(|m| &m.remote_id).or(e.ops.first().map(|o| &o.1)), &e.snooze, &e.followup) {
+            (Some(remote_id), ..) => tx.query_row("SELECT conversation_id FROM messages WHERE account_id = ?1 AND remote_id = ?2", params![e.account_id, remote_id], |r| r.get(0)).optional()?,
+            (None, Some((conversation, _)), _) => Some(conversation.clone()),
+            (None, None, change) => change.as_ref().map(|c| c.conversation_id.clone()),
+        };
     }
     Ok(())
 }
@@ -599,38 +607,39 @@ pub fn undo_group(conn: &mut Connection, group: &UndoGroup) -> Result<()> {
 /// have been at it. Returns how many conversations were left alone for that.
 pub fn undo_group_unless_changed(conn: &mut Connection, group: &UndoGroup) -> Result<usize> {
     let tx = conn.transaction()?;
+    // A label and the move that came with it are two entries, and one conversation.
+    let of = |entry: &UndoEntry| (entry.account_id, entry.conversation.clone());
     let mut changed = HashSet::new();
-    let mut kept = 0;
     for entry in &group.entries {
         if as_left(&tx, entry)?.is_none() {
-            // A label and the move that came with it are two entries, and one conversation.
-            let messages: Vec<_> = messages_of(entry).collect();
-            kept += usize::from(!messages.iter().any(|m| changed.contains(m)));
-            changed.extend(messages);
+            changed.insert(of(entry));
         }
     }
     for entry in group.entries.iter().rev() {
         // All of a conversation goes back, or nothing of it.
-        if !messages_of(entry).any(|m| changed.contains(&m)) {
-            undo_unless_changed(&tx, entry)?;
+        if !changed.contains(&of(entry)) && !undo_unless_changed(&tx, entry)? {
+            changed.insert(of(entry));
         }
     }
     for change in &group.rules {
         screen::undo(&tx, change)?;
     }
     tx.commit()?;
-    Ok(kept)
-}
-
-/// The messages an action touched.
-fn messages_of(entry: &UndoEntry) -> impl Iterator<Item = (i64, &str)> {
-    entry.before.iter().map(|m| m.remote_id.as_str()).chain(entry.ops.iter().map(|o| o.1.as_str())).map(|m| (entry.account_id, m))
+    Ok(changed.len())
 }
 
 /// Reverses an action if everything it changed is still as it left it. Anything else about the
 /// messages stays as it is now: a flag put on since, say. False: it was left alone.
 pub fn undo_unless_changed(tx: &Connection, entry: &UndoEntry) -> Result<bool> {
     let Some(back) = as_left(tx, entry)? else { return Ok(false) };
+    // Another of theirs came back to the inbox after this, which is what the rule says now. That
+    // has to be undone first, or the rule would end up as neither found it. (Not in `as_left`: one
+    // step can have both, and undoes the later one first.)
+    for change in &entry.rules {
+        if !screen::is_as_left(tx, change)? {
+            return Ok(false);
+        }
+    }
     undo_in(tx, &back)?;
     Ok(true)
 }
@@ -642,9 +651,7 @@ pub fn as_left(tx: &Connection, entry: &UndoEntry) -> Result<Option<UndoEntry>> 
     for (before, after) in back.before.iter_mut().zip(&after.messages) {
         // Gone from here: somebody deleted it or put it where PeetMail doesn't look.
         let Some(now) = db::message_state(tx, entry.account_id, &before.remote_id)? else { return Ok(None) };
-        // Its folder can have gone as well. Then nobody moved it.
-        let moved = now.folder_id != after.folder_id && db::folder_by_id(tx, entry.account_id, after.folder_id)?.is_some();
-        if (before.folder_id != after.folder_id && moved)
+        if (before.folder_id != after.folder_id && now.folder_id != after.folder_id)
             || (before.is_read != after.is_read && now.is_read != after.is_read)
             || (before.is_flagged != after.is_flagged && now.is_flagged != after.is_flagged)
         {

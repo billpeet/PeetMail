@@ -14,6 +14,7 @@ use std::sync::{Mutex, OnceLock};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::model::{millis, Chat, Message, Outgoing, Reaction};
 use super::names;
@@ -353,13 +354,17 @@ fn put_away(c: &Connection, acct: &str, id: &str, done: bool, wake_at: Option<i6
     Ok(())
 }
 
-/// When the last message came, and how many came at that time: WhatsApp's are only told apart to
-/// the second.
+/// When the last message came, how many came at that time (WhatsApp's are only told apart to the
+/// second), and a digest of what the list shows of it, which can be ahead of the messages.
 fn last(c: &Connection, acct: &str, id: &str) -> Result<Option<String>> {
-    let at: Option<i64> = c.prepare_cached(&format!("SELECT {LAST_SEEN} FROM chats WHERE acct = ?1 AND id = ?2"))?.query_row(params![acct, id], |r| r.get(0)).optional()?;
-    let Some(at) = at else { return Ok(None) };
+    let found: Option<(i64, String)> = c
+        .prepare_cached(&format!("SELECT {LAST_SEEN}, COALESCE(json_extract(json, '$.preview'), '') FROM chats WHERE acct = ?1 AND id = ?2"))?
+        .query_row(params![acct, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((at, preview)) = found else { return Ok(None) };
+    let digest: String = Sha256::digest(preview).iter().take(3).map(|b| format!("{b:02x}")).collect();
     let n: i64 = c.prepare_cached("SELECT COUNT(*) FROM messages WHERE acct = ?1 AND chat_id = ?2 AND at = ?3")?.query_row(params![acct, id, at], |r| r.get(0))?;
-    Ok(chrono::DateTime::from_timestamp_millis(at).map(|t| format!("{}/{n}", t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))))
+    Ok(chrono::DateTime::from_timestamp_millis(at).map(|t| format!("{}/{n}-{digest}", t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))))
 }
 
 /// The last message seen in a chat (`?1` account, `?2` chat). Opening a chat can show one

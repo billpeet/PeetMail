@@ -94,9 +94,14 @@ fn change(conn: &Connection, key: String, after: Option<String>) -> Result<Chang
     Ok(Change { key, before, after })
 }
 
+/// Whether a rule is still as a change left it.
+pub fn is_as_left(conn: &Connection, c: &Change) -> Result<bool> {
+    Ok(db::get_setting(conn, &c.key)? == c.after)
+}
+
 /// Puts a rule back as it was, unless it has been changed again since.
 pub fn undo(conn: &Connection, c: &Change) -> Result<()> {
-    if db::get_setting(conn, &c.key)? == c.after {
+    if is_as_left(conn, c)? {
         change(conn, c.key.clone(), c.before.clone())?;
     }
     Ok(())
