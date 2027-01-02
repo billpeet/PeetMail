@@ -13,9 +13,10 @@ mod line;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-pub use engine::{connect, link, of, on, picture, refresh, start, wake};
+pub use engine::{connect, link, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 
+use crate::chat::provider::{AccountId, Provider};
 use crate::error::Result;
 use crate::state::AppState;
 
@@ -39,6 +40,8 @@ pub struct Shown {
     pub started_at: Option<i64>,
     /// The same on every PC that goes by the same keys.
     pub fingerprint: Option<String>,
+    /// There are new keys that it hasn't heard of yet.
+    pub replacing: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -64,9 +67,15 @@ fn shown() -> Shown {
 
 fn show(app: &AppHandle, now: Shown) {
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if shown.as_ref() != Some(&now) {
-        let _ = app.emit(EVENT, &now);
-        *shown = Some(now);
+    if shown.as_ref() == Some(&now) {
+        return;
+    }
+    let _ = app.emit(EVENT, &now);
+    let other = shown.replace(now.clone()).is_some_and(|s| s.paired) != now.paired;
+    drop(shown);
+    if other {
+        // An account that's linked to this PC itself can use it, or can't any more.
+        crate::chat::live::accounts_changed(app);
     }
 }
 
@@ -93,6 +102,22 @@ pub async fn chat_bridge_cancel(app: AppHandle) -> Result<()> {
 #[tauri::command]
 pub async fn chat_bridge_remove(state: State<'_, AppState>) -> Result<Option<String>> {
     engine::remove(&state).await
+}
+
+/// Makes new chat keys, after losing a PC. The bridge gets them once it's there (`replacing`).
+#[tauri::command]
+pub async fn chat_bridge_replace() -> Result<()> {
+    engine::replace().await
+}
+
+/// An account that this PC is linked to itself goes on through the bridge, with the messages it
+/// has. False when the bridge has to be linked to that phone first: nothing has changed then.
+#[tauri::command]
+pub async fn chat_bridge_use(account_id: AccountId) -> Result<bool> {
+    if account_id.provider != Provider::Signal {
+        return Err(crate::error::AppError::Other("The chat bridge is only for Signal so far.".into()));
+    }
+    engine::take_over(account_id.id).await
 }
 
 /// Gives up linking a phone.

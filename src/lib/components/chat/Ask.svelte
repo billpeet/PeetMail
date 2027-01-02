@@ -3,7 +3,7 @@
   import { onMount, type Snippet } from "svelte";
   import { chat } from "#lib/chat.svelte.js";
 
-  let { testid, title, action, onyes, children }: { testid: string; title: string; action: string; onyes: () => void; children: Snippet } = $props();
+  let { testid, title, action, busy = false, onyes, children }: { testid: string; title: string; action: string; busy?: boolean; onyes: () => void; children: Snippet } = $props();
 
   let yes: HTMLButtonElement | undefined = $state();
   onMount(() => yes?.focus());
@@ -14,8 +14,8 @@
     <h2 class="text-base font-semibold text-ink-100">{title}</h2>
     {@render children()}
     <div class="flex justify-end gap-2">
-      <button data-testid="{testid}-cancel" onclick={() => (chat.overlay = null)} class="rounded-md px-3 py-1.5 text-ink-300 hover:text-ink-100">Cancel</button>
-      <button data-testid="{testid}-yes" bind:this={yes} onclick={onyes} class="rounded-md bg-accent px-4 py-1.5 font-medium text-ink-950">{action}</button>
+      <button data-testid="{testid}-cancel" disabled={busy} onclick={() => (chat.overlay = null)} class="rounded-md px-3 py-1.5 text-ink-300 hover:text-ink-100 disabled:opacity-50">Cancel</button>
+      <button data-testid="{testid}-yes" bind:this={yes} disabled={busy} onclick={onyes} class="rounded-md bg-accent px-4 py-1.5 font-medium text-ink-950 disabled:opacity-50">{action}</button>
     </div>
   </div>
 </div>

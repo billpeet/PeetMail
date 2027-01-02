@@ -32,12 +32,20 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
   const waiting = new Map<number, (kept: boolean) => void>();
   let fail: ((c: SignalCall) => string | null) | null = null;
   let protocol = 1;
+  let behind = false;
   let missed = 0;
   let n = 0;
   let clock = 0;
 
   const now = () => runs.findLast((r) => !r.socket.destroyed);
   const say = (run: Run | undefined, v: Json) => run?.socket.write(JSON.stringify(v) + "\n");
+
+  const connected = (run: Run | undefined) => {
+    say(run, { type: "connected" });
+    if (behind) return;
+    say(run, { type: "caughtUp" });
+    say(run, { type: "history", state: "done" });
+  };
 
   const answer = (c: SignalCall): unknown => {
     if (c.op === "send") return { files: (c.images as Json[]).map((i, n) => ({ kind: "image", type: i.type, width: i.width, height: i.height, pointer: `sent-${n}` })), missed };
@@ -70,9 +78,13 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
       const refused = fail?.(c);
       calls.push({ ...c, refused: refused ?? undefined });
       if (refused) return say(run, { re: c.id, error: refused });
-      if (c.op === "unlink") linked.delete(run.path!);
+      if (c.op === "unlink") {
+        linked.delete(run.path!);
+        // Its connection can go before it has the answer.
+        say(run, { type: "loggedOut" });
+      }
       say(run, { re: c.id, ok: answer(c) });
-      if (c.op === "connect") say(run, { type: "connected" });
+      if (c.op === "connect") connected(run);
       run.asked.add(c.op);
     });
   });
@@ -104,6 +116,11 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
     /** How many people in a group a message doesn't get to. */
     set missed(n: number) {
       missed = n;
+    },
+    /** Whether messages are still waiting for it when it connects. */
+    set behind(yes: boolean) {
+      behind = yes;
+      if (!yes) fake.say({ type: "caughtUp" });
     },
     set protocol(p: number) {
       protocol = p;
@@ -141,6 +158,7 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
       fake.say({ type: "scanned" });
       await fake.tell({ type: "linked", aci: ME, number: NUMBER });
       fake.say({ type: "connected" });
+      if (!behind) fake.say({ type: "caughtUp" });
     },
     /** And sends what it has. */
     async history() {

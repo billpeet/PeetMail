@@ -105,7 +105,7 @@ impl Store {
             return Ok(());
         }
         self.with(|c| {
-            c.execute_batch("DELETE FROM bridges; DELETE FROM bridge_logs; DELETE FROM bridge_records; DELETE FROM bridge_pictures;")?;
+            c.execute_batch("UPDATE links SET bridge = NULL; DELETE FROM bridges; DELETE FROM bridge_logs; DELETE FROM bridge_records; DELETE FROM bridge_pictures;")?;
             Ok(())
         })
     }
@@ -241,10 +241,17 @@ impl Store {
         })
     }
 
-    /// Which bridge an account comes through from now on. None: this PC is linked itself, or was.
-    pub fn link_through(&self, id: i64, bridge: Option<&str>) -> Result<()> {
+    /// An account comes through this bridge from now on, whatever it was before. False when that
+    /// was removed meanwhile: then nothing changes.
+    pub fn link_through(&self, id: i64, bridge: &str) -> Result<bool> {
+        let sql = "UPDATE links SET bridge = ?2, linked = 1, stopped = NULL, detail = NULL, keys = NULL WHERE id = ?1 AND EXISTS (SELECT 1 FROM bridges WHERE id = ?2)";
+        self.with_care(|c| Ok(c.execute(sql, params![id, bridge])? > 0))
+    }
+
+    /// It doesn't any more.
+    pub fn link_apart(&self, id: i64) -> Result<()> {
         self.with_care(|c| {
-            c.execute("UPDATE links SET bridge = ?2 WHERE id = ?1", params![id, bridge])?;
+            c.execute("UPDATE links SET bridge = NULL WHERE id = ?1", [id])?;
             Ok(())
         })
     }
@@ -264,9 +271,10 @@ mod tests {
         let s = Store::beside(None);
         let id = s.new_link("signal").unwrap();
         s.sg_linked(id, ME, None, "+61400000001").unwrap();
-        s.link_through(id, Some("b1")).unwrap();
-        let log: LogId = serde_json::from_value(json!("log")).unwrap();
+        assert!(!s.link_through(id, "b1").unwrap(), "there's no such bridge");
         s.save_bridge("b1", "keys").unwrap();
+        assert!(s.link_through(id, "b1").unwrap());
+        let log: LogId = serde_json::from_value(json!("log")).unwrap();
         s.log_of("b1", &log, ACCT).unwrap();
         (s, log)
     }
@@ -307,6 +315,33 @@ mod tests {
         assert_eq!(s.log_place(&serde_json::from_value(json!("other")).unwrap()).unwrap(), None);
         s.forget_bridge().unwrap();
         assert_eq!((s.bridge().unwrap(), s.log_place(&log).unwrap()), (None, None));
+    }
+
+    #[test]
+    fn what_disappeared_before_changing_over_stays_away() {
+        let (s, log) = store();
+        let id = s.links("signal").unwrap()[0].id;
+        // This PC is linked itself, while the bridge has the phone as well.
+        s.link_apart(id).unwrap();
+        let now = crate::chat::now();
+        let vanishing = Msg { said: Some(Said { text: "psst".into(), lasts: 60, ..Said::default() }), ..said(now, "") };
+        s.sg_receive(ACCT, ME, &vanishing).unwrap();
+        s.sg_receive(ACCT, ME, &said(now + 1, "stays")).unwrap();
+        s.sg_read(ACCT, &[Target { from: SAM.into(), at: now, admin: false }], now).unwrap();
+        assert_eq!(s.expire(now + 120_000).unwrap().len(), 1);
+        s.link_stopped(id, false, Some(("unlinked", "why"))).unwrap();
+        assert!(s.link_through(id, "b1").unwrap());
+        let a = s.links("signal").unwrap().remove(0);
+        assert_eq!((a.bridge.as_deref(), a.linked, a.stopped), (Some("b1"), true, None));
+        // The bridge doesn't know that it was read here.
+        hear(&s, &log, 1, &vanishing);
+        hear(&s, &log, 2, &said(now + 1, "stays"));
+        assert_eq!(s.message(ACCT, SAM, &id_of(SAM, now)).unwrap().map(|m| m.id), None);
+        assert!(s.message(ACCT, SAM, &id_of(SAM, now + 1)).unwrap().is_some());
+        assert_eq!(gone(&s), [1]);
+        // A bridge that's removed takes no account with it.
+        s.forget_bridge().unwrap();
+        assert_eq!(s.links("signal").unwrap()[0].bridge, None);
     }
 
     #[test]

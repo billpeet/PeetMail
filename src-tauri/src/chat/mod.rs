@@ -238,7 +238,7 @@ pub async fn chat_draft(state: State<'_, AppState>, account_id: AccountId, chat_
 /// hold up another.
 static SENDING: LazyLock<std::sync::Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 
-fn sending(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn sending(account_id: AccountId) -> Arc<tokio::sync::Mutex<()>> {
     SENDING.lock().unwrap_or_else(|e| e.into_inner()).entry(account_id).or_default().clone()
 }
 

@@ -623,6 +623,8 @@ impl Bridge {
         if self.linking.as_ref().is_some_and(|l| l.scanned) {
             return self.answer(from, about, Err("linking".into()), now).await;
         }
+        // Another PC was at it: its code is of no use any more.
+        self.live(json!({ "type": "failed", "why": "elsewhere" }), now).await?;
         self.give_up();
         let n = self.accounts.iter().filter_map(|a| Some(a.kept.session.as_ref()?.n)).max().unwrap_or(0).max(self.runs) + 1;
         let mut key = [0_u8; 32];

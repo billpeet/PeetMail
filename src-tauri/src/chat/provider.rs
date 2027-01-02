@@ -98,6 +98,8 @@ pub struct ChatAccount {
     pub unread: u32,
     /// It comes through the chat bridge: unlinking it does so for every PC.
     pub bridged: bool,
+    /// This PC is linked itself, and there's a chat bridge it could use.
+    pub bridgeable: bool,
 }
 
 /// Every account there is, connected or not. Local: no network.
