@@ -22,7 +22,7 @@ ring = "0.17"
 regex = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 # Only ever to the sync server's BRIDGE_PORT, which is plain HTTP on a private network.
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 # The same as the app has.
 rusqlite = { version = "0.43", features = ["bundled"] }
 
