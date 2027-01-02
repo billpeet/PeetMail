@@ -312,7 +312,7 @@ WhatsApp's phone sends only recent months when a device is linked, so a PC that'
 - **What's missing** is whatever is in no log this PC has read (`bridge_records`). So nothing has to be compared with the bridge, and an upload that was cut off goes on by itself. The PC reads every log to its end first: then it knows what was deleted since. Messages of the last hour don't count, as they may still be on their way through the log. And it only looks once the phone's history has been quiet for ten minutes, so it doesn't offer what the bridge is still getting.
 - **It writes a log of its own,** signed with the command key. First who is who (`people`), then a `past` event for each message, with its reactions, as the phone would have had it. Then the pictures it still has, also of messages that the bridge has without one. Last the groups.
 - **Nobody reads it before it's finished.** The PC notes in the chat keys where it ends (`close`). Nothing after that is believed, so a lost PC can't make up history. **Stop** finishes it where it is. So do new chat keys: the rest goes in another log, with those.
-- **What was sent is saved first,** as the bridge does it. A record can only be removed once the server is known to have it: a message that's deleted here in the meantime is removed right after. If the server was put back to an older copy, the PC starts anew with another log.
+- **What was sent is saved first,** as the bridge does it. A record can only be removed once the server is known to have it: a message that's deleted here in the meantime is removed right after. If the server was put back to an older copy, then or years later, the PC notices that it has less of its logs than it should, and adds them anew in another.
 - **Other PCs** read such a log beside the bridge's, so nothing that's new waits for it. It goes straight into `chat.db`. Nothing in it is announced, marks a chat as unread, or brings one back from Done. And names and addresses that are known already stay, as those are newer. What was deleted there stays away, and is removed from the server.
 - **Not in it:** messages deleted for everyone, what happened in groups (who came and left), and files other than pictures. Those still come from WhatsApp, if it has them.
 
@@ -353,7 +353,7 @@ Each ships on its own and leaves `pnpm verify` green.
   - changing over keeps what was there, and waits until nothing can get lost
   - after losing a PC: other keys, also when the bridge is off at first, and a PC that joins later reads everything
 - **E2E for WhatsApp** (`tests/e2e/chat-bridge-whatsapp.spec.ts`): the same, with the real program and a stand-in for WhatsApp behind it. And being restricted, over a restart. And a phone that had no place left.
-- **Older messages** (the same file): a PC with 700 from before adds them, the server restarts while it does, and a PC that joins later has them all, read and under Done, with a picture WhatsApp no longer has. One that's taken back then goes from that log as well.
+- **Older messages** (the same file): a PC with 700 from before adds them, the server restarts while it does, an older copy of it is put back after that, and a PC that joins later has them all, read and under Done, with a picture WhatsApp no longer has. One that's taken back then goes from that log as well.
 - **The program for WhatsApp's file:** nothing in it can be read without the key, and not with another.
 - **Canary:** no message text, name, number or chat id in the server's database, WAL or log, nor in the bridge's folder or log.
 

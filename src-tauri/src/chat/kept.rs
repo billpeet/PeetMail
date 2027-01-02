@@ -114,7 +114,8 @@ pub fn happened(c: &Connection, acct: &str, chat: &str, id: &str, at: i64, who: 
 /// A chat seen for the first time in the history starts out done when it's read and this old.
 pub const SETTLED_MS: i64 = 7 * 86_400_000;
 
-/// How long a change to a message that isn't here is kept, in case it comes.
+/// How long a change to a message that isn't here is kept, in case it comes. That it was taken back
+/// is kept for good: another PC can still add it, by way of the chat bridge.
 pub const EARLY_SECS: i64 = 30 * 86_400;
 
 /// The most read receipts sent at once, for a chat nobody has opened in a long time.
@@ -403,7 +404,7 @@ impl Store {
         if self.unused() {
             return Ok(vec![]);
         }
-        self.with(|c| c.execute("DELETE FROM early WHERE at < ?1", [crate::chat::now() / 1000 - EARLY_SECS]).map(|_| ()).map_err(Into::into))?;
+        self.with(|c| c.execute("DELETE FROM early WHERE NOT revoke AND at < ?1", [crate::chat::now() / 1000 - EARLY_SECS]).map(|_| ()).map_err(Into::into))?;
         self.with(|c| Ok(c.prepare("DELETE FROM links WHERE acct IS NULL AND service = ?1 RETURNING id")?.query_map([service], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))
     }
 

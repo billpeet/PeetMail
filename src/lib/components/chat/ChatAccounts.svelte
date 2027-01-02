@@ -51,7 +51,7 @@
           {#if a.bridgeable}
             <button data-testid="chat-use-bridge" onclick={() => chat.askBridge(a.id)} class="mb-1 ml-6 rounded-md text-left text-[11px] text-accent hover:underline">Use your chat bridge</button>
           {/if}
-          {#if chat.older.some((o) => o.accountId === a.id && o.state === "offered" && o.messages >= WORTH_ADDING)}
+          {#if chat.older.some((o) => o.accountId === a.id && o.state === "offered" && o.messages + o.pictures >= WORTH_ADDING)}
             <button data-testid="chat-add-older" onclick={() => chat.askOlder(a.id)} class="mb-1 ml-6 rounded-md text-left text-[11px] text-accent hover:underline">Add this PC's older messages</button>
           {/if}
         </li>

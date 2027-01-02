@@ -12,3 +12,6 @@ CREATE TABLE bridge_uploads (
 -- When the bridge last wrote something out of the phone's history in this log, or that the phone was
 -- linked (milliseconds). Until that's over, nobody knows what it will have.
 ALTER TABLE bridge_logs ADD COLUMN history_at INTEGER;
+-- This PC wrote it. So it's the one that notices when the server has lost it.
+ALTER TABLE bridge_logs ADD COLUMN mine INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX aliases_pn ON aliases (acct, pn);

@@ -266,6 +266,13 @@ struct Inner {
     counted: bool,
     /// Why older messages aren't getting on.
     older_trouble: Option<String>,
+    /// How much that is, by account: messages and pictures.
+    lacking: HashMap<String, (u32, u32)>,
+    /// Logs of other PCs that can't be read, this time, and how often others weren't.
+    stuck_pcs: HashSet<String>,
+    failed: HashMap<String, u32>,
+    /// A picture on its way to the server, by its log and address: cut off, it goes on as the same file.
+    putting: Option<(String, StoredFile)>,
 }
 
 type Answer = std::result::Result<Value, String>;
@@ -307,6 +314,12 @@ impl Engine {
 
     fn state(&self) -> tauri::State<'_, AppState> {
         self.app.state()
+    }
+
+    /// For what takes a while in chat.db.
+    async fn blocking<T: Send + 'static>(&self, f: impl FnOnce(&AppState) -> Result<T> + Send + 'static) -> Result<T> {
+        let app = self.app.clone();
+        tokio::task::spawn_blocking(move || f(&app.state::<AppState>())).await.map_err(|e| other(&e.to_string()))?
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Known) -> T) -> Result<T> {
@@ -863,6 +876,10 @@ impl Engine {
         let mut all: Vec<(LogId, u64)> = vec![];
         for l in &logs {
             let Ok(id) = serde_json::from_value::<LogId>(l.id.clone().into()) else { continue };
+            // Only its key says for sure who wrote it.
+            if self.with(|k| k.keys.by_pc(&id))? {
+                continue;
+            }
             // The server keeps it, for when no PC has heard it from the bridge.
             if let Some(hello) = l.hello.as_deref().and_then(|h| serde_json::from_str(h).ok())
                 && let Err(e) = self.change(|k| k.keys.greet(&hello)).await?
@@ -945,7 +962,7 @@ impl Engine {
         if self.inner().stuck.contains(log.as_str()) {
             return Ok(());
         }
-        let mut r = Reader { log: log.clone(), at: Mark::default(), held: vec![], from: 0, asked: false, written: 0 };
+        let mut r = Reader { log: log.clone(), at: Mark::default(), held: vec![], from: 0, asked: false, written: 0, pc: false };
         match state.chats.log_place(log)? {
             // The first record wasn't readable: it says so again further on, if the server lost it.
             None => {}
@@ -960,6 +977,7 @@ impl Engine {
                             if !state.chats.link_through(a.id, bridge)? {
                                 return Ok(());
                             }
+                            self.inner().counted = false;
                             accounts_changed(&self.app);
                         }
                         r.at = p.mark;
@@ -1046,9 +1064,9 @@ impl Engine {
                     (Read::Removed, after)
                 }
                 Err(Error::Gap { .. }) => return stop(false),
-                Err(e) => return self.stuck(&r.log, &e).and_then(|()| stop(true)),
+                Err(e) => return self.stuck(r, &e).and_then(|()| stop(true)),
             },
-            Err(e) => return self.stuck(&r.log, &e).and_then(|()| stop(true)),
+            Err(e) => return self.stuck(r, &e).and_then(|()| stop(true)),
         };
         if let Read::Record(rec) = &read {
             r.written = rec.at;
@@ -1059,7 +1077,7 @@ impl Engine {
                 Event::Big(file) => match self.fetch(&file).await? {
                     Some(data) => match serde_json::from_slice::<Event>(&data) {
                         Ok(event) => Opened::Event(event, Some(file.id), after),
-                        Err(_) => return self.stuck(&r.log, &Error::Newer).and_then(|()| stop(true)),
+                        Err(_) => return self.stuck(r, &Error::Newer).and_then(|()| stop(true)),
                     },
                     // Lost with an older copy of the server, or removed a moment ago.
                     None => Opened::Lost(after),
@@ -1069,12 +1087,17 @@ impl Engine {
         })
     }
 
-    fn stuck(&self, log: &LogId, e: &Error) -> Result<()> {
+    fn stuck(&self, r: &Reader, e: &Error) -> Result<()> {
         odd("a log can't be read on", e);
+        if r.pc {
+            // That's only about older messages. The bridge is fine.
+            self.inner().stuck_pcs.insert(r.log.as_str().into());
+            return Ok(());
+        }
         if *e == Error::Newer {
             self.with(|k| k.trouble = Some(NEWER))?;
         } else {
-            self.inner().stuck.insert(log.as_str().into());
+            self.inner().stuck.insert(r.log.as_str().into());
         }
         self.tell();
         Ok(())
@@ -1169,6 +1192,7 @@ impl Engine {
                 }
             }
         }
+        self.inner().counted = false;
         accounts_changed(&self.app);
         Ok(true)
     }
@@ -1224,7 +1248,7 @@ impl Engine {
         // One log that nothing can be removed from yet doesn't keep the others waiting.
         let mut later: HashSet<String> = HashSet::new();
         loop {
-            let gone: Vec<Gone> = state.chats.gone_records(MOST_GONE)?.into_iter().filter(|g| !later.contains(&g.log)).take(PAGE).collect();
+            let gone: Vec<Gone> = self.blocking(|s| s.chats.gone_records(MOST_GONE)).await?.into_iter().filter(|g| !later.contains(&g.log)).take(PAGE).collect();
             let Some(log) = gone.first().map(|g| g.log.clone()) else { return Ok(()) };
             if !self.remove(&gone).await? {
                 later.insert(log);
@@ -1244,7 +1268,14 @@ impl Engine {
             // Those that follow one another come in one go. A page can end before all of them are in
             // it: then the rest is asked for again. Any the server doesn't have are gone already.
             let run = (i..these.len()).take_while(|j| these[*j].seq == these[i].seq + (*j - i) as u64).count();
-            let page = api.log::<Entry>(log, these[i].seq - 1, run).await?;
+            let page = match api.log::<Entry>(log, these[i].seq - 1, run).await {
+                // An older copy of the server was put back, from before there was such a log.
+                Err(e) if e.code() == Some("not_found") => {
+                    state.chats.records_removed(&these)?;
+                    return Ok(true);
+                }
+                page => page?,
+            };
             for e in page.entries.iter().filter(|e| these[i..i + run].iter().any(|g| g.seq == e.seq) && !e.removed) {
                 match self.with(|k| k.keys.remove(&id, e))? {
                     Ok(proof) => proofs.push(json!({ "seq": proof.seq, "blob": proof.blob })),
@@ -1288,6 +1319,8 @@ struct Reader {
     asked: bool,
     /// When the record it's at was written.
     written: i64,
+    /// It's one that another PC wrote (older.rs).
+    pc: bool,
 }
 
 fn part(v: &Value) -> bool {
@@ -1363,14 +1396,19 @@ pub async fn carry_out(acct: &str, op: &str, mut what: Value) -> Answer {
 impl Engine {
     /// `log`: one of this PC's, that it stays with.
     async fn put(&self, data: &[u8], log: Option<&LogId>) -> Result<StoredFile> {
+        let file = StoredFile::new(data.len() as u64);
+        self.put_as(&file, data, log).await?;
+        Ok(file)
+    }
+
+    async fn put_as(&self, file: &StoredFile, data: &[u8], log: Option<&LogId>) -> Result<()> {
         let state = self.state();
         let api = self.joined.client(&state.http);
-        let file = StoredFile::new(data.len() as u64);
         for (n, piece) in data.chunks(PIECE as usize).enumerate() {
             let sealed = file.seal(n as u64, piece).map_err(|e| other(&e.to_string()))?;
             api.put_piece(&file.id, n as u64, sealed, log.map(LogId::as_str)).await?;
         }
-        Ok(file)
+        Ok(())
     }
 }
 
@@ -1656,7 +1694,9 @@ pub async fn remove(state: &AppState) -> Result<Option<String>> {
     }
     // What had been written by then, this PC still gets.
     engine.read_logs().await?;
-    engine.read_older().await?;
+    if let Err(e) = engine.read_older().await {
+        log::warn!(target: "bridge", "older messages: {}", crate::scrub::scrub(&e.to_string()));
+    }
     engine.joined.client(&state.http).remove_bridge(&engine.with(|k| k.id.clone())?).await?;
     engine.gone()?;
     engine.inner().known = None;

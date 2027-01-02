@@ -77,6 +77,16 @@ export async function secondPc(fake: Parameters<typeof launchApp>[0]["fake"] & {
 export const live = (w: Page) => expect(w.getByTestId("chat-refresh")).toHaveAttribute("data-live", "live", { timeout: 20_000 });
 export const input = (w: Page) => w.getByTestId("chat-input");
 
+/** How many records the server has from a PC or the bridge. */
+export const records = (server: SyncServer, writer: "pc" | "bridge") => {
+  const db = new DatabaseSync(server.databasePath, { readOnly: true });
+  try {
+    return (db.prepare("SELECT count(*) AS n FROM records r JOIN logs l ON l.n = r.log WHERE l.writer = ?").get(writer) as { n: number }).n;
+  } finally {
+    db.close();
+  }
+};
+
 /** The server's records, by whether a proof has taken their place. */
 export const removed = (server: SyncServer) => {
   const db = new DatabaseSync(server.databasePath, { readOnly: true });

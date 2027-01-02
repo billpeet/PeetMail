@@ -15,7 +15,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use engine::link;
-pub use engine::older::Older;
+pub use engine::older::{recount, Older};
 pub use engine::{connect, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 

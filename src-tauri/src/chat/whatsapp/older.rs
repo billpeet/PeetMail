@@ -1,6 +1,8 @@
 //! What a PC has of WhatsApp that the chat bridge doesn't: messages from before that was linked.
 //! One PC adds them for the others (bridge/engine/older.rs), out of its `chat.db` and into theirs.
 
+use std::collections::BTreeSet;
+
 use rusqlite::{params, Connection, OptionalExtension};
 use whatsapp_rust::protobuf::{Message as _, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -87,37 +89,55 @@ fn web_message(c: &Connection, acct: &str, me: &str, chat: &str, address: &str, 
 struct Before {
     chat: String,
     /// None: it wasn't here.
-    was: Option<(Option<String>, bool, bool)>,
+    was: Option<Was>,
+}
+
+struct Was {
+    address: Option<String>,
+    done: bool,
+    unread: bool,
+    /// No receipts were due.
+    receipted: bool,
+    /// Just before its oldest message: receipts for what's from there on may still have to go out.
+    from: Option<i64>,
 }
 
 fn before(c: &Connection, acct: &str, chat: &str) -> Result<Before> {
-    let sql = "SELECT address, COALESCE(done_at >= last_at, 0), COALESCE(json ->> '$.unread', 0) FROM chats WHERE acct = ?1 AND id = ?2";
-    Ok(Before { chat: chat.into(), was: c.prepare_cached(sql)?.query_row([acct, chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()? })
+    // Done and unread as the window has it (`chat_row` in store.rs): what I wrote last changes neither.
+    let sql = "SELECT address, done_at IS NOT NULL AND COALESCE(theirs_at, 0) <= done_at AND COALESCE(wake_at > ?3, 1), COALESCE(json ->> '$.unread', 0) AND COALESCE(last_at > read_at, 1),
+                      (SELECT MIN(at) - 1 FROM messages WHERE acct = ?1 AND chat_id = ?2), COALESCE(receipted_at, 0) >= COALESCE(theirs_at, 0) FROM chats WHERE acct = ?1 AND id = ?2";
+    let was = |r: &rusqlite::Row| Ok(Was { address: r.get(0)?, done: r.get(1)?, unread: r.get(2)?, from: r.get(3)?, receipted: r.get(4)? });
+    Ok(Before { chat: chat.into(), was: c.prepare_cached(sql)?.query_row(params![acct, chat, crate::chat::now()], was).optional()? })
 }
 
 /// Nothing older makes a chat unread, or brings one back that was put away.
 fn settle(c: &Connection, acct: &str, b: &Before) -> Result<()> {
     let empty: bool = c.query_row("SELECT NOT EXISTS (SELECT 1 FROM messages WHERE acct = ?1 AND chat_id = ?2)", [acct, &b.chat], |r| r.get(0))?;
     if b.was.is_none() && empty {
+        // How it's set is kept for when there is something in it.
+        let (muted, until, vanish): (bool, Option<i64>, Option<u32>) = c.query_row("SELECT muted, muted_until, vanish_secs FROM chats WHERE acct = ?1 AND id = ?2", [acct, &b.chat], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if muted || vanish.is_some() {
+            set_up(c, acct, &b.chat, (muted, until), vanish)?;
+        }
         c.execute("DELETE FROM chats WHERE acct = ?1 AND id = ?2", [acct, &b.chat])?;
         return Ok(());
     }
     freshen(c, acct, &b.chat)?;
-    let (done, unread) = match &b.was {
-        Some((address, done, unread)) => {
+    let (done, unread, receipted, from) = match &b.was {
+        Some(w) => {
             // The one it had is newer.
-            c.execute("UPDATE chats SET address = COALESCE(?3, address) WHERE acct = ?1 AND id = ?2", params![acct, b.chat, address])?;
-            (*done, *unread)
+            c.execute("UPDATE chats SET address = COALESCE(?3, address) WHERE acct = ?1 AND id = ?2", params![acct, b.chat, w.address])?;
+            (w.done, w.unread, w.receipted, w.from)
         }
         None => {
             let old: bool = c.query_row("SELECT COALESCE(theirs_at, 0) < last_at OR last_at < ?3 FROM chats WHERE acct = ?1 AND id = ?2", params![acct, b.chat, crate::chat::now() - SETTLED_MS], |r| r.get(0))?;
-            (old, false)
+            (old, false, true, None)
         }
     };
     c.execute(
-        "UPDATE chats SET receipted_at = COALESCE(receipted_at, last_at), done_at = CASE WHEN ?3 THEN MAX(COALESCE(done_at, 0), last_at) ELSE done_at END,
+        "UPDATE chats SET receipted_at = CASE WHEN ?6 THEN MAX(COALESCE(receipted_at, 0), last_at) ELSE COALESCE(receipted_at, ?5, last_at) END, done_at = CASE WHEN ?3 THEN MAX(COALESCE(done_at, 0), last_at) ELSE done_at END,
                           read_at = CASE WHEN ?4 THEN read_at ELSE MAX(COALESCE(read_at, 0), last_at) END WHERE acct = ?1 AND id = ?2",
-        params![acct, b.chat, done, unread],
+        params![acct, b.chat, done, unread, from, receipted],
     )?;
     Ok(())
 }
@@ -189,11 +209,16 @@ impl Store {
     pub fn wa_lacking_people(&self, acct: &str) -> Result<Vec<Event>> {
         self.with(|c| {
             let me: String = c.query_row("SELECT id FROM me WHERE acct = ?1", [acct], |r| r.get(0)).optional()?.unwrap_or_default();
-            let sql = format!("SELECT m.sender FROM messages m WHERE {LACKING} UNION SELECT m.chat_id FROM messages m WHERE {LACKING} ORDER BY 1");
-            let ids = c.prepare(&sql)?.query_map(params![acct, crate::chat::now()], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let pairs = c.prepare(&format!("SELECT DISTINCT m.sender, m.chat_id FROM messages m WHERE {LACKING}"))?.query_map(params![acct, crate::chat::now()], |r| Ok([r.get(0)?, r.get(1)?]))?.collect::<rusqlite::Result<Vec<[String; 2]>>>()?;
+            let ids: BTreeSet<String> = pairs.into_iter().flatten().collect();
             let mut people = vec![];
             for id in ids.into_iter().filter(|id| *id != me && !kept::is_group(id)) {
-                let (saved, push): (Option<String>, Option<String>) = c.query_row("SELECT name, push_name FROM people WHERE acct = ?1 AND id = ?2", [acct, &id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?.unwrap_or_default();
+                let (saved, push): (Option<String>, Option<String>) = c.query_row(
+                    // Their name may have come under their hidden id.
+                    "SELECT MAX(name), MAX(push_name) FROM people WHERE acct = ?1 AND (id = ?2 OR id IN (SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2))",
+                    [acct, &id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
                 let lid = c.query_row("SELECT lid FROM aliases WHERE acct = ?1 AND pn = ?2", [acct, &id], |r| r.get(0)).optional()?;
                 if saved.is_some() || push.is_some() || lid.is_some() {
                     people.push(Person { id, saved, push, lid });
@@ -390,10 +415,68 @@ mod tests {
         let crew = b.chat(ACCT, CREW).unwrap().unwrap();
         assert_eq!((crew.unread, crew.done, crew.title.as_str(), crew.members.len()), (false, true, "Crew", 1));
         assert_eq!(messages(&b, CREW)[0].from_id.as_deref(), Some(KIM));
-        // Once is enough, and told again in two parts nothing comes back to the inbox.
+        // Sam still hears that what's new was read, and nothing of what's old.
+        let receipts: Vec<String> = b.unreceipted(ACCT, SAM).unwrap().0.into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(receipts, ["9"]);
+        // Once is enough.
         b.wa_older(ACCT, &me(), &across(&a)).unwrap();
         assert_eq!(messages(&b, SAM).len(), got.len());
-        assert!(b.chat(ACCT, CREW).unwrap().unwrap().done);
+    }
+
+    #[test]
+    fn a_done_chat_stays_done() {
+        let b = pc();
+        let t = now() - 90 * DAY;
+        b.wa_receive(ACCT, &me(), &[text(SAM, SAM, "1", t, "one")]).unwrap();
+        b.set_done(ACCT, SAM, true).unwrap();
+        b.wa_receive(ACCT, &me(), &[text(SAM, ME, "3", t + 300, "my answer")]).unwrap();
+        assert!(b.chat(ACCT, SAM).unwrap().unwrap().done);
+        // What came in between.
+        let a = pc();
+        a.wa_receive(ACCT, &me(), &[text(SAM, SAM, "2", t + 200, "two")]).unwrap();
+        b.wa_older(ACCT, &me(), &across(&a)).unwrap();
+        let c = b.chat(ACCT, SAM).unwrap().unwrap();
+        assert!(c.done && !c.unread);
+        assert_eq!(c.preview, "my answer");
+    }
+
+    #[test]
+    fn what_was_taken_back_long_ago_stays_so() {
+        let (a, b) = (pc(), pc());
+        let t = now() - 300 * DAY;
+        a.wa_receive(ACCT, &me(), &[text(SAM, SAM, "1", t, "oops"), text(SAM, SAM, "2", t, "fine")]).unwrap();
+        // The bridge's log says so, and has no such message. Something later sweeps up what's old.
+        let t1 = peetmail_whatsapp::say::Target { chat: SAM.into(), id: "1".into(), author: SAM.into(), mine: false };
+        let gone = |target: &peetmail_whatsapp::say::Target, at: i64| Incoming { sender: SAM.into(), from_me: false, ..peetmail_whatsapp::say::changed(&me(), target, None, at) };
+        b.wa_receive(ACCT, &me(), &[gone(&t1, t + 60)]).unwrap();
+        b.wa_receive(ACCT, &me(), &[gone(&peetmail_whatsapp::say::Target { id: "other".into(), ..t1.clone() }, now())]).unwrap();
+        b.wa_older(ACCT, &me(), &across(&a)).unwrap();
+        let all = messages(&b, SAM);
+        assert!(all.iter().any(|m| m.id == "1" && m.deleted && m.html.is_empty()) && all.iter().any(|m| m.id == "2" && !m.deleted));
+    }
+
+    #[test]
+    fn a_chat_that_comes_in_parts_stays_out_of_the_way() {
+        let (a, b) = (pc(), pc());
+        let t = now() - 300 * DAY;
+        let many: Vec<_> = (0..6).map(|i| text(SAM, SAM, &format!("{i}"), t, &format!("no {i}"))).collect();
+        a.wa_receive(ACCT, &me(), &many).unwrap();
+        for part in across(&a).chunks(4) {
+            b.wa_older(ACCT, &me(), part).unwrap();
+            let c = b.chat(ACCT, SAM).unwrap().unwrap();
+            assert!(c.done && !c.unread);
+        }
+        let order = |s: &Store| messages(s, SAM).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(order(&b), order(&a), "all of one second, in the order they were written");
+        assert!(b.unreceipted(ACCT, SAM).unwrap().0.is_empty());
+        // One that's muted here, and all that came for it is gone: it's muted when somebody writes.
+        let c = pc();
+        c.with(|c| set_up(c, ACCT, SAM, (true, None), None)).unwrap();
+        c.wa_clear(ACCT, SAM, &Span { through: (t + 60) * 1000, with: vec![] }, false).unwrap();
+        c.wa_older(ACCT, &me(), &across(&a)).unwrap();
+        assert_eq!(c.chat(ACCT, SAM).unwrap(), None);
+        c.wa_receive(ACCT, &me(), &[text(SAM, SAM, "new", now(), "hello")]).unwrap();
+        assert!(c.chat(ACCT, SAM).unwrap().unwrap().muted);
     }
 
     #[test]
@@ -449,15 +532,24 @@ mod tests {
         s.upload_stored(ACCT, &tail(vec![])).unwrap();
         assert_eq!(s.gone_records(9).unwrap().len(), 1);
         assert_eq!((ids(&s), s.upload(ACCT).unwrap().unwrap().sent), (vec!["2".to_string()], 1));
-        // The server was put back to an older copy.
+        // The server was put back to an older copy. What's left there still goes with its message.
         let mine: LogId = serde_json::from_value(json!("mine")).unwrap();
-        s.upload_again(ACCT, &mine).unwrap();
-        assert!(s.gone_records(9).unwrap().is_empty());
-        assert_eq!(s.upload(ACCT).unwrap().unwrap().tail, None);
+        s.upload_wrote(ACCT, &tail(vec![]), &[Noted { seq: 2, about: about(SAM, From::Them(SAM.into()), "2"), file: None }]).unwrap();
+        s.upload_stored(ACCT, &tail(vec![])).unwrap();
+        assert!(ids(&s).is_empty());
+        s.upload_lost(ACCT, &mine).unwrap();
+        assert_eq!((ids(&s), s.gone_records(9).unwrap().len()), (vec!["2".to_string()], 1));
+        let up = s.upload(ACCT).unwrap().unwrap();
+        assert_eq!((up.tail, up.state.as_str(), up.sent), (None, "adding", 0));
         assert!(s.end_upload(ACCT).unwrap() && !s.end_upload(ACCT).unwrap());
         s.upload_finished(ACCT, "b1", &mine, &tail(vec![]).end().at, true).unwrap();
         assert_eq!(s.upload(ACCT).unwrap().unwrap().state, "done");
         assert_eq!(s.log_place(&mine).unwrap().unwrap().mark.seq, 1, "this PC has what's in it");
+        assert_eq!(s.own_logs(ACCT).unwrap(), [(mine.clone(), 1)]);
+        // Lost once it was finished, it's added again.
+        s.upload_lost(ACCT, &mine).unwrap();
+        assert!(s.own_logs(ACCT).unwrap().is_empty() && s.upload(ACCT).unwrap().unwrap().state == "adding");
+        s.upload_finished(ACCT, "b1", &mine, &tail(vec![]).end().at, true).unwrap();
         // The latest of what the phone sent along counts, in whichever log.
         assert_eq!(s.history_at(ACCT).unwrap(), None);
         for (l, at) in [(&mine, 7), (&log(), 9), (&log(), 8)] {

@@ -190,7 +190,7 @@
 {/if}
 {#if chat.overlay === "older" && older}
   <Ask testid="chat-ask-older" title="Add this PC's older messages?" action="Add them" onyes={() => chat.answerOlder("add")}>
-    <p>This PC has <strong>{olderCount(older)}</strong> from WhatsApp that your other PCs don't, from before your chat bridge was linked. It can put them on your sync server for them, encrypted.</p>
+    <p>This PC has <strong>{olderCount(older)}</strong> from WhatsApp that aren't on your sync server, mostly from before your chat bridge was linked. Your other PCs may not have them. This one can add them, encrypted.</p>
     <p>Do this on the PC that's had WhatsApp the longest. Another one then only adds what's still missing.</p>
     <button data-testid="chat-ask-older-never" onclick={() => chat.answerOlder("decline")} class="text-ink-500 underline hover:text-ink-100">Don't ask again on this PC</button>
   </Ask>

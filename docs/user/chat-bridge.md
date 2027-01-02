@@ -29,7 +29,7 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 WhatsApp only sends a new linked device the messages of recent months. A PC that was linked for longer has older ones, and can add them for your other PCs.
 
 1. Let the PC that's had WhatsApp the longest use your chat bridge, as above.
-2. Under your number in its chat list, choose **Add this PC's older messages**. That shows up some ten minutes after your bridge has got your phone's messages. It's under **Settings → Chat bridge** too, which shows how far it is.
+2. Under your number in its chat list, choose **Add this PC's older messages**. That shows up some ten minutes after your bridge has got your phone's messages, if this PC has more than a few that it didn't get. It's under **Settings → Chat bridge** too, which shows how far it is.
 
 They go to your sync server encrypted, like all your messages, with the pictures this PC has. It can take a while if there are many. You can go on using PeetMail, and if you close it, it carries on the next time. Your other PCs get them once they're all there. They show up as read, and chats that only have old messages are under **Done**. **Stop** leaves it at what's been added so far.
 

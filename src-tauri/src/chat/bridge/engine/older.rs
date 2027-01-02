@@ -5,15 +5,17 @@
 //! What's missing on the server is whatever's in no log that this PC has read. So an upload that
 //! was cut off goes on by itself, and one from another PC adds only what the first didn't have.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use peetmail_bridge_protocol::log::{End, Entry, Event, LogId, Picture, Record, Tail};
+use peetmail_bridge_protocol::file::StoredFile;
+use peetmail_bridge_protocol::log::{Entry, Event, LogId, Picture, Record, Tail};
 use peetmail_bridge_protocol::Error;
 use peetmail_whatsapp::say;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use super::{bridged, now, odd, other, Engine, Opened, Reader, AWAY};
 use crate::chat::bridge::db::{About, Named, Noted};
@@ -67,6 +69,8 @@ pub enum State {
     Offered,
     Declined,
     Adding,
+    /// The user has stopped it, and what's there so far is being finished.
+    Stopping,
     /// This PC has added what it had. There can be more since.
     Done,
 }
@@ -89,6 +93,14 @@ fn busy(state: &str) -> bool {
     matches!(state, "adding" | "ending")
 }
 
+/// An account came or went.
+pub fn recount() {
+    if let Some(engine) = now() {
+        engine.inner().counted = false;
+        engine.older.notify_one();
+    }
+}
+
 /// The user's answer.
 pub async fn act(id: AccountId, what: &str) -> Result<()> {
     let engine = now().ok_or_else(|| other(AWAY))?;
@@ -107,7 +119,7 @@ pub async fn act(id: AccountId, what: &str) -> Result<()> {
         "stop" => drop(state.chats.end_upload(&a.acct)?),
         _ => {}
     }
-    engine.tell_older().await?;
+    engine.tell_older(false).await?;
     engine.older.notify_one();
     Ok(())
 }
@@ -127,7 +139,7 @@ impl Engine {
                 let words = crate::scrub::scrub(&e.to_string());
                 log::warn!(target: "bridge", "older messages: {words}");
                 self.inner().older_trouble = Some(e.to_string());
-                let _ = self.tell_older().await;
+                let _ = self.tell_older(false).await;
                 tokio::time::sleep(AGAIN).await;
             }
         }
@@ -138,8 +150,30 @@ impl Engine {
         if !self.inner().caught_up {
             return Ok(());
         }
-        self.read_older().await?;
+        let state = self.state();
         for a in self.whole() {
+            // It was stopped between telling the others where its log ends and noting that it had.
+            let Some(up) = state.chats.upload(&a.acct)? else { continue };
+            let Some(tail) = up.tail else { continue };
+            if self.with(|k| k.keys.finished(&tail.log))?.is_some() {
+                let over = up.state != "adding" || self.lacking(&a).await? == (0, 0);
+                let bridge = self.with(|k| k.id.clone())?;
+                state.chats.upload_finished(&a.acct, &bridge, &tail.log, &tail.end().at, over)?;
+                self.inner().counted = false;
+            }
+        }
+        let there = self.read_older().await?;
+        for a in self.whole() {
+            // An older copy of the server may have been put back.
+            let has = |log: &LogId| there.get(log.as_str()).copied().unwrap_or(0);
+            let begun = state.chats.upload(&a.acct)?.and_then(|u| u.tail).map(|t| (t.log.clone(), t.seq() - t.waiting().len() as u64));
+            for (log, seq) in state.chats.own_logs(&a.acct)?.into_iter().chain(begun) {
+                if has(&log) < seq {
+                    log::warn!(target: "bridge", "the server has lost some of the older messages: adding them anew");
+                    state.chats.upload_lost(&a.acct, &log)?;
+                    self.inner().counted = false;
+                }
+            }
             self.add(&a).await?;
         }
         let counted = {
@@ -148,17 +182,20 @@ impl Engine {
             inner.counted
         };
         if !counted {
-            let all = self.tell_older().await?;
+            let all = self.tell_older(true).await?;
             self.inner().counted = all;
         }
         Ok(())
     }
 
-    /// Whether the bridge has all it will get of the phone's history.
+    /// Whether the bridge has all it will get of the phone's history, and this PC has read it.
     fn ready(&self, a: &Linked) -> Result<bool> {
-        let fetching = self.with(|k| k.status.as_ref().is_none_or(|s| s.logs.iter().filter(|h| h.account == a.acct).flat_map(|h| &h.now).any(|v| v["type"] == "history" && v["state"] == "fetching")))?;
-        let last = self.state().chats.history_at(&a.acct)?;
-        Ok(!fetching && last.is_none_or(|at| crate::chat::now() - at > settled().as_millis() as i64))
+        let Some(head) = self.with(|k| k.status.as_ref().and_then(|s| s.logs.iter().find(|h| h.account == a.acct).cloned()))? else { return Ok(false) };
+        let fetching = head.now.iter().any(|v| v["type"] == "history" && v["state"] == "fetching");
+        let chats = &self.state().chats;
+        let read = chats.log_place(&head.log)?.is_some_and(|p| p.mark.seq >= head.seq);
+        let last = chats.history_at(&a.acct)?;
+        Ok(read && !fetching && last.is_none_or(|at| crate::chat::now() - at > settled().as_millis() as i64))
     }
 
     /// The WhatsApp accounts that come through the bridge, and whose log can be read.
@@ -169,15 +206,16 @@ impl Engine {
         bridged(&state).into_iter().filter(|a| service::of(&a.acct) == Provider::WhatsApp && !whose.contains(&a.acct)).collect()
     }
 
-    /// It looks at every message there is.
+    /// Counts them. It looks at every message there is.
     async fn lacking(&self, a: &Linked) -> Result<(u32, u32)> {
-        let (app, acct) = (self.app.clone(), a.acct.clone());
-        let count = move || app.state::<AppState>().chats.wa_lacking(&acct);
-        tokio::task::spawn_blocking(count).await.map_err(|e| other(&e.to_string()))?
+        let acct = a.acct.clone();
+        let n = self.blocking(move |s| s.chats.wa_lacking(&acct)).await?;
+        self.inner().lacking.insert(a.acct.clone(), n);
+        Ok(n)
     }
 
-    /// Counts them, and tells the windows. False when it's too early for that with some.
-    async fn tell_older(&self) -> Result<bool> {
+    /// Tells the windows, and with `count` counts them first. False when it's too early for that with some.
+    async fn tell_older(&self, count: bool) -> Result<bool> {
         let state = self.state();
         let trouble = self.inner().older_trouble.clone();
         let (mut all, mut early) = (vec![], false);
@@ -189,8 +227,13 @@ impl Engine {
                 early = true;
                 continue;
             }
-            // Counting takes a while, and while it's adding it says how far it is.
-            let (messages, pictures) = if adding { (0, 0) } else { self.lacking(&a).await? };
+            // While it's adding it says how far it is.
+            let known = self.inner().lacking.get(&a.acct).copied();
+            let (messages, pictures) = match known {
+                _ if adding => (0, 0),
+                Some(n) if !count => n,
+                _ => self.lacking(&a).await?,
+            };
             if messages + pictures == 0 && !matches!(doing, Some("adding" | "ending" | "done")) {
                 continue;
             }
@@ -200,7 +243,8 @@ impl Engine {
                 messages,
                 pictures,
                 state: match doing {
-                    Some("adding" | "ending") => State::Adding,
+                    Some("adding") => State::Adding,
+                    Some("ending") => State::Stopping,
                     Some("done") => State::Done,
                     Some(_) => State::Declined,
                     None => State::Offered,
@@ -216,26 +260,40 @@ impl Engine {
 
     // ---------- from other PCs ----------
 
-    /// Reads the logs that PCs have finished.
-    pub(super) async fn read_older(&self) -> Result<()> {
+    /// Reads the logs that PCs have finished. Returns how far the server has each, finished or not.
+    pub(super) async fn read_older(&self) -> Result<HashMap<String, u64>> {
         let _one = self.reading_older.lock().await;
         let state = self.state();
         let bridge = self.with(|k| k.id.clone())?;
-        for l in self.joined.client(&state.http).logs().await?.into_iter().filter(|l| l.bridge == bridge && l.writer == "pc") {
+        let (mut there, mut failed) = (HashMap::new(), None);
+        for l in self.joined.client(&state.http).logs().await?.into_iter().filter(|l| l.bridge == bridge) {
+            there.insert(l.id.clone(), l.head);
             let Ok(log) = serde_json::from_value::<LogId>(l.id.into()) else { continue };
-            let stuck = self.inner().stuck.contains(log.as_str());
-            if stuck || !self.with(|k| k.keys.finished(&log))? {
-                continue;
+            let stuck = self.inner().stuck_pcs.contains(log.as_str());
+            let Some(end) = self.with(|k| k.keys.finished(&log))?.filter(|_| !stuck) else { continue };
+            if l.head < end {
+                // The PC that wrote it notices as well, and adds it anew.
+                log::warn!(target: "bridge", "the server has lost some of another PC's older messages");
             }
+            let head = l.head.min(end);
             if state.chats.log_place(&log)?.is_none() {
                 self.first(&bridge, &log).await?;
             }
-            let Some(p) = state.chats.log_place(&log)?.filter(|p| !p.ignored && p.mark.seq < l.head) else { continue };
+            let Some(p) = state.chats.log_place(&log)?.filter(|p| !p.ignored && p.mark.seq < head) else { continue };
             // An account that this PC is linked to itself doesn't need it, until it goes over.
             let Some(a) = self.whole().into_iter().find(|a| p.acct.as_ref() == Some(&a.acct)) else { continue };
-            self.read_one(&a, Reader { log, at: p.mark, held: vec![], from: p.mark.seq, asked: false, written: 0 }, l.head).await?;
+            let r = Reader { log: log.clone(), at: p.mark, held: vec![], from: p.mark.seq, asked: false, written: 0, pc: true };
+            let Err(e) = self.read_one(&a, r, head).await else { continue };
+            // One that's damaged mustn't keep the others waiting for ever.
+            let mut inner = self.inner();
+            let times = inner.failed.entry(log.as_str().into()).or_default();
+            *times += 1;
+            if *times >= 3 {
+                inner.stuck_pcs.insert(log.as_str().into());
+            }
+            failed = Some(e);
         }
-        Ok(())
+        failed.map_or(Ok(there), Err)
     }
 
     async fn read_one(&self, a: &Linked, mut r: Reader, head: u64) -> Result<()> {
@@ -275,11 +333,11 @@ impl Engine {
                     }
                 }
             }
-            let (app, acct, me, log, at) = (self.app.clone(), a.acct.clone(), me.clone(), r.log.clone(), r.at);
-            let store = move || -> Result<(Vec<String>, Vec<_>)> {
-                let state = app.state::<AppState>();
+            let (acct, me, log, at) = (a.acct.clone(), me.clone(), r.log.clone(), r.at);
+            let store = move |state: &AppState| {
                 let changed = state.chats.wa_older(&acct, &me, &events)?;
-                for p in &pictures {
+                for mut p in pictures {
+                    p.chat = state.chats.chat_id_now(&acct, &p.chat)?;
                     // The bridge may have it as well.
                     if state.chats.bridge_picture(&acct, &format!("{}{}/{}", parse::PICTURE, p.chat, p.message))?.is_none() {
                         state.chats.save_bridge_picture(&acct, &p.chat, &p.message, p.n, &p.file)?;
@@ -289,15 +347,20 @@ impl Engine {
                 let chats = state.chats.chats(&acct)?;
                 Ok((changed, chats))
             };
-            let (changed, chats) = tokio::task::spawn_blocking(store).await.map_err(|e| other(&e.to_string()))??;
+            let (changed, chats) = self.blocking(store).await?;
             live::tell_window(&self.app, service::id(a), chats, &changed);
-            // Some of it may be gone here.
-            DROPPED.store(true, Ordering::SeqCst);
             self.inner().counted = false;
             if stopped {
                 break;
             }
         }
+        if r.at.seq < r.from {
+            // Something's missing in the middle, and nobody will ever say what.
+            log::warn!(target: "bridge", "another PC's older messages can't be read on");
+            self.inner().stuck_pcs.insert(r.log.as_str().into());
+        }
+        // Some of it may be gone here.
+        DROPPED.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -309,10 +372,17 @@ impl Engine {
         loop {
             let Some(up) = state.chats.upload(&a.acct)?.filter(|u| busy(&u.state)) else { return Ok(()) };
             let bridge = self.with(|k| k.id.clone())?;
-            if up.tail.is_none() && !self.ready(a)? {
-                // Linked anew since.
-                self.inner().counted = false;
-                return Ok(());
+            if up.tail.is_none() {
+                // The phone was linked anew since, or there are new keys that the bridge doesn't
+                // have yet: a lost PC knows the ones in use.
+                if !self.ready(a)? || self.with(|k| k.keys.new_keys().is_some())? {
+                    self.inner().counted = false;
+                    return Ok(());
+                }
+                if up.sent == 0 {
+                    let (messages, pictures) = self.lacking(a).await?;
+                    state.chats.upload_total(&a.acct, messages + pictures)?;
+                }
             }
             let mut tail = match up.tail {
                 Some(t) => t,
@@ -320,32 +390,37 @@ impl Engine {
                     let mut t = self.with(|k| k.keys.log())?.map_err(|_| other(AWAY))?;
                     let begin = Event::Begin { service: service::name(Provider::WhatsApp).into(), account: a.acct.clone(), after: None };
                     self.write(&mut t, begin).await?;
-                    for who in state.chats.wa_lacking_people(&a.acct)? {
-                        self.write(&mut t, Event::Service(serde_json::to_value(who)?)).await?;
-                    }
                     if !state.chats.upload_wrote(&a.acct, &t, &[])? {
                         return Ok(());
                     }
                     t
                 }
             };
-            // It was stopped between telling the others and noting that it had.
-            let finished = self.with(|k| k.keys.finished(&tail.log))?;
-            let all = if finished {
-                self.lacking(a).await? == (0, 0)
-            } else {
+            self.send(a, &bridge, &mut tail).await?;
+            if tail.seq() == 1 {
+                let acct = a.acct.clone();
+                for who in self.blocking(move |s| s.chats.wa_lacking_people(&acct)).await? {
+                    self.write(&mut tail, Event::Service(serde_json::to_value(who)?)).await?;
+                }
+                if !state.chats.upload_wrote(&a.acct, &tail, &[])? {
+                    return Ok(());
+                }
                 self.send(a, &bridge, &mut tail).await?;
-                let all = self.add_messages(a, &bridge, &mut tail).await? && self.add_pictures(a, &bridge, &mut tail).await?;
+            }
+            let all = self.add_messages(a, &bridge, &mut tail).await? && self.add_pictures(a, &bridge, &mut tail).await?;
+            // Nothing more goes in with keys that somebody else may have.
+            if self.keys_last(&tail)? {
                 for group in state.chats.wa_groups_in(&a.acct, tail.log.as_str())? {
                     self.write(&mut tail, Event::Service(serde_json::to_value(group)?)).await?;
                     state.chats.upload_wrote(&a.acct, &tail, &[])?;
                     self.send(a, &bridge, &mut tail).await?;
                 }
-                let end = tail.end();
-                self.change(|k| k.keys.close(End { ..end })).await?;
-                all
-            };
+            }
+            let end = tail.end();
+            self.change(|k| k.keys.close(end)).await?;
             let over = all || state.chats.upload(&a.acct)?.is_none_or(|u| u.state != "adding");
+            // What went meanwhile goes from there too.
+            DROPPED.store(true, Ordering::SeqCst);
             state.chats.upload_finished(&a.acct, &bridge, &tail.log, &tail.end().at, over)?;
             self.inner().counted = false;
             if over {
@@ -357,7 +432,12 @@ impl Engine {
 
     /// Whether to go on with this log: nobody has stopped it, and its keys are those in use.
     fn goes_on(&self, a: &Linked, tail: &Tail) -> Result<bool> {
-        Ok(self.state().chats.upload(&a.acct)?.is_some_and(|u| u.state == "adding") && self.with(|k| k.keys.goes_on(tail))?)
+        Ok(self.state().chats.upload(&a.acct)?.is_some_and(|u| u.state == "adding") && self.keys_last(tail)?)
+    }
+
+    /// Whether the log's keys are in use, and no others are on their way to the bridge.
+    fn keys_last(&self, tail: &Tail) -> Result<bool> {
+        self.with(|k| k.keys.goes_on(tail) && k.keys.new_keys().is_none())
     }
 
     /// False when it was cut short.
@@ -368,7 +448,8 @@ impl Engine {
             if !self.goes_on(a, tail)? {
                 return Ok(false);
             }
-            let batch = state.chats.wa_lacking_messages(&a.acct, &after, STEP)?;
+            let (acct, from) = (a.acct.clone(), after.clone());
+            let batch = self.blocking(move |s| s.chats.wa_lacking_messages(&acct, &from, STEP)).await?;
             if batch.is_empty() {
                 return Ok(true);
             }
@@ -384,9 +465,11 @@ impl Engine {
                     break;
                 }
             }
-            state.chats.upload_wrote(&a.acct, tail, &noted)?;
+            if !state.chats.upload_wrote(&a.acct, tail, &noted)? {
+                return Ok(false);
+            }
             self.send(a, bridge, tail).await?;
-            self.tell_older().await?;
+            self.tell_older(false).await?;
         }
     }
 
@@ -397,16 +480,23 @@ impl Engine {
             if !self.goes_on(a, tail)? {
                 return Ok(false);
             }
-            let Some(p) = state.chats.wa_lacking_picture(&a.acct, &after)? else { return Ok(true) };
-            let file = self.put(&p.data, Some(&tail.log)).await?;
+            let (acct, from) = (a.acct.clone(), after.clone());
+            let Some(p) = self.blocking(move |s| s.chats.wa_lacking_picture(&acct, &from)).await? else { return Ok(true) };
+            let what = format!("{} {}", tail.log.as_str(), p.url);
+            let begun = self.inner().putting.take().filter(|(w, _)| *w == what).map(|(_, f)| f);
+            let file = begun.unwrap_or_else(|| StoredFile::new(p.data.len() as u64));
+            self.inner().putting = Some((what, file.clone()));
+            self.put_as(&file, &p.data, Some(&tail.log)).await?;
             let picture = Picture { chat: p.chat.clone(), message: p.message.clone(), n: 0, kind: p.kind, file: file.clone() };
             self.write(tail, Event::Picture(picture)).await?;
             let noted = Noted { seq: tail.seq(), about: service::about_picture(Provider::WhatsApp, &p.chat, &p.message), file: Some(file.id.clone()) };
-            state.chats.upload_wrote(&a.acct, tail, &[noted])?;
+            if !state.chats.upload_wrote(&a.acct, tail, &[noted])? {
+                return Ok(false);
+            }
             self.send(a, bridge, tail).await?;
             state.chats.save_bridge_picture(&a.acct, &p.chat, &p.message, 0, &file)?;
             after = p.url;
-            self.tell_older().await?;
+            self.tell_older(false).await?;
         }
     }
 
@@ -438,16 +528,13 @@ impl Engine {
             Ok(()) => {}
             Err(e) if matches!(e.code(), Some("behind" | "different" | "not_yours")) => {
                 log::warn!(target: "bridge", "the server has lost some of the older messages: adding them anew");
-                state.chats.upload_again(&a.acct, &tail.log)?;
+                state.chats.upload_lost(&a.acct, &tail.log)?;
                 return Err(other("Your sync server was put back to an older copy. PeetMail adds these messages anew."));
             }
             Err(e) => return Err(e.into()),
         }
         self.inner().older_trouble = None;
         tail.stored(tail.seq());
-        state.chats.upload_stored(&a.acct, tail)?;
-        // A message may have gone meanwhile.
-        DROPPED.store(true, Ordering::SeqCst);
-        Ok(())
+        state.chats.upload_stored(&a.acct, tail)
     }
 }

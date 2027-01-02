@@ -48,9 +48,10 @@
 
   const lacking = (o: Older) => o.messages + o.pictures > 0;
   function olderHint(o: Older): string {
+    if (o.state === "stopping") return o.trouble ?? "Your other PCs get what's been added so far.";
     if (o.state === "adding") return o.trouble ?? "Your other PCs get them once they're all there. You can go on using PeetMail. If you close it, it goes on the next time.";
     if (!lacking(o)) return "This PC has added what it had. Your other PCs get them by themselves.";
-    return `This PC has ${olderCount(o)} that your other PCs don't, from before your bridge was linked. Add them on the PC that's had WhatsApp the longest. They're encrypted before they go to your sync server.`;
+    return `This PC has ${olderCount(o)} that aren't on your sync server, so your other PCs may not have them. Add them on the PC that's had WhatsApp the longest. They're encrypted before they go there.`;
   }
 
   const button = "rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100 disabled:opacity-50";
@@ -137,6 +138,8 @@
                     <span data-testid="bridge-older-progress" class="text-sm text-ink-300 tabular-nums">{Math.min(o.sent, o.total).toLocaleString()} of {o.total.toLocaleString()}</span>
                     <button data-testid="bridge-older-stop" class={button} disabled={busy} title="Your other PCs get what's been added so far" onclick={() => act(() => bridgeApi.olderDo(o.accountId, "stop"))}>Stop</button>
                   </span>
+                {:else if o.state === "stopping"}
+                  <span class="text-sm text-ink-300">Stopping…</span>
                 {:else if lacking(o)}
                   <button data-testid="bridge-older-add" class={primary} disabled={busy} onclick={() => act(() => bridgeApi.olderDo(o.accountId, "add"))}>Add them</button>
                 {/if}

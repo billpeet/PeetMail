@@ -2,7 +2,7 @@
 // bridge and its program for WhatsApp, with a stand-in for WhatsApp itself.
 import type { Page } from "@playwright/test";
 import { expect, openSettings, snap } from "./fixtures";
-import { it, input, live, removed, secondPc, turnOnSync, type WhatsApp } from "./chatBridge";
+import { it, input, live, records, removed, secondPc, turnOnSync, type WhatsApp } from "./chatBridge";
 import { bubble, chatRow, open, openWindow, type App } from "./chatWindow";
 import { FAMILY, ME, ROSA, startFakeWhatsApp, TOM } from "../harness/fake-whatsapp.ts";
 
@@ -240,6 +240,8 @@ it.describe("a PC that's linked to WhatsApp itself", () => {
     await turnOnSync(a, server);
     const w = await openWindow(app);
     await linkItself(w, direct);
+    const old = "61400000045@s.whatsapp.net";
+    await direct.happen({ type: "messages", messages: Array.from({ length: 25 }, (_, i) => ({ chat: old, id: `P${i}`, at: Math.floor(Date.now() / 1000) - 86_400 * 200 + i, text: `Before ${i}` })) });
     await addBridge(a);
     await a.keyboard.press("Escape");
     direct.end({ type: "loggedOut" });
@@ -254,6 +256,17 @@ it.describe("a PC that's linked to WhatsApp itself", () => {
       for (const x of [w, onB]) await expect(chatRow(x, ROSA)).toContainText("To both");
       await open(w, ROSA);
       await expect(bubble(w, "Only this PC has this")).toHaveCount(1);
+      // It's offered here too, until the user says no. Settings still has it then.
+      await w.getByTestId("chat-add-older").click({ timeout: 20_000 });
+      await w.getByTestId("chat-ask-older-never").click();
+      await expect(w.getByTestId("chat-add-older")).toHaveCount(0);
+      await openSettings(a, "bridge");
+      await expect(a.getByTestId("bridge-older")).toHaveAttribute("data-state", "declined");
+      await a.getByTestId("bridge-older-add").click();
+      await expect(a.getByTestId("bridge-older")).toHaveAttribute("data-state", "done", { timeout: 30_000 });
+      await onB.keyboard.press("g");
+      await onB.keyboard.press("e");
+      await expect(chatRow(onB, old)).toContainText("Before 24", { timeout: 20_000 });
     } finally {
       await second.close();
     }
@@ -289,12 +302,21 @@ it.describe("a PC that's linked to WhatsApp itself", () => {
     const row = a.getByTestId("bridge-older");
     await expect(row).toHaveAttribute("data-state", "offered");
     await snap(a, testInfo, "bridge-older-offered");
+    const putBack = await server.backup();
+    await live(w);
     await w.getByTestId("chat-ask-older-yes").click();
     await expect(row).toHaveAttribute("data-state", "adding");
     await server.restart();
     await expect(row).toHaveAttribute("data-state", "done", { timeout: 60_000 });
     await snap(a, testInfo, "bridge-older-done");
     await expect(w.getByTestId("chat-add-older")).toHaveCount(0);
+    // A backup of the server from before is put back: it's all added again, without being asked.
+    const pieces = () => records(server, "pc");
+    expect(pieces()).toBeGreaterThan(700);
+    await putBack();
+    expect(pieces()).toBe(0);
+    await expect.poll(pieces, { timeout: 60_000 }).toBeGreaterThan(700);
+    await expect(row).toHaveAttribute("data-state", "done", { timeout: 30_000 });
 
     // WhatsApp has none of those files any more.
     phone.fail = /download/;

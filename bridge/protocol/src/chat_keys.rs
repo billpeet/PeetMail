@@ -458,9 +458,16 @@ impl ChatKeys {
         tail.write(record, &set.log.public(), &set.command)
     }
 
-    /// Whether a PC that wrote this log has said where it ends. Nobody reads it before that.
-    pub fn finished(&self, log: &LogId) -> bool {
-        self.ends.iter().any(|e| e.log == *log && !e.by_bridge)
+    /// Whether one of the PCs wrote this log, as its key says: the server may say something else.
+    pub fn by_pc(&self, log: &LogId) -> bool {
+        matches!(self.writer(log), Ok((_, _, false)))
+    }
+
+    /// The last number of a log that one of the PCs wrote, once that PC has said where it ends. Nobody
+    /// reads it before that.
+    pub fn finished(&self, log: &LogId) -> Option<u64> {
+        let end = self.ends.iter().find(|e| e.log == *log && !e.by_bridge)?;
+        self.by_pc(log).then_some(end.at.seq)
     }
 
     /// Whether a log of this PC's goes by the keys in use. Somebody may have those from before: what

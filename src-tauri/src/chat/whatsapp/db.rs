@@ -114,7 +114,8 @@ fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<S
                 Amended::Yes => {}
                 Amended::No => return Ok(gone),
                 Amended::NotHere => {
-                    c.execute("DELETE FROM early WHERE at < ?1", [crate::chat::now() / 1000 - EARLY_SECS])?;
+                    // One that was taken back can still come, from another PC that kept it.
+                    c.execute("DELETE FROM early WHERE NOT revoke AND at < ?1", [crate::chat::now() / 1000 - EARLY_SECS])?;
                     c.prepare_cached(
                         "INSERT INTO early (acct, chat_id, message_id, sender, by_admin, revoke, raw, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                          ON CONFLICT DO UPDATE SET by_admin = excluded.by_admin, revoke = excluded.revoke, raw = excluded.raw, at = excluded.at

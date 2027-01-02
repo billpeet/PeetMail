@@ -113,7 +113,7 @@ export type Older = {
   name: string;
   messages: number;
   pictures: number;
-  state: "offered" | "declined" | "adding" | "done";
+  state: "offered" | "declined" | "adding" | "stopping" | "done";
   sent: number;
   total: number;
   trouble: string | null;

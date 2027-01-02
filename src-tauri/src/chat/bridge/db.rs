@@ -282,7 +282,8 @@ impl Store {
                                 WHERE EXISTS (SELECT 1 FROM gone g WHERE g.acct = n.acct AND g.message_id = n.id AND g.chat_id = n.chat AND (g.sender = n.whose
                                                 OR (n.whose = '' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.chat_id = n.chat AND m.id = n.id AND m.raw IS NOT x''))))
                                    OR EXISTS (SELECT 1 FROM messages m WHERE m.acct = n.acct AND m.id = n.id AND m.raw = x'' AND n.chat IN ('', m.chat_id) AND n.whose IN ('', m.sender))
-                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id AND n.chat IN ('', d.chat_id)))
+                                   OR EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.chat_id = n.chat AND d.message_id = n.id)
+                                   OR (n.chat = '' AND EXISTS (SELECT 1 FROM removed d WHERE d.acct = n.acct AND d.message_id = n.id)))
                  SELECT n.log, n.seq, n.file FROM named n JOIN lost l ON l.acct = n.acct AND l.chat = n.chat AND l.whose = n.whose AND l.id = n.id ORDER BY n.log, n.seq LIMIT ?1",
             )?;
             let row = |r: &rusqlite::Row| Ok(Gone { log: r.get(0)?, seq: r.get::<_, i64>(1)? as u64, file: r.get(2)? });
@@ -324,10 +325,10 @@ impl Store {
         })
     }
 
-    /// The user wants it, or not.
+    /// The user wants it, or not. Nothing changes while it's being done.
     pub fn set_upload(&self, acct: &str, state: &str, total: u32) -> Result<()> {
         self.with_care(|c| {
-            c.execute("INSERT INTO bridge_uploads (acct, state, total) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET state = excluded.state, total = excluded.total, sent = 0", params![acct, state, total])?;
+            c.execute("INSERT INTO bridge_uploads (acct, state, total) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET state = excluded.state, total = excluded.total, sent = 0 WHERE state NOT IN ('adding', 'ending')", params![acct, state, total])?;
             Ok(())
         })
     }
@@ -356,14 +357,36 @@ impl Store {
         })
     }
 
-    /// The server hasn't got what it said it had: that log is given up, and what's in it goes in another.
-    pub fn upload_again(&self, acct: &str, log: &LogId) -> Result<()> {
-        self.with(|c| {
+    /// The server has lost a log of this PC's, or the end of it. What's in it goes in another. The records
+    /// are still remembered: any that are there have to be removed with their messages.
+    pub fn upload_lost(&self, acct: &str, log: &LogId) -> Result<()> {
+        self.with_care(|c| {
             let tx = c.transaction()?;
             tx.execute("DELETE FROM bridge_pictures WHERE acct = ?1 AND file ->> '$.id' IN (SELECT file FROM bridge_records WHERE log = ?2)", [acct, log.as_str()])?;
-            tx.execute("DELETE FROM bridge_records WHERE log = ?1", [log.as_str()])?;
-            tx.execute("UPDATE bridge_uploads SET tail = NULL, noted = '[]', sent = 0 WHERE acct = ?1", [acct])?;
+            tx.execute("UPDATE bridge_records SET itself = 0 WHERE log = ?1", [log.as_str()])?;
+            tx.execute("DELETE FROM bridge_logs WHERE log = ?1 AND mine", [log.as_str()])?;
+            // One that the user had stopped stays so.
+            tx.execute(
+                "UPDATE bridge_uploads SET state = CASE state WHEN 'done' THEN 'adding' WHEN 'ending' THEN 'done' ELSE state END, tail = NULL, noted = '[]', sent = 0 WHERE acct = ?1",
+                [acct],
+            )?;
             tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The logs this PC has finished, and how far they go.
+    pub fn own_logs(&self, acct: &str) -> Result<Vec<(LogId, u64)>> {
+        self.with(|c| {
+            let mut q = c.prepare_cached("SELECT log, mark FROM bridge_logs WHERE acct = ?1 AND mine AND NOT ignored")?;
+            let rows = q.query_map([acct], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.into_iter().map(|(log, mark)| Ok((serde_json::from_value(log.into())?, serde_json::from_str::<Mark>(&mark)?.seq))).collect()
+        })
+    }
+
+    pub fn upload_total(&self, acct: &str, total: u32) -> Result<()> {
+        self.with(|c| {
+            c.execute("UPDATE bridge_uploads SET total = ?2 WHERE acct = ?1", params![acct, total])?;
             Ok(())
         })
     }
@@ -373,7 +396,7 @@ impl Store {
         self.log_of(bridge, log, acct)?;
         self.with_care(|c| {
             let tx = c.transaction()?;
-            tx.execute("UPDATE bridge_logs SET mark = ?2 WHERE log = ?1", params![log.as_str(), json(mark)?])?;
+            tx.execute("UPDATE bridge_logs SET mark = ?2, mine = 1 WHERE log = ?1", params![log.as_str(), json(mark)?])?;
             tx.execute("UPDATE bridge_uploads SET tail = NULL, noted = '[]', state = CASE WHEN ?2 THEN 'done' ELSE state END WHERE acct = ?1", params![acct, over])?;
             tx.commit()?;
             Ok(())

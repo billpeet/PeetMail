@@ -113,6 +113,7 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
             bridge::refresh();
         }
     }
+    bridge::recount();
     Ok((!confirmed).then(|| "WhatsApp didn't confirm it. On your phone, look under Settings → Linked devices, and log PeetMail out if it's still there.".into()))
 }
 
