@@ -24,6 +24,9 @@ async fn a_bridge_is_paired_with_a_code_and_unlocked_after_that() {
     let code: peetmail_bridge_protocol::say::Code = w.bridge.code().parse().unwrap();
     let url = format!("http://127.0.0.1:{}/v1/bridge/logs", w.server.bridge_port);
     until("the code's token is refused", async || (reqwest::Client::new().get(&url).bearer_auth(&code.token.as_ref().unwrap().0).send().await.ok()?.status() == 401).then_some(())).await;
+    // Its stream closed with that, which is no trouble to wait out: a PC couldn't say anything.
+    w.pc.meet().await;
+    assert!(!w.bridge.log().contains("the live stream"), "{}", w.bridge.log());
 
     // The code is still in its settings when it's started again.
     for _ in 0..2 {

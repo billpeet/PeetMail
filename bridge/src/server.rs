@@ -99,8 +99,11 @@ impl Server {
     }
 
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let token = self.token.lock().expect("nobody panics with it").0.clone();
-        self.http.request(method, format!("{}/v1/bridge/{path}", self.base)).bearer_auth(token)
+        self.http.request(method, format!("{}/v1/bridge/{path}", self.base)).bearer_auth(self.token().0)
+    }
+
+    fn token(&self) -> Token {
+        self.token.lock().expect("nobody panics with it").clone()
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Answer<reqwest::Response> {
@@ -201,7 +204,11 @@ impl Server {
     pub async fn listen(&self, tell: mpsc::UnboundedSender<Heard>) {
         let mut patience = Patience::new();
         while !tell.is_closed() {
+            let token = self.token();
             match self.stream(&tell, &mut patience).await {
+                // The server closes the stream of a token that has been replaced. PCs can't say
+                // anything until there's another.
+                _ if token != self.token() => continue,
                 Trouble::SignedOut => {
                     let _ = tell.send(Heard::SignedOut);
                     return;

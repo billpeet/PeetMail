@@ -514,7 +514,14 @@ impl Pc {
 
     pub async fn command(&mut self, op: Op) -> String {
         let (id, sealed) = self.line.command(&self.keys, op, clock::now()).unwrap();
-        assert_eq!(self.say(&sealed).await, 204);
+        // 503 for the moment its stream is away, as when it has just changed its token.
+        let end = Instant::now() + PATIENCE;
+        loop {
+            match self.say(&sealed).await {
+                503 if Instant::now() < end => tokio::time::sleep(Duration::from_millis(15)).await,
+                status => break assert_eq!(status, 204),
+            }
+        }
         id
     }
 
