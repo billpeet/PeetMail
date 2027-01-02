@@ -139,7 +139,8 @@ fn all(m: &Mail, remote: &[&str]) -> Vec<Request> {
 async fn whatever_an_agent_does_undoing_it_leaves_everything_as_it_was() {
     let every = ["m2", "m3", "m4", "m5", "m6", "m7", "m8"];
     // What's sorted already, so that each of them has something to do.
-    let prepare: [(&str, fn(&Mail)); 3] = [
+    type Prepare = fn(&Mail);
+    let prepare: [(&str, Prepare); 3] = [
         ("as it comes", |_| {}),
         ("flagged and labelled", |m| {
             m.db(|c| Ok(c.execute_batch("UPDATE messages SET is_flagged = 1; INSERT INTO message_labels (message_id, label) SELECT id, 'L' FROM messages")?));
