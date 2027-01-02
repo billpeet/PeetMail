@@ -99,6 +99,7 @@ test("an agent sorts mail once that's on too, and what it did is undone from the
   const steps = page.getByTestId("agents-steps");
   await expect(steps).toContainText("Archived 2 conversations");
   await expect(steps).toContainText(first.subject);
+  await steps.scrollIntoViewIfNeeded();
   await snap(page, testInfo, "settings-agents-steps");
   await steps.getByTestId("agents-step-undo").first().click();
   await expect(steps.getByTestId("agents-step-undone")).toHaveCount(1);
