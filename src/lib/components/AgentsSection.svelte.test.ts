@@ -3,7 +3,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Agents } from "../api";
 
-const fake = vi.hoisted(() => ({ agents: null as unknown, fails: false }));
+const fake = vi.hoisted(() => ({ agents: null as unknown, fails: false, steps: [] as unknown[], undone: [] as number[] }));
 vi.mock("#lib/api.js", async (original) => {
   const change = (how: (a: Agents) => void) => async () => {
     if (fake.fails) throw "The database is busy";
@@ -12,14 +12,25 @@ vi.mock("#lib/api.js", async (original) => {
   };
   return {
     ...(await original<typeof import("../api")>()),
+    onAgentStep: async () => () => {},
     agentsApi: {
       status: async () => structuredClone(fake.agents),
       set: (on: boolean) => change((a) => (a.on = on))(),
+      change: (on: boolean) => change((a) => (a.changes = on))(),
+      steps: async () => structuredClone(fake.steps),
       tick: (id: string, on: boolean) => change((a) => (a.accounts.find((b) => b.id === id)!.ticked = on))(),
     },
   };
 });
-vi.mock("#lib/mail.svelte.js", () => ({ mail: {} }));
+vi.mock("#lib/mail.svelte.js", () => ({
+  mail: {
+    undoAgentStep: async (id: number) => {
+      fake.undone.push(id);
+      for (const s of fake.steps as { id: number; undone: boolean }[]) if (s.id === id) s.undone = true;
+      return true;
+    },
+  },
+}));
 
 import AgentsSection from "./AgentsSection.svelte";
 
@@ -30,7 +41,7 @@ const text = () => document.body.textContent!.replace(/\s+/g, " ");
 
 let shown: Record<string, unknown> | null = null;
 async function show(over: object = {}) {
-  fake.agents = { on: true, accounts: [{ ...account }], program, problem: null, ...over };
+  fake.agents = { on: true, changes: false, accounts: [{ ...account }], program, problem: null, ...over };
   shown = mount(AgentsSection, { target: document.body });
   await vi.waitFor(() => expect(box("agents-on")).toBeTruthy());
 }
@@ -40,7 +51,7 @@ async function click(id: string) {
   await vi.waitFor(() => expect(box("agents-on").disabled).toBe(false));
   flushSync();
 }
-beforeEach(() => void (fake.fails = false));
+beforeEach(() => void Object.assign(fake, { fails: false, steps: [], undone: [] }));
 afterEach(async () => {
   if (shown) await unmount(shown);
   shown = null;
@@ -63,6 +74,32 @@ test("a box that couldn't be changed shows what still counts", async () => {
   fake.fails = true;
   await click("agents-on");
   expect(box("agents-on").checked).toBe(false);
+});
+
+test("sorting mail is turned on by itself, and only while agents are let in", async () => {
+  await show();
+  expect(box("agents-changes").checked).toBe(false);
+  await click("agents-changes");
+  expect(box("agents-changes").checked).toBe(true);
+  fake.fails = true;
+  await click("agents-changes");
+  expect(box("agents-changes").checked).toBe(true);
+  fake.fails = false;
+  await click("agents-on");
+  expect(box("agents-changes")).toBeNull();
+});
+
+test("what agents changed can be undone here, also once they're shut out", async () => {
+  const step = { id: 7, at: new Date().toISOString(), label: "Archived 5 conversations", subjects: ["Lunch", "", "Invoice"], conversations: 5, undone: false, kept: 0 };
+  fake.steps = [step, { ...step, id: 6, label: "Flagged", subjects: ["Plan"], conversations: 1, undone: true, kept: 1 }];
+  await show({ on: false, program: null });
+  await vi.waitFor(() => expect(box("agents-steps")).toBeTruthy());
+  expect(text()).toContain("Lunch, (no subject), Invoice and 2 more");
+  expect(text()).toContain("1 conversation had changed since and stayed as it was");
+  expect(document.querySelectorAll("[data-testid=agents-step-undo]").length).toBe(1);
+  box("agents-step-undo").click();
+  await vi.waitFor(() => expect(document.querySelectorAll("[data-testid=agents-step-undone]").length).toBe(2));
+  expect(fake.undone).toEqual([7]);
 });
 
 test("it says what a tick covers, and when agents can't get in", async () => {

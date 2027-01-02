@@ -117,7 +117,8 @@ pub struct AppState {
     /// process, as above).
     pub settled: &'static crate::outbox::Settled,
     /// Most recent undoable actions, newest last.
-    pub undo: std::sync::Mutex<Vec<crate::actions::UndoGroup>>,
+    /// Each with the last step an agent had made by then (`db::last_agent_step`).
+    pub undo: std::sync::Mutex<Vec<(i64, crate::actions::UndoGroup)>>,
     /// Held while bodies are prefetched in the background, so runs don't pile up.
     pub prefetch_lock: tokio::sync::Mutex<()>,
     /// Settings sync's state in memory: a sign-in waiting for its passphrase, the last run.

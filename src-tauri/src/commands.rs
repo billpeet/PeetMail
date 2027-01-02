@@ -1174,9 +1174,9 @@ pub fn list_snoozed(state: State<'_, AppState>) -> Result<Vec<actions::SnoozedTh
     state.db.with(|c| actions::list_snoozed(c))
 }
 
-/// Undoes the most recent action. Returns its label ("Archived") or None if nothing to undo.
+/// Undoes the most recent thing you did. None: nothing to undo.
 #[tauri::command]
-pub fn undo(app: AppHandle) -> Result<Option<String>> {
+pub fn undo(app: AppHandle) -> Result<Option<ops::triage::Undone>> {
     ops::triage::undo(&Core::from(&app))
 }
 

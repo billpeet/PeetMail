@@ -47,6 +47,10 @@ ids! {
     Message
     /// `draft:3`.
     Draft
+    /// `folder:4`, or a Gmail label: `label:2`.
+    Folder
+    /// Something an agent changed: `step:7`.
+    Step
     /// `teams:1`, `whatsapp:2`, `signal:3`.
     ChatAccount
     /// Its account, then the service's own id for it: `teams:1/19:…`.

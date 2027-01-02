@@ -238,6 +238,7 @@ pub fn mute(conn: &mut Connection, targets: &[(i64, String)], on: bool, view: Op
             entries.push(entry);
         }
     }
+    actions::note_after(&tx, &mut entries)?;
     tx.commit()?;
     changes.retain(|c| c.before != c.after);
     Ok((entries, changes))
@@ -261,7 +262,8 @@ pub fn block(conn: &mut Connection, account_id: i64, message_id: i64) -> Result<
     }
     let since = from_now(&tx)?;
     let rule = change(&tx, blocked_key(&tx, account_id, &from)?, Some(since))?;
-    let entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
+    let mut entry = actions::junk_from(&tx, account_id, &conversation_id, &from)?;
+    actions::note_after(&tx, std::slice::from_mut(&mut entry))?;
     tx.commit()?;
     Ok((from, entry, rule))
 }

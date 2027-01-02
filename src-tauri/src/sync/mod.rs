@@ -67,6 +67,7 @@ const LOCAL: &[&str] = &[
     "fake_default_mail",
     // Whether agents may use PeetMail is about the PC they run on (agent/access.rs).
     "agent_access",
+    "agent_changes",
     "agent_program",
     // What the window was last painted with: a copy, for the next start (themes.rs).
     "window_background",

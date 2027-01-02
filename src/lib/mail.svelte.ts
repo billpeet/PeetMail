@@ -1,5 +1,6 @@
 import {
   api,
+  agentsApi,
   settingsSyncApi,
   type Action,
   type ElsewhereAccount,
@@ -44,7 +45,7 @@ import { folderLabel } from "./folders";
 import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
-import { formatSendAt, senderName } from "./format";
+import { count, formatSendAt, senderName } from "./format";
 import { bareSubject, guestsOf } from "./meeting";
 
 const PAGE = 200;
@@ -182,7 +183,14 @@ const stillAhead = (at: string | null | undefined) => (at && new Date(at).getTim
 
 export type MailingList = { messageId: number; accountId: number; name: string; way: UnsubscribeWay };
 
-export type Toast = { text: string; undo?: boolean; error?: boolean };
+/** `undo`: with z. `step`: what an agent did, with a button, as z is for what you do. */
+export type Toast = { text: string; undo?: boolean; error?: boolean; step?: number };
+
+/** "Undid: archived 3 conversations". */
+function undid({ label, kept }: { label: string; kept: number }): string {
+  const but = kept ? `, except ${count(kept, "conversation")} changed since` : "";
+  return `Undid: ${label[0].toLowerCase()}${label.slice(1)}${but}`;
+}
 
 /** Where you were before an action, by conversation key (MailStore.#place). */
 interface Place {
@@ -1929,13 +1937,25 @@ class MailStore {
       return;
     }
     try {
-      const label = await api.undo();
+      const undone = await api.undo();
       if (this.#sinceSend) this.#sinceSend--;
-      this.showToast({ text: label ? `Undid: ${label[0].toLowerCase()}${label.slice(1)}` : "Nothing to undo" });
+      this.showToast({ text: undone ? undid(undone) : "Nothing to undo" });
       await Promise.all([this.refresh(), this.refreshRules()]);
       this.refreshSnoozed();
     } catch (e) {
       this.showToast({ text: String(e), error: true });
+    }
+  }
+
+  /** Takes back something an agent did (Settings → Agents). Says whether any of it was. */
+  async undoAgentStep(id: number): Promise<boolean> {
+    try {
+      const undone = await agentsApi.undo(id);
+      this.showToast({ text: undone.undone ? undid(undone) : undone.already ? "That was undone before" : "Not undone: it has all been changed since" });
+      return undone.undone > 0;
+    } catch (e) {
+      this.showToast({ text: String(e), error: true });
+      return false;
     }
   }
 

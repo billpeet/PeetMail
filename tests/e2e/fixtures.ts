@@ -220,7 +220,7 @@ export async function waitForSyncIdle(page: Page) {
   await expect(page.getByTestId("sync-status")).toHaveAttribute("data-state", "idle", { timeout: 15_000 });
 }
 
-/** Turns on agents (Settings → Agents) for these accounts, without the dialog. */
+/** Turns on agents (Settings → Agents) for these accounts, without the dialog. They can only read. */
 export async function letAgentsIn(page: Page, ...ids: string[]) {
   await page.evaluate(async (ids) => {
     const invoke = (window as any).__TAURI_INTERNALS__.invoke;

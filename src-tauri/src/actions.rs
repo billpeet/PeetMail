@@ -51,7 +51,7 @@ impl Action {
 }
 
 /// What it takes to reverse one applied action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UndoEntry {
     pub label: String,
     pub account_id: i64,
@@ -63,6 +63,16 @@ pub struct UndoEntry {
     pub snooze: Option<(String, Option<String>)>,
     /// A "no reply" reminder this action changed.
     pub followup: Option<followups::Change>,
+    /// How it left things (`note_after`).
+    pub after: Option<After>,
+}
+
+/// How an action left the messages it touched, in the order of `UndoEntry::before`, and the
+/// snooze it set. What isn't so any more has been changed since.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct After {
+    messages: Vec<MessageState>,
+    snoozed_until: Option<String>,
 }
 
 impl UndoEntry {
@@ -85,6 +95,26 @@ pub struct UndoGroup {
 /// Toast and undo label for an action on `n` conversations: "Archived", "Archived 3 conversations".
 pub fn batch_label(label: &str, n: usize) -> String {
     if n == 1 { label.to_string() } else { format!("{label} {n} conversations") }
+}
+
+/// Notes how these actions left things, in the transaction they were done in.
+pub fn note_after(tx: &Connection, entries: &mut [UndoEntry]) -> Result<()> {
+    for e in entries {
+        let mut messages = Vec::with_capacity(e.before.len());
+        for m in &e.before {
+            messages.push(db::message_state(tx, e.account_id, &m.remote_id)?.unwrap_or_else(|| m.clone()));
+        }
+        let snoozed_until = match &e.snooze {
+            Some((conversation_id, _)) => snoozed_until(tx, e.account_id, conversation_id)?,
+            None => None,
+        };
+        e.after = Some(After { messages, snoozed_until });
+    }
+    Ok(())
+}
+
+fn snoozed_until(conn: &Connection, account_id: i64, conversation_id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT until FROM snoozes WHERE account_id = ?1 AND conversation_id = ?2", params![account_id, conversation_id], |r| r.get(0)).optional()?)
 }
 
 /// Outbox destination for snoozed mail; resolved to the hidden server folder when sent.
@@ -152,7 +182,7 @@ fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin:
         let id = outbox::enqueue(tx, account_id, Some(&m.remote_id), &remote, GRACE)?;
         ops.push((id, m.remote_id.clone(), Op::move_to(&origin[&m.folder_id])));
     }
-    Ok(UndoEntry { label, account_id, before: targets, ops, snooze: None, followup: None })
+    Ok(UndoEntry { label, account_id, before: targets, ops, snooze: None, followup: None, after: None })
 }
 
 /// Moves conversations to one of their account's folders (a custom one, Inbox or Archive), in
@@ -168,6 +198,7 @@ pub fn move_many(conn: &mut Connection, targets: &[(i64, String)], folder_id: i6
         name = folder;
         out.extend(entry);
     }
+    note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok((name, out))
 }
@@ -203,6 +234,7 @@ pub fn snooze_many(conn: &mut Connection, targets: &[(i64, String)], until: chro
             out.push(entry);
         }
     }
+    note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok(out)
 }
@@ -216,7 +248,7 @@ pub fn snooze_again(conn: &mut Connection, targets: &[(i64, String)], until: chr
         let entry = match followups::get(&tx, *account_id, conversation_id)? {
             Some(f) if !is_snoozed(&tx, *account_id, conversation_id)? => {
                 let followup = Some(followups::put_off(&tx, *account_id, conversation_id, f, until)?);
-                UndoEntry { label: "Snoozed".into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup }
+                UndoEntry { label: "Snoozed".into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup, after: None }
             }
             _ if is_snoozed(&tx, *account_id, conversation_id)? => snooze_in(&tx, *account_id, conversation_id, until, None)?,
             // Not there any more: an answer came while the time was being picked.
@@ -226,6 +258,7 @@ pub fn snooze_again(conn: &mut Connection, targets: &[(i64, String)], until: chr
             out.push(entry);
         }
     }
+    note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok(out)
 }
@@ -239,22 +272,20 @@ fn is_snoozed(conn: &Connection, account_id: i64, conversation_id: &str) -> Resu
 }
 
 /// `snooze` inside the caller's transaction.
-fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chrono::DateTime<chrono::Utc>, view: Option<i64>) -> Result<UndoEntry> {
+pub fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chrono::DateTime<chrono::Utc>, view: Option<i64>) -> Result<UndoEntry> {
     let mut origin = origins(tx, account_id, &["inbox"])?;
     origin.extend(viewed_folder(tx, account_id, view)?);
     let snoozed = db::ensure_local_folder(tx, account_id, SNOOZED_ROLE, "Snoozed")?.id;
     let all = db::conversation_states(tx, account_id, conversation_id, None)?;
     let targets: Vec<MessageState> = all.iter().filter(|m| origin.contains_key(&m.folder_id)).cloned().collect();
-    let previous: Option<String> = tx
-        .query_row("SELECT until FROM snoozes WHERE account_id = ?1 AND conversation_id = ?2", params![account_id, conversation_id], |r| r.get(0))
-        .optional()?;
+    let previous = snoozed_until(tx, account_id, conversation_id)?;
     if targets.is_empty() && previous.is_none() {
         // Here because nobody replied: the reminder is all there is to put off.
         if let Some(f) = followups::get(tx, account_id, conversation_id)? {
             let followup = Some(followups::put_off(tx, account_id, conversation_id, f, until)?);
-            return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup });
+            return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup, after: None });
         }
-        return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None });
+        return Ok(UndoEntry { label: "Snoozed".into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None, after: None });
     }
     let mut ops = Vec::with_capacity(targets.len());
     for m in &targets {
@@ -271,7 +302,7 @@ fn snooze_in(tx: &Connection, account_id: i64, conversation_id: &str, until: chr
     let followup = settle(tx, account_id, conversation_id, false)?;
     // `before` holds the moved messages; a re-time with nothing moved still needs an entry
     // so undo can restore the old time, so count it as one change.
-    Ok(UndoEntry { label: "Snoozed".into(), account_id, before: targets, ops, snooze: Some((conversation_id.into(), previous)), followup })
+    Ok(UndoEntry { label: "Snoozed".into(), account_id, before: targets, ops, snooze: Some((conversation_id.into(), previous)), followup, after: None })
 }
 
 /// Brings snoozed conversations back to the inbox: those due (`only` None) or one now.
@@ -375,7 +406,8 @@ pub fn apply(conn: &mut Connection, account_id: i64, conversation_id: &str, acti
 /// nothing to do).
 pub fn apply_from(conn: &mut Connection, account_id: i64, conversation_id: &str, action: Action, view: Option<i64>) -> Result<UndoEntry> {
     let tx = conn.transaction()?;
-    let entry = apply_in(&tx, account_id, conversation_id, action, view)?;
+    let mut entry = apply_in(&tx, account_id, conversation_id, action, view)?;
+    note_after(&tx, std::slice::from_mut(&mut entry))?;
     tx.commit()?;
     Ok(entry)
 }
@@ -391,6 +423,7 @@ pub fn apply_many(conn: &mut Connection, targets: &[(i64, String)], action: Acti
             out.push(entry);
         }
     }
+    note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok(out)
 }
@@ -406,7 +439,7 @@ pub fn mark_read(conn: &mut Connection, unread: Vec<(i64, String, MessageState)>
         let id = outbox::enqueue(&tx, account_id, Some(&m.remote_id), &Op::SetRead { value: true }, GRACE)?;
         let of = Some((account_id, conversation_id));
         if of != last {
-            out.push(UndoEntry { label: Action::MarkRead.label().into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None });
+            out.push(UndoEntry { label: Action::MarkRead.label().into(), account_id, before: vec![], ops: vec![], snooze: None, followup: None, after: None });
             last = of;
         }
         if let Some(entry) = out.last_mut() {
@@ -414,6 +447,7 @@ pub fn mark_read(conn: &mut Connection, unread: Vec<(i64, String, MessageState)>
             entry.before.push(m);
         }
     }
+    note_after(&tx, &mut out)?;
     tx.commit()?;
     Ok(out)
 }
@@ -448,7 +482,7 @@ pub fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action:
     if action == Action::ArchiveSnoozed && !is_snoozed(tx, account_id, conversation_id)? {
         // Without one either, an answer has just taken it out of there: that isn't what you archived.
         let followup = settle(tx, account_id, conversation_id, true)?;
-        return Ok(UndoEntry { label: followups::REMOVED.into(), account_id, before: vec![], ops: vec![], snooze: None, followup });
+        return Ok(UndoEntry { label: followups::REMOVED.into(), account_id, before: vec![], ops: vec![], snooze: None, followup, after: None });
     }
     let all = db::conversation_states(tx, account_id, conversation_id, None)?;
 
@@ -525,7 +559,7 @@ pub fn apply_in(tx: &Connection, account_id: i64, conversation_id: &str, action:
         ops.push((id, m.remote_id.clone(), inverse.clone()));
     }
     drop(local);
-    Ok(UndoEntry { label: action.label().into(), account_id, before: targets, ops, snooze: None, followup: None })
+    Ok(UndoEntry { label: action.label().into(), account_id, before: targets, ops, snooze: None, followup: None, after: None })
 }
 
 /// Reverses an action: cancels ops still waiting in the queue and queues inverse ops
@@ -549,6 +583,66 @@ pub fn undo_group(conn: &mut Connection, group: &UndoGroup) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+/// `undo_group`, but for what has been changed since by somebody else: an agent and you can both
+/// have been at it. Returns how many conversations were left alone for that.
+pub fn undo_group_unless_changed(conn: &mut Connection, group: &UndoGroup) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let mut kept = 0;
+    for entry in group.entries.iter().rev() {
+        kept += usize::from(!undo_unless_changed(&tx, entry)?);
+    }
+    for change in &group.rules {
+        screen::undo(&tx, change)?;
+    }
+    tx.commit()?;
+    Ok(kept)
+}
+
+/// Reverses an action if everything it changed is still as it left it. Anything else about the
+/// messages stays as it is now: a flag put on since, say. False: it was left alone.
+pub fn undo_unless_changed(tx: &Connection, entry: &UndoEntry) -> Result<bool> {
+    let Some(after) = &entry.after else { return undo_in(tx, entry).map(|()| true) };
+    let mut back = entry.clone();
+    for (before, after) in back.before.iter_mut().zip(&after.messages) {
+        // Gone from here: the server may still have it, and can be asked to put it back.
+        let Some(now) = db::message_state(tx, entry.account_id, &before.remote_id)? else { continue };
+        // Its folder can have gone as well. Then nobody moved it.
+        let moved = now.folder_id != after.folder_id && db::folder_by_id(tx, entry.account_id, after.folder_id)?.is_some();
+        if (before.folder_id != after.folder_id && moved)
+            || (before.is_read != after.is_read && now.is_read != after.is_read)
+            || (before.is_flagged != after.is_flagged && now.is_flagged != after.is_flagged)
+        {
+            return Ok(false);
+        }
+        if before.folder_id == after.folder_id {
+            before.folder_id = now.folder_id;
+        }
+        if before.is_read == after.is_read {
+            before.is_read = now.is_read;
+        }
+        if before.is_flagged == after.is_flagged {
+            before.is_flagged = now.is_flagged;
+        }
+    }
+    for (_, remote_id, inverse) in &entry.ops {
+        if !crate::labels::is_as_left(tx, entry.account_id, remote_id, inverse)? {
+            return Ok(false);
+        }
+    }
+    if let Some((conversation_id, _)) = &entry.snooze
+        && snoozed_until(tx, entry.account_id, conversation_id)? != after.snoozed_until
+    {
+        return Ok(false);
+    }
+    if let Some(change) = &entry.followup
+        && !followups::is_as_left(tx, entry.account_id, change)?
+    {
+        return Ok(false);
+    }
+    undo_in(tx, &back)?;
+    Ok(true)
 }
 
 fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
@@ -766,7 +860,7 @@ mod tests {
             let b = db::upsert_account(c, "microsoft", "c@y.com", None, b"t")?.id;
             let theirs = db::insert_folder(c, b, "INBOX", "inbox", "Inbox")?.id;
             let before = db::conversation_states(c, a, "c1", None)?.into_iter().map(|m| MessageState { folder_id: theirs, ..m }).collect();
-            undo(c, &UndoEntry { label: String::new(), account_id: a, before, ops: vec![], snooze: None, followup: None })?;
+            undo(c, &UndoEntry { label: String::new(), account_id: a, before, ops: vec![], snooze: None, followup: None, after: None })?;
             assert_eq!(places(c), [inbox]);
             Ok(())
         })

@@ -538,7 +538,8 @@ export const api = {
   blockSender: (accountId: number, messageId: number) => invoke<string>("block_sender", { accountId, messageId }),
   unblockSender: (address: string, accountId: number | null = null) => invoke<void>("unblock_sender", { accountId, address }),
   alwaysLoadImages: (address: string, on: boolean) => invoke<void>("always_load_images", { address, on }),
-  undo: () => invoke<string | null>("undo"),
+  /** `kept`: conversations left alone, as an agent has changed them since. */
+  undo: () => invoke<{ label: string; kept: number } | null>("undo"),
   outboxStatus: () => invoke<OutboxStatus>("outbox_status"),
   sendMessage: (input: SendInput) => invoke<SendOutcome>("send_message", { input }),
   /** Hands a file's bytes to Rust as the raw request body. `inText`: a picture for the text. */
@@ -803,6 +804,8 @@ export type ElsewhereAccount = { provider: Provider | "shared"; email: string; o
 /** Settings → Agents: who may read what through `peetmail-cli`. */
 export type Agents = {
   on: boolean;
+  /** They may change things, not only read. */
+  changes: boolean;
   accounts: { id: string; kind: "mail" | "teams" | "whatsapp" | "signal"; name: string; shared: boolean; ticked: boolean; connected: boolean }[];
   /** Null while it's off. */
   program: { state: "ready" | "inTheWay" | "failed"; path: string; data: string | null; onPath: boolean; problem: string | null } | null;
@@ -810,7 +813,17 @@ export type Agents = {
   problem: string | null;
 };
 
+/** Something an agent changed. */
+export type AgentStep = { id: number; at: string; label: string; subjects: string[]; conversations: number; undone: boolean; kept: number };
+
+/** An agent changed something, or (null) a step of theirs was undone. */
+export const onAgentStep = (cb: (step: { id: number; label: string } | null) => void): Promise<UnlistenFn> =>
+  listen<{ id: number; label: string } | null>("agent-step", (e) => cb(e.payload));
+
 export const agentsApi = {
+  change: (on: boolean) => invoke<Agents>("let_agents_change", { on }),
+  steps: () => invoke<AgentStep[]>("agent_steps"),
+  undo: (id: number) => invoke<{ label: string; undone: number; kept: number; already: boolean }>("undo_agent_step", { id }),
   status: () => invoke<Agents>("agents"),
   set: (on: boolean) => invoke<Agents>("set_agents", { on }),
   tick: (id: string, on: boolean) => invoke<Agents>("tick_agents", { id, on }),

@@ -3,7 +3,7 @@
 
 use crate::actions::{self, Action, ActionOutcome, UndoEntry, UndoGroup};
 use crate::context::Core;
-use crate::db::Mailbox;
+use crate::db::{self, Mailbox};
 use crate::error::Result;
 use crate::state::AppState;
 use crate::{mail, outbox};
@@ -11,10 +11,12 @@ use crate::{mail, outbox};
 /// A conversation: its account and its id there.
 pub type Target = (i64, String);
 
-/// Adds a step to the undo stack (keeping the last 50).
+/// Adds a step to the undo stack (keeping the last 50). It's for what you do yourself: agents'
+/// steps are kept apart (agent/steps.rs), or `z` could take back one of theirs.
 pub fn push_undo(state: &AppState, group: UndoGroup) {
+    let agents = state.db.with(|c| db::last_agent_step(c)).unwrap_or_default();
     let mut undo = state.undo.lock().expect("undo mutex");
-    undo.push(group);
+    undo.push((agents, group));
     let excess = undo.len().saturating_sub(50);
     undo.drain(..excess);
 }
@@ -38,15 +40,35 @@ fn done(core: &Core, label: String, entries: Vec<UndoEntry>) -> ActionOutcome {
     ActionOutcome { label: Some(label), changed }
 }
 
+/// What a step is called, by what it did to these. None: nothing.
+pub fn applied(entries: &[UndoEntry]) -> Option<String> {
+    // Named after what was done to mail, if some of them only lost a reminder.
+    let first = entries.iter().find(|e| !e.before.is_empty()).or(entries.first())?;
+    Some(actions::batch_label(&first.label, entries.len()))
+}
+
+pub fn moved(to: &str, n: usize) -> String {
+    if n == 1 { format!("Moved to {to}") } else { format!("Moved {n} conversations to {to}") }
+}
+
+/// `archive`: they left the inbox for it, which makes it a move.
+pub fn labelled(name: &str, n: usize, on: bool, archive: bool) -> String {
+    match (on, n) {
+        (true, n) if archive => moved(name, n),
+        (true, 1) => format!("Added {name}"),
+        (true, n) => format!("Added {name} to {n} conversations"),
+        (false, 1) => format!("Removed {name}"),
+        (false, n) => format!("Removed {name} from {n} conversations"),
+    }
+}
+
 const NOTHING: ActionOutcome = ActionOutcome { label: None, changed: 0 };
 
 /// Applies a triage action to several conversations at once, as one undo step. `changed` counts
 /// the conversations that changed. `folder_id`: the custom folder they were taken in.
 pub fn apply(core: &Core, targets: &[Target], action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
     let entries = core.state().db.with(|c| actions::apply_many(c, targets, action, folder_id))?;
-    // Named after what was done to mail, if some of them only lost a reminder.
-    let Some(first) = entries.iter().find(|e| !e.before.is_empty()).or(entries.first()) else { return Ok(NOTHING) };
-    let label = actions::batch_label(&first.label, entries.len());
+    let Some(label) = applied(&entries) else { return Ok(NOTHING) };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     let out = done(core, label, entries);
     changed(core, accounts);
@@ -58,7 +80,7 @@ pub fn apply(core: &Core, targets: &[Target], action: Action, folder_id: Option<
 pub fn move_to(core: &Core, targets: &[Target], folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
     let (name, entries) = core.state().db.with(|c| actions::move_many(c, targets, folder_id, from))?;
     let Some(first) = entries.first() else { return Ok(NOTHING) };
-    let label = if entries.len() == 1 { first.label.clone() } else { format!("Moved {} conversations to {name}", entries.len()) };
+    let label = if entries.len() == 1 { first.label.clone() } else { moved(&name, entries.len()) };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
     let out = done(core, label, entries);
     changed(core, accounts);
@@ -71,13 +93,7 @@ pub fn label(core: &Core, targets: &[Target], label_id: i64, on: bool, archive: 
     if did.entries.is_empty() {
         return Ok(NOTHING);
     }
-    let (verb, to) = if on && archive { ("Moved", "to") } else if on { ("Added", "to") } else { ("Removed", "from") };
-    let label = match (on && archive, did.changed) {
-        (true, 1) => format!("Moved to {}", did.name),
-        (true, n) => format!("{verb} {n} conversations {to} {}", did.name),
-        (false, 1) => format!("{verb} {}", did.name),
-        (false, n) => format!("{verb} {} {to} {n} conversations", did.name),
-    };
+    let label = labelled(&did.name, did.changed, on, archive);
     let accounts: Vec<i64> = did.entries.iter().map(|e| e.account_id).collect();
     let out = ActionOutcome { changed: did.changed, ..done(core, label, did.entries) };
     changed(core, accounts);
@@ -109,19 +125,31 @@ pub fn unsnooze(core: &Core, account_id: i64, conversation_id: &str) -> Result<(
     Ok(())
 }
 
-/// Undoes the most recent action. Returns its label ("Archived") or None if nothing to undo.
-pub fn undo(core: &Core) -> Result<Option<String>> {
+/// What was undone.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct Undone {
+    /// "Archived 3 conversations".
+    pub label: String,
+    /// How many of them were left alone, as an agent has changed them since.
+    pub kept: usize,
+}
+
+/// Undoes the most recent thing you did, if there is one.
+pub fn undo(core: &Core) -> Result<Option<Undone>> {
     let state = core.state();
-    let Some(group) = state.undo.lock().expect("undo mutex").pop() else { return Ok(None) };
-    state.db.with(|c| actions::undo_group(c, &group))?;
+    let Some((agents, group)) = state.undo.lock().expect("undo mutex").pop() else { return Ok(None) };
+    let kept = state.db.with(|c| {
+        // The newest thing of all can always be taken back. After an agent's, it may not be that.
+        if db::last_agent_step(c)? > agents { actions::undo_group_unless_changed(c, &group) } else { actions::undo_group(c, &group).map(|()| 0) }
+    })?;
     changed(core, group.entries.iter().map(|e| e.account_id));
-    Ok(Some(group.label))
+    Ok(Some(Undone { label: group.label, kept }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, Db, MessageUpsert};
+    use crate::db::{Db, MessageUpsert};
 
     /// PeetMail with conversations c1, c2 and c3 in the inbox.
     fn mailbox() -> (Core, i64) {
@@ -171,7 +199,7 @@ mod tests {
             let out = run().unwrap();
             assert_eq!((out.label.as_deref(), out.changed), (Some(label), 2));
             assert_eq!((count(&core, Mailbox::Inbox), count(&core, at)), (1, 2));
-            assert_eq!(undo(&core).unwrap().as_deref(), Some(label));
+            assert_eq!(undo(&core).unwrap(), Some(Undone { label: label.into(), kept: 0 }));
             assert_eq!((count(&core, Mailbox::Inbox), count(&core, at)), (3, 0));
             assert_eq!(undo(&core).unwrap(), None);
         }
@@ -236,7 +264,7 @@ mod tests {
         for i in 0..60 {
             push_undo(core.state(), UndoGroup { label: i.to_string(), entries: vec![], rules: vec![] });
         }
-        let left: Vec<String> = std::iter::from_fn(|| undo(&core).unwrap()).collect();
+        let left: Vec<String> = std::iter::from_fn(|| undo(&core).unwrap()).map(|u| u.label).collect();
         assert_eq!((left.len(), left[0].as_str(), left[49].as_str()), (50, "59", "10"));
     }
 }
