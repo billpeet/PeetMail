@@ -146,7 +146,7 @@
           {/if}
           {#snippet block()}
             {#if asking === "replace"}
-              <p class="text-sm text-ink-300">Sign the PC out first, under <button class="underline hover:text-ink-100" onclick={() => mail.openSettings("sync")}>Sync</button>. One that's still signed in gets the new keys too.</p>
+              <p class="text-sm text-ink-300">Sign the PC out first, under <button class="underline hover:text-ink-100" onclick={() => mail.openSettings("sync")}>Sync</button>, and end its sign-in at your mail providers, such as Microsoft or Google. With either of those it can still get the new keys.</p>
             {:else if bridge?.replacing}
               <p data-testid="bridge-replacing" class="text-sm text-warning">There are new keys. Your bridge gets them as soon as it's connected; until then the old ones still work.</p>
             {/if}

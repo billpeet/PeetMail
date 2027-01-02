@@ -59,6 +59,8 @@ type client struct {
 	lock   sync.Mutex
 	cli    *signalmeow.Client
 	online bool
+	// Runs while it's connected and nobody has said yet that nothing is waiting.
+	quiet *time.Timer
 
 	// People and groups to look up, one after another.
 	look   chan func(context.Context)
@@ -175,6 +177,33 @@ func (c *client) linkOnce(ctx context.Context) (again bool, err error) {
 	}
 }
 
+// calm is how long nothing has to come for to take it that nothing is waiting.
+var calm = time.Minute
+
+// upTo starts waiting for Signal to say that everything that was waiting has come, or stops.
+// It says so once for each connection that messages come over. But there are two, and the library
+// only tells when both are up again: when the other one was down, that's never said.
+func (c *client) upTo(connected bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.quiet != nil {
+		c.quiet.Stop()
+		c.quiet = nil
+	}
+	if connected {
+		c.quiet = time.AfterFunc(calm, func() { c.pipe.say(map[string]any{"type": "caughtUp"}) })
+	}
+}
+
+// stirred is for everything that comes.
+func (c *client) stirred() {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.quiet != nil && c.quiet.Stop() {
+		c.quiet.Reset(calm)
+	}
+}
+
 func (c *client) connect(ctx context.Context) error {
 	if c.cli == nil {
 		return errAsked
@@ -199,6 +228,7 @@ func (c *client) connect(ctx context.Context) error {
 			c.lock.Lock()
 			c.online = up
 			c.lock.Unlock()
+			c.upTo(up)
 			switch s.Event {
 			case signalmeow.SignalConnectionEventConnected:
 				c.pipe.say(map[string]any{"type": "connected"})
@@ -264,6 +294,9 @@ func (c *client) first(ctx context.Context) {
 // event is called for everything that arrives, one after another. True tells Signal that it's
 // safe here, so it's only true once PeetMail has it.
 func (c *client) event(e events.SignalEvent) (done bool) {
+	// Also once it's dealt with: PeetMail can take a while.
+	c.stirred()
+	defer c.stirred()
 	if safely(fmt.Sprintf("something that arrived (%T)", e), func() { done = c.heard(e) }) != nil {
 		// Whoever sent it can send anything. Kept, it would come back each time, and nothing after it.
 		return true
@@ -323,6 +356,7 @@ func (c *client) heard(e events.SignalEvent) bool {
 		complain("logged out", e.Error)
 		c.pipe.say(map[string]any{"type": "loggedOut"})
 	case *events.QueueEmpty:
+		c.upTo(false)
 		c.pipe.say(map[string]any{"type": "caughtUp"})
 	}
 	return true

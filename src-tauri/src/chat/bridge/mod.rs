@@ -13,7 +13,7 @@ mod line;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-pub use engine::{connect, link, of, on, picture, refresh, start, wake};
+pub use engine::{connect, link, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 
 use crate::chat::provider::{AccountId, Provider};

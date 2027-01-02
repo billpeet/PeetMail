@@ -31,6 +31,7 @@
 
   const base = () => chat.connected.length > 0 && chat.overlay === null;
   const phones = (p: Provider) => chat.connected.filter((a) => a.provider === p);
+  const bridgeable = () => chat.accounts?.filter((a) => a.bridgeable) ?? [];
   const inChat = () => base() && !!chat.open;
   const onChat = () => base() && !!chat.current;
   const onMessage = () => inChat() && !!chat.target;
@@ -59,6 +60,7 @@
       listen<LiveStatus & { accountId: AccountId }>("chat-live-status", (e) => chat.liveStatus(e.payload)),
       listen<LinkEvent>("chat-link", (e) => chat.linked(e.payload)),
       listen("chat-bridge", () => chat.lookLinkable()),
+      listen<string>("chat-bridge-stays", (e) => chat.staysOff(e.payload)),
       listen("chat-wanted", () => chat.showWanted()),
       listen("chat-accounts", () => chat.accountsChanged()),
     ]);
@@ -85,7 +87,7 @@
         { id: `chat.${p}.link`, keys: "", label: `Link a phone with ${SERVICES[p].name}`, group: "Chats", when: () => base() && chat.linkable.includes(p), run: () => chat.askLink(p) },
         { id: `chat.${p}.unlink`, keys: "", label: `Unlink this ${SERVICES[p].name} phone`, group: "Chats", when: () => base() && phones(p).length === 1, run: () => chat.askUnlink(phones(p)[0].id) },
       ]),
-      { id: "chat.bridge", keys: "", label: "Use your chat bridge on this PC", group: "Chats", when: () => base() && !!chat.accounts?.some((a) => a.bridgeable), run: () => chat.askBridge(chat.accounts!.find((a) => a.bridgeable)!.id) },
+      { id: "chat.bridge", keys: "", label: "Use your chat bridge on this PC", group: "Chats", when: () => base() && bridgeable().length === 1, run: () => chat.askBridge(bridgeable()[0].id) },
       { id: "chat.refresh", keys: "ctrl+r", label: "Check for new messages", group: "Chats", when: base, run: () => chat.refresh() },
 
       { id: "chat.write", keys: "r", label: "Write a message", group: "Messages", when: inChat, run: () => input?.focus() },

@@ -21,7 +21,7 @@ You need a sync server that's up to date, and [settings sync](sync.md) turned on
 
 Your other PCs need nothing but settings sync. Your chats show up there by themselves, older messages included. At the bottom of the chat list, **via chat bridge** under your number says that a PC gets them from the bridge.
 
-**If a PC is already linked itself,** it stays that way until you choose **Use your chat bridge**, under your number in its chat list. It keeps the messages it has, and your phone stops listing it. If the bridge isn't linked to your phone yet, you scan a code for it first, which takes one more place among your linked devices for a moment. PeetMail waits with this until the PC has everything that was sent to it, so let it connect first.
+**If a PC is already linked itself,** it stays that way until you choose **Use your chat bridge**, under your number in its chat list. It keeps the messages it has, and your phone stops listing it. If the bridge isn't linked to your phone yet, you scan a code for it first, which takes one more place among your linked devices for a moment. PeetMail waits with this until the PC has everything that was sent to it, so let it connect first. If your phone still lists that PC afterwards, unlink it there.
 
 ## What's different with a bridge
 
@@ -38,7 +38,12 @@ Your other PCs need nothing but settings sync. Your chats show up there by thems
 - **It can't store messages.** Your sync server has run out of room, most likely. Signal keeps your messages until it has some again.
 - **It has lost its storage, or you moved it without.** Choose **Pair again**, give it the new code, and link your phone again. Your PCs keep their messages.
 - **Someone may have broken into it.** Unlink it on your phone first, under **Settings → Linked devices**: that cuts it off at once. Then choose **Pair again**, and tick that someone may have broken in. Your PCs believe nothing the old one says from then on.
-- **You lost a PC.** On another one, sign it out under **Settings → Sync**. Then go to **Settings → Chat bridge** and choose **Replace the keys**. Whoever has the lost PC can still read the messages that are on it, but gets nothing new and can't send as you. Your phone stays linked, and your other PCs carry on. If the bridge isn't connected, it gets the new keys as soon as it is, so leave one PC running until then. If that PC was also linked to your phone itself, unlink it there as well.
+- **You lost a PC.** Do these in order, on another PC:
+  1. End the lost PC's sign-in at your mail providers, such as Microsoft or Google: change the password there, or sign out your devices. Whoever can use your mail account can sign in to your sync server with it.
+  2. Sign the PC out under **Settings → Sync**.
+  3. Under **Settings → Chat bridge**, choose **Replace the keys**. If the bridge isn't connected, it gets them as soon as it is, so leave a PC running until then.
+
+  Whoever has the lost PC can still read the messages that are on it, but gets nothing new and can't send as you. Your phone stays linked, and your other PCs carry on. If the lost PC was linked to your phone itself, unlink it there as well.
 
 Never put the bridge's storage back from a backup, or the whole machine back to an older snapshot. An older copy is out of step with Signal, and messages get lost. Pair it again instead.
 

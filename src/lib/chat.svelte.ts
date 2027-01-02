@@ -375,6 +375,11 @@ class ChatStore {
     this.overlay = "unlink";
   }
 
+  /** The phone was linked to the bridge, and this PC goes on as it was all the same. */
+  staysOff(why: string) {
+    this.#fail(why);
+  }
+
   askBridge(id: AccountId) {
     this.moving = id;
     this.overlay = "bridge";
@@ -387,8 +392,8 @@ class ChatStore {
     this.movingNow = true;
     try {
       const done = await bridgeApi.use(id);
-      // Scanned for the bridge, this PC goes over by itself.
-      if (!done) return this.askLink(providerOf(id));
+      // Scanned for the bridge, this PC goes over by itself. Unless it was called off meanwhile.
+      if (!done) return void (this.overlay === "bridge" && this.askLink(providerOf(id)));
       if (this.overlay === "bridge") this.overlay = null;
       await this.#reload();
       this.show({ text: "This PC gets these chats through your chat bridge now" });

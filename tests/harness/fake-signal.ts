@@ -42,7 +42,9 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
 
   const connected = (run: Run | undefined) => {
     say(run, { type: "connected" });
-    if (!behind) say(run, { type: "caughtUp" });
+    if (behind) return;
+    say(run, { type: "caughtUp" });
+    say(run, { type: "history", state: "done" });
   };
 
   const answer = (c: SignalCall): unknown => {
@@ -76,7 +78,11 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
       const refused = fail?.(c);
       calls.push({ ...c, refused: refused ?? undefined });
       if (refused) return say(run, { re: c.id, error: refused });
-      if (c.op === "unlink") linked.delete(run.path!);
+      if (c.op === "unlink") {
+        linked.delete(run.path!);
+        // Its connection can go before it has the answer.
+        say(run, { type: "loggedOut" });
+      }
       say(run, { re: c.id, ok: answer(c) });
       if (c.op === "connect") connected(run);
       run.asked.add(c.op);
@@ -151,7 +157,8 @@ export async function startFakeSignal(phone?: { past: Json[] }) {
       linked.add(now()!.path!);
       fake.say({ type: "scanned" });
       await fake.tell({ type: "linked", aci: ME, number: NUMBER });
-      connected(now());
+      fake.say({ type: "connected" });
+      if (!behind) fake.say({ type: "caughtUp" });
     },
     /** And sends what it has. */
     async history() {

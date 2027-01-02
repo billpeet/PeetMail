@@ -347,6 +347,37 @@ it("after losing a PC the keys are replaced, and everything carries on", async (
   }
 });
 
+it("any PC gives the bridge the new keys", async ({ inbox: a, app, fake, server, signal, addBridge }) => {
+  test.setTimeout(120_000);
+  await turnOnSync(a, server);
+  const bridge = await addBridge(a);
+  const first = await a.getByTestId("bridge-fingerprint").textContent();
+  await a.keyboard.press("Escape");
+  await link(await openWindow(app), signal);
+  const second = await secondPc(fake, server);
+  try {
+    const onB = await openWindow(second as unknown as typeof app);
+    await live(onB);
+    await openSettings(second.page, "bridge");
+    await expect(second.page.getByTestId("bridge-fingerprint")).toHaveText(first!);
+    await bridge.stop();
+    await openSettings(a, "bridge");
+    await a.getByTestId("bridge-replace").click();
+    await a.getByTestId("bridge-replace-confirm").click();
+    await expect(a.getByTestId("bridge-replacing")).toBeVisible();
+    await expect(second.page.getByTestId("bridge-replacing")).toBeVisible();
+    // The one that made them is off when the bridge is back.
+    await app.kill();
+    bridge.start();
+    await expect(second.page.getByTestId("bridge-replacing")).toHaveCount(0, { timeout: 30_000 });
+    await expect(second.page.getByTestId("bridge-fingerprint")).not.toHaveText(first!);
+    await signal.receive(ROSA, ROSA, "With the new ones");
+    await expect(chatRow(onB, ROSA)).toContainText("With the new ones");
+  } finally {
+    await second.close();
+  }
+});
+
 it("a code outlives PeetMail, and what the old bridge got before the new one came is still read", async ({ inbox: a, app, fake, server, signal, addBridge }) => {
   await turnOnSync(a, server);
   const bridge = await addBridge(a);
@@ -452,11 +483,11 @@ it.describe("a PC that's linked itself", () => {
       direct.behind = false;
       direct.say({ type: "history", state: "fetching" });
       await use();
-      await expect(w.getByTestId("chat-toast")).toContainText("from your phone");
+      await expect(w.getByTestId("chat-toast")).toContainText("older messages from your phone");
       direct.say({ type: "history", state: "done" });
       direct.fail = (c) => (c.op === "unlink" ? "other" : null);
       await use();
-      await expect(w.getByTestId("chat-toast")).toContainText("nothing has changed");
+      await expect(w.getByTestId("chat-toast")).toContainText("still linked itself");
       direct.fail = null;
       expect(direct.of("unlink")).toHaveLength(0);
       await expect(w.getByTestId("chat-account-bridged")).toHaveCount(0);
@@ -479,6 +510,56 @@ it.describe("a PC that's linked itself", () => {
     } finally {
       await second.close();
     }
+  });
+
+  own("goes on through the bridge when the phone lets go of it", async ({ inbox: a, app, fake, server, signal, direct, addBridge }) => {
+    await turnOnSync(a, server);
+    const w = await openWindow(app);
+    await linkItself(w, direct);
+    await addBridge(a);
+    await a.keyboard.press("Escape");
+    const second = await secondPc(fake, server);
+    try {
+      const onB = await openWindow(second as unknown as typeof app);
+      await link(onB, signal);
+      await signal.receive(ROSA, ROSA, "For the bridge");
+      await expect(chatRow(onB, ROSA)).toContainText("For the bridge");
+      // As when PeetMail was stopped just after it had asked for that. Nothing else happens.
+      direct.say({ type: "loggedOut" });
+      await expect(w.getByTestId("chat-account-bridged")).toHaveText("via chat bridge");
+      await expect(chatRow(w, ROSA)).toContainText("For the bridge");
+      await live(w);
+      await expect(w.getByTestId("chat-live-problem")).toHaveCount(0);
+    } finally {
+      await second.close();
+    }
+  });
+
+  own("stays as it is when it can't let go yet, and the phone isn't linked to the bridge twice", async ({ inbox: a, app, server, signal, direct, addBridge }) => {
+    await turnOnSync(a, server);
+    const w = await openWindow(app);
+    await linkItself(w, direct);
+    await addBridge(a);
+    await a.keyboard.press("Escape");
+    await w.getByTestId("chat-use-bridge").click();
+    await w.getByTestId("chat-ask-bridge-yes").click();
+    await w.getByTestId("chat-link-start").click();
+    await signal.asked("link");
+    signal.code();
+    await expect(w.getByTestId("chat-link-code")).toBeVisible();
+    direct.say({ type: "disconnected" });
+    await signal.link();
+    await expect(w.getByTestId("chat-link"), "there's nothing more to scan").toHaveCount(0, { timeout: 20_000 });
+    await expect(w.getByTestId("chat-toast")).toContainText("doesn't use your chat bridge yet");
+    expect(direct.of("unlink")).toHaveLength(0);
+    direct.behind = true;
+    direct.say({ type: "connected" });
+    direct.behind = false;
+    await live(w);
+    await w.getByTestId("chat-use-bridge").click();
+    await w.getByTestId("chat-ask-bridge-yes").click();
+    await expect(w.getByTestId("chat-account-bridged")).toHaveText("via chat bridge", { timeout: 20_000 });
+    expect(signal.of("link")).toHaveLength(1);
   });
 
   own("links the bridge first if that doesn't have the phone", async ({ inbox: a, app, server, signal, direct, addBridge }) => {

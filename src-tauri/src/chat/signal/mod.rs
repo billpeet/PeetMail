@@ -86,12 +86,14 @@ pub fn cancel(id: i64) {
 /// Takes PeetMail off the phone's list of linked devices, and with `forget` its messages off
 /// this PC. Returns what the user still has to do, if anything.
 pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) -> Result<Option<String>> {
+    // Not while it's being changed over to the chat bridge: what's deleted here would come back.
+    let _one = bridge::settling().await;
     let acct = key_of(state, id)?;
     let was_linked = state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked);
     let bridged = bridge::of(state, id).is_some();
     let mut confirmed = !was_linked;
     if let Some(s) = link::session(id) {
-        confirmed = s.line.ask("unlink", json!({}), std::time::Duration::from_secs(15)).await.is_ok();
+        confirmed = s.unlink().await;
         s.end();
     } else {
         let files = app.clone();

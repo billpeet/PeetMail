@@ -17,7 +17,7 @@ use peetmail_bridge_protocol::file::{StoredFile, PIECE};
 use peetmail_bridge_protocol::keys::{Key, KeyId, Token};
 use peetmail_bridge_protocol::line::{Heard, Line};
 use peetmail_bridge_protocol::log::{End, Entry, Event, LogId, Mark, Read};
-use peetmail_bridge_protocol::say::{FromBridge, Op, Said, Status, ToBridge};
+use peetmail_bridge_protocol::say::{Command, FromBridge, Op, Said, Status, ToBridge};
 use peetmail_bridge_protocol::{clock, Error, PROTOCOL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,8 +62,16 @@ const NEWER: &str = "Your chat bridge, or another of your PCs, is newer than thi
 const SPLIT: &str = "Your sync server has changed or mixed up messages from your chat bridge. PeetMail has stopped reading them.";
 const HELD_BACK: &str = "Your sync server has fewer messages than your chat bridge wrote. Some may be missing.";
 const REPLACED: &str = "Another PC has made new keys, so this chat bridge doesn't count any more. Pair it again under Settings → Chat bridge.";
+/// An account wasn't changed over, in words.
+const EVENT_STAYS: &str = "chat-bridge-stays";
+
 const REMOVED: &str = "The chat bridge was removed. Your messages are still here; link your phone again to send and receive.";
 const NOT_LINKED: &str = "Your chat bridge isn't linked to your phone. Your messages are still here; link it again to send and receive.";
+
+const LOST: &str = "PeetMail lost the connection to your sync server. If your phone says that it's linked, your chats show up by themselves. If not, try again.";
+
+/// A phone that said yes as the connection went: the next one carries on with it.
+static CARRIED: Mutex<Option<Linking>> = Mutex::new(None);
 
 static WAKE: Notify = Notify::const_new();
 static NOW: Mutex<Option<Arc<Engine>>> = Mutex::new(None);
@@ -109,7 +117,8 @@ pub fn start(app: &AppHandle) {
                 ended = session(&app) => ended,
                 () = WAKE.notified() => Ended::Again,
             };
-            *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let over = NOW.lock().unwrap_or_else(|e| e.into_inner()).take();
+            over.iter().for_each(|e| e.leave_linking());
             let wait = match ended {
                 Ended::Again => {
                     failures = 0;
@@ -184,7 +193,7 @@ async fn session(app: &AppHandle) -> Ended {
         show(app, Shown { state: Phase::Connecting, ..Shown::default() });
     }
     let wrap = Key::from_bytes(joined.key.chat_keys());
-    let engine = Arc::new(Engine { app: app.clone(), joined, wrap, inner: Mutex::default(), waiting: Mutex::default(), read: Notify::new(), hand_over: Notify::new(), reading: Turn::default(), uploading: Turn::default(), began: Instant::now() });
+    let engine = Arc::new(Engine { app: app.clone(), joined, wrap, inner: Mutex::new(Inner { linking: CARRIED.lock().unwrap_or_else(|e| e.into_inner()).take(), ..Inner::default() }), waiting: Mutex::default(), read: Notify::new(), hand_over: Notify::new(), reading: Turn::default(), uploading: Turn::default(), began: Instant::now() });
     let (tell, heard) = mpsc::unbounded_channel();
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine.clone());
     tokio::select! {
@@ -227,8 +236,6 @@ struct Linking {
     about: String,
     /// The phone has said yes, and this is where its messages are.
     log: Option<LogId>,
-    /// This PC was linked to that phone itself, and is letting go of it.
-    moving: bool,
 }
 
 #[derive(Default)]
@@ -236,6 +243,9 @@ struct Inner {
     known: Option<Known>,
     pairing: Option<Pairing>,
     linking: Option<Linking>,
+    /// An account this PC is linked to itself, whose phone was linked to the bridge from here. It
+    /// goes over to that as soon as the bridge gets what comes.
+    moving: Option<i64>,
     /// Everything that was there has been read.
     caught_up: bool,
     /// Logs that can't be read on, this time.
@@ -246,13 +256,19 @@ struct Inner {
 
 type Answer = std::result::Result<Value, String>;
 
+/// A command that hasn't been answered yet.
+struct Waiting {
+    tell: oneshot::Sender<Answer>,
+    command: Command,
+}
+
 pub struct Engine {
     app: AppHandle,
     joined: Joined,
     /// What the chat keys are encrypted with on the server.
     wrap: Key,
     inner: Mutex<Inner>,
-    waiting: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
+    waiting: Mutex<HashMap<String, Waiting>>,
     /// There may be something new in the logs.
     read: Notify,
     /// There may be keys the bridge hasn't heard of.
@@ -388,7 +404,7 @@ impl Engine {
         for a in bridged(&state) {
             state.chats.link_stopped(a.id, false, Some(("unlinked", REMOVED)))?;
             say_of(&self.app, a.id, Some(REMOVED));
-            state.chats.link_through(a.id, None)?;
+            state.chats.link_apart(a.id)?;
             if let Some(s) = session_of::session(a.id) {
                 s.leave();
             }
@@ -406,7 +422,10 @@ impl Engine {
             let done = match event {
                 LiveEvent::Ready => self.begin().await,
                 LiveEvent::Bridges => return Ended::Again,
-                LiveEvent::Keys { .. } => self.look().await.map(drop),
+                LiveEvent::Keys { .. } => self.look().await.map(|_| {
+                    self.tell();
+                    self.hand_over.notify_one();
+                }),
                 LiveEvent::Log { .. } => {
                     self.read.notify_one();
                     Ok(())
@@ -476,11 +495,15 @@ impl Engine {
             return Ok(());
         };
         let hear = |k: &mut Known| k.line.hear(&mut k.keys, &word, clock::now());
+        let before = self.with(|k| k.keys.fingerprint())?;
         let mut got = self.change(hear).await?;
         if got == Err(Error::UnknownKey) {
             // Another PC may have made new ones.
             self.look().await?;
             got = self.change(hear).await?;
+        }
+        if matches!(got, Ok(Heard::Said(_))) && self.with(|k| k.keys.fingerprint())? != before {
+            self.say_again().await?;
         }
         match got {
             Ok(Heard::Locked(unlock)) => {
@@ -496,7 +519,7 @@ impl Engine {
             Ok(Heard::Said(Said::Status(s))) => self.status(device, s).await?,
             Ok(Heard::Said(Said::Answer { to, result })) => {
                 if let Some(who) = self.waiting().remove(&to) {
-                    let _ = who.send(result);
+                    let _ = who.tell.send(result);
                 }
             }
             Ok(Heard::Said(Said::Live { about, event })) => self.linking(&about, &event),
@@ -559,27 +582,61 @@ impl Engine {
                 () = self.hand_over.notified() => {}
                 () = tokio::time::sleep(AGAIN) => {}
             }
-            let new = self.with(|k| k.status.as_ref().and_then(|_| k.keys.new_keys()));
+            // Only those the server has: if this PC goes, another has to have them.
+            let new = self.with(|k| {
+                k.status.as_ref()?;
+                let there = k.there.as_ref()?.new_keys()?.set();
+                k.keys.new_keys().filter(|n| n.set() == there)
+            });
             let Ok(Some(new)) = new else { continue };
-            match self.command(Op::Replace(new)).await {
-                Ok(_) => log::info!(target: "bridge", "the chat bridge has new keys"),
-                // Another PC may have been quicker: then it takes nothing that's signed with the old ones.
-                Err(code) => log::warn!(target: "bridge", "the chat bridge didn't take new keys: {code}"),
+            let these = new.set();
+            // Another PC may be quicker. Then the bridge doesn't answer what's signed with the old ones.
+            let over = async {
+                loop {
+                    self.hand_over.notified().await;
+                    if self.with(|k| k.keys.new_keys().is_none_or(|n| n.set() != these)).unwrap_or(true) {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                got = self.command(Op::Replace(new)) => match got {
+                    Ok(_) => log::info!(target: "bridge", "the chat bridge has new keys"),
+                    Err(code) => log::warn!(target: "bridge", "the chat bridge didn't take new keys: {code}"),
+                },
+                // There may be newer ones by now.
+                () = over => self.hand_over.notify_one(),
             }
             self.tell();
         }
     }
 
-    fn waiting(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Answer>>> {
+    /// The keys have changed: what the bridge hasn't answered, it may not have taken any more.
+    async fn say_again(&self) -> Result<()> {
+        let again: Vec<Command> = {
+            let mut waiting = self.waiting();
+            waiting.retain(|_, w| !w.tell.is_closed());
+            waiting.values().map(|w| w.command.clone()).filter(|c| !matches!(c.op, Op::Replace(_))).collect()
+        };
+        for c in again {
+            let Ok(sealed) = self.with(|k| k.line.seal(&k.keys, &c))? else { continue };
+            if let Err(e) = self.say(&sealed).await {
+                log::warn!(target: "bridge", "a command wasn't passed on: {}", crate::scrub::scrub(&e.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Has the bridge do something, and returns what came of it: an error is a code (wire.rs).
     async fn command(&self, op: Op) -> Answer {
         let away = || "away".to_string();
-        let (id, sealed) = self.with(|k| k.line.command(&k.keys, op, clock::now())).map_err(|_| away())?.map_err(|_| away())?;
-        let (tell, answer) = oneshot::channel();
-        self.waiting().insert(id.clone(), tell);
+        let (command, sealed) = self.with(|k| self::command(k, op)).map_err(|_| away())?.map_err(|_| away())?;
+        let (id, (tell, answer)) = (command.id.clone(), oneshot::channel());
+        self.waiting().insert(id.clone(), Waiting { tell, command });
         if let Err(e) = self.say(&sealed).await {
             self.waiting().remove(&id);
             log::warn!(target: "bridge", "a command wasn't passed on: {}", crate::scrub::scrub(&e.to_string()));
@@ -727,19 +784,8 @@ impl Engine {
         }
         let Some(a) = state.chats.links(SERVICE)?.into_iter().find(|a| a.acct == acct) else { return Ok(()) };
         if a.bridge.is_none() {
-            // This PC had that phone itself, and can let go of it as soon as the bridge gets what comes.
-            let there = self.with(|k| k.status.as_ref().is_some_and(|s| what(s, &acct) == Some("connected")))?;
-            let first = there && self.inner().linking.as_mut().is_some_and(|l| !std::mem::replace(&mut l.moving, true));
-            if let Some(engine) = now().filter(|_| first) {
-                tauri::async_runtime::spawn(async move {
-                    match take_over(a.id).await {
-                        Ok(true) => engine.read.notify_one(),
-                        Ok(false) => engine.not_linked(id, AWAY),
-                        Err(e) => engine.not_linked(id, &format!("Your chat bridge is linked, but this PC doesn't use it yet. {e}")),
-                    }
-                });
-            }
-            return Ok(());
+            // This PC had that phone itself. There's nothing more to scan: now it can let go of it.
+            self.inner().moving = Some(a.id);
         }
         self.inner().linking = None;
         if a.id != id {
@@ -747,6 +793,36 @@ impl Engine {
         }
         let _ = self.app.emit(EVENT_LINK, json!({ "id": id, "state": "done", "accountId": signal::account(a.id) }));
         accounts_changed(&self.app);
+        Ok(())
+    }
+
+    /// The dialog that links a phone is open, and this connection is over.
+    fn leave_linking(&self) {
+        let Some(l) = self.inner().linking.take() else { return };
+        if l.log.is_some() {
+            *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
+        } else {
+            self.not_linked(l.id, LOST);
+        }
+    }
+
+    /// Changes an account over whose phone was just linked to the bridge, once the bridge gets
+    /// what comes. If that doesn't work, the user is told, and can do it later.
+    fn move_on(&self) -> Result<()> {
+        let Some(id) = self.inner().moving else { return Ok(()) };
+        let acct = self.state().chats.link(SERVICE, id)?.map(|a| a.acct).unwrap_or_default();
+        let settled = self.with(|k| k.status.as_ref().and_then(|s| what(s, &acct)).is_some_and(|w| matches!(w, "connected" | "refused" | "loggedOut" | "oldCopy")))?;
+        if settled && self.inner().moving.take().is_some() {
+            let app = self.app.clone();
+            tauri::async_runtime::spawn(async move {
+                let why = match take_over(id).await {
+                    Ok(true) => return,
+                    Ok(false) => NOT_LINKED.into(),
+                    Err(e) => e.to_string(),
+                };
+                let _ = app.emit(EVENT_STAYS, format!("This PC doesn't use your chat bridge yet. {why}"));
+            });
+        }
         Ok(())
     }
 
@@ -803,6 +879,7 @@ impl Engine {
         DROPPED.store(true, Ordering::SeqCst);
         self.inner().caught_up = true;
         self.finish_linking()?;
+        self.move_on()?;
         self.tell();
         Ok(())
     }
@@ -862,7 +939,9 @@ impl Engine {
                     Some(a) if a.bridge.is_none() && a.linked => return Ok(()),
                     Some(a) => {
                         if a.bridge.is_none() {
-                            state.chats.link_through(a.id, Some(bridge))?;
+                            if !state.chats.link_through(a.id, bridge)? {
+                                return Ok(());
+                            }
                             accounts_changed(&self.app);
                         }
                         r.at = p.mark;
@@ -1040,7 +1119,11 @@ impl Engine {
             Some(a) if a.bridge.is_some() => {}
             Some(a) if a.linked => return Ok(false),
             // It had been linked itself, and goes on through the bridge.
-            Some(a) => state.chats.link_through(a.id, Some(bridge))?,
+            Some(a) => {
+                if !state.chats.link_through(a.id, bridge)? {
+                    return Ok(false);
+                }
+            }
             None => {
                 let (Some(aci), number) = (v["aci"].as_str(), v["number"].as_str().unwrap_or_default()) else { return Ok(false) };
                 let id = match self.inner().linking.as_ref().filter(|l| l.log.as_ref() == Some(log)).map(|l| l.id) {
@@ -1048,7 +1131,9 @@ impl Engine {
                     None => state.chats.new_link(SERVICE)?,
                 };
                 state.chats.sg_linked(id, aci, v["pni"].as_str(), number)?;
-                state.chats.link_through(id, Some(bridge))?;
+                if !state.chats.link_through(id, bridge)? {
+                    return Ok(false);
+                }
             }
         }
         accounts_changed(&self.app);
@@ -1268,6 +1353,12 @@ fn wake_if_off() {
     }
 }
 
+/// Something for the bridge to do, and the same as it goes out.
+fn command(k: &Known, op: Op) -> std::result::Result<(Command, ToBridge), Error> {
+    let c = k.line.make(&k.keys, op, clock::now())?;
+    k.line.seal(&k.keys, &c).map(|sealed| (c, sealed))
+}
+
 /// How the bridge is doing with an account.
 fn what<'a>(s: &'a Status, acct: &str) -> Option<&'a str> {
     s.logs.iter().find(|h| h.account == acct)?.now.first()?["type"].as_str()
@@ -1288,6 +1379,12 @@ pub async fn take_over(id: i64) -> Result<bool> {
     }
     let (bridge, status, trouble) = engine.with(|k| (k.id.clone(), k.status.clone(), k.trouble))?;
     let status = status.filter(|_| trouble.is_none()).ok_or_else(|| other(trouble.unwrap_or(AWAY)))?;
+    let session = session_of::session(id).ok_or_else(|| other("PeetMail isn't connected to Signal at the moment, so messages may be waiting for this PC. Connect again first."))?;
+    // Before anybody scans a code for it, too.
+    session.ready()?;
+    if !state.chats.durable() {
+        return Err(other("PeetMail can't write to its chat database at the moment. Restart PeetMail and try again."));
+    }
     match what(&status, &a.acct) {
         Some("connected") => {}
         None | Some("loggedOut" | "oldCopy") => return Ok(false),
@@ -1302,18 +1399,29 @@ pub async fn take_over(id: i64) -> Result<bool> {
     if !readable {
         return Err(other("This PC can't read what your chat bridge wrote yet. Try again in a moment."));
     }
-    let session = session_of::session(id).ok_or_else(|| other("PeetMail isn't connected to Signal at the moment, so messages may be waiting for this PC. Connect again first."))?;
+    // Nobody would know what came of one that's on its way out.
+    let turn = crate::chat::sending(signal::account(id));
+    let Ok(_turn) = turn.try_lock() else { return Err(other("A message is still being sent. Try again in a moment.")) };
     session.let_go().await?;
     // It may have been deleted here once, and then linked again.
-    state.chats.ignore_logs(&a.acct, false)?;
-    state.chats.link_stopped(id, false, None)?;
-    state.chats.link_through(id, Some(&bridge))?;
+    let moved = state.chats.ignore_logs(&a.acct, false).and_then(|()| state.chats.link_through(id, &bridge));
+    if !matches!(moved, Ok(true)) {
+        // It was removed meanwhile, or the disk is full. Either way the phone has let go of this PC.
+        let why = if moved.is_ok() { REMOVED } else { session_of::UNLINKED };
+        let _ = state.chats.link_stopped(id, false, Some(("unlinked", why)));
+        live::set_status(&engine.app, signal::account(id), live::Phase::Problem, Some(why.into()));
+        accounts_changed(&engine.app);
+        return Err(moved.err().unwrap_or_else(|| other(why)));
+    }
     live::set_status(&engine.app, signal::account(id), live::Phase::Connecting, None);
     log::info!(target: "bridge", "an account goes on through the chat bridge");
     accounts_changed(&engine.app);
-    engine.inner().caught_up = false;
-    engine.tell();
-    engine.read.notify_one();
+    // There may have been another connection since.
+    if let Some(engine) = now() {
+        engine.inner().caught_up = false;
+        engine.tell();
+        engine.read.notify_one();
+    }
     Ok(true)
 }
 
@@ -1326,16 +1434,16 @@ pub fn link(app: &AppHandle) -> Result<i64> {
     }
     let id = state.chats.new_link(SERVICE)?;
     let op = Op::Link { service: SERVICE.into(), stop: false };
-    let made = engine.with(|k| k.line.command(&k.keys, op, clock::now()))?;
-    let Ok((about, sealed)) = made else {
+    let Ok((command, sealed)) = engine.with(|k| self::command(k, op))? else {
         state.chats.link_gone(id)?;
         return Err(other(AWAY));
     };
-    if let Some(old) = engine.inner().linking.replace(Linking { id, about: about.clone(), log: None, moving: false }) {
+    let about = command.id.clone();
+    if let Some(old) = engine.inner().linking.replace(Linking { id, about: about.clone(), log: None }) {
         let _ = state.chats.link_gone(old.id);
     }
     let (tell, answer) = oneshot::channel();
-    engine.waiting().insert(about.clone(), tell);
+    engine.waiting().insert(about.clone(), Waiting { tell, command });
     tauri::async_runtime::spawn(async move {
         let sent = engine.say(&sealed).await.is_ok();
         let got = if sent { tokio::time::timeout(Duration::from_secs(60), answer).await.ok().and_then(std::result::Result::ok).unwrap_or(Err("away".into())) } else { Err("away".into()) };
@@ -1358,8 +1466,13 @@ pub async fn cancel_link(id: i64) {
 
 // ---------- Settings ----------
 
-/// Held while a bridge is added, paired again or removed.
+/// Held while a bridge is added, paired again or removed, and while an account goes over to it.
 static SETTLING: Turn<()> = Turn::const_new(());
+
+/// For what mustn't happen meanwhile.
+pub async fn settling() -> tokio::sync::MutexGuard<'static, ()> {
+    SETTLING.lock().await
+}
 
 /// `broken_into`: nothing the bridge writes from now on is believed.
 pub async fn pair(app: &AppHandle, broken_into: bool) -> Result<String> {
@@ -1431,7 +1544,11 @@ async fn drop_pairing(engine: &Engine) -> Result<()> {
     if let Some(old) = old {
         engine.change(|k| k.keys.cancel_pairing()).await?;
         let state = engine.state();
-        engine.joined.client(&state.http).revoke(old.device).await?;
+        match engine.joined.client(&state.http).revoke(old.device).await {
+            // Another PC was quicker.
+            Err(e) if e.code() == Some("not_found") => {}
+            done => done?,
+        }
         state.chats.save_pairing(&engine.with(|k| k.id.clone())?, None)?;
     }
     Ok(())

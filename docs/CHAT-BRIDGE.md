@@ -101,6 +101,7 @@ The PCs and the bridge have a **set** of keys between them. Each side makes its 
 What replacing doesn't do:
 
 - A PC that's still signed in to sync gets the new keys as well. So it's signed out first, and Settings says so in both places.
+- It can sign in to sync again with a mail account it's still signed in to, and it has the master key. So that sign-in has to be ended first, at Microsoft or Google. Only replacing the master key would make this needless.
 - A lost PC may have kept what it already had.
 - It has the master key too, and could open the new chat keys if it ever got hold of them. SYNC.md plans a button to replace that. It isn't built, and this needs it.
 - Until the bridge has heard of the new keys, the lost PC can give commands as well as you can, if it can still reach the server. It could even replace the keys first. Then the bridge has to be paired again.
@@ -288,7 +289,7 @@ A PC that's linked itself leaves the bridge's log for that phone alone, until th
 2. The PC unlinks itself, and reads the log into the chats it has, under the same account key (`signal:…`), where messages with the same name become one.
 3. What only that PC had stays on that PC.
 
-**Nothing gets lost on the way.** What was sent before the bridge was linked is only for the PC. So it lets go of the phone only when Signal has said that nothing is waiting for it any more (`caughtUp`), the phone's history is in, the bridge is connected, and its log can be read. If Signal doesn't confirm the unlinking, nothing changes. If PeetMail is stopped right after it, it finds itself unlinked at the next start, and goes on through the bridge all the same.
+**Nothing gets lost on the way.** What was sent before the bridge was linked is only for the PC. So it lets go of the phone only when Signal has said that nothing is waiting for it any more (`caughtUp`), the phone's history is in, the bridge is connected, and its log can be read. If Signal turns down the unlinking, nothing changes. (Its library takes a connection that drops just then for a yes. Nothing is lost by that, but the phone may go on listing the PC.) If it did it all the same, or PeetMail is stopped right after it, the PC hears that it's unlinked, then or at the next start, and goes on through the bridge (`stop` in `signal/link.rs`). Messages that disappeared on this PC don't come back from the bridge's log: they're in `gone`, which is kept from when the bridge has that phone.
 
 Unlinking a PC by hand and keeping its messages does the same, without those checks.
 

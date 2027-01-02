@@ -91,10 +91,11 @@ pub struct Session {
     up: AtomicBool,
     /// Everything that was waiting for this PC when it connected is here.
     caught_up: AtomicBool,
-    /// The phone is sending its history.
-    importing: AtomicBool,
-    /// Held for as long as `stop` is at it.
-    stopping: Mutex<()>,
+    /// Nothing is missing of what the phone sends along when it's linked.
+    imported: AtomicBool,
+    /// This PC is asking Signal to let go of it, and whether it has.
+    letting_go: AtomicBool,
+    let_go: AtomicBool,
     /// Messages somebody has been told were read, while others in the chat haven't yet.
     receipted: Mutex<HashSet<String>>,
     /// Counts changes to names, so a flood of them reaches the window once.
@@ -212,8 +213,9 @@ fn run(app: &AppHandle, id: i64, who: Option<Who>) {
         scanned: AtomicBool::new(false),
         up: AtomicBool::new(false),
         caught_up: AtomicBool::new(false),
-        importing: AtomicBool::new(false),
-        stopping: Mutex::default(),
+        imported: AtomicBool::new(false),
+        letting_go: AtomicBool::new(false),
+        let_go: AtomicBool::new(false),
         receipted: Mutex::default(),
         renamed: AtomicU64::new(0),
     });
@@ -249,6 +251,7 @@ impl Session {
             self.line.attach(None);
             self.up.store(false, Ordering::SeqCst);
             self.caught_up.store(false, Ordering::SeqCst);
+            self.imported.store(false, Ordering::SeqCst);
             if self.is_over() {
                 break;
             }
@@ -415,9 +418,11 @@ impl Session {
                 self.up.store(false, Ordering::SeqCst);
                 self.say(if words.is_some() { Phase::Problem } else { Phase::Connecting }, words);
             }
+            // That can come before the answer.
+            Event::LoggedOut if self.letting_go.load(Ordering::SeqCst) => self.let_go.store(true, Ordering::SeqCst),
             Event::LoggedOut => self.stop("unlinked", UNLINKED, false),
             Event::Refused => self.stop("refused", "Signal refused the connection. It may need a newer PeetMail: update it, then connect again.", true),
-            Event::History { state } => self.importing(&state).progress(match state.as_str() {
+            Event::History { state } => self.imported(&state).progress(match state.as_str() {
                 "waiting" => Some("Waiting for your phone to send your messages. Keep Signal open there.".into()),
                 "fetching" => Some("Getting your messages from your phone…".into()),
                 "failed" => {
@@ -547,8 +552,8 @@ impl Session {
         self.say(if self.up.load(Ordering::SeqCst) { Phase::Live } else { Phase::Connecting }, None);
     }
 
-    fn importing(&self, history: &str) -> &Self {
-        self.importing.store(matches!(history, "waiting" | "fetching"), Ordering::SeqCst);
+    fn imported(&self, history: &str) -> &Self {
+        self.imported.store(matches!(history, "done" | "none" | "unanswered"), Ordering::SeqCst);
         self
     }
 
@@ -647,29 +652,42 @@ impl Session {
     /// too. Only once nothing is waiting for this PC any more: what came before the bridge was
     /// linked, nobody else gets. An error leaves all as it was.
     pub async fn let_go(self: &Arc<Self>) -> Result<()> {
+        self.ready()?;
+        if !self.unlink().await {
+            return Err(AppError::Other("Signal didn't confirm it, so this PC is still linked itself. Try again in a while.".into()));
+        }
+        self.end();
+        Ok(())
+    }
+
+    /// Whether everything that's only for this PC is here.
+    pub fn ready(&self) -> Result<()> {
         let no = |words: &str| Err(AppError::Other(words.into()));
         if !self.up.load(Ordering::SeqCst) {
             return no("PeetMail isn't connected to Signal at the moment, so messages may be waiting for this PC. Try again once it is.");
         }
-        if self.importing.load(Ordering::SeqCst) {
-            return no("This PC is still getting your messages from your phone. Try again when they're here.");
-        }
         if !self.caught_up.load(Ordering::SeqCst) {
             return no("This PC is still getting new messages. Try again in a moment.");
         }
-        if self.line.ask("unlink", json!({}), Duration::from_secs(15)).await.is_err() {
-            return no("Signal didn't let go of this PC, so nothing has changed. Try again in a while.");
+        if !self.imported.load(Ordering::SeqCst) {
+            return no("This PC doesn't have all your older messages from your phone yet. Try again when they're here. To do without them, unlink this PC with the button beside your number.");
         }
-        self.end();
-        // Signal may have said that it's unlinked, too.
-        drop(self.stopping.lock().unwrap_or_else(|e| e.into_inner()));
         Ok(())
+    }
+
+    /// Asks Signal to take this PC off the phone's list. Whether it has.
+    pub async fn unlink(&self) -> bool {
+        self.letting_go.store(true, Ordering::SeqCst);
+        // The program gives up first. If Signal did it all the same, it says so later, and then
+        // that's how it is (`stop`).
+        let asked = self.line.ask("unlink", json!({ "within": 13_000 }), Duration::from_secs(15)).await.is_ok();
+        self.letting_go.store(false, Ordering::SeqCst);
+        asked || self.let_go.load(Ordering::SeqCst)
     }
 
     /// Ends it, and it stays that way until the user does something about it. `linked` says
     /// whether the phone still has this device on its list.
     fn stop(self: &Arc<Self>, code: &str, words: &str, linked: bool) {
-        let _all = self.stopping.lock().unwrap_or_else(|e| e.into_inner());
         if !self.finish() {
             return;
         }
@@ -686,6 +704,10 @@ impl Session {
         sessions().remove(&self.id);
         self.retire(false, !linked);
         live::set_status(&self.app, account(self.id), Phase::Problem, Some(words.into()));
+        if !linked {
+            // If the chat bridge has that phone too, it goes on from there.
+            bridge::refresh();
+        }
     }
 }
 
@@ -693,6 +715,7 @@ impl Session {
 pub fn unlinkable(why: &str) -> &'static str {
     match why {
         "unscanned" => "Nobody scanned the code. Try again when you have your phone at hand.",
+        "elsewhere" => "This code isn't good any more, because another PC has begun to link a phone to your chat bridge.",
         "full" => "Your phone has as many linked devices as Signal allows. Remove one there, under Settings → Linked devices, and try again.",
         "outdated" => "Signal doesn't accept this version of PeetMail any more. Update PeetMail to link your phone.",
         _ => "Linking didn't work. Check your connection and try again.",
