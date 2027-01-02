@@ -214,6 +214,16 @@ test("Microsoft's calls to a hook reach the user's devices, and nobody else can 
   expect((await raw(live.GET, "/v1/live", { headers: { authorization: `Bearer ${desk.deviceToken}` } })).status).toBe(401);
 });
 
+test("a request that's too large says so", async () => {
+  const token = await pc("large");
+  const tooLarge = Object.assign(new Error("Content-length of 600000 exceeds limit of 524288 bytes."), { status: 413 });
+  const request = { method: "PUT", url: "http://sync.test/v1/x", headers: new Headers({ authorization: `Bearer ${token}` }), json: () => Promise.reject(tooLarge), arrayBuffer: () => Promise.reject(tooLarge) };
+  for (const handler of [items.PUT, piece.PUT]) {
+    const res = (await handler({ request, url: new URL(request.url), params: { id: "a", n: "0" } } as unknown as RequestEvent)) as Response;
+    expect([res.status, (await res.json()).error]).toEqual([413, "too_large"]);
+  }
+});
+
 test("bad requests get a clear error, not a crash", async () => {
   const bad = await call(session.POST, { method: "POST", raw: "{not json" });
   expect(bad).toEqual({ status: 400, body: { error: "bad_request", message: "The request body must be JSON." } });
@@ -301,8 +311,12 @@ test("a chat bridge over the routes", async () => {
 test("a bridge's token is worth nothing on any public route", async () => {
   process.env.BRIDGE_PORT = "3001";
   resetService();
+  const made = await call(bridges.POST, { method: "POST", token: await pc("chat2") });
   delete process.env.BRIDGE_PORT;
-  const token = (await call(bridges.POST, { method: "POST", token: await pc("chat2") })).body.token;
+  const { token } = made.body;
+  // It's a good one, where it belongs.
+  const health = await bridgeCall(service(), new Request("http://bridge/v1/bridge/logs", { headers: { authorization: `Bearer ${token}` } }));
+  expect([made.status, token, health.status]).toEqual([200, expect.stringMatching(/^pmd_/), 200]);
   const routes = import.meta.glob<Record<string, RequestHandler>>("./**/+server.ts", { eager: true });
   // These take no device token from anybody.
   const open = ["./health/+server.ts GET", "./session/+server.ts POST", "./users/+server.ts POST", "./hooks/[id]/+server.ts POST"];

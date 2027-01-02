@@ -13,6 +13,7 @@
 //! - `bridge`: the bridge's side of it all.
 //! - `chat_keys`: what the PCs know, all of them the same.
 //! - `line`: one PC's conversation with the bridge.
+//! - `clock`: the time they go by.
 //!
 //! The PCs and the bridge have a **set** of keys between them: each makes its own half. Keys are
 //! only ever replaced as a set, by making another. That goes the same way each time: a PC gives
@@ -25,6 +26,7 @@ mod json;
 
 pub mod bridge;
 pub mod chat_keys;
+pub mod clock;
 pub mod file;
 pub mod keys;
 pub mod line;

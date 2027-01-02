@@ -17,3 +17,6 @@ zeroize = "1"
 ring = "0.17"
 # Encrypting to a public key (RFC 9180). ring can't keep an X25519 key.
 hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["time"] }

@@ -252,8 +252,9 @@ export function createService(db: Db, verify: Verifier, config: Config, now: () 
     /** Deletes the sync account: identities, devices and items go with it. */
     deleteUser(auth: Auth): void {
       db.delete(users).where(eq(users.id, auth.userId)).run();
+      bridging.wipe();
       live.forget(auth.userId);
-      bridging.close((s) => s.userId === auth.userId);
+      bridging.forget(auth.userId);
       console.log(`deleted sync account ${auth.userId}`);
     },
 

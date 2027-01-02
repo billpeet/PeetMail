@@ -9,8 +9,8 @@ use crate::file::StoredFile;
 use crate::keys::{Key, Token};
 use crate::line::{Heard, Line};
 use crate::log::{End, Entry, Event, LogId, Mark, Read, Tail};
-use crate::Error;
-use crate::say::{Code, FromBridge, Op, Said, ToBridge};
+use crate::{Error, PROTOCOL};
+use crate::say::{Code, FromBridge, Op, Said, Status, ToBridge};
 use serde_json::{Value, json};
 
 /// Another log's id with the key of this one.
@@ -252,6 +252,27 @@ fn what_the_bridge_says_cant_be_played_again() {
         assert_eq!(pc.hear(&sent(&word)), Ok(Heard::Said(said)));
         assert_eq!(paired().0.hear(&word), Err(Error::UnknownKey));
     }
+}
+
+#[test]
+fn after_reconnecting_only_an_answer_shows_whats_new() {
+    let (mut pc, mut m) = paired();
+    pc.meet_at(&mut m, 1000, 1000).unwrap();
+    let status = |m: &Machine, seq, now| m.running().say(Said::Status(Status { protocol: PROTOCOL, version: seq, unlocked_by: None, logs: vec![] }), None, now).unwrap();
+    let old = status(&m, "old".into(), 2000);
+    let held_up = status(&m, "held up".into(), 2100);
+    // An hour later the server has only that to say.
+    let hour = 3_600_000;
+    pc.line.reconnected();
+    assert_eq!(pc.line.hear(&mut pc.keys, &old, hour), Ok(Heard::Ask));
+    for word in m.answer_at(&pc.line.ask(), hour) {
+        pc.line.hear(&mut pc.keys, &word, hour).unwrap();
+    }
+    assert_eq!(pc.line.hear(&mut pc.keys, &held_up, hour), Err(Error::Again));
+    // One that arrives late doesn't make the bridge's clock look slow.
+    let late = status(&m, "late".into(), hour);
+    assert!(pc.line.hear(&mut pc.keys, &late, hour + 100_000).is_ok());
+    assert!(m.running().take(&pc.command(send(&m), hour + 100_000).1, hour + 200_000).is_ok());
 }
 
 #[test]
@@ -570,7 +591,7 @@ fn secrets_dont_show_in_debug_output() {
 
 /// What somebody can do who has the keys of a PC that was lost, and the server. `now` are the
 /// PCs' keys after they were replaced, and `m` is the bridge that goes by them.
-fn a_thief_gets_nowhere(lost: &ChatKeys, now: &ChatKeys, m: &Machine) {
+fn a_thief_gets_nowhere(lost: &ChatKeys, now: &ChatKeys, m: &Machine, logs: &[End]) {
     for code in lost.codes() {
         // Poses as a bridge that had that code, and asks to be unlocked.
         for word in Locked::pair(&code).words() {
@@ -589,6 +610,10 @@ fn a_thief_gets_nowhere(lost: &ChatKeys, now: &ChatKeys, m: &Machine) {
         thief.write(&mut tail, &begin(Some(m.tail.end()))).unwrap();
         assert!(pc.keys.read(&tail.log, &Mark::default(), &tail.waiting()[0]).is_err());
         assert!(pc.keys.begun(&tail.log, &begin(Some(m.tail.end())).event).is_err());
+        // Nor does it end a log from before somewhere else.
+        for old in logs {
+            assert!(pc.keys.begun(&tail.log, &begin(Some(old.clone())).event).is_err());
+        }
     }
     let last = m.server.last().unwrap();
     let before = read_all(now, &m.tail.log, &m.server[..m.server.len() - 1]).unwrap().1;
@@ -607,11 +632,12 @@ fn keys_that_nobody_used_are_dead_once_others_are_in_use() {
     pc.keys.merge(&other.keys).unwrap();
     pc.keys.pair(Token("t".into()), 2);
     let lost = pc.keys.clone();
+    let before = m.tail.end();
     // Only the newest goes to the bridge.
     pc.keys.replace(3).unwrap();
     replace(&mut pc, &mut m);
     assert!(pc.keys.new_keys().is_none());
-    a_thief_gets_nowhere(&lost, &pc.keys, &m);
+    a_thief_gets_nowhere(&lost, &pc.keys, &m, &[before]);
     // Nor when the PCs have only heard `hello`, and the server holds back the rest.
     let mut behind = pc.clone();
     pc.keys.replace(4).unwrap();
@@ -671,6 +697,105 @@ fn a_code_thats_void_stays_so_even_if_a_pc_went_along_with_it() {
     stale.meet(&mut m).unwrap();
     assert!(m.take(&stale.command(send(&m), 0).1).is_ok());
     assert_eq!(thief.restart(&mut stale), Err(Error::Replaced));
+}
+
+/// A bridge that's in use is only ever replaced by another that's paired later: not by keys that a
+/// PC which hadn't heard of it makes for the one before.
+#[test]
+fn a_replaced_bridge_cant_come_back() {
+    for replaced_too in [false, true] {
+        let (mut pc, mut old) = paired();
+        let mut stale = pc.clone();
+        let mut m = pair(&mut pc);
+        let mark = read_all(&stale.keys, &old.tail.log, &old.server).unwrap().1;
+        pc.keys.close(End { log: old.tail.log.clone(), at: mark });
+        if replaced_too {
+            pc.keys.replace(5).unwrap();
+        }
+        stale.meet(&mut old).unwrap();
+        let theirs = stale.keys.replace(3_600_000).unwrap();
+        replace(&mut stale, &mut old);
+        pc.keys.merge(&stale.keys).unwrap();
+        stale.keys.merge(&pc.keys).unwrap();
+        assert!(!stale.keys.stands(theirs), "it's told to make them again");
+        assert_eq!(old.restart(&mut pc), Err(Error::Replaced));
+        for pc in [&mut pc, &mut stale] {
+            m.restart(pc).unwrap();
+            pc.meet(&mut m).unwrap();
+            assert!(m.take(&pc.command(send(&m), 0).1).is_ok());
+            assert_eq!(pc.keys.new_keys().is_some(), replaced_too);
+        }
+        if replaced_too {
+            // It has restarted since.
+            pc.meet(&mut m).unwrap();
+            replace(&mut pc, &mut m);
+            m.restart(&mut pc).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_cancelled_code_is_never_any_good_again() {
+    let (mut pc, mut old) = paired();
+    let code = pc.keys.pair(Token("t".into()), 1);
+    assert!(pc.keys.waits(code.set()));
+    let mut stale = pc.clone();
+    pc.keys.cancel_pairing();
+    assert!(!pc.keys.waits(code.set()) && !pc.keys.stands(code.set()));
+    let mut m = Machine::start(Locked::pair(&code));
+    m.unlock(&mut stale).unwrap();
+    stale.meet(&mut m).unwrap();
+    // What it removes meanwhile isn't believed, but doesn't keep anybody from what came after.
+    old.write(&says("after"));
+    let gone = stale.keys.remove(&old.tail.log, &old.server[0]).unwrap();
+    stale.keys.merge(&pc.keys).unwrap();
+    pc.keys.merge(&stale.keys).unwrap();
+    assert_eq!(m.restart(&mut pc), Err(Error::Replaced));
+    for pc in [&mut pc, &mut stale] {
+        old.restart(pc).unwrap();
+        pc.meet(&mut old).unwrap();
+        let (log, none) = (&old.tail.log, Mark::default());
+        assert_eq!(pc.keys.read(log, &none, &gone), Err(Error::Forged));
+        let mark = pc.keys.skip_removed(&none, &gone).unwrap();
+        assert_eq!(pc.keys.read(log, &mark, &old.server[1]).unwrap().0, Read::Record(says("after")));
+        assert!(pc.keys.skip_removed(&none, &old.server[0]).is_err(), "it wasn't removed");
+        assert_eq!(pc.keys.skip_removed(&mark, &gone), Err(Error::Gap { expected: 2, got: 1 }));
+    }
+}
+
+/// Two PCs at the same moment: one sees the new bridge, and one, that only knows its code, makes
+/// other keys. Whoever was lost may have known the code, so the keys count.
+#[test]
+fn keys_that_were_replaced_count_also_when_a_pairing_just_finished() {
+    let (mut pc, mut old) = paired();
+    let code = pc.keys.pair(Token("t".into()), 1);
+    let mut other = pc.clone();
+    other.meet(&mut old).unwrap();
+    let mine = other.keys.replace(2).unwrap();
+    let mut m = Machine::start(Locked::pair(&code));
+    m.unlock(&mut pc).unwrap();
+    pc.meet(&mut m).unwrap();
+    other.keys.merge(&pc.keys).unwrap();
+    assert!(other.keys.stands(mine) && other.keys.new_keys().is_some());
+    replace(&mut other, &mut old);
+    assert_eq!(m.restart(&mut other), Err(Error::Replaced), "it has to be paired again");
+}
+
+#[test]
+fn a_log_is_closed_where_it_was_read_to_once_another_bridge_is_paired() {
+    let (mut pc, mut old) = paired();
+    old.write(&says("a"));
+    let mut behind = pc.clone();
+    assert!(!pc.keys.should_close(&old.tail.log));
+    let m = pair(&mut pc);
+    assert!(pc.keys.should_close(&old.tail.log) && !pc.keys.should_close(&m.tail.log));
+    behind.keys.merge(&pc.keys).unwrap();
+    let (_, half) = read_with(|m, e| behind.keys.read_unclosed(&old.tail.log, m, e), &old.server[..1]).unwrap();
+    behind.keys.close(End { log: old.tail.log.clone(), at: half });
+    assert_eq!(read_all(&behind.keys, &old.tail.log, &old.server), Err(Error::PastEnd));
+    pc.keys.close(old.tail.end());
+    behind.keys.merge(&pc.keys).unwrap();
+    assert_eq!(read_all(&behind.keys, &old.tail.log, &old.server).unwrap().0.len(), 2);
 }
 
 #[test]
@@ -867,7 +992,8 @@ fn whatever_happens(seeds: std::ops::RangeInclusive<u64>) {
             pc.meet(&mut m).unwrap_or_else(|e| panic!("seed {seed}: can't talk: {e}"));
             assert!(m.take(&pc.command(send(&m), 0).1).is_ok(), "seed {seed}");
         }
-        a_thief_gets_nowhere(&lost.unwrap_or(first.keys), &pcs[1].keys, &m);
+        let ends: Vec<End> = logs.iter().map(|o| End { log: o.log.clone(), at: m.tail.end().at }).collect();
+        a_thief_gets_nowhere(&lost.unwrap_or(first.keys), &pcs[1].keys, &m, &ends);
 
         let pc = &mut pcs[2];
         logs.push(Old { hello: m.hello(), log: m.tail.log.clone(), server: m.server.clone(), count: 1 });
@@ -891,10 +1017,11 @@ fn whatever_happens(seeds: std::ops::RangeInclusive<u64>) {
 
 #[test]
 fn whatever_happens_nobody_is_locked_out_and_nothing_is_lost() {
-    // Side by side, as they take a while.
+    // Side by side, as they take a while. More of them after a change: `SEEDS=4000 cargo test`.
+    let each = std::env::var("SEEDS").ok().and_then(|n| n.parse::<u64>().ok()).unwrap_or(200) / 4;
     std::thread::scope(|all| {
         for n in 0..4 {
-            all.spawn(move || whatever_happens(n * 50 + 1..=n * 50 + 50));
+            all.spawn(move || whatever_happens(n * each + 1..=(n + 1) * each));
         }
     });
 }

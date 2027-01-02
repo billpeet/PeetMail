@@ -176,22 +176,45 @@ pub(crate) fn remove(log: &LogId, entry: &Entry, by: &SignSecret) -> Entry {
     Entry { seq: entry.seq, removed: true, blob: encode(&[&[REMOVAL], &by.public().id().0[..], hash.bytes(), &signature].concat()) }
 }
 
-/// Reads the entry after `mark`, and says where that leaves the reader. `removers` finds the key
-/// of a PC that may remove things here.
-pub(crate) fn read(log: &LogId, mark: &Mark, entry: &Entry, to: &BoxSecret, by: &SignPublic, removers: impl Fn(KeyId) -> Result<SignPublic>) -> Result<(Read, Mark)> {
-    let next = mark.seq.checked_add(1).ok_or(Error::Garbled)?;
-    let gap = Error::Gap { expected: next, got: entry.seq };
-    if entry.removed {
-        let proof = decode(&entry.blob)?;
+struct Removal {
+    by: KeyId,
+    hash: [u8; 32],
+    signature: Vec<u8>,
+}
+
+impl Removal {
+    fn read(blob: &str) -> Result<Self> {
+        let proof = decode(blob)?;
         let (&version, rest) = proof.split_first().ok_or(Error::Garbled)?;
         if version != REMOVAL {
             return Err(Error::Newer);
         }
         let (id, rest) = rest.split_first_chunk().ok_or(Error::Garbled)?;
         let (hash, signature) = rest.split_first_chunk().ok_or(Error::Garbled)?;
-        let last = Hash::from_bytes(*hash);
-        removers(KeyId(*id))?.check(log.place("removal", entry.seq).and(hash).bytes(), signature)?;
-        return if entry.seq == next { Ok((Read::Removed, Mark { seq: next, last })) } else { Err(gap) };
+        Ok(Self { by: KeyId(*id), hash: *hash, signature: signature.to_vec() })
+    }
+}
+
+pub(crate) fn skip_removed(mark: &Mark, entry: &Entry) -> Result<Mark> {
+    let expected = mark.seq.checked_add(1).ok_or(Error::Garbled)?;
+    if !entry.removed {
+        return Err(Error::Garbled);
+    }
+    if entry.seq != expected {
+        return Err(Error::Gap { expected, got: entry.seq });
+    }
+    Ok(Mark { seq: expected, last: Hash::from_bytes(Removal::read(&entry.blob)?.hash) })
+}
+
+/// Reads the entry after `mark`, and says where that leaves the reader. `removers` finds the key
+/// of a PC that may remove things here.
+pub(crate) fn read(log: &LogId, mark: &Mark, entry: &Entry, to: &BoxSecret, by: &SignPublic, removers: impl Fn(KeyId) -> Result<SignPublic>) -> Result<(Read, Mark)> {
+    let next = mark.seq.checked_add(1).ok_or(Error::Garbled)?;
+    let gap = Error::Gap { expected: next, got: entry.seq };
+    if entry.removed {
+        let r = Removal::read(&entry.blob)?;
+        removers(r.by)?.check(log.place("removal", entry.seq).and(&r.hash).bytes(), &r.signature)?;
+        return if entry.seq == next { Ok((Read::Removed, Mark { seq: next, last: Hash::from_bytes(r.hash) })) } else { Err(gap) };
     }
     let text = envelope::open(&log.place("record", entry.seq), to, by, &entry.blob)?;
     let after = Mark { seq: entry.seq, last: Hash::of(entry.blob.as_bytes()) };

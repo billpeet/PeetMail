@@ -219,9 +219,15 @@ impl Running {
         Tail::new(&self.secrets.record.public())
     }
 
+    /// Whether it may go on with this log. When the keys have been replaced since, it has to begin
+    /// another.
+    pub fn goes_on(&self, tail: &Tail) -> bool {
+        tail.log.by().is_ok_and(|by| by == self.secrets.record.public().id())
+    }
+
     /// Adds to a log it started with the keys it has now. See `Tail` for what to do next.
     pub fn write(&self, tail: &mut Tail, record: &Record) -> Result<()> {
-        if tail.log.by()? != self.secrets.record.public().id() {
+        if !self.goes_on(tail) {
             return Err(Error::Replaced);
         }
         tail.write(record, &self.secrets.pcs.log, &self.secrets.record)

@@ -20,7 +20,7 @@ let url: string;
 
 beforeEach(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
-  const config = { databasePath: ":memory:", migrationsDir: MIGRATIONS, allowRegister: [{ kind: "anyone" as const }], clientIds: { microsoft: [], google: [] }, discoveryUrls: { microsoft: "", google: "" }, bridgePort: 1 };
+  const config = { databasePath: ":memory:", migrationsDir: MIGRATIONS, allowRegister: [{ kind: "anyone" as const }], clientIds: { microsoft: [], google: [] }, discoveryUrls: { microsoft: "", google: "" }, bridgePort: 1, bridgeHost: null };
   svc = createService(openDb(":memory:", MIGRATIONS), async (_, t) => ({ provider: "microsoft", subject: t, email: null, tenant: null }), config);
   pc = svc.authenticate(`Bearer ${(await svc.register({ provider: "microsoft", idToken: "priya", deviceName: "Desk", wrappedKey: "AA", kdfParams: {} })).deviceToken}`);
   token = svc.bridging.create(pc).token;
@@ -45,6 +45,7 @@ test("a bridge writes its log, its pictures and its answers", async () => {
   const added = await call("PUT", "/v1/bridge/logs/log1", examples["logs.append.request"]);
   expect([added.status, await added.json()]).toEqual([200, examples["logs.append.response"]]);
   expect(svc.bridging.logs(pc)).toHaveLength(1);
+  expect(await (await call("GET", "/v1/bridge/logs")).json()).toEqual(examples["bridge.logs.response"]);
 
   const picture = new Uint8Array(LIMITS.piece).map((_, i) => i % 256);
   expect((await call("PUT", "/v1/bridge/files/pic/0?log=log1", picture)).status).toBe(204);
@@ -84,10 +85,17 @@ test("the stream is open at once, says what PCs say, and hanging up is noticed",
   expect(errors).not.toHaveBeenCalled();
 });
 
+test("the port can be on one address only", async () => {
+  const local = listenForBridges(() => svc, 0, "127.0.0.1");
+  await new Promise((r) => local.once("listening", r));
+  expect((local.address() as AddressInfo).address).toBe("127.0.0.1");
+  local.close();
+});
+
 test("nobody gets in without a bridge's token, and there's nothing else here", async () => {
   const desk = (await svc.signIn({ provider: "microsoft", idToken: "priya", deviceName: "Laptop" })).deviceToken;
   for (const as of [null, desk, "pmd_nope"]) {
-    for (const [method, path] of [["POST", "/v1/bridge/token"], ["GET", "/v1/bridge/live"], ["PUT", "/v1/bridge/logs/log1"], ["GET", "/v1/bridge/files/pic/0"], ["GET", "/v1/items"]]) {
+    for (const [method, path] of [["POST", "/v1/bridge/token"], ["GET", "/v1/bridge/live"], ["GET", "/v1/bridge/logs"], ["PUT", "/v1/bridge/logs/log1"], ["GET", "/v1/bridge/files/pic/0"], ["GET", "/v1/items"]]) {
       expect((await call(method, path, method === "PUT" ? {} : undefined, as)).status, `${method} ${path}`).toBe(401);
     }
   }

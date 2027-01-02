@@ -62,13 +62,14 @@
   "bridges.keys.ok.response": { "status": "ok", "version": 1 },
   "bridges.keys.conflict.response": { "status": "conflict", "version": 1, "keys": "AAECAwQFBgcICQ" },
   "bridges.say.request": { "word": "{\"ask\":\"Vb3nQ0sTzYk1\"}" },
-  "logs.response": [{ "id": "log1", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "writer": "bridge", "hello": "{\"hello\":{}}", "head": 2 }],
+  "logs.response": [{ "id": "log1", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "device": 7, "writer": "bridge", "hello": "{\"hello\":{}}", "head": 2 }],
   "logs.append.request": { "entries": [{ "seq": 1, "blob": "AQID" }, { "seq": 2, "blob": "BAUG" }], "hello": "{\"hello\":{}}", "bridge": null, "gap": false },
   "logs.append.response": { "head": 2 },
   "logs.behind.response": { "error": "behind", "message": "The server has this log up to 2.", "head": 2 },
   "logs.read.response": { "entries": [{ "seq": 1, "removed": false, "blob": "AQID" }], "head": 2, "more": true },
   "logs.remove.request": { "entries": [{ "seq": 1, "blob": "cHJvb2Y" }], "files": ["cGljdHVyZQ"] },
   "bridge.health.response": { "ok": true, "protocol": 1 },
+  "bridge.logs.response": [{ "id": "log1", "head": 2 }],
   "bridge.token.response": { "token": "pmd_9kq2x0Qv8m3LkYp1s7Tz4WcR6uN5bHjE2aFgDiOlVxM" },
   "bridge.say.request": { "to": 1, "word": "{\"said\":\"AQID\"}" },
   "bridge.live.events": [{ "type": "say", "from": 1, "name": "Desk PC", "word": "{\"ask\":\"Vb3nQ0sTzYk1\"}" }],
@@ -76,7 +77,8 @@
     { "type": "log", "log": "log1", "seq": 2 },
     { "type": "keys", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "version": 1 },
     { "type": "bridge", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "device": 7, "connected": true },
-    { "type": "say", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "word": "{\"said\":\"AQID\"}" }
+    { "type": "say", "bridge": "q1w2e3r4t5y6u7i8o9p0aa", "device": 7, "word": "{\"said\":\"AQID\"}" },
+    { "type": "bridges" }
   ],
   "error.response": { "error": "no_user", "message": "This mail account isn't linked to a sync account on this server." }
 }

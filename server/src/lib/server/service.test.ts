@@ -26,6 +26,7 @@ const config: Config = {
   clientIds: { microsoft: ["app"], google: [] },
   discoveryUrls: { microsoft: "", google: "" },
   bridgePort: 3001,
+  bridgeHost: null,
 };
 
 beforeEach(() => {

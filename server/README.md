@@ -24,7 +24,7 @@ Without Docker (Node 22.18 or later, and pnpm):
 ```sh
 pnpm install --filter peetmail-sync
 pnpm --filter peetmail-sync build
-cd server && ALLOW_REGISTER=@example.com node build
+cd server && BODY_SIZE_LIMIT=4M ALLOW_REGISTER=@example.com node build
 ```
 
 Put it behind a reverse proxy that terminates HTTPS (Caddy, nginx, Traefik…). PeetMail will only connect over plain http to `localhost`.
@@ -39,11 +39,12 @@ If the server isn't open to the whole internet, Teams chat needs `POST /v1/hooks
 | `ORIGIN` | The public URL, e.g. `https://sync.example.com`. Needed behind a proxy. |
 | `PORT` | Port to listen on (default `3000`). |
 | `BRIDGE_PORT` | Port for a chat bridge (see below). Not set: none can connect. |
+| `BRIDGE_HOST` | The address that port is on. Default: `HOST`, or every address when that isn't set either. |
 | `DATABASE_PATH` | The SQLite file (Docker: `/data/sync.db`; otherwise `data/sync.db`). |
 | `MICROSOFT_CLIENT_IDS` | Microsoft apps whose sign-ins are accepted. Default: PeetMail's own. If you use [your own Entra app](../docs/user/your-own-app.md), list both. |
 | `GOOGLE_CLIENT_IDS` | Google apps whose sign-ins are accepted. Empty by default, which turns Google accounts off; set it to your Google app's client ID. |
 | `MICROSOFT_DISCOVERY_URL`, `GOOGLE_DISCOVERY_URL` | The OpenID configuration URLs. Leave them alone; the tests point them at a local stand-in. |
-| `BODY_SIZE_LIMIT` | Largest request (Docker default `4M`). |
+| `BODY_SIZE_LIMIT` | Largest request. Has to be `4M` for a chat bridge, as it is in the Docker image. |
 
 ### Matching addresses
 

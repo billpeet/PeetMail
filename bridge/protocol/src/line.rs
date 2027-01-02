@@ -21,6 +21,8 @@ pub struct Line {
     name: String,
     asked: String,
     with: Option<With>,
+    /// It has just connected: what it hears may be old, until its question is answered.
+    unsure: bool,
 }
 
 struct With {
@@ -34,7 +36,13 @@ struct With {
 
 impl Line {
     pub fn new(name: &str) -> Self {
-        Self { name: name.into(), asked: new_id(), with: None }
+        Self { name: name.into(), asked: new_id(), with: None, unsure: true }
+    }
+
+    /// The connection is there again. What's heard now may have been said at any time since the
+    /// last one: `ask`, and only what's heard after the answer is believed.
+    pub fn reconnected(&mut self) {
+        (self.asked, self.unsure) = (new_id(), true);
     }
 
     /// To be sent on connecting, and when `hear` says so.
@@ -54,22 +62,32 @@ impl Line {
         };
         let (saying, record) = keys.open_said(blob)?;
         let ahead = saying.now.saturating_sub(now);
+        let answer = saying.asked.as_ref() == Some(&self.asked);
         match &mut self.with {
             Some(w) if w.session == saying.session => {
                 if saying.n <= w.n {
                     return Err(Error::Again);
                 }
-                (w.record, w.n, w.ahead) = (record, saying.n, ahead);
+                if self.unsure && !answer {
+                    return Ok(Heard::Ask);
+                }
+                // Something that was held up makes the bridge's clock look slow, never fast.
+                (w.record, w.n, w.ahead) = (record, saying.n, w.ahead.max(ahead));
             }
-            _ if saying.asked.as_ref() == Some(&self.asked) => {
-                self.with = Some(With { record, session: saying.session, n: saying.n, ahead });
-                // Its answer can't be used another time.
-                self.asked = new_id();
-            }
+            _ if answer => self.with = Some(With { record, session: saying.session, n: saying.n, ahead }),
             _ => return Ok(Heard::Ask),
+        }
+        if answer {
+            // It can't be used another time.
+            (self.asked, self.unsure) = (new_id(), false);
         }
         keys.settle(&record);
         Ok(Heard::Said(saying.said))
+    }
+
+    /// For how long the bridge has been running, in milliseconds. None until it has been heard.
+    pub fn up_for(&self, now: i64) -> Option<i64> {
+        self.with.as_ref().map(|w| now.saturating_add(w.ahead))
     }
 
     /// Something for the bridge to do, and its id, which the answer has. `Away` until the bridge

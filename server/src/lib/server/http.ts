@@ -41,17 +41,30 @@ export async function answer(request: Request, fn: () => unknown): Promise<Respo
   }
 }
 
+/** SvelteKit takes requests up to BODY_SIZE_LIMIT, and says so only when they're read. */
+function tooLarge(e: unknown): void {
+  if (typeof e === "object" && e !== null && "status" in e && e.status === 413) {
+    throw new SyncError(413, "too_large", "That's more than this sync server takes in one request. BODY_SIZE_LIMIT has to be 4M.");
+  }
+}
+
 export async function body({ request }: { request: Request }): Promise<unknown> {
   try {
     return await request.json();
-  } catch {
+  } catch (e) {
+    tooLarge(e);
     throw badRequest("The request body must be JSON.");
   }
 }
 
 /** A piece of a file, as it is. */
 export async function bytes({ request }: { request: Request }): Promise<Buffer> {
-  const data = Buffer.from(await request.arrayBuffer());
+  const data = Buffer.from(
+    await request.arrayBuffer().catch((e: unknown) => {
+      tooLarge(e);
+      throw e;
+    }),
+  );
   if (!data.length || data.length > LIMITS.piece) throw badRequest(`A piece is at most ${LIMITS.piece} bytes.`);
   return data;
 }

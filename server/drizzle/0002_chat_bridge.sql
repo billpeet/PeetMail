@@ -14,6 +14,7 @@ CREATE TABLE `files` (
 	`user_id` integer NOT NULL,
 	`log` integer,
 	`expires_at` integer,
+	`gone` integer DEFAULT false NOT NULL,
 	`created_at` text DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,
 	FOREIGN KEY (`user_id`) REFERENCES `users`(`id`) ON UPDATE no action ON DELETE cascade,
 	FOREIGN KEY (`log`) REFERENCES `logs`(`n`) ON UPDATE no action ON DELETE cascade
@@ -28,6 +29,7 @@ CREATE TABLE `logs` (
 	`user_id` integer NOT NULL,
 	`bridge_id` text NOT NULL,
 	`writer` text NOT NULL,
+	`device_id` integer NOT NULL,
 	`hello` text,
 	`head` integer DEFAULT 0 NOT NULL,
 	`created_at` text DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) NOT NULL,

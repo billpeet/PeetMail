@@ -53,8 +53,10 @@ export type LiveEvent =
   | { type: "keys"; bridge: string; version: number }
   /** A container that's this bridge has come or gone. */
   | { type: "bridge"; bridge: string; device: number; connected: boolean }
-  /** The bridge says something. */
-  | { type: "say"; bridge: string; word: string };
+  /** The bridge says something: which of its containers, and what. */
+  | { type: "say"; bridge: string; device: number; word: string }
+  /** Another PC has added a bridge, or removed one. */
+  | { type: "bridges" };
 
 /** What the bridge's own stream says. */
 export type BridgeEvent = { type: "gap" } | { type: "ready" } | { type: "say"; from: number; name: string; word: string };
@@ -68,7 +70,9 @@ export type Bridge = { id: string; keys: string | null; version: number; created
 export type ChatKeysRequest = { keys: string; version: number };
 export type ChatKeysResult = { status: "ok"; version: number } | { status: "conflict"; version: number; keys: string | null };
 
-export type LogInfo = { id: string; bridge: string; writer: "bridge" | "pc"; hello: string | null; head: number };
+/** `device`: what began it. */
+export type LogInfo = { id: string; bridge: string; device: number; writer: "bridge" | "pc"; hello: string | null; head: number };
+export type LogHead = { id: string; head: number };
 /** Of one that was removed, `blob` is the proof of that. */
 export type LogEntry = { seq: number; removed: boolean; blob: string };
 export type LogPage = { entries: LogEntry[]; head: number; more: boolean };

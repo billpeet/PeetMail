@@ -26,6 +26,7 @@ export function bridgeCall(service: Service, request: Request): Promise<Response
     if (is("POST", "v1", "bridge", "token")) return b.renewToken(auth);
     if (is("GET", "v1", "bridge", "live")) return eventStream(b.listen(auth));
     if (is("POST", "v1", "bridge", "say")) return b.sayToPcs(auth, parseBridgeSayRequest(await body(e)));
+    if (is("GET", "v1", "bridge", "logs")) return b.heads(auth);
     if (is("PUT", "v1", "bridge", "logs", null)) return b.append(auth, parseId(path[3]), parseAppendRequest(await body(e)));
     if (is("PUT", "v1", "bridge", "files", null, null)) {
       const log = url.searchParams.get("log");
@@ -64,7 +65,8 @@ async function handle(service: () => Service, req: IncomingMessage, res: ServerR
   await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream), res);
 }
 
-export function listenForBridges(service: () => Service, port: number): Server {
+/** `host`: as HOST is for the public port. Null: every address there is, as in a container. */
+export function listenForBridges(service: () => Service, port: number, host: string | null = null): Server {
   const server = createServer((req, res) => {
     handle(service, req, res).catch((e) => {
       // Hanging up is how a live stream ends.
@@ -77,5 +79,5 @@ export function listenForBridges(service: () => Service, port: number): Server {
     console.error(`BRIDGE_PORT ${port}: ${e.message}`);
     process.exit(1);
   });
-  return server.listen(port);
+  return server.listen({ port, ...(host && { host }) });
 }

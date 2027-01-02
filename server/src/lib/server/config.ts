@@ -19,6 +19,8 @@ export type Config = {
   discoveryUrls: Record<Provider, string>;
   /** Where chat bridges connect (docs/CHAT-BRIDGE.md). Null: there are none. */
   bridgePort: number | null;
+  /** The address that port is on. Null: all of them. */
+  bridgeHost: string | null;
 };
 
 /** PeetMail's built-in Microsoft app (docs/DISTRIBUTION.md, stage 5). */
@@ -73,5 +75,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
       google: env.GOOGLE_DISCOVERY_URL || DEFAULT_DISCOVERY.google,
     },
     bridgePort: port(env.BRIDGE_PORT),
+    bridgeHost: env.BRIDGE_HOST || env.HOST || null,
   };
 }

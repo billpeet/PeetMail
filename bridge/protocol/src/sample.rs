@@ -123,7 +123,7 @@ fn write_the_sample() {
 
     let ops = [
         Op::Service { log: second.log.clone(), op: "send".into(), what: json!({ "text": "hi" }) },
-        Op::Link { service: "signal".into() },
+        Op::Link { service: "signal".into(), stop: false },
         Op::Replace(keys.new_keys().unwrap()),
     ];
     let commands = ops.map(|op| (line.command(&keys, op.clone(), 0).unwrap().1, op)).to_vec();
@@ -131,7 +131,7 @@ fn write_the_sample() {
         protocol: 1,
         version: "1.0.0".into(),
         unlocked_by: Some("PC".into()),
-        logs: vec![Head { log: second.log.clone(), service: "signal".into(), account: "signal:me".into(), seq: 2 }],
+        logs: vec![Head { log: second.log.clone(), service: "signal".into(), account: "signal:me".into(), seq: 2, now: vec![] }],
     };
     let all = [
         Said::Status(status),

@@ -94,7 +94,8 @@ The PCs and the bridge have a **set** of keys between them. Each side makes its 
 **Which set counts** is for the PCs to work out, and never for a bridge to say. Each set is made for one pairing, and comes after the ones made before it.
 
 - The set in use is the latest of the latest pairing. An older one is dead, also if nobody ever used it: a lost PC may know it.
-- A pairing code is void as soon as any other keys are made. Whoever knew the keys there were when it was made knows the code too.
+- Whoever makes other keys cancels the pairing codes that are still waiting. Whoever knew the keys there were when a code was made knows the code too. That's final, also if a PC that hadn't heard went along with one.
+- A bridge that's in use is only ever replaced by another that's paired later. Keys that a PC makes for the one before, not having heard of it, don't count.
 - A PC gets and merges the server's copy before it makes keys, and checks that they still count after uploading them (`stands`). If another PC made some at the same moment, it makes them again.
 
 What replacing doesn't do:
@@ -102,6 +103,7 @@ What replacing doesn't do:
 - A lost PC may have kept what it already had.
 - It has the master key too, and could open the new chat keys if it ever got hold of them. SYNC.md plans a button to replace that. It isn't built, and this needs it.
 - Until the bridge has heard of the new keys, the lost PC can give commands as well as you can, if it can still reach the server. It could even replace the keys first. Then the bridge has to be paired again.
+- A server that's against you **and** somebody with a lost PC can use a pairing code that was waiting when it was lost, if the server also hides that code from the PC where you replace the keys. So cancel a code you don't use, or use it at once.
 - **A new PC has only the server's word** for which keys are the latest. A server that's against you could give it a copy from before you replaced a bridge, and it would talk to the old one. Nothing in here can prevent that, so each PC shows a few characters that say which set it goes by (`fingerprint`). They should be the same on all of them.
 
 ### Pairing
@@ -110,7 +112,7 @@ What replacing doesn't do:
 2. The code goes into the container's `PAIRING_CODE`, and the container is started.
 3. The bridge makes its half and says `hello`, and that it's locked. The PC checks it and sends the unlock key, as below. The bridge saves its keys.
 4. The bridge says how it is, which shows the PCs that it's there. From then on the code is worthless, and can stay in the container's settings.
-5. If there was a bridge before, the PC closes its logs where it had read them to. So it reads every log to the end before it shows the code. If it's stopped before it has closed them, another can still find the end (`read_unclosed`). That's not for a bridge that was broken into, which could still add to them.
+5. If there was a bridge before, every PC closes its logs where it had read them to, as soon as it hears of the new one, and the furthest counts (`should_close`). Nothing that bridge adds after that is believed. The PC that shows the code reads every log to the end before it does.
 6. **Link Signal** then works as now. The QR code comes from the bridge over the same encrypted line.
 
 Until step 3 is done the bridge has nothing on disk. If it's stopped, it starts over with the same code. So the code's token has to keep working until the bridge has saved another and used it: it asks for that once it's unlocked.
@@ -168,6 +170,8 @@ A message that's deleted or has disappeared must not stay on the server.
 
 - PCs remember which records a message came in, its edits and reactions included (`bridge_records`, a new table in `chat.db`). The first PC that drops the message has the server remove them and its pictures.
 - In the record's place comes a proof, signed with the command key, that a PC removed it. It has the record's hash, so the server can't use it for another, and the record after it can still be checked. A key from before the log has no say in it.
+- A proof can turn out not to count: two PCs made keys at once, and one's were void. The PCs say so and read on (`skip_removed`), or one such proof would keep them from everything after it.
+- A picture's name stays on the server when it's removed, so that the bridge sending it again doesn't bring it back.
 - The record saying that it was deleted stays, for PCs that were off. It names the message but holds none of it.
 - The server overwrites it, so it leaves the database's files too.
 
@@ -179,7 +183,7 @@ A PC encrypts a command to the bridge's session key, signs it and posts it. The 
 
 - **Not too late.** The app tells the user something failed after two minutes, and then it mustn't still go out. Every command says until when it holds, and the bridge drops it after that. That's in milliseconds since the bridge started, which comes with everything it says. So nobody's clock has to be right.
 - **Not twice.** The bridge remembers the commands it has had until they're over, so the server can't play one again. After a restart they were for another session key. Trying again is safe, as today: a message keeps the time (Signal) or id (WhatsApp) it was queued under, and the people it goes to get it once.
-- **What the bridge says** has a number that goes up, so nothing old passes for new. A PC that has just connected asks with a random word, and believes only an answer with that in it.
+- **What the bridge says** has a number that goes up, so nothing old passes for new. A PC that has just connected, or connected again, asks with a random word, and believes nothing before the answer with that in it.
 
 - **When the bridge isn't connected,** messages wait in the app's outbox with the error it shows now.
 
@@ -192,9 +196,9 @@ Off unless `BRIDGE_PORT` is set. `/v1/health` then lists the feature `"bridge"`.
 ```
 devices   + bridge_id, next_token_hash                            bridge_id: the bridge a container is, or null for a PC
 bridges   (id, user_id, keys, version, created_at)                keys: the chat keys, encrypted
-logs      (n, id, user_id, bridge_id, writer, hello, head, created_at)      UNIQUE (user_id, id)
+logs      (n, id, user_id, bridge_id, writer, device_id, hello, head, created_at)      UNIQUE (user_id, id)
 records   (log, seq, removed, blob, created_at)                   PRIMARY KEY (log, seq)
-files     (n, id, user_id, log, expires_at, created_at)           log for stored pictures, expires_at for the rest
+files     (n, id, user_id, log, expires_at, gone, created_at)     log for stored pictures, expires_at for the rest
 pieces    (file, n, data)                                         PRIMARY KEY (file, n)
 ```
 
@@ -219,6 +223,7 @@ For the bridge, only on `BRIDGE_PORT`:
 | Call | Does |
 |---|---|
 | `POST /v1/bridge/token` | Gets another token. The one it used goes on working until the other is used |
+| `GET /v1/bridge/logs` | How far the server has each of its logs |
 | `PUT /v1/bridge/logs/:id` | Adds records from a given number on, and starts the log with the first. Sending the same ones again is fine, also when they've been removed since. `409 behind` says how far the server has it; with `gap` the bridge goes on after what's lost |
 | `POST /v1/bridge/say` | Passes something on to one PC, or all |
 | `GET /v1/bridge/live` | Its live stream |
@@ -226,7 +231,9 @@ For the bridge, only on `BRIDGE_PORT`:
 
 - **The bridge's port is a server of its own** (`bridge-port.ts`) inside the same process. Its calls aren't routes of the public one, so no setting or proxy can put them on the internet by mistake.
 - **A bridge's token** works for those calls and nothing else. A test tries it on every public route.
-- **PCs' live stream** gets `log`, `keys` (another PC changed them), `bridge` (a container came or went) and `say`. None of these are kept for a PC that missed them: a history of thousands of records would push out what it has to hear about Teams. So on every connection a PC looks at how far the logs go and asks the bridge how it is.
+- **A log belongs to the container that began it.** One that was replaced can't add to the log of the one after it.
+- **On the disk before it's confirmed:** `synchronous = FULL`. Signal forgets a message once the bridge has said that it's safe.
+- **PCs' live stream** gets `log`, `keys` (another PC changed them), `bridges` (one was added or removed), `bridge` (a container came or went) and `say`. None of these are kept for a PC that missed them: a history of thousands of records would push out what it has to hear about Teams. So on every connection a PC looks at how far the logs go and asks the bridge how it is.
 - **Removed is gone.** `secure_delete` overwrites what's deleted in the database file, and the server then empties the WAL, where it would otherwise stay for a while.
 - There's no limit on the number of records, unlike settings (10,000). A record is at most 256 KB and a request 4 MB.
 

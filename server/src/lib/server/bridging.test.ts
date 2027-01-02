@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { beforeEach, expect, test, vi } from "vitest";
 import { LIMITS, parseAppendRequest, parsePiece, parseRemoveRequest, type AppendRequest, type NewBridge } from "#lib/protocol.js";
 import type { BridgeAuth } from "./bridging.js";
@@ -12,7 +13,7 @@ import { openDb } from "./db.js";
 import { createService, type Auth, type Service } from "./service.js";
 
 const MIGRATIONS = fileURLToPath(new URL("../../../drizzle", import.meta.url));
-const config: Config = { databasePath: ":memory:", migrationsDir: MIGRATIONS, allowRegister: [{ kind: "anyone" }], clientIds: { microsoft: [], google: [] }, discoveryUrls: { microsoft: "", google: "" }, bridgePort: 3001 };
+const config: Config = { databasePath: ":memory:", migrationsDir: MIGRATIONS, allowRegister: [{ kind: "anyone" }], clientIds: { microsoft: [], google: [] }, discoveryUrls: { microsoft: "", google: "" }, bridgePort: 3001, bridgeHost: null };
 
 let clock: number;
 let svc: Service;
@@ -24,9 +25,11 @@ const b = () => svc.bridging;
 const bridgeAuth = (token: string) => b().authenticate(`Bearer ${token}`);
 const fails = (fn: () => unknown, status: number, code: string) => expect(fn).toThrow(expect.objectContaining({ status, code }));
 
+let db: ReturnType<typeof openDb>;
 async function start(file = ":memory:") {
   clock = Date.parse("2027-01-02T00:00:00Z");
-  svc = createService(openDb(file, MIGRATIONS), async (_, t) => ({ provider: "microsoft", subject: t, email: null, tenant: null }), config, () => clock);
+  db = openDb(file, MIGRATIONS);
+  svc = createService(db, async (_, t) => ({ provider: "microsoft", subject: t, email: null, tenant: null }), config, () => clock);
   const key = { wrappedKey: "AA", kdfParams: {} };
   const pc = async (who: string, deviceName: string, first = false) => {
     const req = { provider: "microsoft" as const, idToken: who, deviceName };
@@ -82,6 +85,7 @@ test("a bridge is no PC, and a PC no bridge", async () => {
 test("without BRIDGE_PORT nobody can make one", () => {
   const off = createService(openDb(":memory:", MIGRATIONS), async () => ({ provider: "microsoft", subject: "", email: null, tenant: null }), { ...config, bridgePort: null });
   fails(() => off.bridging.create(desk), 404, "bridges_off");
+  fails(() => off.bridging.addContainer(desk, made.id), 404, "bridges_off");
 });
 
 test("a new token ends the one before when it's used, and not earlier", () => {
@@ -109,13 +113,15 @@ test("a bridge that's paired again is another container, and the one before goes
 test("the chat keys are only replaced by ones made from them", async () => {
   const [d, l] = [listen(svc.listen(desk, null)), listen(svc.listen(laptop, null))];
   expect(b().list(desk)).toMatchObject([{ id: made.id, keys: null, version: 0 }]);
-  expect(b().setKeys(desk, made.id, { keys: "AA", version: 0 })).toEqual({ status: "ok", version: 1 });
-  expect(b().setKeys(laptop, made.id, { keys: "BB", version: 0 })).toEqual({ status: "conflict", version: 1, keys: "AA" });
-  expect(b().setKeys(laptop, made.id, { keys: "BB", version: 1 })).toEqual({ status: "ok", version: 2 });
-  expect(b().list(desk)).toMatchObject([{ keys: "BB", version: 2 }]);
+  const first = b().setKeys(desk, made.id, { keys: "AA", version: 0 }).version;
+  expect(b().setKeys(laptop, made.id, { keys: "BB", version: 0 })).toEqual({ status: "conflict", version: first, keys: "AA" });
+  const second = b().setKeys(laptop, made.id, { keys: "BB", version: first }).version;
+  // No version comes twice, also not after an older copy of the database was put back.
+  expect([0, first, first + 1]).not.toContain(second);
+  expect(b().list(desk)).toMatchObject([{ keys: "BB", version: second }]);
   // The other PC hears, and not the one that did it.
-  expect(await d.heard()).toEqual([{ type: "keys", bridge: made.id, version: 2 }]);
-  expect(await l.heard()).toEqual([{ type: "keys", bridge: made.id, version: 1 }]);
+  expect(await d.heard()).toEqual([{ type: "keys", bridge: made.id, version: second }]);
+  expect(await l.heard()).toEqual([{ type: "keys", bridge: made.id, version: first }]);
 });
 
 test("records are added one after another, and sending them again is fine", async () => {
@@ -131,7 +137,7 @@ test("records are added one after another, and sending them again is fine", asyn
   // Another one with a number that's taken: nothing of the request is stored.
   fails(() => b().append(bridge, "log1", from(3, ["X", "d"])), 409, "different");
   expect(all()).toEqual(["1=a", "2=b", "3=c"]);
-  expect(b().logs(laptop)).toEqual([{ id: "log1", bridge: made.id, writer: "bridge", hello: "hello", head: 3 }]);
+  expect(b().logs(laptop)).toEqual([{ id: "log1", bridge: made.id, device: made.deviceId, writer: "bridge", hello: "hello", head: 3 }]);
 });
 
 test("records the server has lost are only skipped when the writer says so", () => {
@@ -150,7 +156,7 @@ test("records the server has lost are only skipped when the writer says so", () 
 test("everybody adds to their own logs and nobody else's", () => {
   b().append(bridge, "log1", from(1, ["a"]));
   b().append(desk, "mine", from(1, ["old"], { bridge: made.id }));
-  expect(b().logs(desk).find((l) => l.id === "mine")).toEqual({ id: "mine", bridge: made.id, writer: "pc", hello: null, head: 1 });
+  expect(b().logs(desk).find((l) => l.id === "mine")).toEqual({ id: "mine", bridge: made.id, device: desk.deviceId, writer: "pc", hello: null, head: 1 });
   fails(() => b().append(desk, "log1", from(2, ["x"])), 403, "not_yours");
   fails(() => b().append(bridge, "mine", from(2, ["x"])), 403, "not_yours");
   const other = bridgeAuth(b().create(desk).token);
@@ -163,6 +169,17 @@ test("everybody adds to their own logs and nobody else's", () => {
   b().append(strange, "log1", from(1, ["theirs"]));
   expect([all(), all("log1", stranger)]).toEqual([["1=a"], ["1=theirs"]]);
   fails(() => b().read(stranger, "mine", 0, 10), 404, "not_found");
+});
+
+test("a container that was replaced can't touch the log of the one after it", () => {
+  const second = bridgeAuth(b().addContainer(desk, made.id).token);
+  b().append(second, "log2", from(1, ["a"]));
+  fails(() => b().append(bridge, "log2", from(2, ["x"])), 403, "not_yours");
+  fails(() => b().putPiece(bridge, "x", 0, Buffer.from("x"), "log2"), 403, "not_yours");
+  b().append(bridge, "log1", from(1, ["old"]));
+  expect(b().append(second, "log2", from(2, ["b"]))).toEqual({ head: 2 });
+  // Each sees how far its own go, and nobody else's.
+  expect([b().heads(second), b().heads(bridge), b().heads(strange)]).toEqual([[{ id: "log2", head: 2 }], [{ id: "log1", head: 1 }], []]);
 });
 
 test("a page ends at the limit, or before it gets too big", () => {
@@ -186,6 +203,17 @@ test("a removed record leaves a proof, and the bridge sending it again doesn't b
   fails(() => b().removeRecords(stranger, "log1", { entries: [{ seq: 1, blob: "proof" }], files: [] }), 404, "not_found");
 });
 
+test("a picture that was removed stays away when it's sent again", () => {
+  b().append(bridge, "log1", from(1, ["a"]));
+  b().putPiece(bridge, "pic", 0, Buffer.from("one"), "log1");
+  b().putPiece(bridge, "other", 0, Buffer.from("two"), "log1");
+  b().removeRecords(desk, "log1", { entries: [{ seq: 1, blob: "proof" }], files: ["pic"] });
+  // The bridge didn't hear that it had arrived. To it, all's well.
+  b().putPiece(bridge, "pic", 0, Buffer.from("one"), "log1");
+  fails(() => b().piece(desk, "pic", 0), 404, "not_found");
+  expect(b().piece(desk, "other", 0).toString()).toBe("two");
+});
+
 test("what was removed is gone from the database's files", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "peetmail-sync-"));
   try {
@@ -199,9 +227,32 @@ test("what was removed is gone from the database's files", async () => {
     expect([here("SECRETSECRET"), here("PICTUREPICTURE"), here("KEPTKEPT")]).toEqual([true, true, true]);
     b().removeRecords(desk, "log1", { entries: [{ seq: 1, blob: "proof" }], files: ["pic"] });
     expect([here("SECRETSECRET"), here("PICTUREPICTURE"), here("KEPTKEPT")]).toEqual([false, false, true]);
+    b().putPiece(desk, "up", 0, picture, null);
+    b().deleteFile(bridge, "up");
+    expect(here("PICTUREPICTURE")).toBe(false);
+    b().putPiece(desk, "up", 0, picture, null);
+    clock += LIMITS.fileMs;
+    b().sweep();
+    expect(here("PICTUREPICTURE")).toBe(false);
+
+    // While something else is reading, a backup say, it can't be done at once.
+    const backup = new Database(file, { readonly: true });
+    backup.exec("BEGIN");
+    backup.prepare("SELECT count(*) FROM records").get();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const began = performance.now();
     b().remove(desk, made.id);
+    expect(performance.now() - began, "nobody waits for it").toBeLessThan(1000);
+    backup.close();
+    vi.advanceTimersByTime(2000);
+    vi.useRealTimers();
     expect(here("KEPTKEPT")).toBe(false);
+    b().append(strange, "log1", from(1, ["THEIRS".repeat(2000)]));
+    svc.deleteUser(stranger);
+    expect(here("THEIRSTHEIRS")).toBe(false);
   } finally {
+    // Windows doesn't delete a file that's open.
+    db.$client.close();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
@@ -219,7 +270,7 @@ test("what the two sides say is passed on to who it's for, and kept for nobody",
   b().sayToPcs(bridge, { to: laptop.deviceId, word: "one" });
   b().sayToPcs(bridge, { to: null, word: "all" });
   b().sayToPcs(bridge, { to: stranger.deviceId, word: "nobody" });
-  const word = (word: string) => ({ type: "say", bridge: made.id, word });
+  const word = (word: string) => ({ type: "say", bridge: made.id, device: made.deviceId, word });
   expect(await d.heard()).toEqual([word("all")]);
   expect(await l.heard()).toEqual([word("one"), word("all")]);
   expect(await s.heard()).toMatchObject([{ type: "bridge", connected: true }]);
@@ -232,6 +283,34 @@ test("what the two sides say is passed on to who it's for, and kept for nobody",
   svc.hook(desk, "h");
   await m.cancel();
   expect(await d.heard()).toEqual([{ type: "bridge", bridge: made.id, device: made.deviceId, connected: false }]);
+  fails(() => b().sayToBridge(desk, made.id, "hi"), 503, "bridge_away");
+});
+
+test("the other PCs hear when there's another bridge, or one less", async () => {
+  const [d, l] = [listen(svc.listen(desk, null)), listen(svc.listen(laptop, null))];
+  const second = b().create(desk);
+  b().remove(laptop, second.id);
+  expect(await l.heard()).toEqual([{ type: "bridges" }]);
+  expect(await d.heard()).toEqual([{ type: "bridges" }]);
+});
+
+test("what's confirmed is on the disk", () => {
+  const db = openDb(":memory:", MIGRATIONS);
+  expect(db.$client.pragma("synchronous", { simple: true })).toBe(2);
+});
+
+test("a bridge has one connection, and only with the token it has now", async () => {
+  const pc = listen(svc.listen(desk, null));
+  const [dead, now] = [listen(b().listen(bridge)), listen(b().listen(bridge))];
+  // It never looked as if it had gone. Once it has, the dead one doesn't hide that.
+  expect(await pc.heard()).toEqual([{ type: "bridge", bridge: made.id, device: made.deviceId, connected: true }]);
+  expect(await dead.heard()).toEqual([{ type: "over" }]);
+  b().sayToBridge(desk, made.id, "hi");
+  expect(await now.heard()).toMatchObject([{ word: "hi" }]);
+  const { token } = b().renewToken(bridge);
+  expect(await now.heard()).toEqual([]);
+  bridgeAuth(token);
+  expect(await now.heard()).toEqual([{ type: "over" }]);
   fails(() => b().sayToBridge(desk, made.id, "hi"), 503, "bridge_away");
 });
 

@@ -19,6 +19,10 @@
 //! pairing, and comes after those made before it. One that's older than the set in use is dead,
 //! also when nobody ever used it. So somebody with the keys of a lost PC, or a bridge that was
 //! broken into, has nothing that's newer than what came after.
+//!
+//! Whoever knew the keys there were when a pairing code was made knows that code as well. So
+//! making other keys **cancels** the codes that are still waiting, and that's final: also if
+//! another PC, that hadn't heard, went along with one.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -60,7 +64,7 @@ pub(crate) struct Set {
     command: SignSecret,
     unlock: Key,
     secret: Key,
-    /// Nobody may use the code any more.
+    /// Nobody may use the code any more, or may have used it. For good.
     #[serde(default)]
     cancelled: bool,
     /// The bridges that answered the code. One that's stopped while it's pairing makes other
@@ -193,16 +197,12 @@ impl ChatKeys {
 
     /// The set the bridge uses, as far as is known here.
     fn current(&self) -> Result<&Set> {
-        self.sets.iter().filter(|s| self.was_good(s)).max_by_key(|s| self.rank(s)).ok_or(Error::NotPaired)
+        self.sets.iter().filter(|s| s.used.is_some() && !self.cancelled(s)).max_by_key(|s| self.rank(s)).ok_or(Error::NotPaired)
     }
 
-    /// Whether a bridge went by this set when it should have. A code that had others made after
-    /// it was worth nothing by then (`alive`). A PC that hadn't heard of those can have gone
-    /// along with it all the same.
-    fn was_good(&self, set: &Set) -> bool {
-        let paired = self.rank(set).0;
-        let void = |later: &&Set| later.used.is_some() && later.pairing != set.pairing && self.rank(later).0 <= paired && later.made > paired;
-        set.used.is_some() && !self.sets.iter().any(|s| void(&s))
+    /// Whether the code it goes back to was cancelled.
+    fn cancelled(&self, set: &Set) -> bool {
+        self.sets.iter().any(|s| s.id() == set.pairing && s.cancelled)
     }
 
     pub(crate) fn is_current(&self, record: &SignPublic) -> bool {
@@ -211,23 +211,23 @@ impl ChatKeys {
 
     /// Whether a bridge that goes by this set is the one that counts, or would be if it's there.
     fn alive(&self, set: &Set) -> bool {
-        let now = self.current().ok();
-        if set.used.is_some() {
-            return now.is_some_and(|s| s.id() == set.id());
+        match self.current() {
+            Ok(now) if now.id() == set.id() => true,
+            Ok(now) => set.used.is_none() && !self.cancelled(set) && self.rank(set) > self.rank(now),
+            Err(_) => !self.cancelled(set),
         }
-        let newer = now.is_none_or(|s| self.rank(set) > self.rank(s));
-        // Whoever knew the keys there were when a code was made knows that code as well. So it's
-        // worth nothing once others have been made after it.
-        newer && !set.cancelled && (!set.by_hand() || self.newest() == Some(set.id()))
     }
 
-    fn newest(&self) -> Option<KeyId> {
-        self.sets.iter().max_by_key(|s| (s.made, s.id())).map(Set::id)
+    /// Whether a code that was made here still waits for its bridge: nobody has cancelled it, and
+    /// no later one is in use.
+    pub fn waits(&self, set: KeyId) -> bool {
+        self.sets.iter().any(|s| s.id() == set && s.used.is_none() && self.alive(s))
     }
 
     /// Whether keys that were made here still count, after merging. If not, make them again.
     pub fn stands(&self, set: KeyId) -> bool {
-        self.newest() == Some(set) || self.current().is_ok_and(|s| s.id() == set)
+        let newest = self.sets.iter().max_by_key(|s| (s.made, s.id()));
+        newest.is_some_and(|s| s.id() == set && self.alive(s)) || self.current().is_ok_and(|s| s.id() == set)
     }
 
     /// A few characters that are the same on every PC that goes by the same keys. The server
@@ -267,8 +267,8 @@ impl ChatKeys {
         self.make(None, now).code(&bridge, Some(token))
     }
 
-    /// A code the user was given and hasn't used is worth nothing any more. Making other keys
-    /// does the same.
+    /// A code the user was given and hasn't used is worth nothing any more. Making other keys does
+    /// the same.
     pub fn cancel_pairing(&mut self) {
         self.sets.iter_mut().filter(|s| s.by_hand() && s.used.is_none()).for_each(|s| s.cancelled = true);
     }
@@ -278,12 +278,15 @@ impl ChatKeys {
     /// that, do it again.
     pub fn replace(&mut self, now: i64) -> Result<KeyId> {
         let pairing = self.current()?.pairing;
+        self.cancel_pairing();
         Ok(self.make(Some(pairing), now).id())
     }
 
     /// What the bridge has yet to hear of: `Op::Replace`.
     pub fn new_keys(&self) -> Option<NewKeys> {
-        let newest = self.sets.iter().filter(|s| !s.by_hand() && s.used.is_none() && self.alive(s)).max_by_key(|s| self.rank(s))?;
+        // Only for the bridge that's there: with those for another, neither could be used.
+        let pairing = self.current().ok()?.pairing;
+        let newest = self.sets.iter().filter(|s| s.pairing == pairing && s.used.is_none() && self.alive(s)).max_by_key(|s| self.rank(s))?;
         Some(NewKeys { code: newest.code(&self.bridge, None), unlock: newest.unlock.clone() })
     }
 
@@ -365,10 +368,15 @@ impl ChatKeys {
         self.read_as(log, mark, entry, true)
     }
 
+    /// Whether the log of this set ends there. What a bridge says of that only counts for as long
+    /// as no other has been paired.
+    fn counts(&self, end: &Closed, set: &Set) -> bool {
+        !end.by_bridge || self.current().is_ok_and(|s| s.pairing == set.pairing)
+    }
+
     fn read_as(&self, log: &LogId, mark: &Mark, entry: &Entry, unclosed: bool) -> Result<(Read, Mark)> {
         let (set, key, bridge) = self.writer(log)?;
-        let same_pairing = self.current().is_ok_and(|s| s.pairing == set.pairing);
-        let end = self.ends.iter().find(|e| e.log == *log && (!e.by_bridge || same_pairing));
+        let end = self.ends.iter().find(|e| e.log == *log && self.counts(e, set));
         match end {
             Some(e) if entry.seq > e.at.seq => return Err(Error::PastEnd),
             None if !(bridge && (unclosed || self.alive(set))) => return Err(Error::NotClosed),
@@ -378,7 +386,7 @@ impl ChatKeys {
         let may_remove = |id| {
             let remover = self.sets.iter().find(|s| s.command.public().id() == id).ok_or(Error::UnknownKey)?;
             // One that isn't known to be in use may be all the same: another PC knows.
-            if !self.was_good(remover) && !self.alive(remover) {
+            if self.cancelled(remover) || (remover.used.is_none() && !self.alive(remover)) {
                 return Err(if remover.used.is_some() { Error::Forged } else { Error::UnknownKey });
             }
             if self.rank(remover) >= self.rank(set) { Ok(remover.command.public()) } else { Err(Error::Forged) }
@@ -387,13 +395,34 @@ impl ChatKeys {
         if end.is_some_and(|e| read.1.seq == e.at.seq && read.1 != e.at) { Err(Error::Split) } else { Ok(read) }
     }
 
+    /// Goes on after an entry that was removed, without a proof that counts: by a PC whose keys
+    /// turned out to be void, or by the server itself. What came after can still be read, and
+    /// whether the entry was really the one it says shows with the next. Get the keys from the
+    /// server and try `read` first, and tell the user: nobody can say who removed this.
+    pub fn skip_removed(&self, mark: &Mark, entry: &Entry) -> Result<Mark> {
+        log::skip_removed(mark, entry)
+    }
+
+    /// Where a log of a bridge from before has to be closed, by every PC, at what it has read: of
+    /// several, the last counts. Nothing that bridge adds after that is believed.
+    pub fn should_close(&self, log: &LogId) -> bool {
+        let Ok((set, _, true)) = self.writer(log) else { return false };
+        self.current().is_ok_and(|now| now.pairing != set.pairing && self.rank(now) > self.rank(set))
+    }
+
     /// The bridge's log `log` has an `Event::Begin`, which says where the one before it ended.
+    /// `Replaced` when it isn't known yet whether that can be believed.
     pub fn begun(&mut self, log: &LogId, event: &Event) -> Result<()> {
         let Event::Begin { after: Some(End { log: before, at }), .. } = event else { return Ok(()) };
         let ((now, _, new), (then, _, old)) = (self.writer(log)?, self.writer(before)?);
         // It can only end its own, and not the one it's on.
         if !new || !old || now.pairing != then.pairing || self.rank(then) >= self.rank(now) {
             return Err(Error::Forged);
+        }
+        // Somebody with keys that were never used can write a log too. So it has to be the
+        // bridge's that counts, or one that was ended by a log that is: read the newest first.
+        if !self.alive(now) && !self.ends.iter().any(|e| e.log == *log && self.counts(e, now)) {
+            return Err(Error::Replaced);
         }
         self.add_end(Closed { log: before.clone(), at: *at, by_bridge: true });
         Ok(())

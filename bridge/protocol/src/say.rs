@@ -100,8 +100,12 @@ pub struct Command {
 pub enum Op {
     /// For the service, in its own words: signal-helper's "send", "edit" and so on.
     Service { log: LogId, op: String, what: Value },
-    /// Link a phone.
-    Link { service: String },
+    /// Link a phone. `stop`: or give that up, as long as the phone hasn't said yes.
+    Link {
+        service: String,
+        #[serde(default)]
+        stop: bool,
+    },
     /// Go over to another set of keys: `Running::renew`.
     Replace(NewKeys),
 }
@@ -132,8 +136,8 @@ pub(crate) struct Saying {
 pub enum Said {
     Answer { to: String, result: std::result::Result<Value, String> },
     Status(Status),
-    /// Something that's only worth knowing now: the code to scan, or that the connection is
-    /// gone. `about` is a log, or the command that began the linking.
+    /// Something that's only worth knowing now: how linking goes. `about` is the command that
+    /// began it.
     Live { about: String, event: Value },
 }
 
@@ -155,7 +159,12 @@ pub struct Head {
     pub log: LogId,
     pub service: String,
     pub account: String,
+    /// The last one the server has said it has.
     pub seq: u64,
+    /// How the account is doing, as the service says it: signal-helper's "connected", "history"
+    /// and so on.
+    #[serde(default)]
+    pub now: Vec<Value>,
 }
 
 pub(crate) fn command(bridge: &str) -> Place {
@@ -192,6 +201,11 @@ impl Command {
     /// Whether it may still be done. Ask again right before doing it, if it had to wait.
     pub fn holds(&self, now: i64) -> bool {
         now <= self.until
+    }
+
+    /// For how long it still holds. None when it doesn't.
+    pub fn left(&self, now: i64) -> Option<std::time::Duration> {
+        u64::try_from(self.until.saturating_sub(now)).ok().filter(|left| *left > 0).map(std::time::Duration::from_millis)
     }
 }
 

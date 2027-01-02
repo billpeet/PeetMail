@@ -105,7 +105,7 @@ export const bridges = sqliteTable(
       .references(() => users.id, { onDelete: "cascade" }),
     /** The chat keys, encrypted by the PCs. */
     keys: text("keys"),
-    /** Goes up each time they're stored. */
+    /** Another each time they're stored. At random, so that one from before a restore doesn't fit. */
     version: integer("version").notNull().default(0),
     createdAt: text("created_at").notNull().default(now),
   },
@@ -127,6 +127,8 @@ export const logs = sqliteTable(
       .references(() => bridges.id, { onDelete: "cascade" }),
     /** "bridge" or "pc". */
     writer: text("writer").notNull(),
+    /** Which device began it. */
+    deviceId: integer("device_id").notNull(),
     /** The bridge's public keys, as it says them. */
     hello: text("hello"),
     /** The last number there is. */
@@ -164,6 +166,8 @@ export const files = sqliteTable(
     log: integer("log").references(() => logs.n, { onDelete: "cascade" }),
     /** Milliseconds since 1970. Null for one that belongs to a log. */
     expiresAt: integer("expires_at"),
+    /** Removed with its record. It stays away, also if it's sent again. */
+    gone: integer("gone", { mode: "boolean" }).notNull().default(false),
     createdAt: text("created_at").notNull().default(now),
   },
   (t) => [uniqueIndex("files_user_id").on(t.userId, t.id), index("files_log").on(t.log), index("files_expires").on(t.expiresAt)],
