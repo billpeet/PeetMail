@@ -35,8 +35,9 @@ pub enum Request {
     /// Read a conversation, oldest message first.
     ///
     /// Shows the newest messages that fit, all of their text or the start of it. `earlier`
-    /// says there are older ones: ask for those with --before and the first message's id.
-    /// Reading doesn't mark anything as read.
+    /// says there are older ones: ask for those with --before and the first message's id. For the
+    /// rest of a long text, use --only with that message and its `nextOffset`. Text a person
+    /// wouldn't see is left out (`hiddenTextLeftOut`). Reading doesn't mark anything as read.
     Thread(Thread),
     /// List drafts, or read one.
     Drafts(Drafts),
@@ -52,7 +53,7 @@ pub enum Request {
     ///
     /// Shows the newest messages that fit, and the start of a very long one. `earlier` says there
     /// are older ones on this PC: ask for those with --before and the first message's id. `later`
-    /// says there are newer ones. Reading doesn't mark anything as read, and nobody is told.
+    /// says there are newer ones: --after and the last message's id. Reading doesn't mark anything as read, and nobody is told.
     Chat(ChatRead),
     /// Find chat messages by their words, newest first.
     ChatSearch(ChatSearch),
@@ -75,6 +76,12 @@ impl Request {
             Self::ChatSearch(_) => "chat-search",
         }
     }
+}
+
+/// `-is:read` is something to look for. `--unread` is a flag there isn't.
+#[cfg(feature = "cli")]
+fn query(text: &str) -> Result<String, String> {
+    if text.starts_with("--") { Err("there's no such flag. For unread mail and the like, see `search --help`".into()) } else { Ok(text.into()) }
 }
 
 /// How many to answer with: what was asked for, within reason. Left out, it's 0.
@@ -107,7 +114,7 @@ pub struct Search {
     /// Also to:, is:unread, is:read, is:flagged, is:invite, has:attachment, account:, and the
     /// dates after:, before: and on: (2026-10-03, october, yesterday, "last week", 3d).
     /// Put - in front of one to leave it out. Nothing lists all mail.
-    #[cfg_attr(feature = "cli", arg(default_value = "", allow_hyphen_values = true))]
+    #[cfg_attr(feature = "cli", arg(default_value = "", allow_hyphen_values = true, value_parser = query))]
     pub query: String,
     /// Where to look.
     #[cfg_attr(feature = "cli", arg(long = "in", value_enum, default_value_t))]
@@ -206,8 +213,12 @@ pub struct ChatRead {
     #[cfg_attr(feature = "cli", arg(long))]
     #[serde(default)]
     pub around: Option<ChatMessage>,
-    /// Only this message, and more of its text at a time.
+    /// Only messages newer than this one.
     #[cfg_attr(feature = "cli", arg(long, conflicts_with_all = ["before", "around"]))]
+    #[serde(default)]
+    pub after: Option<ChatMessage>,
+    /// Only this message, and more of its text at a time.
+    #[cfg_attr(feature = "cli", arg(long, conflicts_with_all = ["before", "around", "after"]))]
     #[serde(default)]
     pub only: Option<ChatMessage>,
     /// With --only: start this far into its text (the message's `nextOffset`).
@@ -318,6 +329,18 @@ mod tests {
         for r in [Request::Accounts, Request::ChatSearch(ChatSearch { words: "x".into(), account: None, limit: 1 })] {
             assert_eq!(on_socket(&r), r.name());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "cli")]
+    fn what_is_looked_for_can_start_with_a_dash_and_a_flag_that_isnt_there_is_noticed() {
+        use clap::{FromArgMatches, Subcommand};
+        let parse = |args: &[&str]| {
+            let m = Request::augment_subcommands(clap::Command::new("x")).try_get_matches_from([&["x", "search"], args].concat())?;
+            Request::from_arg_matches(&m).map(|r| if let Request::Search(s) = r { (s.query, s.limit) } else { panic!("{r:?}") })
+        };
+        assert_eq!(parse(&["-is:read", "--limit", "3"]).unwrap(), ("-is:read".into(), 3));
+        assert!(parse(&["--unread"]).is_err() && parse(&["--unread", "x"]).is_err());
     }
 
     #[test]

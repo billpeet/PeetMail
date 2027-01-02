@@ -20,6 +20,8 @@ use crate::context::Core;
 const MOST: usize = 32;
 /// How long a connection may go without asking anything.
 const IDLE: Duration = Duration::from_secs(60);
+/// How long it may take to read its answer.
+const SLOW: Duration = Duration::from_secs(20);
 
 /// A socket that's open until this is dropped, which also ends its connections.
 pub struct Open {
@@ -84,7 +86,11 @@ async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, core: Core) {
         let answer = Answer { protocol: PROTOCOL, outcome: outcome.map_or_else(Outcome::Error, Outcome::Answer) };
         let Ok(mut out) = serde_json::to_vec(&answer) else { return };
         out.push(b'\n');
-        if stream.write_all(&out).await.is_err() || stream.flush().await.is_err() || too_long {
+        let sent = tokio::time::timeout(SLOW, async {
+            stream.write_all(&out).await?;
+            stream.flush().await
+        });
+        if !matches!(sent.await, Ok(Ok(()))) || too_long {
             return;
         }
     }
@@ -173,8 +179,15 @@ pub fn address(data: &Path) -> String {
 #[cfg(windows)]
 impl Listener {
     fn new(address: &str) -> Result<Self> {
-        // Has to be the first of its name: another user can't have made it before us.
-        Ok(Self { address: address.into(), waiting: Some(pipe(address, true)?) })
+        // Has to be the first of its name: another user can't have made it before us. Turned off and
+        // on again, the one from before may need a moment to go.
+        let since = std::time::Instant::now();
+        loop {
+            match pipe(address, true) {
+                Err(_) if since.elapsed() < Duration::from_secs(1) => std::thread::sleep(Duration::from_millis(10)),
+                made => return Ok(Self { address: address.into(), waiting: Some(made?) }),
+            }
+        }
     }
 
     async fn next(&mut self) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {

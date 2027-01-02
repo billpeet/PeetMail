@@ -116,9 +116,9 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Drafts(Drafts { draft: Some(format!("draft:{draft}").parse().unwrap()), ..Drafts::default() }),
         Request::People(People { text: word.into() }),
         Request::Chats(Chats { account: Some(teams.parse().unwrap()), ..Chats::default() }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, only: None, offset: 0 }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None, only: None, offset: 0 }),
-        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: Some("5".parse().unwrap()), only: None, offset: 0 }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: Some("30".parse().unwrap()), around: None, after: None, only: None, offset: 0 }),
+        Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: Some("5".parse().unwrap()), after: None, only: None, offset: 0 }),
         Request::ChatSearch(ChatSearch { words: word.into(), account: Some(teams.parse().unwrap()), limit: 0 }),
     ]
 }
@@ -223,7 +223,7 @@ async fn a_conversation_is_read_as_far_as_it_fits_and_goes_on_from_there() {
         let got = read(first, before, false, 0).await.unwrap();
         assert_eq!(got["newest"], format!("msg:{last}"));
         let messages = got["messages"].as_array().unwrap();
-        assert!(messages.iter().map(|m| m["text"].as_str().unwrap().chars().count()).sum::<usize>() <= 20_000);
+        assert!(got.to_string().chars().count() <= 30_000);
         seen.splice(0..0, messages.iter().map(|m| m["message"].as_str().unwrap().to_string()));
         before = messages[0]["message"].as_str().map(String::from);
         if got["earlier"] == false {
@@ -313,7 +313,7 @@ async fn a_chat_is_read_a_page_at_a_time_and_from_what_was_found() {
     let m = in_memory();
     m.tick_mine();
     let chat = format!("teams:{}/19:apples@thread.v2", m.mine);
-    let read = |before: Option<&str>, around: Option<&str>| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: before.map(|b| b.parse().unwrap()), around: around.map(|a| a.parse().unwrap()), only: None, offset: 0 }));
+    let read = |before: Option<&str>, around: Option<&str>| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: before.map(|b| b.parse().unwrap()), around: around.map(|a| a.parse().unwrap()), after: None, only: None, offset: 0 }));
     let ids = |v: &Value| v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().parse::<i64>().unwrap()).collect::<Vec<_>>();
     let newest = read(None, None).await.unwrap();
     assert_eq!((ids(&newest), &newest["earlier"], &newest["live"]), ((10..60).collect(), &true.into(), &false.into()));
@@ -344,19 +344,72 @@ async fn a_long_chat_message_is_read_in_parts_and_the_one_asked_about_is_always_
     let mut messages: Vec<Message> = (100..160).map(|n| long(n, 1_400)).collect();
     messages.push(long(200, 25_000));
     m.core.state().chats.save_changes(MINE, "19:apples@thread.v2", &messages, None).unwrap();
-    let ask = |around: Option<&str>, only: Option<&str>, offset| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: around.map(|a| a.parse().unwrap()), only: only.map(|a| a.parse().unwrap()), offset }));
+    let ask = |around: Option<&str>, only: Option<&str>, offset| m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: around.map(|a| a.parse().unwrap()), after: None, only: only.map(|a| a.parse().unwrap()), offset }));
     for id in ["100", "130", "159", "200"] {
         let got = ask(Some(id), None, 0).await.unwrap();
         let all = got["messages"].as_array().unwrap();
         assert!(all.iter().any(|m| m["id"] == id), "{id} isn't in its own answer");
-        assert!(all.iter().map(|m| m["text"].as_str().unwrap().len()).sum::<usize>() <= 20_000);
+        assert!(got.to_string().len() <= 30_000);
         assert_eq!(got["newestMessageAt"], "2026-12-06T09:00:00Z", "later than the list knows");
     }
+    // On from there, to the end.
+    let (mut at, mut seen) = ("100".to_string(), 0);
+    loop {
+        let got = m.ask(Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, after: Some(at.parse().unwrap()), only: None, offset: 0 })).await.unwrap();
+        let all = got["messages"].as_array().unwrap();
+        seen += all.len();
+        at = all.last().unwrap()["id"].as_str().unwrap().into();
+        if got["later"] == false {
+            break;
+        }
+    }
+    assert_eq!((at.as_str(), seen), ("200", 60));
     let newest = ask(None, None, 0).await.unwrap();
     let last = newest["messages"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((&last["nextOffset"], &last["length"]), (&8_000.into(), &25_000.into()));
     let rest = ask(None, Some("200"), 8_000).await.unwrap();
     assert_eq!((rest["messages"].as_array().unwrap().len(), rest["messages"][0]["text"].as_str().unwrap().len()), (1, 17_000));
+}
+
+#[tokio::test]
+async fn a_chat_that_isnt_all_here_says_so() {
+    let m = in_memory();
+    m.tick_mine();
+    let read = || m.ask(Request::Chat(ChatRead { chat: format!("teams:{}/19:apples@thread.v2", m.mine).parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }));
+    assert!(read().await.unwrap().get("note").is_none());
+    m.core.state().chats.replace(MINE, "19:apples@thread.v2", &[], None, false).unwrap();
+    let got = read().await.unwrap();
+    assert!(got["messages"] == json!([]) && got["note"].as_str().unwrap().contains("aren't on this PC"), "{got}");
+}
+
+#[tokio::test]
+async fn an_answer_never_gets_too_long_to_read() {
+    let m = in_memory();
+    m.tick_mine();
+    m.core.state().db.with(|c| {
+        let inbox = db::folder_by_role(c, m.mine, "inbox")?.unwrap().id;
+        let everybody = json!((0..300).map(|n| json!({ "name": format!("Somebody Number {n}"), "address": format!("somebody.number.{n}@apples.example") })).collect::<Vec<_>>()).to_string();
+        for n in 0..90 {
+            let id = mail(c, m.mine, inbox, &format!("all{n}"), &format!("all{}", n / 15), &format!("2026-12-11T10:{:02}:{:02}Z", n / 60, n % 60), "apples")?;
+            c.execute("UPDATE messages SET to_json = ?2, preview = ?3 WHERE id = ?1", rusqlite::params![id, everybody, "apples ".repeat(36)])?;
+        }
+        (0..90).try_for_each(|n| mail(c, m.mine, inbox, &format!("one{n}"), &format!("one{n}"), &format!("2026-12-12T10:{:02}:{:02}Z", n / 60, n % 60), "apples").and_then(|id| Ok(c.execute("UPDATE messages SET preview = ?2 WHERE id = ?1", rusqlite::params![id, "apples ".repeat(36)])?)).map(drop))
+    }).unwrap();
+    let got = m.ask(Request::Thread(Thread { message: format!("msg:{}", m.id_of(m.mine, "all0")).parse().unwrap(), before: None, only: false, offset: 0, quotes: false })).await.unwrap();
+    assert!(got.to_string().len() < 30_000);
+    assert_eq!((got["messages"][0]["to"].as_array().unwrap().len(), &got["messages"][0]["toCount"]), (10, &300.into()));
+    // What didn't fit comes with the next page.
+    let (mut seen, mut cursor) = (std::collections::HashSet::new(), None);
+    loop {
+        let got = m.ask(Request::Search(Search { query: "apples".into(), limit: 100, cursor, ..Search::default() })).await.unwrap();
+        assert!(got.to_string().len() < 30_000);
+        seen.extend(got["conversations"].as_array().unwrap().iter().map(|c| c["message"].to_string()));
+        cursor = got["next"].as_str().map(String::from);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 98);
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ use crate::state::AppState;
 /// Messages shown before the one that's asked about.
 const CONTEXT: usize = 15;
 /// People of a chat that are listed. A meeting can have hundreds.
-const PEOPLE: usize = 30;
+const PEOPLE: usize = 10;
 
 fn chat_id(account: &ChatAccount, id: &str) -> String {
     format!("{}/{id}", account.id)
@@ -69,7 +69,8 @@ pub fn list(state: &AppState, access: &Access, r: &Chats) -> Answered {
     }
     found.sort_by_cached_key(|(_, c)| Reverse(chat::millis(&c.last_at)));
     let more = found.len() > limit;
-    let chats: Vec<Value> = found.into_iter().take(limit).map(|(a, c)| row(a, c)).collect();
+    let mut chats: Vec<Value> = found.into_iter().take(limit).map(|(a, c)| row(a, c)).collect();
+    let more = super::fit(&mut chats) || more;
     let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
     Ok(json!({ "chats": chats, "more": more, "accounts": accounts }))
 }
@@ -100,8 +101,9 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     let (store, acct) = (&state.chats, account.acct.as_str());
     let older = |m: &Message| Ok::<_, Failure>(store.older(acct, &id, &Before { at: m.created_at.clone(), id: m.id.clone() })?.messages);
     let title = store.chat(acct, &id)?.map(|c| c.title);
-    // The one that's asked about, which stays whatever fits with it.
-    let mut kept = None;
+    // The one that's asked about, which stays whatever fits with it. And whether the answer goes on
+    // from somewhere, or is the newest there is.
+    let (mut kept, onwards) = (None, r.around.is_some() || r.after.is_some());
     let (mut messages, mut later) = if let Some(m) = &r.only {
         (vec![message_of(state, access, &account, &id, m)?], false)
     } else if let Some(m) = &r.before {
@@ -117,6 +119,14 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
         all.truncate(PAGE);
         kept = Some(m.id);
         (all, later)
+    } else if let Some(m) = &r.after {
+        let m = message_of(state, access, &account, &id, m)?;
+        // That one itself, and one more.
+        let mut all = store.from(acct, &id, &m, PAGE + 2)?.messages;
+        all.remove(0);
+        let later = all.len() > PAGE;
+        all.truncate(PAGE);
+        (all, later)
     } else {
         (store.window(acct, &id, None)?.messages, false)
     };
@@ -124,10 +134,9 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     // As many as fit: the newest, or what's around the one that's asked about.
     let most = if r.only.is_some() { mail::TEXT_ALONE } else { mail::TEXT };
     let mut shown: Vec<Value> = messages.iter().map(|m| message(m, r.offset, most)).collect();
-    let long = |v: &Value| v["text"].as_str().map_or(0, |t| t.chars().count());
-    let mut length = shown.iter().map(long).sum::<usize>();
-    while length > mail::TEXT_IN_ALL && shown.len() > 1 {
-        let gone = if kept.is_some() && messages.last().map(|m| &m.id) != kept.as_ref() {
+    let mut length = shown.iter().map(super::length).sum::<usize>();
+    while length > super::ROOM && shown.len() > 1 {
+        let gone = if onwards && messages.last().map(|m| &m.id) != kept.as_ref() {
             later = true;
             messages.pop();
             shown.pop()
@@ -135,16 +144,23 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
             messages.remove(0);
             Some(shown.remove(0))
         };
-        length -= gone.as_ref().map_or(0, long);
+        length -= gone.as_ref().map_or(0, super::length);
     }
-    // Further back on this PC. There can be more at the service.
-    let earlier = match messages.first() {
-        Some(first) if r.only.is_none() => !older(first)?.is_empty(),
-        _ => false,
+    // Further back on this PC, or only at the service.
+    let (earlier, elsewhere) = match messages.first() {
+        _ if r.only.is_some() => (false, false),
+        Some(first) => {
+            let before = store.older(acct, &id, &Before { at: first.created_at.clone(), id: first.id.clone() })?;
+            (!before.messages.is_empty(), before.messages.is_empty() && before.more)
+        }
+        None => (false, !onwards && store.window(acct, &id, None)?.more),
     };
     let mut out = recency(state, &account)?;
     for (key, value) in [("chat", chat_id(&account, &id).into()), ("title", title.into()), ("earlier", earlier.into()), ("later", later.into()), ("messages", shown.into())] {
         out.insert(key.into(), value);
+    }
+    if elsewhere {
+        out.insert("note".into(), "There may be older messages that aren't on this PC. Opening the chat in PeetMail can fetch them.".into());
     }
     Ok(out.into())
 }
@@ -180,12 +196,13 @@ pub fn search(state: &AppState, access: &Access, r: &ChatSearch) -> Answered {
     let mut found = Vec::new();
     if !chat::nothing_here(state) {
         for a in &accounts {
-            found.extend(state.chats.search(&a.acct, &r.words, limit)?.into_iter().map(|h| (a, h)));
+            found.extend(state.chats.search(&a.acct, &r.words, limit + 1)?.into_iter().map(|h| (a, h)));
         }
     }
     found.sort_by_cached_key(|(_, h)| Reverse(chat::millis(&h.at)));
+    let more = found.len() > limit;
     found.truncate(limit);
-    let messages = found
+    let mut messages = found
         .into_iter()
         .map(|(a, h)| {
             let title = state.chats.chat(&a.acct, &h.chat_id)?.map(|c| c.title);
@@ -193,5 +210,6 @@ pub fn search(state: &AppState, access: &Access, r: &ChatSearch) -> Answered {
         })
         .collect::<Result<Vec<_>>>()?;
     let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
-    Ok(json!({ "messages": messages, "accounts": accounts }))
+    let more = super::fit(&mut messages) || more;
+    Ok(json!({ "messages": messages, "more": more, "accounts": accounts }))
 }

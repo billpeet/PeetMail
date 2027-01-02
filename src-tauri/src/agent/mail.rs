@@ -12,21 +12,21 @@ use super::{text, Answered};
 use crate::context::Core;
 use crate::db::{self, Cursor, MessageRow, Scope};
 use crate::drafts::{self, DraftDoc, SavedDraft};
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::query;
 use crate::state::AppState;
 
 /// The most of a message's text in one answer, and when it's the only one.
 pub(super) const TEXT: usize = 8_000;
 pub(super) const TEXT_ALONE: usize = 20_000;
-/// The most text in one answer. Agents' shells cut off what's longer than some 30,000.
-pub(super) const TEXT_IN_ALL: usize = 20_000;
 /// Messages in one answer, at most.
 const MESSAGES: usize = 10;
 /// Drafts in one answer.
 const DRAFTS: usize = 30;
+/// How much of each one's text is listed.
+const DRAFT_TEXT: usize = 700;
 /// Recipients that are listed.
-const RECIPIENTS: usize = 50;
+const RECIPIENTS: usize = 10;
 /// How long fetching messages that aren't on this PC yet may take, altogether.
 const FETCH: Duration = Duration::from_secs(45);
 
@@ -86,7 +86,7 @@ pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
         let mut rows = db::list_threads(c, mailbox.scope(), &filter, cursor.as_ref(), limit as i64 + 1)?;
         let more = rows.len() > limit;
         rows.truncate(limit);
-        let next = rows.last().filter(|_| more).map(|t| format!("{}|{}", t.sort_at, t.message_id));
+        let places: Vec<String> = rows.iter().map(|t| format!("{}|{}", t.sort_at, t.message_id)).collect();
         let found = rows.into_iter().map(|t| {
             let newest = db::newest_message(c, t.account_id, &t.conversation_id, Some(mailbox))?.unwrap_or(t.message_id);
             let mut row = json!({
@@ -102,7 +102,10 @@ pub fn search(state: &AppState, access: &Access, r: &Search) -> Answered {
             }
             Ok(row)
         });
-        Ok((found.collect::<Result<Vec<_>>>()?, next))
+        let mut found = found.collect::<Result<Vec<_>>>()?;
+        let more = super::fit(&mut found) || more;
+        let next = places.into_iter().nth(found.len().saturating_sub(1)).filter(|_| more);
+        Ok((found, next))
     })?;
     Ok(json!({ "conversations": found, "next": next, "since": since(state)? }))
 }
@@ -117,22 +120,23 @@ pub async fn thread(core: &Core, access: &Access, r: &Thread) -> Answered {
     let last = messages.last().map(|m| m.subject.clone()).unwrap_or_default();
     let mut earlier = messages.len() > MESSAGES;
     messages.drain(..messages.len().saturating_sub(MESSAGES));
-    let ids = messages.iter().map(|m| m.id).collect();
+    // What's passed on with a message isn't in the conversation already.
+    let ids = messages.iter().map(|m| (m.id, r.quotes || text::is_forward(&m.subject))).collect();
     let mut bodies = bodies(core, ids).await;
 
     // The newest first, for as long as there's room.
-    let (mut shown, mut room) = (Vec::new(), TEXT_IN_ALL);
+    let (mut shown, mut room) = (Vec::new(), super::ROOM);
     while let Some(m) = messages.pop() {
         let most = if r.only { TEXT_ALONE } else { TEXT };
         let body = bodies.iter().position(|(id, _)| *id == m.id).map(|i| bodies.swap_remove(i).1);
-        let message = message(m, body, r, most);
-        let long = message.get("text").and_then(Value::as_str).map_or(0, |t| t.chars().count());
+        let message = Value::Object(message(m, body, r, most));
+        let long = super::length(&message);
         if long > room && !shown.is_empty() {
             earlier = true;
             break;
         }
         room = room.saturating_sub(long);
-        shown.push(Value::Object(message));
+        shown.push(message);
     }
     shown.reverse();
     Ok(json!({ "account": account_id(at.account), "subject": last, "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
@@ -159,15 +163,22 @@ fn conversation(c: &Connection, access: &Access, r: &Thread) -> std::result::Res
     Ok((at, messages, newest))
 }
 
-type Body = (i64, Result<String>);
+type Body = (i64, Result<text::Text>);
 
 /// The messages' text, from this PC or their server. Fetching it there doesn't mark them read,
 /// and pictures on the web aren't loaded.
-async fn bodies(core: &Core, ids: Vec<i64>) -> Vec<Body> {
+async fn bodies(core: &Core, ids: Vec<(i64, bool)>) -> Vec<Body> {
     let mut fetching = JoinSet::new();
-    for id in ids {
+    for (id, quotes) in ids {
         let core = core.clone();
-        fetching.spawn(async move { (id, crate::mail::message_body(core.state(), id).await) });
+        fetching.spawn(async move {
+            let text = match crate::mail::message_body(core.state(), id).await {
+                // Not where other things wait for it: a huge message takes a while.
+                Ok(html) => tokio::task::spawn_blocking(move || text::read(&html, quotes)).await.map_err(|_| AppError::Other("it can't be read".into())),
+                Err(e) => Err(e),
+            };
+            (id, text)
+        });
     }
     let mut all = Vec::new();
     // What isn't here by then is left out, and says so.
@@ -180,7 +191,7 @@ async fn bodies(core: &Core, ids: Vec<i64>) -> Vec<Body> {
     all
 }
 
-fn message(m: MessageRow, body: Option<Result<String>>, r: &Thread, most: usize) -> Map<String, Value> {
+fn message(m: MessageRow, body: Option<Result<text::Text>>, r: &Thread, most: usize) -> Map<String, Value> {
     let mut out = Map::new();
     let mut put = |key: &str, value: Value| out.insert(key.into(), value);
     put("message", message_id(m.id).into());
@@ -195,14 +206,13 @@ fn message(m: MessageRow, body: Option<Result<String>>, r: &Thread, most: usize)
             put(key, all.into_iter().take(RECIPIENTS).collect());
         }
     }
-    let forward = text::is_forward(&m.subject);
     put("subject", m.subject.into());
     put("in", (if m.folder_role.is_empty() { "folder" } else { &m.folder_role }).into());
     put("unread", (!m.is_read).into());
     put("flagged", m.is_flagged.into());
     put("attachments", m.has_attachments.into());
     match body {
-        Some(Ok(html)) => put_text(&mut out, text::read(&html, r.quotes || forward), if r.only { r.offset } else { 0 }, most),
+        Some(Ok(text)) => put_text(&mut out, text, if r.only { r.offset } else { 0 }, most),
         other => {
             let why = other.map_or_else(|| "it took too long".into(), |e| e.err().map_or_else(String::new, |e| e.to_string()));
             put("preview", m.preview.into());
@@ -227,11 +237,14 @@ pub(super) fn put_text(out: &mut Map<String, Value>, t: text::Text, offset: u32,
     if t.hidden {
         out.insert("hiddenTextLeftOut".into(), true.into());
     }
+    if t.unsure {
+        out.insert("mayHaveHiddenText".into(), true.into());
+    }
 }
 
 pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
     let accounts = access.mail(r.account.as_ref())?;
-    let (found, more) = state.db.with(|c| {
+    let (mut found, more) = state.db.with(|c| {
         let one = match &r.draft {
             None => None,
             Some(id) => match access.draft(c, id) {
@@ -246,7 +259,8 @@ pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
         all.truncate(DRAFTS);
         all.into_iter().map(|d| draft(c, access, d, one.map(|_| r.offset))).collect::<Result<Vec<_>>>().map(|d| Ok((d, more)))
     })??;
-    Ok(json!({ "drafts": found, "next": more.then(|| r.cursor as usize + DRAFTS) }))
+    let more = super::fit(&mut found) || more;
+    Ok(json!({ "drafts": found, "next": more.then(|| r.cursor as usize + found.len()) }))
 }
 
 /// `alone`: it's the only one, from this far into its text.
@@ -271,7 +285,7 @@ fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> 
         out.insert(key.into(), value);
     }
     let text = if html.is_empty() { text::Text { text: body, ..text::Text::default() } } else { text::read(&html, true) };
-    let most = if alone.is_some() { TEXT_ALONE } else { TEXT_IN_ALL / DRAFTS };
+    let most = if alone.is_some() { TEXT_ALONE } else { DRAFT_TEXT };
     put_text(&mut out, text, alone.unwrap_or(0), most);
     Ok(out.into())
 }

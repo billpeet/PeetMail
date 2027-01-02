@@ -134,6 +134,8 @@ fn start(program: &Path, data: &Path) -> io::Result<()> {
     command.arg("--minimized").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Only debug builds look at this. Without it, one of those would start on the user's own data.
     command.env("PEETMAIL_DATA_DIR", data);
+    // Not in the agent's folder, which couldn't be deleted on Windows for as long as PeetMail runs.
+    command.current_dir(data);
     detached(command)
 }
 
@@ -148,10 +150,14 @@ fn open(address: &str) -> io::Result<Stream> {
 #[cfg(unix)]
 fn detached(mut command: Command) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
-    // SAFETY: setsid is safe to call between fork and exec.
+    // SAFETY: both are safe to call between fork and exec.
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
+            // Nor anything the agent's shell has open, which could be waiting for it to close.
+            for open in 3..1024 {
+                libc::fcntl(open, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
             Ok(())
         });
     }
@@ -239,15 +245,20 @@ mod tests {
         let data = folder("start");
         let program = data.join("peetmail");
         let noted = data.join("noted");
-        let script = format!("#!/bin/sh\necho \"$* $PEETMAIL_DATA_DIR $$ $(ps -o sid= -p $$)\" > {0}.new\nmv {0}.new {0}\necho '{{\"on\":false,\"address\":\"\"}}' > {1}\n", noted.display(), data.join(FILE).display());
+        let script = format!("#!/bin/sh\necho \"$* $PEETMAIL_DATA_DIR $$ $(ps -o sid= -p $$) $(pwd) $([ -e /dev/fd/77 ] && echo open || echo closed)\" > {0}.new\nmv {0}.new {0}\necho '{{\"on\":false,\"address\":\"\"}}' > {1}\n", noted.display(), data.join(FILE).display());
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         Left { on: true, address: data.join("s").display().to_string(), program: Some(program) }.write(&data).unwrap();
+        // As a shell can have something open that its programs get.
+        // SAFETY: nobody else here has a 77.
+        unsafe { libc::dup2(1, 77) };
         assert_eq!(code(&data), Code::Off);
+        unsafe { libc::close(77) };
         let noted = std::fs::read_to_string(noted).unwrap();
-        let [flag, folder, pid, session] = noted.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{noted}") };
+        let [flag, folder, pid, session, place, other] = noted.split_whitespace().collect::<Vec<_>>()[..] else { panic!("{noted}") };
         assert_eq!((flag, folder), ("--minimized", data.to_str().unwrap()));
         assert_eq!(pid, session, "it leads a session of its own");
+        assert_eq!((place, other), (data.to_str().unwrap(), "closed"));
         let _ = std::fs::remove_dir_all(data);
     }
 

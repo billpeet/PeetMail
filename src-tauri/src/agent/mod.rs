@@ -24,6 +24,28 @@ use crate::error::{AppError, Result};
 use crate::telemetry::{attr, count, Key};
 use access::Access;
 
+/// About how long an answer gets, in characters. Agents' shells cut off what's longer than some
+/// 30,000, which leaves JSON that can't be read.
+const ROOM: usize = 27_000;
+
+/// How long this is in an answer.
+fn length(part: &Value) -> usize {
+    part.to_string().chars().count()
+}
+
+/// Keeps the first ones, as many as fit (one at least). Whether any went.
+fn fit(parts: &mut Vec<Value>) -> bool {
+    let mut room = ROOM;
+    let fits = parts.iter().take_while(|p| {
+        room = room.saturating_sub(length(p));
+        room > 0
+    });
+    let fits = fits.count().max(1);
+    let over = parts.len() > fits;
+    parts.truncate(fits);
+    over
+}
+
 type Answered = std::result::Result<Value, Failure>;
 
 impl From<AppError> for Failure {

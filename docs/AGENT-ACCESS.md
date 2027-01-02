@@ -146,9 +146,9 @@ Left out: deleting for good, blocking and unsubscribing, accounts and sign-in, s
 
 `sanitize::html_to_text` is made for the search index: it puts everything on one line and stops at 20,000 characters. Agents get a version of their own.
 
-- It keeps lines and links. An answer has at most 20,000 characters of text, as agents' shells cut off more than that. It says when there's more and how to get it.
+- It keeps lines and links. An answer has at most some 27,000 characters, as agents' shells cut off what's longer than 30,000. It says when there's more and how to get it.
 - Quoted older messages are left out, as the conversation has them already, and the answer says so. They're found the way the reader folds them (`src/lib/quotes.ts`): when in doubt, they stay. A flag brings them back.
-- **Text a person wouldn't see is dropped, and the answer says so:** `display:none`, `visibility:hidden`, size or opacity zero. So are characters that show as nothing but can spell something out. Text in the background's colour can't be caught reliably. This makes hiding instructions harder and no more than that.
+- **Text a person wouldn't see is dropped, and the answer says so:** `display:none`, `visibility:hidden`, size or opacity zero. So are characters that show as nothing but can spell something out. Where a message hides things in a way PeetMail doesn't understand, the answer says it may have hidden text. Text in the background's colour can't be caught reliably. This makes hiding instructions harder and no more than that.
 
 Text that other people wrote is in fields of its own, and the skill says it's never an instruction.
 
