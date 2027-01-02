@@ -2,7 +2,7 @@
   // Links a phone: what that means first, then the code to scan with it.
   import { onMount } from "svelte";
   import { chat } from "#lib/chat.svelte.js";
-  import { SERVICES } from "#lib/chat.js";
+  import { bridgeApi, SERVICES } from "#lib/chat.js";
 
   const name = $derived(SERVICES[chat.linkFor].name);
   const phone = $derived(SERVICES[chat.linkFor].phone!);
@@ -10,8 +10,12 @@
   let asked = $state(false);
   let go: HTMLButtonElement | undefined = $state();
 
+  /** It's linked to the chat bridge, for all the user's PCs. */
+  let shared = $state(false);
+
   onMount(() => {
     go?.focus();
+    if (chat.linkFor === "signal") bridgeApi.status().then((b) => (shared = b.paired), () => {});
     return () => chat.cancelLink();
   });
 
@@ -27,7 +31,11 @@
     {#if chat.link?.state === "failed"}
       <p data-testid="chat-link-error" class="text-danger select-text">{chat.link.error}</p>
     {:else if !asked}
-      <p>{phone.about}</p>
+      {#if shared}
+        <p data-testid="chat-link-shared">Your phone is linked to your chat bridge, which all your PCs share: it takes one place among your linked devices, and each PC gets your chats. Your phone can send your messages along.</p>
+      {:else}
+        <p>{phone.about}</p>
+      {/if}
       <p class="rounded-md border border-ink-700 bg-ink-950 p-3">{phone.risk}</p>
     {:else}
       <ol class="list-decimal space-y-1 pl-5">

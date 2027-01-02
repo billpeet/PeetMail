@@ -1,4 +1,5 @@
-# Only server/Dockerfile builds from here: let in the sync server and the workspace manifests.
+# Only server/Dockerfile and bridge/Dockerfile build from here: let in the sync server with the
+# workspace manifests, and the chat bridge with the program that talks to Signal.
 *
 !package.json
 !pnpm-lock.yaml
@@ -8,3 +9,7 @@ server/node_modules
 server/build
 server/.svelte-kit
 server/data
+!bridge/
+bridge/target
+!signal-helper/
+signal-helper/out

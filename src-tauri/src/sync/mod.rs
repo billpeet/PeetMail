@@ -6,6 +6,8 @@
 //! source for keys, so each new setting gets a deliberate choice.
 
 pub mod accounts;
+#[cfg(desktop)]
+pub mod bridge;
 pub mod client;
 pub mod commands;
 pub mod crypto;

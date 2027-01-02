@@ -98,6 +98,12 @@ impl MasterKey {
         open(&self.subkey(b"items v1"), item_id.as_bytes(), blob).ok_or_else(|| AppError::Other("a synced setting couldn't be decrypted".into()))
     }
 
+    /// What the chat keys are encrypted with (docs/CHAT-BRIDGE.md → Keys).
+    #[cfg(desktop)]
+    pub fn chat_keys(&self) -> [u8; KEY_LEN] {
+        self.subkey(b"chat keys v1")
+    }
+
     /// The master key, wrapped with the key derived from a passphrase.
     pub fn wrap(&self, kek: &[u8; KEY_LEN]) -> String {
         seal(kek, b"master key v1", &self.0)

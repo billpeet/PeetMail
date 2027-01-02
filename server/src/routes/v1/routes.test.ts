@@ -5,11 +5,31 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { RequestEvent, RequestHandler } from "@sveltejs/kit";
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
-import { parseHookRequest, parseKeyRequest, parseLinkRequest, parsePushRequest, parseRegisterRequest, parseSessionRequest } from "#lib/protocol.js";
-import { resetService } from "#lib/server/http.js";
+import {
+  parseAppendRequest,
+  parseBridgeSayRequest,
+  parseChatKeysRequest,
+  parseHookRequest,
+  parseKeyRequest,
+  parseLinkRequest,
+  parsePushRequest,
+  parseRegisterRequest,
+  parseSessionRequest,
+  parseRemoveRequest,
+  parseSayRequest,
+} from "#lib/protocol.js";
+import { resetService, service } from "#lib/server/http.js";
 import { startIssuer, TEST_GOOGLE_APP, TEST_MS_APP, type Issuer } from "#lib/server/testing/issuer.js";
+import { bridgeCall } from "#lib/server/bridge-port.js";
+import * as bridges from "./bridges/+server.js";
+import * as bridge_ from "./bridges/[id]/+server.js";
+import * as containers from "./bridges/[id]/containers/+server.js";
+import * as chatKeys from "./bridges/[id]/keys/+server.js";
+import * as say from "./bridges/[id]/say/+server.js";
 import * as devices from "./devices/+server.js";
 import * as device_ from "./devices/[id]/+server.js";
+import * as file from "./files/[id]/+server.js";
+import * as piece from "./files/[id]/[n]/+server.js";
 import * as health from "./health/+server.js";
 import * as hooks from "./hooks/+server.js";
 import * as hook from "./hooks/[id]/+server.js";
@@ -18,6 +38,9 @@ import * as identity from "./identities/[id]/+server.js";
 import * as items from "./items/+server.js";
 import * as key from "./key/+server.js";
 import * as live from "./live/+server.js";
+import * as logs from "./logs/+server.js";
+import * as log from "./logs/[id]/+server.js";
+import * as removal from "./logs/[id]/remove/+server.js";
 import * as session from "./session/+server.js";
 import * as users from "./users/+server.js";
 import * as me from "./users/me/+server.js";
@@ -67,6 +90,11 @@ test("the example requests are accepted as they are", () => {
   expect(parsePushRequest(examples["items.push.request"])).toEqual(examples["items.push.request"]);
   expect(parseKeyRequest(examples["key.request"])).toEqual(examples["key.request"]);
   expect(parseHookRequest(examples["hooks.request"])).toEqual(examples["hooks.request"]);
+  expect(parseChatKeysRequest(examples["bridges.keys.request"])).toEqual(examples["bridges.keys.request"]);
+  expect(parseSayRequest(examples["bridges.say.request"])).toEqual(examples["bridges.say.request"]);
+  expect(parseBridgeSayRequest(examples["bridge.say.request"])).toEqual(examples["bridge.say.request"]);
+  expect(parseAppendRequest(examples["logs.append.request"])).toEqual(examples["logs.append.request"]);
+  expect(parseRemoveRequest(examples["logs.remove.request"])).toEqual(examples["logs.remove.request"]);
 });
 
 test("a whole sync account's life over the routes", async () => {
@@ -186,6 +214,16 @@ test("Microsoft's calls to a hook reach the user's devices, and nobody else can 
   expect((await raw(live.GET, "/v1/live", { headers: { authorization: `Bearer ${desk.deviceToken}` } })).status).toBe(401);
 });
 
+test("a request that's too large says so", async () => {
+  const token = await pc("large");
+  const tooLarge = Object.assign(new Error("Content-length of 600000 exceeds limit of 524288 bytes."), { status: 413 });
+  const request = { method: "PUT", url: "http://sync.test/v1/x", headers: new Headers({ authorization: `Bearer ${token}` }), json: () => Promise.reject(tooLarge), arrayBuffer: () => Promise.reject(tooLarge) };
+  for (const handler of [items.PUT, piece.PUT]) {
+    const res = (await handler({ request, url: new URL(request.url), params: { id: "a", n: "0" } } as unknown as RequestEvent)) as Response;
+    expect([res.status, (await res.json()).error]).toEqual([413, "too_large"]);
+  }
+});
+
 test("bad requests get a clear error, not a crash", async () => {
   const bad = await call(session.POST, { method: "POST", raw: "{not json" });
   expect(bad).toEqual({ status: 400, body: { error: "bad_request", message: "The request body must be JSON." } });
@@ -199,4 +237,98 @@ test("bad requests get a clear error, not a crash", async () => {
   const outsider = await issuer.microsoft({ oid: "o2", preferred_username: "eve@elsewhere.net" });
   const closed = await call(users.POST, { method: "POST", body: { provider: "microsoft", idToken: outsider, deviceName: "d", wrappedKey: "AA", kdfParams: {} } });
   expect(closed.body.error).toBe("registration_closed");
+});
+
+async function pc(who: string): Promise<string> {
+  const signIn = { provider: "microsoft", idToken: await issuer.microsoft({ oid: who, preferred_username: `${who}@fabrikam.io` }), deviceName: "Desk" };
+  return (await call(users.POST, { method: "POST", body: { ...signIn, wrappedKey: "AA", kdfParams: {} } })).body.deviceToken;
+}
+
+test("a chat bridge over the routes", async () => {
+  const token = await pc("chat1");
+  expect((await call(bridges.POST, { method: "POST", token })).body.error).toBe("bridges_off");
+  expect((await call(health.GET)).body.features).toEqual(["live"]);
+  process.env.BRIDGE_PORT = "3001";
+  try {
+    // The setting is read when the server starts. This keeps its database, which is in memory.
+    expect((await call(health.GET)).body.features).toEqual(["live", "bridge"]);
+    resetService();
+    const token = await pc("chat1");
+    const made = await call(bridges.POST, { method: "POST", token });
+    like(made.body, "bridges.create.response");
+    const params = { id: made.body.id as string };
+    const bridge = (method: string, path: string, body?: unknown) =>
+      bridgeCall(service(), new Request(`http://bridge/v1/bridge/${path}`, { method, headers: { authorization: `Bearer ${made.body.token}` }, body: body === undefined ? undefined : JSON.stringify(body) }));
+
+    const first = { keys: "AA", version: 0 };
+    like((await call(chatKeys.PUT, { method: "PUT", token, params, body: first })).body, "bridges.keys.ok.response");
+    like((await call(chatKeys.PUT, { method: "PUT", token, params, body: first })).body, "bridges.keys.conflict.response");
+    like((await call(bridges.GET, { token })).body, "bridges.response");
+    like((await call(containers.POST, { method: "POST", token, params })).body, "bridges.container.response");
+    like(await (await bridge("POST", "token")).json(), "bridge.token.response");
+    expect((await call(say.POST, { method: "POST", token, params, body: examples["bridges.say.request"] })).body.error).toBe("bridge_away");
+
+    const reader = async (res: Response) => {
+      const r = res.body!.getReader();
+      const next = async () => [...new TextDecoder().decode((await r.read()).value).matchAll(/^data: (.+)$/gm)].map((m) => JSON.parse(m[1]));
+      await next();
+      return next;
+    };
+    const atPc = await reader(await raw(live.GET, "/v1/live", { headers: { authorization: `Bearer ${token}` } }));
+    const atBridge = await reader(await bridge("GET", "live"));
+    const events = await atPc();
+    expect((await call(say.POST, { method: "POST", token, params, body: examples["bridges.say.request"] })).status).toBe(204);
+    like(await atBridge(), "bridge.live.events");
+    const id = { id: "log1" };
+    expect((await bridge("PUT", "logs/log1", examples["logs.append.request"])).status).toBe(200);
+    events.push(...(await atPc()));
+    expect((await bridge("POST", "say", { to: null, word: "x" })).status).toBe(204);
+    events.push(...(await atPc()));
+    const example = (type: string) => (examples["live.bridge.events"] as { type: string }[]).find((e) => e.type === type);
+    expect(events.map((e) => e.type)).toEqual(["bridge", "log", "say"]);
+    for (const e of events) expect(shape(e)).toEqual(shape(example(e.type)));
+
+    like((await call(logs.GET, { token })).body, "logs.response");
+    like((await call(log.GET, { token, params: id, path: "/v1/logs/log1?since=0&limit=1" })).body, "logs.read.response");
+    expect((await call(removal.POST, { method: "POST", token, params: id, body: examples["logs.remove.request"] })).status).toBe(204);
+    expect((await call(log.GET, { token, params: id })).body.entries[0]).toEqual({ seq: 1, removed: true, blob: "cHJvb2Y" });
+    expect((await call(log.PUT, { method: "PUT", token, params: { id: "mine" }, body: { entries: [{ seq: 1, blob: "AA" }], bridge: params.id } })).body).toEqual({ head: 1 });
+
+    const headers = { authorization: `Bearer ${token}` };
+    const at = { id: "up", n: "0" };
+    expect((await raw(piece.PUT, "/v1/files/up/0", { method: "PUT", headers, params: at, body: "data" })).status).toBe(204);
+    expect(await (await bridge("GET", "files/up/0")).text()).toBe("data");
+    expect(await (await raw(piece.GET, "/v1/files/up/0", { headers, params: at })).text()).toBe("data");
+    expect((await call(file.DELETE, { method: "DELETE", token, params: { id: "up" } })).status).toBe(204);
+    expect((await raw(piece.GET, "/v1/files/up/0", { headers, params: at })).status).toBe(404);
+    expect((await call(bridge_.DELETE, { method: "DELETE", token, params })).status).toBe(204);
+    expect((await call(logs.GET, { token })).body).toEqual([]);
+  } finally {
+    delete process.env.BRIDGE_PORT;
+  }
+});
+
+test("a bridge's token is worth nothing on any public route", async () => {
+  process.env.BRIDGE_PORT = "3001";
+  resetService();
+  const made = await call(bridges.POST, { method: "POST", token: await pc("chat2") });
+  delete process.env.BRIDGE_PORT;
+  const { token } = made.body;
+  // It's a good one, where it belongs.
+  const health = await bridgeCall(service(), new Request("http://bridge/v1/bridge/logs", { headers: { authorization: `Bearer ${token}` } }));
+  expect([made.status, token, health.status]).toEqual([200, expect.stringMatching(/^pmd_/), 200]);
+  const routes = import.meta.glob<Record<string, RequestHandler>>("./**/+server.ts", { eager: true });
+  // These take no device token from anybody.
+  const open = ["./health/+server.ts GET", "./session/+server.ts POST", "./users/+server.ts POST", "./hooks/[id]/+server.ts POST"];
+  const tried: string[] = [];
+  for (const [file, handlers] of Object.entries(routes)) {
+    for (const [method, handler] of Object.entries(handlers)) {
+      const name = `${file} ${method}`;
+      if (open.includes(name)) continue;
+      tried.push(name);
+      const res = await call(handler, { method, token, params: { id: "1", n: "0" }, body: method === "GET" ? undefined : {} });
+      expect([name, res.status, res.body?.error]).toEqual([name, 401, "unauthorized"]);
+    }
+  }
+  expect(tried.length).toBeGreaterThan(20);
 });

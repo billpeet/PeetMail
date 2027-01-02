@@ -70,7 +70,7 @@ fn account(id: i64) -> AccountId {
 pub fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     let one = |a: Linked| {
         let name = parse::number(a.acct.trim_start_matches("whatsapp:"));
-        Ok(ChatAccount { id: account(a.id), provider: Provider::WhatsApp, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)? })
+        Ok(ChatAccount { id: account(a.id), provider: Provider::WhatsApp, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: false })
     };
     state.chats.links(SERVICE)?.into_iter().map(one).collect()
 }

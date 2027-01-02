@@ -92,3 +92,11 @@ func TestItOpensAndSaysWhatItCantDo(t *testing.T) {
 		t.Errorf("%v", a)
 	}
 }
+
+func TestSomethingWantedForLessLongIsGivenUpSooner(t *testing.T) {
+	for within, want := range map[uint64]time.Duration{0: 110 * time.Second, 5000: 5 * time.Second, 300_000: 110 * time.Second, 1 << 63: 110 * time.Second} {
+		if got := (&asked{Within: within}).most(); got != want {
+			t.Errorf("%d: %v", within, got)
+		}
+	}
+}

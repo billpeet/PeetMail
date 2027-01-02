@@ -125,6 +125,8 @@ JSON (camelCase) over HTTPS, `Authorization: Bearer <device token>` on everythin
 | `POST /v1/hooks/:id` | Microsoft's calls; no sign-in. Answers its check of the address (`?validationToken=…`) with the token as plain text. Otherwise 202, and changes that carry the secret (`clientState`) are passed on. Nothing in them is stored. |
 | `GET /v1/live` | Server-sent events, each a JSON object: `{type: "change", hook, changeType, resource}`, `{type: "renew", hook}`, `{type: "gap"}` (something may have been missed), `{type: "ready"}` (what was missed has been said). `Last-Event-ID` resumes after an event. The last 500 per user are kept, in memory. A comment every 25 seconds keeps the connection open. |
 
+The calls for a chat bridge (`/v1/bridges`, `/v1/logs`, `/v1/files`, and the bridge's own port) are in [CHAT-BRIDGE.md](CHAT-BRIDGE.md#sync-server).
+
 Errors are `{error, message}`: a stable code for the client and a sentence it can show. Device tokens are `pmd_` plus 32 random bytes, stored as SHA-256 hashes.
 
 On a conflict the client decrypts the server's copy, keeps whichever has the later clock, and pushes again with the new `baseSeq` if its own value won. The server never merges.

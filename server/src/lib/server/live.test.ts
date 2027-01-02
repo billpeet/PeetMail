@@ -13,13 +13,14 @@ afterEach(() => void vi.useRealTimers());
 /** Reads what a stream has said so far, as events with their ids. */
 function reader(stream: ReadableStream<Uint8Array>) {
   const r = stream.getReader();
-  const state = { ended: false, lastId: null as string | null, beats: 0 };
+  const state = { ended: false, cutOff: false, lastId: null as string | null, beats: 0 };
   /** One read at a time: a read that's given up on would take what comes next with it. */
   let reading: ReturnType<typeof r.read> | null = null;
   async function said(): Promise<LiveEvent[]> {
     const out: LiveEvent[] = [];
     for (;;) {
-      const next = await Promise.race([(reading ??= r.read()), new Promise<null>((done) => setImmediate(() => done(null)))]);
+      const next = await Promise.race([(reading ??= r.read()), new Promise<null>((done) => setImmediate(() => done(null)))]).catch(() => "cut off" as const);
+      if (next === "cut off") return ((state.cutOff = true), out);
       if (!next) return out;
       reading = null;
       if (next.done) return ((state.ended = true), out);
@@ -88,8 +89,20 @@ test("a device's oldest stream makes way, and one that stopped reading is cut of
   for (const r of many) await r.said();
   expect(many.map((r) => r.state.ended)).toEqual([true, false, false, false, false, false]);
   const stuck = live.listen(LAPTOP, null);
-  for (let i = 0; i < 1100; i++) live.say(1, change(i));
+  for (let i = 0; i < 1000; i++) live.say(1, change(i));
+  expect(live.listening(LAPTOP.deviceId), "that's only a burst").toBe(true);
+  for (let i = 0; i < 5000; i++) live.say(1, change(i));
+  expect(live.listening(LAPTOP.deviceId)).toBe(false);
   const r = reader(stuck);
-  expect((await r.said()).length).toBeLessThan(1010);
-  expect(r.state.ended).toBe(true);
+  // What was waiting for it isn't kept.
+  expect([await r.said(), r.state.cutOff]).toEqual([[], true]);
+  // A few that are large weigh as much.
+  const large = live.listen(LAPTOP, null);
+  for (let i = 0; i < 12; i++) live.pass(1, { type: "say", bridge: "b", device: 1, word: "x".repeat(384 * 1024) });
+  expect([live.listening(LAPTOP.deviceId), (await reader(large).said()).length]).toEqual([false, 0]);
+  // Something it's cut off over hasn't reached it.
+  live.listen(LAPTOP, null);
+  const fits = () => live.pass(1, { type: "say", bridge: "b", device: 1, word: "x".repeat(384 * 1024) }, (d) => d === LAPTOP.deviceId);
+  const reached = Array.from({ length: 12 }, fits);
+  expect([reached[0], reached.at(-1), reached.filter(Boolean).length]).toEqual([true, false, 11]);
 });

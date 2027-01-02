@@ -1,0 +1,39 @@
+# The chat bridge, beside a sync server that's running already (server/README.md → A chat
+# bridge). Settings come from the environment, or an .env file next to this one:
+#   SERVER        the sync server's BRIDGE_PORT, such as http://peetmail-sync:3001
+#   PAIRING_CODE  from PeetMail: Settings → Chat bridge
+#   NETWORK       the Docker network the sync server is in (default: peetmail)
+#
+# Nothing here is for the internet: no ports, and no domain.
+name: peetmail-bridge
+
+services:
+  # By a name of its own: in a network with other apps, that is what they find it by.
+  peetmail-bridge:
+    build:
+      context: ..
+      dockerfile: bridge/Dockerfile
+    restart: unless-stopped
+    environment:
+      SERVER: ${SERVER:?the address of the sync server's BRIDGE_PORT}
+      PAIRING_CODE: ${PAIRING_CODE:-}
+    # Never put back from a backup: pair it again instead.
+    volumes: [data:/data]
+    networks: [sync]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Keys are in memory: no dumps of it, and no swap.
+    ulimits: { core: 0 }
+    mem_limit: 1g
+    memswap_limit: 1g
+
+volumes:
+  data:
+    name: peetmail-bridge
+
+networks:
+  sync:
+    external: true
+    name: ${NETWORK:-peetmail}

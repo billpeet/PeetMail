@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, Notify};
 use super::db::acct_of;
 use super::wire::{Event, Line, PROTOCOL};
 use super::{account, SERVICE};
+use crate::chat::bridge;
 use crate::chat::live::{self, Phase};
 use crate::chat::phone::{self, EVENT_LINK};
 use crate::error::{AppError, Result};
@@ -124,6 +125,10 @@ pub fn start(app: &AppHandle) {
         });
     }
     for a in accounts {
+        // That's for the bridge to say (chat/bridge).
+        if a.bridge.is_some() {
+            continue;
+        }
         match a.stopped {
             // Whatever the reason, only the user starts it again.
             Some((_, detail)) => live::set_status(app, account(a.id), Phase::Problem, Some(detail)),
@@ -139,14 +144,16 @@ pub fn connect(app: &AppHandle, id: i64) {
     }
     let state = app.state::<AppState>();
     let who = state.chats.link(SERVICE, id).and_then(|a| {
-        let acct = a.ok_or_else(|| AppError::Other("that account isn't linked".into()))?.acct;
-        Ok(Who { me: state.chats.sg_me(&acct)?, acct })
+        let a = a.ok_or_else(|| AppError::Other("that account isn't linked".into()))?;
+        Ok((Who { me: state.chats.sg_me(&a.acct)?, acct: a.acct }, a.bridge.is_some()))
     });
-    let who = match who {
+    let (who, bridged) = match who {
         Ok(who) => who,
         Err(e) => return log::error!("Signal: {e}"),
     };
-    let _ = state.chats.link_stopped(id, true, None);
+    if !bridged {
+        let _ = state.chats.link_stopped(id, true, None);
+    }
     live::set_status(app, account(id), Phase::Connecting, None);
     run(app, id, Some(who));
 }
@@ -255,6 +262,10 @@ impl Session {
     }
 
     async fn ends(&self) -> Result<Ends> {
+        if let Some(acct) = bridge::of(&self.state(), self.id) {
+            let (r, w) = tokio::io::split(bridge::end(self.id, acct));
+            return Ok((Box::new(r), Box::new(w), None));
+        }
         #[cfg(debug_assertions)]
         if let Some(addr) = crate::testenv::get("PEETMAIL_SIGNAL_ADDR") {
             let (r, w) = tokio::net::TcpStream::connect(addr).await?.into_split();
@@ -390,6 +401,10 @@ impl Session {
             Event::Linked { aci, pni, number } => self.settle(aci, pni, number).await?,
             Event::Connected => self.connected(true),
             Event::Disconnected => self.connected(false),
+            Event::Bridge { words } => {
+                self.up.store(false, Ordering::SeqCst);
+                self.say(if words.is_some() { Phase::Problem } else { Phase::Connecting }, words);
+            }
             Event::LoggedOut => self.stop("unlinked", UNLINKED, false),
             Event::Refused => self.stop("refused", "Signal refused the connection. It may need a newer PeetMail: update it, then connect again.", true),
             Event::History { state } => self.progress(match state.as_str() {
@@ -397,7 +412,8 @@ impl Session {
                 "fetching" => Some("Getting your messages from your phone…".into()),
                 "failed" => {
                     log::warn!(target: "signal", "the history didn't come");
-                    Some("Some of your older messages didn't arrive from your phone. PeetMail tries again the next time it starts.".into())
+                    let again = if bridge::of(&self.state(), self.id).is_some() { "Your chat bridge tries again within the hour." } else { "PeetMail tries again the next time it starts." };
+                    Some(format!("Some of your older messages didn't arrive from your phone. {again}"))
                 }
                 "unanswered" => Some("Your phone didn't send your older messages. To get them, unlink PeetMail and link it again.".into()),
                 _ => None,
@@ -595,6 +611,13 @@ impl Session {
         self.retire(false, true);
     }
 
+    /// Ends it without a word, and leaves all as it is: the chat bridge it came through is gone.
+    pub fn leave(self: &Arc<Self>) {
+        self.finish();
+        sessions().remove(&self.id);
+        self.retire(false, false);
+    }
+
     /// Ends it without a word: the account is going.
     pub fn end(self: &Arc<Self>) {
         self.finish();
@@ -625,7 +648,7 @@ impl Session {
 }
 
 /// Why linking didn't work.
-fn unlinkable(why: &str) -> &'static str {
+pub fn unlinkable(why: &str) -> &'static str {
     match why {
         "unscanned" => "Nobody scanned the code. Try again when you have your phone at hand.",
         "full" => "Your phone has as many linked devices as Signal allows. Remove one there, under Settings → Linked devices, and try again.",

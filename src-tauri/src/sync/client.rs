@@ -24,6 +24,12 @@ impl Health {
     pub fn has_live(&self) -> bool {
         self.features.iter().any(|f| f == "live")
     }
+
+    /// A chat bridge can connect to it.
+    #[cfg(desktop)]
+    pub fn has_bridge(&self) -> bool {
+        self.features.iter().any(|f| f == "bridge")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +156,17 @@ pub enum LiveEvent {
     Gap,
     /// What was missed has been said.
     Ready,
+    // The chat bridge (docs/CHAT-BRIDGE.md). Not said again to a PC that missed them.
+    /// A log goes as far as this now.
+    Log { log: String, seq: u64 },
+    /// Another PC changed the chat keys.
+    Keys { bridge: String, version: i64 },
+    /// A container that's this bridge has come or gone.
+    Bridge { bridge: String, device: i64, connected: bool },
+    /// The bridge says something.
+    Say { bridge: String, device: i64, word: String },
+    /// Another PC added a bridge, or removed one.
+    Bridges,
     /// From a newer server.
     #[serde(other)]
     Unknown,
@@ -237,7 +254,7 @@ pub fn parse_server_url(input: &str) -> Result<Url> {
 }
 
 pub struct Client<'a> {
-    http: &'a reqwest::Client,
+    pub(super) http: &'a reqwest::Client,
     base: Url,
     token: Option<String>,
 }
@@ -247,7 +264,7 @@ impl<'a> Client<'a> {
         Self { http, base, token }
     }
 
-    fn url(&self, path: &str) -> Url {
+    pub(super) fn url(&self, path: &str) -> Url {
         // The server may live under a path (https://example.com/peetmail-sync).
         let mut u = self.base.clone();
         let joined = format!("{}/{}", u.path().trim_end_matches('/'), path.trim_start_matches('/'));
@@ -256,7 +273,7 @@ impl<'a> Client<'a> {
     }
 
     /// Signs a request and sends it. Only a success comes back.
-    async fn send(&self, mut req: reqwest::RequestBuilder) -> CallResult<reqwest::Response> {
+    pub(super) async fn send(&self, mut req: reqwest::RequestBuilder) -> CallResult<reqwest::Response> {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
@@ -272,7 +289,7 @@ impl<'a> Client<'a> {
         })
     }
 
-    async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Option<&impl Serialize>) -> CallResult<T> {
+    pub(super) async fn call<T: DeserializeOwned>(&self, method: reqwest::Method, path: &str, query: &[(&str, String)], body: Option<&impl Serialize>) -> CallResult<T> {
         let mut req = self.http.request(method, self.url(path)).timeout(std::time::Duration::from_secs(30)).query(query);
         if let Some(b) = body {
             req = req.json(b);
@@ -366,7 +383,7 @@ fn describe(e: reqwest::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde_json::Value;
 
@@ -376,7 +393,7 @@ mod tests {
     }
 
     /// Reading an example and writing it back gives the same JSON: same fields, same names.
-    fn round_trips<T: Serialize + DeserializeOwned>(name: &str) {
+    pub fn round_trips<T: Serialize + DeserializeOwned>(name: &str) {
         let ex = examples()[name].clone();
         assert!(!ex.is_null(), "no example {name}");
         let parsed: T = serde_json::from_value(ex.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -400,6 +417,7 @@ mod tests {
         round_trips::<HookRequest>("hooks.request");
         round_trips::<Hook>("hook.response");
         round_trips::<Vec<LiveEvent>>("live.events");
+        round_trips::<Vec<LiveEvent>>("live.bridge.events");
         assert!(serde_json::from_value::<Health>(examples()["health.response"].clone()).unwrap().has_live());
         assert!(!serde_json::from_str::<Health>(r#"{"ok":true,"protocol":1,"version":"0.1.0"}"#).unwrap().has_live(), "a server from before");
         let e: ErrorBody = serde_json::from_value(examples()["error.response"].clone()).unwrap();

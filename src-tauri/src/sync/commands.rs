@@ -84,7 +84,7 @@ pub fn status_of(state: &AppState) -> Result<Status> {
 }
 
 /// This PC's name, as the device list shows it.
-fn device_name() -> String {
+pub fn device_name() -> String {
     let host = std::env::var("COMPUTERNAME").ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
     match host {

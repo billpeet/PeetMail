@@ -23,7 +23,8 @@ export const messageId = (from: string, at: number) => `${at}.${from.split("@")[
 /** One run of the program. */
 type Run = { socket: Socket; path: string | null; name: string | null; asked: Set<string> };
 
-export async function startFakeSignal() {
+/** `phone`: another stand-in for a program that's linked to the same phone, with the same history. */
+export async function startFakeSignal(phone?: { past: Json[] }) {
   const runs: Run[] = [];
   const calls: SignalCall[] = [];
   /** Session files a phone has said yes to. */
@@ -88,11 +89,12 @@ export async function startFakeSignal() {
   };
 
   /** The same each time the phone is linked. */
-  const all = past();
+  const all = phone?.past ?? past();
 
   const fake = {
     addr: `127.0.0.1:${(server.address() as { port: number }).port}`,
     calls,
+    past: all,
     /** What went through. */
     of: (op: string) => calls.filter((c) => c.op === op && !c.refused),
     /** Gives a code for what's to go wrong. */

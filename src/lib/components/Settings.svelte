@@ -2,7 +2,7 @@
   // Settings: one page per area, chosen in the sidebar. Most settings apply as soon as
   // they change; the offline cache has a Save button, because widening it resyncs.
   import { onMount } from "svelte";
-  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Palette, Plane, RefreshCw, ShieldCheck, Users } from "@lucide/svelte";
+  import { Bell, CalendarDays, Cloud, HardDrive, KeyRound, Mail, Palette, Plane, RefreshCw, ShieldCheck, Users, Waypoints } from "@lucide/svelte";
   import { api } from "#lib/api.js";
   import type { CheckMail, Privacy, UpdateChannel } from "#lib/api.js";
   import { keymap } from "#lib/keys.svelte.js";
@@ -16,6 +16,7 @@
   import { android, checkNotifications, reminderHint } from "#lib/android.svelte.js";
   import AccountsSection from "./AccountsSection.svelte";
   import AppearanceSection from "./AppearanceSection.svelte";
+  import BridgeSection from "./BridgeSection.svelte";
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
   import OutOfOffice from "./OutOfOffice.svelte";
@@ -43,6 +44,7 @@
     { id: "updates", label: "Updates", icon: RefreshCw },
     { id: "privacy", label: "Privacy", icon: ShieldCheck },
     { id: "sync", label: "Sync", icon: Cloud },
+    ...(isDesktop() ? [{ id: "bridge", label: "Chat bridge", icon: Waypoints }] : []),
     { id: "apps", label: builtinAny ? "Advanced" : "Sign-in apps", icon: KeyRound, separatorBefore: true },
   ]);
 
@@ -454,6 +456,9 @@
     {:else if page === "sync"}
       {@render heading("Sync", "Your settings, the same on every PC you use.")}
       <SyncSection />
+    {:else if page === "bridge"}
+      {@render heading("Chat bridge", "One linked device for Signal on your own server, shared by all your PCs.")}
+      <BridgeSection />
     {:else if page === "apps"}
       <div data-testid="advanced-apps" class="space-y-7">
         {#if builtinAny}

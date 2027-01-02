@@ -1,0 +1,22 @@
+[package]
+name = "peetmail-bridge-protocol"
+version = "0.1.0"
+description = "What PeetMail and its chat bridge say to each other, and how it's encrypted"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.23"
+getrandom = "0.4"
+zeroize = "1"
+# Signatures, HMAC and AES-256-GCM, as the app's settings sync has them.
+ring = "0.17"
+# Encrypting to a public key (RFC 9180). ring can't keep an X25519 key.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["time"] }

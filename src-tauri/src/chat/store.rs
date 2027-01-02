@@ -26,6 +26,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0004_whatsapp.sql"),
     include_str!("../../migrations/chat/0005_whatsapp_gone.sql"),
     include_str!("../../migrations/chat/0006_signal.sql"),
+    include_str!("../../migrations/chat/0007_bridge.sql"),
 ];
 
 /// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for
@@ -417,7 +418,7 @@ impl Store {
         }
         self.with(|c| {
             let tx = c.transaction()?;
-            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed", "versions"] {
+            for table in ["me", "chats", "messages", "drafts", "outbox", "pictures", "people", "aliases", "reactions", "set_up", "early", "cleared", "removed", "versions", "bridge_records", "bridge_pictures", "gone"] {
                 tx.execute(&format!("DELETE FROM {table} WHERE acct = ?1"), [acct])?;
             }
             tx.commit()?;

@@ -183,7 +183,7 @@ class ChatStore {
   }
 
   async init() {
-    chatApi.linkable().then((all) => (this.linkable = all), () => {});
+    this.lookLinkable();
     const wanted = await chatApi.wanted().catch(() => null);
     if (wanted) this.#unhide(wanted);
     await this.#reload();
@@ -311,6 +311,11 @@ class ChatStore {
   /** Services whose phone isn't linked, or never was. */
   get unlinked(): Provider[] {
     return this.linkable.filter((p) => !this.accounts?.some((a) => a.provider === p));
+  }
+
+  /** Which services can be linked: a chat bridge can turn up after the window. */
+  lookLinkable() {
+    chatApi.linkable().then((all) => (this.linkable = all), () => {});
   }
 
   askLink(provider: Provider) {

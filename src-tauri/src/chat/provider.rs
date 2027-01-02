@@ -96,6 +96,8 @@ pub struct ChatAccount {
     pub unlinked: bool,
     /// Chats with something new in the inbox.
     pub unread: u32,
+    /// It comes through the chat bridge: unlinking it does so for every PC.
+    pub bridged: bool,
 }
 
 /// Every account there is, connected or not. Local: no network.
@@ -180,7 +182,7 @@ impl AccountId {
             #[cfg(desktop)]
             Provider::WhatsApp => whatsapp::connect(&app, &state, self.id),
             #[cfg(desktop)]
-            Provider::Signal => signal::connect(&app, &state, self.id),
+            Provider::Signal => signal::connect(&app, &state, self.id).await,
         }
     }
 

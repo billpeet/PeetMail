@@ -12,6 +12,10 @@ export function openDb(file: string, migrationsDir: string) {
   sqlite.pragma("journal_mode = WAL");
   sqlite.pragma("foreign_keys = ON");
   sqlite.pragma("busy_timeout = 5000");
+  // What's confirmed survives the power going. Signal, for one, forgets a message after that.
+  sqlite.pragma("synchronous = FULL");
+  // What's deleted is overwritten, and not only forgotten.
+  sqlite.pragma("secure_delete = ON");
   const db = drizzle({ client: sqlite, schema });
   migrate(db, { migrationsFolder: migrationsDir });
   return db;

@@ -15,6 +15,13 @@
       "when": 1798516591575,
       "tag": "0001_hooks",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798846961343,
+      "tag": "0002_chat_bridge",
+      "breakpoints": true
     }
   ]
 }

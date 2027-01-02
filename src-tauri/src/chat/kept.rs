@@ -5,6 +5,8 @@
 //! Such an account's name in the store starts with the service's, as in `whatsapp:…`, and so
 //! does the address of a picture in one of its messages: `whatsapp:<chat>/<message>`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::content::{self, Content};
@@ -68,6 +70,8 @@ pub fn same_person(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()
     let of_lid = "acct = ?1 AND substr(url, 1, length(?2)) = ?2";
     c.execute(&format!("UPDATE OR IGNORE pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     c.execute(&format!("DELETE FROM pictures WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/")])?;
+    // Where a chat bridge stored them.
+    c.execute(&format!("UPDATE OR REPLACE bridge_pictures SET url = ?3 || substr(url, length(?2) + 1) WHERE {of_lid}"), [acct, &format!("{pictures}{lid}/"), &format!("{pictures}{pn}/")])?;
     if known(pn)? {
         // Unread in either is unread.
         let unread: bool = c.query_row("SELECT COALESCE(json ->> '$.unread', 0) FROM chats WHERE acct = ?1 AND id = ?2", [acct, lid], |r| r.get(0))?;
@@ -121,6 +125,8 @@ pub struct Linked {
     pub linked: bool,
     /// Why PeetMail doesn't connect to it: a code, and words.
     pub stopped: Option<(String, String)>,
+    /// It comes through this chat bridge, and `linked` is about that.
+    pub bridge: Option<String>,
 }
 
 pub fn is_group(id: &str) -> bool {
@@ -232,8 +238,22 @@ pub fn insert(c: &Connection, acct: &str, r: &Row) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// Messages have gone since this was last looked at. What a chat bridge has of them on the sync
+/// server has to go as well.
+pub static DROPPED: AtomicBool = AtomicBool::new(false);
+
+/// A message is gone for good. What comes later about it has no place on the sync server either.
+pub fn note_gone(c: &Connection, acct: &str, id: &str) -> Result<()> {
+    let new = c.prepare_cached("INSERT OR IGNORE INTO gone (acct, message_id) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE acct = ?1 AND bridge IS NOT NULL)")?.execute([acct, id])?;
+    if new > 0 {
+        DROPPED.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
 /// Takes the pictures of messages that are gone along.
 pub fn drop_picture(c: &Connection, acct: &str, chat: &str, id: &str) -> Result<()> {
+    DROPPED.store(true, Ordering::SeqCst);
     // With more than one in a message, each has a number after another slash.
     c.prepare_cached("DELETE FROM pictures WHERE acct = ?1 AND (url = ?2 OR (url > ?2 || '/' AND url < ?2 || '0'))")?.execute([acct, &format!("{}{chat}/{id}", pictures(acct))])?;
     c.prepare_cached("DELETE FROM reactions WHERE acct = ?1 AND chat_id = ?2 AND message_id = ?3")?.execute([acct, chat, id])?;
@@ -313,6 +333,7 @@ pub fn forget_messages(c: &Connection, which: &str, p: impl rusqlite::Params + C
         c.prepare(&format!("DELETE FROM messages WHERE {which} RETURNING acct, chat_id, id"))?.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     for (acct, chat, id) in gone {
         drop_picture(c, &acct, &chat, &id)?;
+        note_gone(c, &acct, &id)?;
         // Its words are in an answer that was begun, too.
         c.prepare_cached("UPDATE drafts SET json = json_remove(json, '$.quote') WHERE acct = ?1 AND chat_id = ?2 AND json ->> '$.quote.messageId' = ?3")?.execute([&acct, &chat, &id])?;
     }
@@ -326,11 +347,11 @@ impl Store {
             return Ok(vec![]);
         }
         self.with(|c| {
-            let mut q = c.prepare_cached("SELECT id, acct, linked, stopped, detail FROM links WHERE acct IS NOT NULL AND service = ?1 ORDER BY id")?;
+            let mut q = c.prepare_cached("SELECT id, acct, linked, stopped, detail, bridge FROM links WHERE acct IS NOT NULL AND service = ?1 ORDER BY id")?;
             let row = |r: &rusqlite::Row| {
                 let stopped: Option<String> = r.get(3)?;
                 let detail: Option<String> = r.get(4)?;
-                Ok(Linked { id: r.get(0)?, acct: r.get(1)?, linked: r.get(2)?, stopped: stopped.map(|s| (s, detail.unwrap_or_default())) })
+                Ok(Linked { id: r.get(0)?, acct: r.get(1)?, linked: r.get(2)?, stopped: stopped.map(|s| (s, detail.unwrap_or_default())), bridge: r.get(5)? })
             };
             Ok(q.query_map([service], row)?.collect::<rusqlite::Result<_>>()?)
         })
