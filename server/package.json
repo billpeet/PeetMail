@@ -30,7 +30,7 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
     "drizzle-kit": "^0.31.11",
-    "svelte": "^5.63.0",
+    "svelte": "^5.63.1",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
     "typescript": "~6.0.3",
