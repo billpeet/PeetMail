@@ -21,7 +21,8 @@ RUN JOBS=$(nproc) sh inside.sh linux && rm -rf /cache
 FROM docker.io/library/rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS bridge
 WORKDIR /src
 COPY bridge/ .
-RUN cargo build --release --locked --bin peetmail-bridge
+RUN cargo build --release --locked --bin peetmail-bridge \
+ && cargo build --release --locked -p peetmail-whatsapp --features cipher
 
 FROM docker.io/library/debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates libstdc++6 zlib1g >/dev/null \
@@ -29,9 +30,9 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-cert
  && mkdir /data && chown 1000:1000 /data
 COPY --from=signal /src/out/peetmail-signal-x86_64-unknown-linux-gnu /usr/local/bin/peetmail-signal
 COPY --from=signal /src/LICENSE /usr/local/share/doc/peetmail-signal/LICENSE
-COPY --from=bridge /src/target/release/peetmail-bridge /usr/local/bin/peetmail-bridge
-# Both programs start here, before anybody has to rely on it.
-RUN peetmail-signal --check
+COPY --from=bridge /src/target/release/peetmail-bridge /src/target/release/peetmail-whatsapp /usr/local/bin/
+# Both helpers start here, and encrypt what they keep, before anybody has to rely on it.
+RUN peetmail-signal --check && peetmail-whatsapp --check
 # A file of 105 MB is in memory a few times over, and the container has a limit.
 ENV GOMEMLIMIT=500MiB
 USER 1000:1000

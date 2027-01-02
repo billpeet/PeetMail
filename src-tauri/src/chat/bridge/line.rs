@@ -1,4 +1,4 @@
-//! What's at the other end of a session's line, in the place of signal-helper.
+//! What's at the other end of a session's line, in the place of the helper.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -22,8 +22,9 @@ struct Pipe {
     acks: Turn<mpsc::UnboundedReceiver<(u64, bool)>>,
 }
 
-/// What each session was last told of how it's going: one that's just starting hears that first.
-static LAST: LazyLock<Mutex<HashMap<i64, [Option<String>; 2]>>> = LazyLock::new(Mutex::default);
+/// What each session was last told of how it's going, of each kind (`kind`): one that's just starting
+/// hears that first.
+static LAST: LazyLock<Mutex<HashMap<i64, [Option<String>; 3]>>> = LazyLock::new(Mutex::default);
 
 static PIPES: LazyLock<Mutex<HashMap<i64, Arc<Pipe>>>> = LazyLock::new(Mutex::default);
 
@@ -88,10 +89,19 @@ async fn carry(far: DuplexStream, mut lines: mpsc::UnboundedReceiver<String>, ou
     }
 }
 
+/// What doesn't take the place of something else.
+fn kind(v: &Value) -> usize {
+    match v["type"].as_str() {
+        Some("history") => 1,
+        Some("restricted") => 2,
+        _ => 0,
+    }
+}
+
 /// Says how it's going to a session. False when it isn't there: then it hears it when it is.
 pub fn say(id: i64, v: &Value) -> bool {
     let pipes = pipes();
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default()[usize::from(v["type"] == "history")] = Some(format!("{v}\n"));
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default()[kind(v)] = Some(format!("{v}\n"));
     pipes.get(&id).is_some_and(|p| p.out.send(format!("{v}\n")).is_ok())
 }
 

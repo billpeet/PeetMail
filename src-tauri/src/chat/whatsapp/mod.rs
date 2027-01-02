@@ -1,43 +1,36 @@
 //! WhatsApp, as a linked device of the user's phone, through an unofficial library
 //! (whatsapp-rust). WhatsApp doesn't allow for that and could restrict a number over it, so
-//! PeetMail does only what a person at a keyboard would: see wire.rs, and docs/CHAT.md.
+//! PeetMail does only what a person at a keyboard would: see docs/CHAT.md. That library is in
+//! bridge/whatsapp/, which the chat bridge has as well.
 //!
 //! Unlike Teams it hands messages over once and keeps none. What arrives (link.rs) is parsed
 //! (parse.rs) and stored for good (db.rs) before WhatsApp hears it did, and everything the
 //! window asks for comes from there. Only what the user does goes out.
 
-/// A protobuf with these fields set. They can't be written out as structs: WhatsApp adds
-/// fields all the time.
-macro_rules! built {
-    ($t:ty { $($field:ident: $value:expr),* $(,)? }) => {{
-        #[allow(unused_mut)]
-        let mut m = <$t>::default();
-        $(m.$field = $value;)*
-        m
-    }};
-}
+use peetmail_whatsapp::built;
 
 mod db;
-#[cfg(debug_assertions)]
-mod fake;
-mod keys;
-mod link;
-mod parse;
+pub(super) mod link;
+pub(super) mod parse;
 mod wire;
 
 use std::sync::Arc;
 
+use serde_json::Value;
 use sha2::Digest;
 use tauri::AppHandle;
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use db::{Incoming, Original};
+use db::Original;
 use link::Session;
+use peetmail_whatsapp::say::{changed, sent, Event, Incoming, Target};
 use parse::{Me, PICTURE};
-use wire::{Target, Wire};
+use wire::Wire;
 
+use super::bridge;
+use super::bridge::db::{About, Named};
 use super::kept::Linked;
 use super::live::{self, Phase};
 use super::model::{Chat, Edited, Image, Message, Outgoing, Person};
@@ -46,7 +39,7 @@ use super::provider::{AccountId, ChatAccount, Provider};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-pub use link::{link, quit, start};
+pub use link::{quit, start};
 
 /// Its name in the store.
 pub const SERVICE: &str = "whatsapp";
@@ -62,7 +55,7 @@ fn other(text: &str) -> AppError {
     AppError::Other(text.into())
 }
 
-fn account(id: i64) -> AccountId {
+pub(super) fn account(id: i64) -> AccountId {
     AccountId { provider: Provider::WhatsApp, id }
 }
 
@@ -70,13 +63,18 @@ fn account(id: i64) -> AccountId {
 pub fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     let one = |a: Linked| {
         let name = parse::number(a.acct.trim_start_matches("whatsapp:"));
-        Ok(ChatAccount { id: account(a.id), provider: Provider::WhatsApp, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: false, bridgeable: false })
+        Ok(ChatAccount { id: account(a.id), provider: Provider::WhatsApp, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: a.bridge.is_some(), bridgeable: a.bridge.is_none() && a.linked && bridge::on() })
     };
     state.chats.links(SERVICE)?.into_iter().map(one).collect()
 }
 
 pub fn key_of(state: &AppState, id: i64) -> Result<String> {
     Ok(state.chats.link(SERVICE, id)?.ok_or_else(|| other("that WhatsApp account isn't here any more"))?.acct)
+}
+
+/// Starts linking a phone: to the chat bridge, if there is one.
+pub fn link(app: &AppHandle) -> Result<i64> {
+    if bridge::on() { bridge::link(app, Provider::WhatsApp) } else { link::link(app) }
 }
 
 pub fn cancel(id: i64) {
@@ -86,19 +84,22 @@ pub fn cancel(id: i64) {
 /// Takes PeetMail off the phone's list of linked devices, and with `forget` its messages off
 /// this PC. Returns what the user still has to do, if anything.
 pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) -> Result<Option<String>> {
+    // Not while it's being changed over to the chat bridge: what's deleted here would come back.
+    let _one = bridge::settling().await;
     let acct = key_of(state, id)?;
     let was_linked = state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked);
+    let bridged = bridge::of(state, id).is_some();
     let mut confirmed = !was_linked;
     if let Some(s) = link::session(id) {
-        if let Some(wire) = s.wire() {
-            confirmed = wire.unlink().await;
-        }
+        confirmed = s.unlink().await;
         s.end();
     } else {
         let files = app.clone();
         tauri::async_runtime::spawn(async move { phone::delete_file(&files, SERVICE, id).await });
     }
     if forget {
+        // Or they'd all come back from the chat bridge, if that has the same phone.
+        state.chats.ignore_logs(&acct, true)?;
         // The row first: without it nothing more can be stored under the account.
         state.chats.link_gone(id)?;
         state.chats.forget(&acct)?;
@@ -106,17 +107,42 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
     } else {
         state.chats.link_stopped(id, false, Some(("unlinked", link::UNLINKED)))?;
         live::set_status(app, account(id), Phase::Problem, Some(link::UNLINKED.into()));
+        if !bridged {
+            // If the chat bridge has that phone too, it goes on from there.
+            bridge::refresh();
+        }
     }
     Ok((!confirmed).then(|| "WhatsApp didn't confirm it. On your phone, look under Settings → Linked devices, and log PeetMail out if it's still there.".into()))
 }
 
 /// Connects again after it stopped. Once the phone has let go of it that takes linking anew.
-pub fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
+pub async fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
     if !state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked) {
         return Err(other(link::UNLINKED));
     }
+    if let Some(acct) = bridge::of(state, id) {
+        return bridge::connect(&acct).await;
+    }
     link::connect(app, id);
     Ok(())
+}
+
+/// The message that something the chat bridge wrote down is about. None for what names it and
+/// holds none of it.
+pub fn about(v: &Value) -> Option<About> {
+    let named = |chat: &str, id: String, itself| Some(About { of: Named::In { chat: parse::bare(chat)?, id }, itself });
+    match serde_json::from_value::<Event>(v.clone()).ok()? {
+        Event::Message { message: m } => match parse::read(&m.message, "", &Me::default()) {
+            parse::Said::Content(_) => named(&m.chat, m.id, true),
+            parse::Said::Edit { id, .. } | parse::Said::React { id, .. } => named(&m.chat, id, false),
+            _ => None,
+        },
+        Event::Past { past, .. } => {
+            let m = past.messages.into_iter().next().filter(|m| m.message.message.is_set())?;
+            named(&m.chat, m.id, true)
+        }
+        _ => None,
+    }
 }
 
 /// The connection, for something the user wants done now.
@@ -280,7 +306,7 @@ async fn deliver(state: &AppState, id: i64, session: &Session, wire: &Wire, chat
         };
         // By WhatsApp's clock, as the answers to it are.
         let at = wire.send(&address, &sent_id, message.clone(), vanish).await?.unwrap_or(super::now() / 1000);
-        let incoming = Incoming { chat: address.clone(), sender: me.pn.clone(), from_me: true, id: sent_id.clone(), at, message, vanish: Some(vanish), ..Incoming::default() };
+        let incoming = sent(&me, &address, &sent_id, at, message, Some(vanish));
         // It has gone, whatever happens here.
         if let Err(e) = state.chats.wa_receive(&acct, &me, std::slice::from_ref(&incoming)) {
             log::error!("WhatsApp: a sent message wasn't stored: {e}");
@@ -307,17 +333,13 @@ fn own(state: &AppState, acct: &str, chat_id: &str, message_id: &str) -> Result<
     Ok((Target { chat, id: message_id.into(), author: o.author.clone(), mine: true }, o))
 }
 
-/// What the other side will hear, told to the store as well.
-fn take(state: &AppState, acct: &str, t: &Target, mut protocol: wa::message::ProtocolMessage) -> Result<()> {
+/// What the other side will hear, told to the store as well: a change, or with None that it's gone.
+fn take(state: &AppState, acct: &str, t: &Target, new: Option<wa::Message>) -> Result<()> {
     let me = state.chats.wa_me(acct)?;
-    protocol.key = MessageField::some(built!(wa::MessageKey { id: Some(t.id.clone()), from_me: Some(true) }));
-    let message = built!(wa::Message { protocol_message: MessageField::some(protocol) });
-    let m = Incoming { chat: t.chat.clone(), sender: me.pn.clone(), from_me: true, id: String::new(), at: super::now() / 1000, message, ..Incoming::default() };
-    state.chats.wa_receive(acct, &me, &[m]).map(|_| ())
+    state.chats.wa_receive(acct, &me, &[changed(&me, t, new, super::now() / 1000)]).map(|_| ())
 }
 
 pub async fn edit(state: &AppState, id: i64, chat_id: &str, message_id: &str, text: &str) -> Result<Edited> {
-    use wa::message::protocol_message::Type;
     let (_, wire) = online(state, id)?;
     let acct = key_of(state, id)?;
     let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
@@ -327,14 +349,13 @@ pub async fn edit(state: &AppState, id: i64, chat_id: &str, message_id: &str, te
     }
     let new = built!(wa::Message { conversation: Some(text.trim().into()) });
     wire.edit(&target, new.clone()).await?;
-    take(state, &acct, &target, built!(wa::message::ProtocolMessage { r#type: Some(Type::MESSAGE_EDIT), edited_message: MessageField::some(new) }))?;
+    take(state, &acct, &target, Some(new))?;
     let me = state.chats.wa_me(&acct)?;
     Ok(Edited { html: parse::rich(text, &[], &me), edit_text: Some(text.trim().into()) })
 }
 
 /// Deletes one of my messages for everyone. WhatsApp has no way back from that.
 pub async fn delete(state: &AppState, id: i64, chat_id: &str, message_id: &str, undo: bool) -> Result<()> {
-    use wa::message::protocol_message::Type;
     if undo {
         return Err(other("WhatsApp can't bring back a deleted message."));
     }
@@ -343,7 +364,7 @@ pub async fn delete(state: &AppState, id: i64, chat_id: &str, message_id: &str, 
     let chat_id = &state.chats.chat_id_now(&acct, chat_id)?;
     let (target, _) = own(state, &acct, chat_id, message_id)?;
     wire.revoke(&target).await?;
-    take(state, &acct, &target, built!(wa::message::ProtocolMessage { r#type: Some(Type::REVOKE) }))
+    take(state, &acct, &target, None)
 }
 
 /// A person has one reaction to a message: another takes its place.
@@ -422,6 +443,10 @@ fn original(state: &AppState, id: i64, chat_id: &str, message_id: &str) -> Resul
 /// one that came with the message.
 pub async fn picture(state: &AppState, id: i64, url: &str) -> Result<Vec<u8>> {
     let (chat_id, message_id) = url.strip_prefix(PICTURE).and_then(|u| u.split_once('/')).ok_or_else(|| other("that isn't a picture on WhatsApp"))?;
+    // Also one that WhatsApp no longer has.
+    if let Some(data) = bridge::picture(state, &key_of(state, id)?, url).await? {
+        return Ok(data);
+    }
     let o = original(state, id, chat_id, message_id)?;
     let (_, wire) = online(state, id)?;
     if let Some(bytes) = wire.download(&o.message, message_id).await? {

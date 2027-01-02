@@ -4,7 +4,7 @@
 //!   with that. Replaced in one go.
 //! - `state.db`: everything else, a row each, encrypted with a key from there. What the rows are
 //!   called says what they are and nothing about what's in them.
-//! - `signal-<n>.db`: signal-helper's own, which it encrypts itself.
+//! - `signal-<n>.db`, `whatsapp-<n>.db`: the helpers' own, which they encrypt themselves.
 //! - `tmp/`: its temporary files.
 
 use std::fs::{self, File};
@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use peetmail_bridge_protocol::bridge::{Locked, Running};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::service::Service;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -161,15 +163,19 @@ impl Disk {
         }
     }
 
-    pub fn session(&self, n: u64) -> PathBuf {
-        self.dir.join(format!("signal-{n}.db"))
+    pub fn session(&self, service: Service, n: u64) -> PathBuf {
+        self.dir.join(format!("{}-{n}.db", service.name()))
     }
 
-    /// Deletes every session's files but these.
+    /// Deletes every session's files but these. Their numbers are one row for all services.
     pub fn tidy(&self, keep: &[u64]) -> Result<()> {
         for f in fs::read_dir(&self.dir).map_err(text)?.flatten() {
             let name = f.file_name();
-            let n = name.to_str().and_then(|n| n.strip_prefix("signal-")?.split_once(".db")?.0.parse::<u64>().ok());
+            let n = name.to_str().and_then(|n| {
+                let (service, rest) = n.split_once('-')?;
+                Service::named(service)?;
+                rest.split_once(".db")?.0.parse::<u64>().ok()
+            });
             if n.is_some_and(|n| !keep.contains(&n)) {
                 fs::remove_file(f.path()).map_err(text)?;
             }

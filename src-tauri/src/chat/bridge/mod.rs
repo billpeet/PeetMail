@@ -4,11 +4,12 @@
 //!
 //! To the rest of chat, an account that comes through it is like any other. Its session
 //! (signal/link.rs) has a line to signal-helper, and doesn't mind that this is at the other end
-//! instead (line.rs).
+//! instead (line.rs). What Signal and WhatsApp each need is in service.rs.
 
 pub mod db;
 mod engine;
 mod line;
+mod service;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -114,10 +115,10 @@ pub async fn chat_bridge_replace() -> Result<()> {
 /// has. False when the bridge has to be linked to that phone first: nothing has changed then.
 #[tauri::command]
 pub async fn chat_bridge_use(account_id: AccountId) -> Result<bool> {
-    if account_id.provider != Provider::Signal {
-        return Err(crate::error::AppError::Other("The chat bridge is only for Signal so far.".into()));
+    if account_id.provider == Provider::Teams {
+        return Err(crate::error::AppError::Other("Teams doesn't need the chat bridge.".into()));
     }
-    engine::take_over(account_id.id).await
+    engine::take_over(account_id).await
 }
 
 /// Gives up linking a phone.

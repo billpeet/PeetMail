@@ -90,7 +90,7 @@ fn receive(c: &Connection, acct: &str, me: &str, m: &Msg) -> Result<Option<Strin
         // Mine run from when they're sent, others' from when they're read. The phone knows.
         let expires_at = dies.and_then(|d| if m.began > 0 { Some(m.began + d) } else { mine.then_some(m.at + d) });
         if expires_at.is_some_and(|at| at <= crate::chat::now()) || is_gone(c, acct, &chat, &id, m.at)? {
-            note_gone(c, acct, &id)?;
+            note_gone(c, acct, &chat, &id)?;
             return Ok(None);
         }
         // It couldn't be read at first, and then nobody knows which chat it's in.

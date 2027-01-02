@@ -15,7 +15,7 @@
 
   onMount(() => {
     go?.focus();
-    if (chat.linkFor === "signal") bridgeApi.status().then((b) => (shared = b.paired), () => {});
+    bridgeApi.status().then((b) => (shared = b.paired), () => {});
     return () => chat.cancelLink();
   });
 
@@ -32,7 +32,7 @@
       <p data-testid="chat-link-error" class="text-danger select-text">{chat.link.error}</p>
     {:else if !asked}
       {#if shared}
-        <p data-testid="chat-link-shared">Your phone is linked to your chat bridge, which all your PCs share: it takes one place among your linked devices, and each PC gets your chats. Your phone can send your messages along.</p>
+        <p data-testid="chat-link-shared">Your phone is linked to your chat bridge, which all your PCs share: it takes one place among your linked devices, and each PC gets your chats. Your phone {chat.linkFor === "signal" ? "can send" : "sends"} your {chat.linkFor === "signal" ? "" : "recent "}messages along.</p>
       {:else}
         <p>{phone.about}</p>
       {/if}

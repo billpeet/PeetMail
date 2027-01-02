@@ -68,9 +68,9 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = { version = "2.14.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
 minisign-verify = "0.3"
 sentry = { version = "0.49", default-features = false, features = ["minidump"] }
-# WhatsApp as a linked device (src/chat/whatsapp/). Pinned: keys.rs wraps its storage traits.
-# Its session store shares our bundled SQLite, so the two must agree on libsqlite3-sys:
-# rusqlite 0.43 goes with 0.9.
+# WhatsApp as a linked device (src/chat/whatsapp/), shared with the chat bridge, and the library
+# in it: why it's pinned is in bridge/whatsapp/Cargo.toml.
+peetmail-whatsapp = { path = "../bridge/whatsapp" }
 whatsapp-rust = { version = "=0.9.0", default-features = false, features = ["sqlite-storage-bundled", "tokio-transport", "tokio-runtime", "tokio-native", "ureq-client", "ring"] }
 # The chat bridge's protocol (docs/CHAT-BRIDGE.md, src/chat/bridge/), shared with the bridge.
 peetmail-bridge-protocol = { path = "../bridge/protocol" }

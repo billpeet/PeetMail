@@ -4,8 +4,10 @@
 
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::wacore_binary::JidExt;
-use whatsapp_rust::Jid;
+
+use peetmail_whatsapp::built;
+pub use peetmail_whatsapp::ids::{bare, is_chat};
+pub use peetmail_whatsapp::say::Me;
 
 pub use crate::chat::content::{event, message, summary, Content};
 use crate::chat::content::{escape, length, picture, place};
@@ -19,34 +21,6 @@ pub const VIEW_ONCE: &str = "Something to view once. Open WhatsApp on your phone
 /// The longest text WhatsApp sends. More than that isn't from a person.
 const LONGEST: usize = 65_536;
 const MENTIONS: usize = 1024;
-
-/// Me, by the two ids WhatsApp has for everybody.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Me {
-    pub pn: String,
-    pub lid: Option<String>,
-}
-
-impl Me {
-    pub fn is(&self, id: &str) -> bool {
-        id == self.pn || self.lid.as_deref() == Some(id)
-    }
-}
-
-/// An id without the device it's on; None for what isn't a person or a group.
-pub fn bare(jid: &str) -> Option<String> {
-    jid.parse::<Jid>().ok().and_then(|j| bare_jid(&j))
-}
-
-pub fn bare_jid(jid: &Jid) -> Option<String> {
-    (jid.is_pn() || jid.is_lid() || jid.is_group()).then(|| jid.to_non_ad_string())
-}
-
-/// A chat PeetMail shows: with a person or in a group. Status updates, channels and broadcast
-/// lists aren't.
-pub fn is_chat(jid: &Jid) -> bool {
-    !jid.is_status_broadcast() && (jid.is_pn() || jid.is_lid() || jid.is_group())
-}
 
 /// What a message turned out to be.
 #[derive(Debug, PartialEq)]

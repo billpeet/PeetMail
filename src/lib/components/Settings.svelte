@@ -459,7 +459,7 @@
       {@render heading("Sync", "Your settings, the same on every PC you use.")}
       <SyncSection />
     {:else if page === "bridge"}
-      {@render heading("Chat bridge", "One linked device for Signal on your own server, shared by all your PCs.")}
+      {@render heading("Chat bridge", "One linked device for Signal and WhatsApp on your own server, shared by all your PCs.")}
       <BridgeSection />
     {:else if page === "agents"}
       {@render heading("Agents", "Let coding agents on this PC, such as Claude Code, read your mail and chats.")}

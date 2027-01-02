@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/chat/0005_whatsapp_gone.sql"),
     include_str!("../../migrations/chat/0006_signal.sql"),
     include_str!("../../migrations/chat/0007_bridge.sql"),
+    include_str!("../../migrations/chat/0008_bridge_whatsapp.sql"),
 ];
 
 /// The accounts (SQL on `acct`) whose messages and pictures here are copies the service can be asked for

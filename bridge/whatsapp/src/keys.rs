@@ -1,6 +1,8 @@
 //! The linked device's session, kept by the library in a SQLite file of its own, with the keys
-//! that make it *this* device taken out: those are encrypted like a saved sign-in (secure.rs)
-//! and live in chat.db. A copy of the session file alone can't connect as the user.
+//! that make it *this* device taken out: those go in a vault, which the app encrypts like a saved
+//! sign-in. A copy of the session file alone can't connect as the user.
+//!
+//! That's for the app. The program encrypts the whole file (main.rs).
 //!
 //! All but two of these methods pass straight through. The lint makes sure none is forgotten:
 //! one that is would quietly do what the trait does by default, not what the store does.
@@ -24,10 +26,10 @@ use whatsapp_rust::wacore::store::Device;
 use whatsapp_rust::wacore::types::labels::{ChatLabelsView, LabelCommit};
 use whatsapp_rust::waproto::whatsapp::ADVEncryptionType;
 
-/// Where the encrypted keys go.
+/// Where the keys go. They come as they are: it's the vault that encrypts them.
 pub trait Vault: Send + Sync + 'static {
-    fn load(&self) -> crate::error::Result<Option<Vec<u8>>>;
-    fn save(&self, sealed: &[u8]) -> crate::error::Result<()>;
+    fn load(&self) -> std::result::Result<Option<Vec<u8>>, crate::Fault>;
+    fn save(&self, keys: &[u8]) -> std::result::Result<(), crate::Fault>;
 }
 
 /// What the session file doesn't get.
@@ -91,7 +93,7 @@ fn failed(e: impl std::fmt::Display) -> StoreError {
 }
 
 /// Off the async threads: on Linux the key to them comes from the keyring, over D-Bus.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> crate::error::Result<T> + Send + 'static) -> Result<T> {
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::result::Result<T, crate::Fault> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f).await.map_err(failed)?.map_err(failed)
 }
 
@@ -105,18 +107,14 @@ impl<S> Sealed<S> {
             return Ok(());
         }
         let (vault, plain) = (self.vault.clone(), serde_json::to_vec(&secrets).map_err(failed)?);
-        blocking(move || vault.save(&crate::secure::protect(&plain)?)).await?;
+        blocking(move || vault.save(&plain)).await?;
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(secrets);
         Ok(())
     }
 
     async fn unseal(&self) -> Result<Secrets> {
         let vault = self.vault.clone();
-        let plain = blocking(move || match vault.load()? {
-            Some(sealed) => crate::secure::unprotect(&sealed),
-            None => Err(crate::error::AppError::Other("they're missing".into())),
-        })
-        .await?;
+        let plain = blocking(move || vault.load()?.ok_or_else(|| "they're missing".into())).await?;
         let secrets: Secrets = serde_json::from_slice(&plain).map_err(failed)?;
         *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(secrets.clone());
         Ok(secrets)
@@ -337,19 +335,18 @@ mod tests {
     #[derive(Default)]
     struct Drawer(Mutex<(Option<Vec<u8>>, usize)>);
     impl Vault for Drawer {
-        fn load(&self) -> crate::error::Result<Option<Vec<u8>>> {
+        fn load(&self) -> std::result::Result<Option<Vec<u8>>, crate::Fault> {
             Ok(self.0.lock().unwrap().0.clone())
         }
-        fn save(&self, sealed: &[u8]) -> crate::error::Result<()> {
+        fn save(&self, keys: &[u8]) -> std::result::Result<(), crate::Fault> {
             let mut d = self.0.lock().unwrap();
-            *d = (Some(sealed.to_vec()), d.1 + 1);
+            *d = (Some(keys.to_vec()), d.1 + 1);
             Ok(())
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_session_file_doesnt_hold_the_keys() {
-        crate::secure::init_for_tests();
         let dir = std::env::temp_dir().join(format!("peetmail-wa-keys-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.db").to_string_lossy().into_owned();
@@ -368,7 +365,6 @@ mod tests {
         assert!(Secrets::of(&bare).identity_key != device.identity_key && bare.adv_secret_key == [0; 32]);
         let private = device.noise_key.private_key.serialize().to_vec();
         assert!(!std::fs::read(&path).unwrap().windows(32).any(|w| w == private.as_slice()));
-        assert!(!drawer.0.lock().unwrap().0.as_ref().unwrap().windows(32).any(|w| w == private.as_slice()));
 
         let back = Sealed::new(SqliteStore::open(&path).await.unwrap(), drawer.clone()).load().await.unwrap().unwrap();
         assert!(Secrets::of(&back) == Secrets::of(&device) && back.push_name == "Myself");
@@ -379,7 +375,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_new_device_works_and_its_keys_were_never_in_the_file() {
-        crate::secure::init_for_tests();
         let dir = std::env::temp_dir().join(format!("peetmail-wa-new-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.db").to_string_lossy().into_owned();

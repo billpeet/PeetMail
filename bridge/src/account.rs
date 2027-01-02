@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::helper::Helper;
-use crate::service::Told;
+use crate::service::{Service, Told};
 
 /// How long the program has to run for its next stop to count as the first.
 const LONG_ENOUGH: Duration = Duration::from_secs(300);
@@ -34,7 +34,7 @@ pub struct Session {
 /// What's kept of it, in the row `account:<n>`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Kept {
-    pub service: String,
+    pub service: Service,
     /// As it's called in the app's store: "signal:<id>".
     pub account: String,
     /// The account's own id.
@@ -53,6 +53,9 @@ pub struct Kept {
     pub ended: Vec<Tail>,
     pub session: Option<Session>,
     pub stopped: Option<Stopped>,
+    /// What the helper said of that, if there's more to it than that.
+    #[serde(default)]
+    pub why: Option<Value>,
 }
 
 pub struct Account {
@@ -71,6 +74,8 @@ pub struct Account {
     pub up: bool,
     /// How the phone's history is coming, as the helper says it.
     pub history: Option<Value>,
+    /// Something else it said about how it's going, that still holds.
+    pub besides: Option<Value>,
 }
 
 /// As far as the server has said it has a log.
@@ -81,7 +86,7 @@ pub fn stored(t: &Tail) -> u64 {
 impl Account {
     pub fn new(n: u64, kept: Kept, told: Told) -> Self {
         let due = kept.stopped.is_none().then(Instant::now);
-        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, due, over: None, up: false, history: None }
+        Self { n, kept, told, helper: None, run: 0, began: Instant::now(), tries: 0, due, over: None, up: false, history: None, besides: None }
     }
 
     pub fn row(&self) -> String {
@@ -105,12 +110,13 @@ impl Account {
             None if self.up => "connected",
             None => "disconnected",
         };
-        [json!({ "type": state })].into_iter().chain(self.history.clone()).collect()
+        let first = self.kept.why.clone().filter(|_| self.kept.stopped == Some(Stopped::Refused)).unwrap_or_else(|| json!({ "type": state }));
+        [first].into_iter().chain(self.history.clone()).chain(self.besides.clone()).collect()
     }
 
     /// The program is gone. It's started again after a while, which gets longer.
     pub fn gone(&mut self) {
-        (self.helper, self.up, self.history, self.over) = (None, false, None, None);
+        (self.helper, self.up, self.history, self.besides, self.over) = (None, false, None, None, None);
         if self.began.elapsed() > LONG_ENOUGH {
             self.tries = 0;
         }
@@ -119,12 +125,12 @@ impl Account {
     }
 
     pub fn stop(&mut self, why: Stopped) {
-        self.kept.stopped = Some(why);
-        (self.helper, self.up, self.due, self.over, self.history) = (None, false, None, None, None);
+        (self.kept.stopped, self.kept.why) = (Some(why), None);
+        (self.helper, self.up, self.due, self.over, self.history, self.besides) = (None, false, None, None, None, None);
     }
 
     /// The user wants it tried again.
     pub fn resume(&mut self) {
-        (self.kept.stopped, self.tries, self.due) = (None, 0, Some(Instant::now()));
+        (self.kept.stopped, self.kept.why, self.tries, self.due) = (None, None, 0, Some(Instant::now()));
     }
 }

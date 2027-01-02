@@ -1,56 +1,59 @@
-//! PeetMail as a linked device, next to WhatsApp Web and the phone itself: connecting, and
-//! what arrives.
+//! One linked WhatsApp account: what arrives, and how it's going.
 //!
-//! WhatsApp hands a message over once. It's told that one arrived only when it's in chat.db
-//! (`Keeper`), and none is accepted while that can't be written to.
+//! The library in PeetMail says what happens (bridge/whatsapp/), or a chat bridge does, in the
+//! same words (`say::Event`). Here that's stored. WhatsApp hands a message over once: it's told
+//! that one arrived only when it's in chat.db, and none is accepted while that can't be written to.
 //!
 //! It stops for good at any sign that WhatsApp doesn't want it there: logged out, restricted,
 //! or replaced. Only the user starts it again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
-use serde_json::json;
+use peetmail_whatsapp::device::{Device, Host, PartKey};
+use peetmail_whatsapp::keys::{Sealed, Vault};
+use peetmail_whatsapp::say::{self, why, Event, Group, Incoming};
+use peetmail_whatsapp::{built, Fault};
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
-use whatsapp_rust::bot::{Bot, BotHandle};
-use whatsapp_rust::types::events::{DecryptFailMode, Event, InboundMessage, UnavailableType};
-use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as Change;
-use whatsapp_rust::wacore::store::DevicePropsOverride;
-use whatsapp_rust::wacore::types::message::{EditAttribute, MessageInfo};
-use whatsapp_rust::wacore::types::presence::ReceiptType;
-use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{async_trait, Client, EventDelivery, HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook, Jid, PresencePolicy};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Notify};
+use whatsapp_rust::async_trait;
 use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::waproto::whatsapp as wa;
 
-use super::db::{acct_of, ms, muting, Group, Incoming, PartKey, Read, Span};
-use super::keys::{Sealed, Vault};
-use super::parse::{self, bare_jid, Me};
-use super::wire::{Ack, Wire};
+use super::db::{acct_of, muting, Read};
+use super::parse::Me;
+use super::wire::{self, Wire};
 use super::{account, SERVICE};
+use crate::chat::bridge;
 use crate::chat::kept::Called;
 use crate::chat::live::{self, Phase};
 use crate::chat::names::{plain, token};
 use crate::chat::phone::{self, EVENT_LINK};
+use crate::chat::signal::wire::Line;
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-/// How many events may wait their turn; any more are lost. A phone tells of every contact at once.
-const EVENTS: usize = 65_536;
 /// Between looking up one group and the next.
 const GROUP_PAUSE: Duration = Duration::from_secs(1);
-/// The most a part of the history may unpack to.
-const MAX_HISTORY: u64 = 1 << 30;
+/// How long what changed is gathered before the window hears of it, while there's a lot.
+const GATHERED: Duration = Duration::from_millis(300);
 
 pub const UNLINKED: &str = "This PC isn't linked to your phone any more. Your messages are still here; link it again to send and receive.";
-
-type Fault = Box<dyn std::error::Error + Send + Sync>;
+const STRANGERS: &str = "WhatsApp has stopped you from writing to people who haven't written to you, for now. Your other chats work.";
+const GETTING: &str = "Getting your chats from your phone. Keep WhatsApp open there.";
 
 static SESSIONS: LazyLock<Mutex<HashMap<i64, Arc<Session>>>> = LazyLock::new(Mutex::default);
 
-fn sessions() -> std::sync::MutexGuard<'static, HashMap<i64, Arc<Session>>> {
-    SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sessions() -> MutexGuard<'static, HashMap<i64, Arc<Session>>> {
+    locked(&SESSIONS)
 }
 
 pub fn session(id: i64) -> Option<Arc<Session>> {
@@ -70,6 +73,7 @@ struct Who {
 
 pub struct Session {
     pub id: i64,
+    this: Weak<Session>,
     app: AppHandle,
     /// Only what arrives from here on is announced.
     began: i64,
@@ -77,22 +81,30 @@ pub struct Session {
     /// Settling who it is happens once, however many ask at the same time.
     settling: Mutex<()>,
     wire: OnceLock<Wire>,
-    bot: Mutex<Option<BotHandle>>,
     over: AtomicBool,
+    /// Wakes whoever listens to the chat bridge, to stop.
+    ending: Notify,
     /// Held while saying how it's going, so nothing is said once it's over.
     saying: Mutex<()>,
+    /// Connected at the moment.
+    up: AtomicBool,
+    /// Everything that was waiting for this PC when it connected is here.
+    caught_up: AtomicBool,
+    /// How the history is coming, while it is.
+    history: Mutex<Option<String>>,
+    /// This PC is asking WhatsApp to let go of it, and whether it has.
+    letting_go: AtomicBool,
+    let_go: AtomicBool,
     /// Groups looked up in this run.
     asked: Mutex<HashSet<String>>,
     /// Held by whoever is looking one up, and for a while after.
     looking: tokio::sync::Mutex<()>,
     /// Counts changes to names, so a flood of them reaches the window once.
     renamed: AtomicU64,
-    /// Counts parts of the history.
-    parts: AtomicU64,
+    /// Chats that the history has changed, and the window doesn't know yet.
+    changed: Mutex<Option<Vec<String>>>,
     /// Until when the user mustn't write to people who haven't written to them.
     strangers: AtomicI64,
-    /// Those from an earlier run that never got in.
-    unfinished: Mutex<Vec<(PartKey, Vec<u8>)>>,
 }
 
 /// Connects every linked account. Called once, at startup.
@@ -102,14 +114,18 @@ pub fn start(app: &AppHandle) {
         Ok(accounts) => accounts,
         Err(e) => return log::error!("WhatsApp: {e}"),
     };
-    // A session's file holds keys: none stays without a link that's still good.
+    // A session's file holds keys: none stays without a link of this PC's own that's still good.
     if state.chats.durable_if_used() {
         let old = state.chats.dir().map(|d| phone::files(&d, SERVICE)).unwrap_or_default();
-        old.into_iter().filter(|id| !accounts.iter().any(|a| a.linked && a.id == *id)).for_each(|id| {
+        old.into_iter().filter(|id| !accounts.iter().any(|a| a.linked && a.bridge.is_none() && a.id == *id)).for_each(|id| {
             phone::remove_file(app, SERVICE, id);
         });
     }
     for a in accounts {
+        // That's for the bridge to say (chat/bridge).
+        if a.bridge.is_some() {
+            continue;
+        }
         match a.stopped {
             // Whatever the reason, only the user starts it again.
             Some((_, detail)) => live::set_status(app, account(a.id), Phase::Problem, Some(detail)),
@@ -125,14 +141,16 @@ pub fn connect(app: &AppHandle, id: i64) {
     }
     let state = app.state::<AppState>();
     let who = state.chats.link(SERVICE, id).and_then(|a| {
-        let acct = a.ok_or_else(|| AppError::Other("that account isn't linked".into()))?.acct;
-        Ok(Who { me: state.chats.wa_me(&acct)?, acct })
+        let a = a.ok_or_else(|| AppError::Other("that account isn't linked".into()))?;
+        Ok((Who { me: state.chats.wa_me(&a.acct)?, acct: a.acct }, a.bridge.is_some()))
     });
-    let who = match who {
+    let (who, bridged) = match who {
         Ok(who) => who,
         Err(e) => return log::error!("WhatsApp: {e}"),
     };
-    let _ = state.chats.link_stopped(id, true, None);
+    if !bridged {
+        let _ = state.chats.link_stopped(id, true, None);
+    }
     live::set_status(app, account(id), Phase::Connecting, None);
     run(app, id, Some(who));
 }
@@ -154,14 +172,14 @@ pub fn link(app: &AppHandle) -> Result<i64> {
 
 /// PeetMail is closing: lets every connection write down where it was.
 pub fn quit() {
-    let bots: Vec<BotHandle> = sessions().values().filter_map(|s| s.bot.lock().unwrap_or_else(|e| e.into_inner()).take()).collect();
-    if bots.is_empty() {
+    let devices: Vec<Arc<Device>> = sessions().values().filter_map(|s| s.device().cloned()).collect();
+    if devices.is_empty() {
         return;
     }
     let all = async {
         let mut closing = tokio::task::JoinSet::new();
-        for bot in bots {
-            closing.spawn(bot.shutdown());
+        for d in devices {
+            closing.spawn(async move { d.close().await });
         }
         closing.join_all().await;
     };
@@ -176,29 +194,34 @@ pub fn cancel_link(id: i64) {
 }
 
 fn run(app: &AppHandle, id: i64, who: Option<Who>) {
-    let s = Arc::new(Session {
+    let s = Arc::new_cyclic(|this| Session {
         id,
+        this: this.clone(),
         app: app.clone(),
         // To the second, which is all WhatsApp says of a message.
         began: crate::chat::now() / 1000 * 1000,
         who: who.map_or_else(OnceLock::new, OnceLock::from),
         settling: Mutex::default(),
         wire: OnceLock::new(),
-        bot: Mutex::default(),
         over: AtomicBool::new(false),
+        ending: Notify::new(),
         saying: Mutex::default(),
+        up: AtomicBool::new(false),
+        caught_up: AtomicBool::new(false),
+        history: Mutex::default(),
+        letting_go: AtomicBool::new(false),
+        let_go: AtomicBool::new(false),
         asked: Mutex::default(),
         looking: tokio::sync::Mutex::default(),
         renamed: AtomicU64::new(0),
-        parts: AtomicU64::new(0),
+        changed: Mutex::default(),
         strangers: AtomicI64::new(0),
-        unfinished: Mutex::new(app.state::<AppState>().chats.wa_parts(id).unwrap_or_default()),
     });
     sessions().insert(id, s.clone());
-    #[cfg(debug_assertions)]
-    if let Some(phone) = super::fake::Phone::new(id) {
-        let _ = s.wire.set(Wire::Fake(phone.clone()));
-        tauri::async_runtime::spawn(phone.run(s));
+    if let Some(acct) = bridge::of(&app.state::<AppState>(), id) {
+        let line = Arc::new(Line::default());
+        let _ = s.wire.set(Wire::Bridge(line.clone()));
+        tauri::async_runtime::spawn(s.listen(line, acct));
         return;
     }
     tauri::async_runtime::spawn(async move {
@@ -209,105 +232,40 @@ fn run(app: &AppHandle, id: i64, who: Option<Who>) {
     });
 }
 
-/// Where the session's keys go: chat.db.
+/// Where the session's keys go: chat.db, encrypted like a saved sign-in.
 struct InStore(AppHandle, i64);
 
 impl Vault for InStore {
-    fn load(&self) -> Result<Option<Vec<u8>>> {
-        self.0.state::<AppState>().chats.link_keys(self.1)
+    fn load(&self) -> std::result::Result<Option<Vec<u8>>, Fault> {
+        let sealed = self.0.state::<AppState>().chats.link_keys(self.1)?;
+        Ok(sealed.map(|s| crate::secure::unprotect(&s)).transpose()?)
     }
-    fn save(&self, sealed: &[u8]) -> Result<()> {
-        self.0.state::<AppState>().chats.save_link_keys(self.1, sealed)
-    }
-}
-
-/// Keeps what arrives before WhatsApp hears that it did. The library holds on to this for as
-/// long as it has a client, and the session holds the client: so only a weak hold on that.
-struct Keeper(Weak<Session>);
-
-impl Keeper {
-    fn session(&self) -> std::result::Result<Arc<Session>, Fault> {
-        self.0.upgrade().filter(|s| !s.over.load(Ordering::SeqCst)).ok_or_else(|| "this session is over".into())
+    fn save(&self, keys: &[u8]) -> std::result::Result<(), Fault> {
+        Ok(self.0.state::<AppState>().chats.save_link_keys(self.1, &crate::secure::protect(keys)?)?)
     }
 }
 
+/// What the library in this PeetMail has to say.
 #[async_trait]
-impl InboundDurabilityHook for Keeper {
-    async fn on_messages(&self, client: Arc<Client>, batch: &[InboundMessage]) -> std::result::Result<(), Fault> {
-        let s = self.session()?;
-        s.recognise(&client).await?;
-        let messages: Vec<Incoming> = batch.iter().filter_map(incoming).collect();
-        s.arrived(messages).await.map_err(Into::into)
+impl Host for Session {
+    async fn hear(&self, event: Event) -> std::result::Result<(), Fault> {
+        self.me()?.on_event(event).await.map_err(Into::into)
     }
-}
-
-fn part_key(k: &HistorySyncKey) -> PartKey {
-    (k.chat.clone(), k.sender.clone(), k.id.clone())
-}
-
-/// The history comes in parts, each announced once. The announcement is kept until its part
-/// is in, so one that was cut off can be fetched after a restart.
-#[async_trait]
-impl HistorySyncDurabilityHook for Keeper {
-    async fn on_notification(&self, key: &HistorySyncKey, _: &HistorySyncMetadata<'_>, notification: &[u8]) -> std::result::Result<(), Fault> {
-        let (key, data) = (part_key(key), notification.to_vec());
-        self.session()?.blocking(move |s| s.state().chats.wa_part(s.id, &key, &data)).await.map_err(Into::into)
+    async fn keep(&self, event: Event) -> std::result::Result<(), Fault> {
+        self.hear(event).await
     }
-
-    async fn on_compressed_chunk(&self, key: &HistorySyncKey, _: &HistorySyncMetadata<'_>, compressed: &[u8]) -> std::result::Result<(), Fault> {
-        let s = self.session()?;
-        let Some(Wire::Real(line)) = s.wire() else { return Err("not connected".into()) };
-        s.recognise(&line.client).await?;
-        let raw = whatsapp_rust::wacore_binary::zlib_pool::decompress_zlib_pooled(compressed, MAX_HISTORY)?;
-        let history = whatsapp_rust::waproto::codec::history_sync_decode(&raw[..])?;
-        s.history(history).await?;
-        let key = part_key(key);
-        s.blocking(move |s| s.state().chats.wa_part_done(s.id, &key)).await.map_err(Into::into)
+    async fn arrived(&self, messages: Vec<Incoming>) -> std::result::Result<(), Fault> {
+        self.me()?.store(messages).await.map_err(Into::into)
     }
-}
-
-/// Through when something done on the phone counts, in milliseconds. It says which messages it
-/// was about; what came after that isn't touched. None when it doesn't say.
-fn through(range: Option<&wa::sync_action_value::SyncActionMessageRange>, done_at: Option<i64>) -> Option<Span> {
-    let second = |t: i64| ms(t) / 1000;
-    let last = range.and_then(|r| r.messages.iter().map(|m| m.timestamp).chain([r.last_message_timestamp, r.last_system_message_timestamp]).flatten().map(second).max());
-    let last = last.or(done_at.map(second)).filter(|t| *t > 0)?;
-    // More can have come within that second: by name, then. Without names, to the end of it.
-    let with: Vec<String> = range.map(|r| r.messages.iter().filter(|m| m.timestamp.map(second) == Some(last)).filter_map(|m| m.key.as_option()?.id.clone()).collect()).unwrap_or_default();
-    Some(Span { through: last * 1000 + if with.is_empty() { 999 } else { -1 }, with })
-}
-
-/// Whichever of two ids is which: (lid, pn).
-fn pair(a: &Jid, b: Option<&Jid>) -> Option<(String, String)> {
-    let b = b?;
-    let (lid, pn) = if a.is_lid() { (a, b) } else { (b, a) };
-    (lid.is_lid() && pn.is_pn()).then(|| (lid.to_non_ad_string(), pn.to_non_ad_string()))
-}
-
-fn envelope(info: &MessageInfo) -> Option<Incoming> {
-    let src = &info.source;
-    if info.is_status_stanza || !parse::is_chat(&src.chat) {
-        return None;
+    async fn part(&self, key: PartKey, data: Vec<u8>) -> std::result::Result<(), Fault> {
+        self.me()?.blocking(move |s| s.state().chats.wa_part(s.id, &key, &data)).await.map_err(Into::into)
     }
-    let mut aliases: Vec<(String, String)> = pair(&src.sender, src.sender_alt.as_ref()).into_iter().collect();
-    if src.is_from_me && !src.is_group {
-        aliases.extend(pair(&src.chat, src.recipient_alt.as_ref()));
+    async fn part_done(&self, key: PartKey) -> std::result::Result<(), Fault> {
+        self.me()?.blocking(move |s| s.state().chats.wa_part_done(s.id, &key)).await.map_err(Into::into)
     }
-    Some(Incoming {
-        chat: bare_jid(&src.chat)?,
-        sender: bare_jid(&src.sender)?,
-        from_me: src.is_from_me,
-        id: info.id.to_string(),
-        at: info.timestamp.as_secs(),
-        push_name: (!info.push_name.is_empty()).then(|| info.push_name.to_string()),
-        aliases,
-        by_admin: info.edit == EditAttribute::AdminRevoke,
-        ..Incoming::default()
-    })
-}
-
-fn incoming(m: &InboundMessage) -> Option<Incoming> {
-    Some(Incoming { message: (*m.message).clone(), vanish: m.ephemeral_expiration, ..envelope(&m.info)? })
+    async fn part_tried(&self, key: PartKey) -> std::result::Result<bool, Fault> {
+        self.me()?.blocking(move |s| s.state().chats.wa_part_tried(s.id, &key)).await.map_err(Into::into)
+    }
 }
 
 impl Session {
@@ -315,8 +273,11 @@ impl Session {
         self.app.state()
     }
 
-    #[cfg(debug_assertions)]
-    pub fn is_over(&self) -> bool {
+    fn me(&self) -> Result<Arc<Self>> {
+        self.this.upgrade().filter(|s| !s.is_over()).ok_or_else(|| AppError::Other("this session is over".into()))
+    }
+
+    fn is_over(&self) -> bool {
         self.over.load(Ordering::SeqCst)
     }
 
@@ -324,65 +285,119 @@ impl Session {
         self.wire.get()
     }
 
-    async fn open(self: Arc<Self>) -> std::result::Result<(), Fault> {
-        let path = phone::file(&self.app, SERVICE, self.id)?;
-        let store = SqliteStore::open(&path.to_string_lossy()).await?;
-        let events = Arc::downgrade(&self);
-        let keeper = Arc::new(Keeper(Arc::downgrade(&self)));
-        let bot = Bot::builder()
-            .with_backend(Sealed::new(store, Arc::new(InStore(self.app.clone(), self.id))))
-            // Never online, so the phone keeps notifying, and nobody sees PeetMail running.
-            .with_presence_policy(PresencePolicy::Manual)
-            .with_device_props(DevicePropsOverride::new().with_os("PeetMail"))
-            .with_event_delivery(EventDelivery::Ordered { capacity: EVENTS })
-            .with_inbound_durability_hook_arc(keeper.clone())
-            .with_history_sync_durability_hook_arc(keeper)
-            .on_event(move |event, client| {
-                let s = events.upgrade();
-                async move {
-                    if let Some(s) = s {
-                        s.on_event(&event, &client).await;
-                    }
-                }
-            })
-            .build()
-            .await?;
-        let _ = self.wire.set(Wire::real(bot.client()));
-        // Ended while it was starting.
-        if !self.over.load(Ordering::SeqCst) {
-            *self.bot.lock().unwrap_or_else(|e| e.into_inner()) = Some(bot.spawn());
+    fn device(&self) -> Option<&Arc<Device>> {
+        match self.wire.get() {
+            Some(Wire::Phone(d)) => Some(d),
+            _ => None,
         }
-        if self.over.load(Ordering::SeqCst) {
-            self.retire(false, self.who.get().is_none());
+    }
+
+    /// Connects to WhatsApp from here.
+    async fn open(self: Arc<Self>) -> std::result::Result<(), Fault> {
+        let (me, known): (Arc<dyn Host>, bool) = (self.clone(), self.who.get().is_some());
+        let host = Arc::downgrade(&me);
+        #[cfg(debug_assertions)]
+        let stand_in = crate::testenv::get("PEETMAIL_WHATSAPP_URL").map(|url| Device::fake(peetmail_whatsapp::fake::Phone::new(url, self.id), known, host.clone()));
+        #[cfg(not(debug_assertions))]
+        let stand_in: Option<Arc<Device>> = None;
+        let device = match stand_in {
+            Some(d) => d,
+            None => {
+                let path = phone::file(&self.app, SERVICE, self.id)?;
+                let store = SqliteStore::open(&path.to_string_lossy()).await?;
+                let unfinished = self.state().chats.wa_parts(self.id).unwrap_or_default();
+                Device::open(Sealed::new(store, Arc::new(InStore(self.app.clone(), self.id))), "PeetMail", known, unfinished, host).await?
+            }
+        };
+        let _ = self.wire.set(Wire::Phone(device.clone()));
+        // Ended while it was starting.
+        if !self.is_over() {
+            device.start();
+        }
+        if self.is_over() {
+            self.retire(false, !known);
         }
         Ok(())
     }
 
-    /// Whose account it is, from the client: messages can come in before word that linking worked.
-    async fn recognise(self: &Arc<Self>, client: &Client) -> Result<()> {
-        if self.who.get().is_some() {
-            return Ok(());
+    /// Hears from the chat bridge, for as long as the session lasts.
+    async fn listen(self: Arc<Self>, line: Arc<Line>, acct: String) {
+        while !self.is_over() {
+            let (r, mut w) = tokio::io::split(bridge::end(self.id, acct.clone()));
+            let (out, mut lines) = mpsc::unbounded_channel::<String>();
+            line.attach(Some(out));
+            let writer = tauri::async_runtime::spawn(async move {
+                while let Some(line) = lines.recv().await {
+                    if w.write_all(line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = w.shutdown().await;
+            });
+            let mut said = BufReader::new(r).lines();
+            loop {
+                let got = tokio::select! {
+                    got = said.next_line() => got,
+                    () = self.ending.notified() => break,
+                };
+                let Ok(Some(text)) = got else { break };
+                self.heard(&line, &text).await;
+                if self.is_over() {
+                    break;
+                }
+            }
+            line.attach(None);
+            let _ = writer.await;
+            self.up.store(false, Ordering::SeqCst);
         }
-        let pn = client.pn().and_then(|j| bare_jid(&j)).ok_or_else(|| AppError::Other("not linked yet".into()))?;
-        self.settle(Me { pn, lid: client.lid().and_then(|j| bare_jid(&j)) }).await
+    }
+
+    async fn heard(self: &Arc<Self>, line: &Line, text: &str) {
+        let Ok(mut v) = serde_json::from_str::<Value>(text) else { return };
+        if v.get("re").is_some() {
+            return line.answered(&mut v);
+        }
+        if v["type"] == "bridge" {
+            // It isn't connected to WhatsApp. Why, if it isn't just a moment.
+            self.up.store(false, Ordering::SeqCst);
+            let words = v["words"].as_str().map(String::from);
+            return self.say(if words.is_some() { Phase::Problem } else { Phase::Connecting }, words);
+        }
+        // It says that once this PC has read all there is.
+        if v["type"] == "history" && !self.caught_up.swap(true, Ordering::SeqCst) {
+            self.name_groups();
+        }
+        let tell = v["tell"].as_u64();
+        let done = match serde_json::from_value::<Event>(v) {
+            Ok(event) => self.on_event(event).await.inspect_err(|e| log::error!("WhatsApp: something wasn't stored: {}", crate::crash::without_numbers(&e.to_string()))).is_ok(),
+            Err(e) => {
+                // From a newer one. It would be told again for ever.
+                log::error!("WhatsApp: something wasn't understood: {}", crate::crash::without_numbers(&e.to_string()));
+                true
+            }
+        };
+        if let Some(n) = tell {
+            // Nobody hears a word of it when that comes after the end.
+            line.settle(n, done && !self.is_over());
+        }
     }
 
     /// Work on chat.db, off the async threads.
     async fn blocking<T: Send + 'static>(self: &Arc<Self>, f: impl FnOnce(&Self) -> Result<T> + Send + 'static) -> Result<T> {
         let s = self.clone();
-        let work = move || if s.over.load(Ordering::SeqCst) { Err(AppError::Other("this session is over".into())) } else { f(&s) };
+        let work = move || if s.is_over() { Err(AppError::Other("this session is over".into())) } else { f(&s) };
         tokio::task::spawn_blocking(work).await.map_err(|e| AppError::Other(e.to_string()))?
     }
 
     /// The phone has said yes.
-    pub async fn settle(self: &Arc<Self>, me: Me) -> Result<()> {
+    async fn settle(self: &Arc<Self>, me: Me) -> Result<()> {
         let new = self
             .blocking(move |s| {
-                let _one = s.settling.lock().unwrap_or_else(|e| e.into_inner());
+                let _one = locked(&s.settling);
                 if s.who.get().is_some() {
                     return Ok(None);
                 }
-                if s.over.load(Ordering::SeqCst) {
+                if s.is_over() {
                     return Err(AppError::Other("linking was cancelled".into()));
                 }
                 let old = s.state().chats.wa_linked(s.id, &me)?;
@@ -406,86 +421,69 @@ impl Session {
             }
             live::set_status(&self.app, account(old), Phase::Off, None);
         }
-        self.say(Phase::Connecting, Some("Getting your chats from your phone. Keep WhatsApp open there.".into()));
+        *locked(&self.history) = Some(GETTING.into());
+        self.say(Phase::Connecting, None);
         let _ = self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "done", "accountId": account(self.id) }));
         Ok(())
     }
 
-    pub fn code(&self, code: &str) {
-        if self.who.get().is_some() {
-            // It was linked, and now it's being asked to link: the phone has let it go.
-            return self.stop("unlinked", UNLINKED, false);
-        }
-        match phone::square(code) {
-            Some((size, path)) => drop(self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "code", "size": size, "path": path }))),
-            None => self.stop("failed", "PeetMail couldn't draw the code to scan.", false),
-        }
-    }
-
     /// How it's going, unless it's over: then what was said last stands.
     fn say(&self, phase: Phase, detail: Option<String>) {
-        let _turn = self.saying.lock().unwrap_or_else(|e| e.into_inner());
-        if self.who.get().is_some() && !self.over.load(Ordering::SeqCst) {
+        let _turn = locked(&self.saying);
+        if self.who.get().is_some() && !self.is_over() {
+            let besides = || locked(&self.history).clone().or_else(|| self.no_strangers().then(|| STRANGERS.into()));
+            let detail = detail.or_else(|| besides().filter(|d| phase == Phase::Live || d == GETTING));
             live::set_status(&self.app, account(self.id), phase, detail);
         }
     }
 
-    pub fn connected(self: &Arc<Self>) {
-        self.say(Phase::Live, None);
-        let Some(Wire::Real(line)) = self.wire().cloned() else { return };
-        let unfinished = std::mem::take(&mut *self.unfinished.lock().unwrap_or_else(|e| e.into_inner()));
-        let s = self.clone();
-        tauri::async_runtime::spawn(async move {
-            line.anew().await;
-            for (key, data) in unfinished {
-                let k = key.clone();
-                match s.blocking(move |s| s.state().chats.wa_part_tried(s.id, &k)).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        log::error!("WhatsApp: a part of the history couldn't be fetched, and is given up");
-                        continue;
-                    }
-                    Err(e) => log::warn!("WhatsApp: {e}"),
-                }
-                let (chat, sender, id) = key.clone();
-                if let Err(e) = line.client.replay_history_sync_notification(&HistorySyncKey::new(chat, sender, id), &data).await {
-                    log::warn!("WhatsApp: a part of the history that was cut off: {}", crate::crash::without_numbers(&e.to_string()));
-                    // For the next time it connects.
-                    s.unfinished.lock().unwrap_or_else(|e| e.into_inner()).push((key, data));
-                }
-            }
-        });
+    fn say_again(&self) {
+        self.say(if self.up.load(Ordering::SeqCst) { Phase::Live } else { Phase::Connecting }, None);
     }
 
-    pub fn disconnected(&self) {
-        self.say(Phase::Connecting, None);
+    fn connected(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+        if !up {
+            self.caught_up.store(false, Ordering::SeqCst);
+        }
+        let mut history = locked(&self.history);
+        if up && history.as_deref() == Some(GETTING) {
+            *history = None;
+        }
+        drop(history);
+        self.say_again();
     }
 
     /// From here on nothing more is stored or said. False when that was so already.
     fn finish(&self) -> bool {
-        let _turn = self.saying.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = locked(&self.saying);
+        if let Some(d) = self.device() {
+            d.end();
+        }
         !self.over.swap(true, Ordering::SeqCst)
     }
 
     /// Closes the connection; first takes this device off the phone's list, with `leave`, and
     /// after it deletes the session's file, with `delete`.
     fn retire(&self, leave: bool, delete: bool) {
-        let bot = self.bot.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (wire, app, id) = (self.wire().cloned(), self.app.clone(), self.id);
-        // Not from inside its own event handler, which it waits for.
+        self.ending.notify_one();
+        // Not from inside what the device is telling, which it waits for.
         tauri::async_runtime::spawn(async move {
-            if let Some(wire) = wire.as_ref().filter(|_| leave) {
-                wire.unlink().await;
-            }
-            let released = wire.as_ref().and_then(Wire::released);
-            drop(wire);
-            if let Some(bot) = bot {
-                let _ = tokio::time::timeout(Duration::from_secs(10), bot.shutdown()).await;
-            }
-            if delete {
-                if let Some(released) = released {
+            if let Some(Wire::Phone(device)) = wire {
+                let line = device.line().cloned();
+                if let Some(line) = line.as_ref().filter(|_| leave) {
+                    line.unlink().await;
+                }
+                let released = line.as_ref().and_then(|l| l.released());
+                drop(line);
+                let _ = tokio::time::timeout(Duration::from_secs(10), device.close()).await;
+                drop(device);
+                if let Some(released) = released.filter(|_| delete) {
                     let _ = tokio::time::timeout(Duration::from_secs(10), released.wait()).await;
                 }
+            }
+            if delete {
                 phone::delete_file(&app, SERVICE, id).await;
             }
         });
@@ -494,7 +492,7 @@ impl Session {
     /// Linking was given up. Too late once the phone's account is known: then it's linked.
     fn cancel(&self) {
         {
-            let _one = self.settling.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = locked(&self.settling);
             if self.who.get().is_some() {
                 return;
             }
@@ -503,25 +501,61 @@ impl Session {
         }
         sessions().remove(&self.id);
         // The phone may have said yes a moment ago: off its list again.
-        self.retire(self.wire().is_some_and(Wire::paired), true);
+        self.retire(self.device().and_then(|d| d.line()).is_some_and(|l| l.paired()), true);
     }
 
-    /// Ends it without a word: the account is going.
+    /// Ends it without a word: the account is going, or what it came through is.
     pub fn end(&self) {
         self.finish();
         sessions().remove(&self.id);
         self.retire(false, true);
     }
 
+    /// Whether everything that's only for this PC is here.
+    pub fn ready(&self) -> Result<()> {
+        let no = |words: &str| Err(AppError::Other(words.into()));
+        if !self.up.load(Ordering::SeqCst) {
+            return no("PeetMail isn't connected to WhatsApp at the moment, so messages may be waiting for this PC. Try again once it is.");
+        }
+        if !self.caught_up.load(Ordering::SeqCst) {
+            return no("This PC is still getting new messages. Try again in a moment.");
+        }
+        if locked(&self.history).is_some() || !self.state().chats.wa_parts(self.id)?.is_empty() {
+            return no("This PC doesn't have all your older messages from your phone yet. Try again when they're here. To do without them, unlink this PC with the button beside your number.");
+        }
+        Ok(())
+    }
+
+    /// Takes this PC off the phone's list and ends it, because the chat bridge has that phone
+    /// too. Only once nothing is waiting for this PC any more: what came before the bridge was
+    /// linked, nobody else gets. An error leaves all as it was.
+    pub async fn let_go(&self) -> Result<()> {
+        self.ready()?;
+        if !self.unlink().await {
+            return Err(AppError::Other("WhatsApp didn't confirm it, so this PC is still linked itself. Try again in a while.".into()));
+        }
+        self.end();
+        Ok(())
+    }
+
+    /// Asks WhatsApp to take this device off the phone's list. Whether it has.
+    pub async fn unlink(&self) -> bool {
+        let Some(wire) = self.wire() else { return false };
+        self.letting_go.store(true, Ordering::SeqCst);
+        let asked = wire.unlink().await;
+        self.letting_go.store(false, Ordering::SeqCst);
+        asked || self.let_go.load(Ordering::SeqCst)
+    }
+
     /// Ends it, and it stays that way until the user does something about it. `linked` says
     /// whether the phone still has this device on its list.
-    pub fn stop(&self, code: &str, words: &str, linked: bool) {
+    fn stop(&self, code: &str, words: &str, linked: bool) {
         if !self.finish() {
             return;
         }
         log::warn!("WhatsApp stopped: {code}");
         // If it's being settled whose it is, that comes first.
-        drop(self.settling.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(locked(&self.settling));
         if self.who.get().is_none() {
             let _ = self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "failed", "error": words }));
             return self.cancel();
@@ -532,6 +566,10 @@ impl Session {
         sessions().remove(&self.id);
         self.retire(false, !linked);
         live::set_status(&self.app, account(self.id), Phase::Problem, Some(words.into()));
+        if !linked {
+            // If the chat bridge has that phone too, it goes on from there.
+            bridge::refresh();
+        }
     }
 
     fn who(&self) -> Result<&Who> {
@@ -539,16 +577,12 @@ impl Session {
     }
 
     /// Stores messages, and only then says so, to the window and the user.
-    pub async fn arrived(self: &Arc<Self>, messages: Vec<Incoming>) -> Result<()> {
+    async fn store(self: &Arc<Self>, messages: Vec<Incoming>) -> Result<()> {
         if messages.is_empty() {
             return Ok(());
         }
         self.blocking(move |s| {
-            let who = s.who()?;
-            let state = s.state();
-            if !state.chats.durable() {
-                return Err(AppError::Other("chat.db can't be written to".into()));
-            }
+            let (who, state) = (s.who()?, s.writable()?);
             let changed = state.chats.wa_receive(&who.acct, &who.me, &messages)?;
             if !changed.is_empty() {
                 s.tell(&changed);
@@ -562,32 +596,41 @@ impl Session {
         Ok(())
     }
 
-    pub async fn history(self: &Arc<Self>, h: wa::HistorySync) -> Result<()> {
-        let part = self.parts.fetch_add(1, Ordering::SeqCst) + 1;
-        let progress = h.progress;
-        self.blocking(move |s| {
-            let who = s.who()?;
-            let state = s.state();
-            if !state.chats.durable() {
-                return Err(AppError::Other("chat.db can't be written to".into()));
-            }
-            let changed = state.chats.wa_history(&who.acct, &who.me, &h)?;
-            s.tell(&changed);
-            Ok(())
-        })
-        .await
-        .inspect_err(|e| log::error!("WhatsApp: a part of the history wasn't stored: {e}"))?;
-        let done = progress.is_none_or(|p| p >= 100);
-        let words = (!done).then(|| format!("Getting your messages from your phone: {}%", progress.unwrap_or(0)));
-        self.say(Phase::Live, words);
-        if !done {
-            // A phone can stop short of 100%.
+    fn writable(&self) -> Result<tauri::State<'_, AppState>> {
+        let state = self.state();
+        if state.chats.durable() { Ok(state) } else { Err(AppError::Other("chat.db can't be written to".into())) }
+    }
+
+    /// A chat out of the phone's history.
+    async fn past(self: &Arc<Self>, past: say::Past) -> Result<()> {
+        let changed = self
+            .blocking(move |s| {
+                let (who, state) = (s.who()?, s.writable()?);
+                let h = built!(wa::HistorySync { conversations: vec![past.into_conversation()] });
+                state.chats.wa_history(&who.acct, &who.me, &h)
+            })
+            .await?;
+        if changed.is_empty() {
+            return Ok(());
+        }
+        // There are as many of these as there are chats.
+        let first = {
+            let mut all = locked(&self.changed);
+            let first = all.is_none();
+            all.get_or_insert_default().extend(changed);
+            first
+        };
+        if first {
             let s = self.clone();
             tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(120)).await;
-                if s.parts.load(Ordering::SeqCst) == part {
-                    s.say(Phase::Live, None);
-                }
+                tokio::time::sleep(GATHERED).await;
+                let all = locked(&s.changed).take().unwrap_or_default();
+                let _ = s.blocking(move |s| {
+                    s.tell(&all);
+                    Ok(())
+                })
+                .await;
+                s.name_groups();
             });
         }
         Ok(())
@@ -603,26 +646,21 @@ impl Session {
     }
 
     /// Does something to chat.db that changes how these chats look.
-    async fn change(self: &Arc<Self>, f: impl FnOnce(&Who, &AppState) -> Result<Vec<String>> + Send + 'static) {
-        let done = self
-            .blocking(move |s| {
-                let changed = f(s.who()?, &s.state())?;
-                if !changed.is_empty() {
-                    s.tell(&changed);
-                }
-                Ok(())
-            })
-            .await;
-        if let Err(e) = done {
-            log::error!("WhatsApp: {e}");
-        }
+    async fn change(self: &Arc<Self>, f: impl FnOnce(&Who, &AppState) -> Result<Vec<String>> + Send + 'static) -> Result<()> {
+        self.blocking(move |s| {
+            let changed = f(s.who()?, &*s.writable()?)?;
+            if !changed.is_empty() {
+                s.tell(&changed);
+            }
+            Ok(())
+        })
+        .await
     }
 
-    pub async fn called(self: &Arc<Self>, people: Vec<Called>, aliases: Vec<(String, String)>) {
-        let done = self.blocking(move |s| s.state().chats.wa_call(&s.who()?.acct, &people, &aliases)).await;
-        if let Err(e) = done {
-            return log::error!("WhatsApp: {e}");
-        }
+    async fn called(self: &Arc<Self>, people: Vec<say::Person>) -> Result<()> {
+        let aliases: Vec<(String, String)> = people.iter().filter_map(|p| Some((p.lid.clone()?, p.id.clone()))).collect();
+        let people: Vec<Called> = people.into_iter().map(|p| Called { id: p.id, saved: p.saved, push: p.push, number: None }).collect();
+        self.blocking(move |s| s.writable()?.chats.wa_call(&s.who()?.acct, &people, &aliases)).await?;
         // Right after linking there are as many of these as there are contacts.
         let turn = self.renamed.fetch_add(1, Ordering::SeqCst) + 1;
         let s = self.clone();
@@ -637,19 +675,7 @@ impl Session {
                 .inspect_err(|e| log::error!("WhatsApp: {e}"));
             }
         });
-    }
-
-    pub async fn read_elsewhere(self: &Arc<Self>, chat: String, read: Read) {
-        self.change(move |who, state| Ok(state.chats.wa_read(&who.acct, &chat, &read)?.into_iter().collect())).await;
-    }
-
-    /// Emptied on the phone, or with `whole` deleted there.
-    pub async fn cleared(self: &Arc<Self>, chat: String, span: Span, whole: bool) {
-        self.change(move |who, state| Ok(vec![state.chats.wa_clear(&who.acct, &chat, &span, whole)?])).await;
-    }
-
-    pub fn limited(&self) {
-        self.stop("limited", "WhatsApp says PeetMail is asking too much of it. Wait a few hours, and check that WhatsApp works on your phone, before you connect again.", true);
+        Ok(())
     }
 
     /// Asks what a group is called, once, for groups that have come up without a name.
@@ -665,240 +691,171 @@ impl Session {
 
     pub async fn look_at_group(self: &Arc<Self>, id: &str) {
         let Some(wire) = self.wire() else { return };
-        let asked = || self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        if asked().contains(id) {
+        let asked = || locked(&self.asked);
+        // In what a PC still has to read from the chat bridge, the name may be next.
+        let reading = matches!(wire, Wire::Bridge(_)) && !self.caught_up.load(Ordering::SeqCst);
+        if asked().contains(id) || reading || !self.up.load(Ordering::SeqCst) {
             return;
         }
         // One after another, whoever wants to know, never a volley.
         let _turn = self.looking.lock().await;
-        if self.over.load(Ordering::SeqCst) || !asked().insert(id.into()) {
+        if self.is_over() || !asked().insert(id.into()) {
             return;
         }
         match wire.group(id).await {
             Ok(group) => {
-                self.change(move |who, state| {
+                let done = self.change(move |who, state| {
                     state.chats.wa_group(&who.acct, &who.me, &group)?;
                     Ok(vec![group.id])
-                })
-                .await;
+                });
+                if let Err(e) = done.await {
+                    log::error!("WhatsApp: {e}");
+                }
             }
             Err(_) => log::warn!("WhatsApp: a group's name isn't known"),
         }
         tokio::time::sleep(GROUP_PAUSE).await;
     }
 
-    async fn group_changed(self: &Arc<Self>, g: &whatsapp_rust::types::events::GroupUpdate) {
-        let Some(id) = bare_jid(&g.group_jid) else { return };
-        let person = |j: &Jid, pn: &Option<Jid>| bare_jid(pn.as_ref().unwrap_or(j)).map(|p| token(&p)).unwrap_or_default();
-        let by = g.participant.as_ref().and_then(|p| bare_jid(g.participant_pn.as_ref().unwrap_or(p)));
-        let who = by.as_deref().map_or_else(|| "Someone".into(), token);
-        let names = |p: &[whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo]| p.iter().map(|p| person(&p.jid, &p.phone_number)).collect::<Vec<_>>().join(", ");
-        let mut group = Group { id: id.clone(), ..Group::default() };
-        let ids = |p: &[whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo]| p.iter().filter_map(|p| bare_jid(p.phone_number.as_ref().unwrap_or(&p.jid))).collect::<Vec<_>>();
-        let (mut came, mut left) = (vec![], vec![]);
-        let text = match &*g.action {
-            Change::Subject { subject, .. } => {
-                group.subject = Some(subject.clone());
-                format!("{who} renamed the group to {}", plain(subject))
-            }
-            Change::Add { participants, .. } => {
-                came = ids(participants);
-                format!("{who} added {}", names(participants))
-            }
-            Change::Remove { participants, .. } => {
-                left = ids(participants);
-                let left = participants.len() == 1 && by == bare_jid(participants[0].phone_number.as_ref().unwrap_or(&participants[0].jid));
-                if left { format!("{who} left") } else { format!("{who} removed {}", names(participants)) }
-            }
-            Change::Ephemeral { expiration, .. } => {
-                group.vanish = Some(*expiration);
-                String::new()
-            }
-            _ => return,
+    async fn group_changed(self: &Arc<Self>, c: say::Change) -> Result<()> {
+        let names = |p: &[String]| p.iter().map(|p| token(p)).collect::<Vec<_>>().join(", ");
+        let who = c.by.as_deref().map_or_else(|| "Someone".into(), token);
+        let text = if let Some(subject) = &c.subject {
+            format!("{who} renamed the group to {}", plain(subject))
+        } else if !c.came.is_empty() {
+            format!("{who} added {}", names(&c.came))
+        } else if !c.left.is_empty() {
+            if c.by.as_ref().is_some_and(|by| c.left == [by.clone()]) { format!("{who} left") } else { format!("{who} removed {}", names(&c.left)) }
+        } else {
+            String::new()
         };
-        let event = format!("event:{}:{}", g.notification_id.as_deref().unwrap_or_default(), g.action_index);
-        let at = g.timestamp.as_secs();
-        let chat = id.clone();
+        let group = Group { id: c.chat.clone(), subject: c.subject, people: None, vanish: c.vanish };
         self.change(move |who, state| {
             state.chats.wa_group(&who.acct, &who.me, &group)?;
-            if !(came.is_empty() && left.is_empty()) {
-                state.chats.wa_members(&who.acct, &who.me, &chat, &came, &left)?;
+            if !(c.came.is_empty() && c.left.is_empty()) {
+                state.chats.wa_members(&who.acct, &who.me, &c.chat, &c.came, &c.left)?;
             }
             if !text.is_empty() {
-                state.chats.wa_event(&who.acct, &chat, &event, at, by.as_deref().unwrap_or(&chat), text)?;
+                state.chats.wa_event(&who.acct, &c.chat, &c.id, c.at, c.by.as_deref().unwrap_or(&c.chat), text)?;
             }
-            Ok(vec![chat])
+            Ok(vec![c.chat])
         })
-        .await;
+        .await
     }
 
-    async fn on_event(self: Arc<Self>, event: &Event, client: &Client) {
-        if self.over.load(Ordering::SeqCst) {
-            return;
-        }
+    async fn on_event(self: &Arc<Self>, event: Event) -> Result<()> {
         match event {
-            Event::PairingQrCode(qr) => self.code(&qr.code),
-            Event::PairSuccess(_) => {
-                if let Err(e) = self.recognise(client).await {
-                    log::warn!("WhatsApp: linked, but {e}");
-                }
+            Event::Code { code } => match phone::square(&code) {
+                Some((size, path)) => drop(self.app.emit(EVENT_LINK, json!({ "id": self.id, "state": "code", "size": size, "path": path }))),
+                None => self.stop("failed", "PeetMail couldn't draw the code to scan.", false),
+            },
+            Event::Failed { why } => self.stop("failed", unlinkable(&why), false),
+            Event::Linked { me } => self.settle(me).await?,
+            Event::Connected => self.connected(true),
+            Event::Disconnected => self.connected(false),
+            Event::CaughtUp => self.caught_up.store(true, Ordering::SeqCst),
+            // That can come before the answer.
+            Event::LoggedOut if self.letting_go.load(Ordering::SeqCst) => self.let_go.store(true, Ordering::SeqCst),
+            Event::LoggedOut => self.stop("unlinked", UNLINKED, false),
+            Event::Refused { why, until } => self.stop(&why, &refused(&why, until, false), true),
+            Event::History { state, progress } => {
+                *locked(&self.history) = (state == "fetching").then(|| format!("Getting your messages from your phone: {}%", progress.unwrap_or(0)));
+                self.say_again();
             }
-            Event::PairError(_) => self.stop("failed", "Linking didn't work. Try again.", false),
-            Event::PairingQrCodesExhausted(_) => self.stop("failed", "Nobody scanned the code. Try again when you have your phone at hand.", false),
-            Event::Connected(_) => {
-                if let Err(e) = self.recognise(client).await {
-                    log::warn!("WhatsApp: connected, but {e}");
-                }
-                self.connected();
-            }
-            Event::Disconnected(_) => self.disconnected(),
-
-            // Nearly all came through `Keeper` first. These didn't: the phone sent them again.
-            Event::Messages(batch) => {
-                let late: Vec<Incoming> = batch.iter().filter(|m| m.info.unavailable_request_id.is_some()).filter_map(incoming).collect();
-                // These aren't offered again if they can't be stored.
-                for _ in 0..3 {
-                    if self.arrived(late.clone()).await.is_ok() || self.over.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
-            Event::ServerAck(a) if a.class.as_deref().is_none_or(|c| c == "message") => {
-                if let Some(Wire::Real(line)) = self.wire() {
-                    line.acks.heard(&a.id, Ack { at: a.timestamp.map(|t| t.as_secs()), error: a.error.clone() });
-                }
-                // Too much: what else is waiting to go mustn't follow.
-                if a.error.as_deref() == Some("429") {
-                    self.limited();
-                }
-            }
-            Event::UndecryptableMessage(u) => {
-                // Reactions, edits and the like: nobody would miss those.
-                if u.decrypt_fail_mode == DecryptFailMode::Hide {
-                    return;
-                }
-                let Some(m) = envelope(&u.info) else { return };
-                let once = u.unavailable_type == UnavailableType::ViewOnce;
-                self.change(move |who, state| Ok(state.chats.wa_unreadable(&who.acct, &who.me, &m, once)?.into_iter().collect())).await;
-            }
-            Event::Receipt(r) if r.r#type == ReceiptType::ReadSelf || (r.r#type == ReceiptType::Read && r.source.is_from_me) => {
-                let Some(chat) = bare_jid(&r.source.chat) else { return };
-                self.read_elsewhere(chat, Read::These(r.message_ids.iter().map(ToString::to_string).collect())).await;
+            Event::Restricted { until } => {
+                self.strangers.store(until.unwrap_or(0), Ordering::SeqCst);
+                self.say_again();
             }
 
-            Event::ContactUpdate(c) => {
-                let saved = c.action.full_name.clone().or(c.action.first_name.clone());
-                let ids = [bare_jid(&c.jid), c.action.pn_jid.as_deref().and_then(parse::bare), c.action.lid_jid.as_deref().and_then(parse::bare)];
-                let find = |end: &str| ids.iter().flatten().find(|i| i.ends_with(end)).cloned();
-                let (lid, pn) = (find("@lid"), find("@s.whatsapp.net"));
-                let Some(id) = pn.clone().or(lid.clone()) else { return };
-                self.called(vec![Called { id, saved, push: None, number: None }], lid.zip(pn).into_iter().collect()).await;
+            Event::Message { message } => self.store(vec![*message]).await?,
+            Event::Past { past, .. } => self.past(*past).await?,
+            Event::Unreadable { message, once } => self.change(move |who, state| Ok(state.chats.wa_unreadable(&who.acct, &who.me, &message, once)?.into_iter().collect())).await?,
+            Event::Read { chat, messages, until } => {
+                let read = until.map_or(Read::These(messages), Read::Until);
+                self.change(move |who, state| Ok(state.chats.wa_read(&who.acct, &chat, &read)?.into_iter().collect())).await?;
             }
-            Event::GroupUpdate(g) => self.group_changed(g).await,
-            Event::MuteUpdate(m) => {
-                let Some(chat) = bare_jid(&m.jid) else { return };
-                let muting = muting(m.action.muted == Some(true), m.action.mute_end_timestamp);
-                self.change(move |who, state| Ok(vec![state.chats.mute_until(&who.acct, &chat, muting)?])).await;
-            }
-            // What the phone lists when it catches up was in the history too.
-            Event::ArchiveUpdate(a) if !a.from_full_sync => {
-                let until = through(a.action.message_range.as_option(), a.action_timestamp.map(|t| t.as_secs()));
-                let (Some(chat), done) = (bare_jid(&a.jid), a.action.archived == Some(true)) else { return };
-                self.change(move |who, state| {
-                    if done {
-                        return until.map(|t| state.chats.wa_archived(&who.acct, &chat, &t)).transpose().map(|c| c.into_iter().collect());
-                    }
-                    let chat = state.chats.chat_id_now(&who.acct, &chat)?;
-                    state.chats.set_done(&who.acct, &chat, false)?;
-                    Ok(vec![chat])
-                })
-                .await;
-            }
-            Event::MarkChatAsReadUpdate(m) if !m.from_full_sync => {
-                let Some(chat) = bare_jid(&m.jid) else { return };
-                if m.action.read == Some(true) {
-                    let Some(until) = through(m.action.message_range.as_option(), m.action_timestamp.map(|t| t.as_secs())) else { return };
-                    return self.read_elsewhere(chat, Read::Until(until)).await;
-                }
+            Event::Unread { chat } => {
                 self.change(move |who, state| {
                     let chat = state.chats.chat_id_now(&who.acct, &chat)?;
                     state.chats.set_unread(&who.acct, &chat, true)?;
                     Ok(vec![chat])
                 })
-                .await;
+                .await?;
             }
-            Event::DeleteChatUpdate(d) if !d.from_full_sync => {
-                let until = through(d.action.message_range.as_option(), d.action_timestamp.map(|t| t.as_secs()));
-                let (Some(chat), Some(until)) = (bare_jid(&d.jid), until) else { return };
-                self.cleared(chat, until, true).await;
+            Event::People { people } => self.called(people).await?,
+            Event::Group { group } => {
+                self.change(move |who, state| {
+                    state.chats.wa_group(&who.acct, &who.me, &group)?;
+                    Ok(vec![group.id])
+                })
+                .await?;
             }
-            Event::ClearChatUpdate(d) if !d.from_full_sync => {
-                let until = through(d.action.message_range.as_option(), d.action_timestamp.map(|t| t.as_secs()));
-                let (Some(chat), Some(until)) = (bare_jid(&d.jid), until) else { return };
-                self.cleared(chat, until, false).await;
+            Event::Changed { change } => self.group_changed(change).await?,
+            Event::Muted { chat, muted, until } => self.change(move |who, state| Ok(vec![state.chats.mute_until(&who.acct, &chat, muting(muted, until))?])).await?,
+            Event::Archived { chat, until: Some(until) } => self.change(move |who, state| Ok(vec![state.chats.wa_archived(&who.acct, &chat, &until)?])).await?,
+            Event::Archived { chat, until: None } => {
+                self.change(move |who, state| {
+                    let chat = state.chats.chat_id_now(&who.acct, &chat)?;
+                    state.chats.set_done(&who.acct, &chat, false)?;
+                    Ok(vec![chat])
+                })
+                .await?;
             }
-            Event::DeleteMessageForMeUpdate(d) if !d.from_full_sync => {
-                let (Some(chat), id) = (bare_jid(&d.chat_jid), d.message_id.clone()) else { return };
-                self.change(move |who, state| Ok(vec![state.chats.remove_message(&who.acct, &chat, &id)?])).await;
-            }
-
-            Event::LoggedOut(_) => self.stop("unlinked", UNLINKED, false),
-            Event::TemporaryBan(b) => self.banned(b.expire),
-            Event::ReachoutTimelockUpdate(r) => {
-                let ends = r.state.time_enforcement_ends.as_deref().and_then(|t| t.parse().ok()).map(ms);
-                self.restricted(r.state.is_active == Some(true), ends);
-            }
-            // It would connect again by itself, a little later.
-            Event::StreamError(e) if e.code == "429" => self.limited(),
-            Event::StreamReplaced(_) => self.stop("replaced", "Another copy of PeetMail is using this WhatsApp link. Close it, then connect again.", true),
-            Event::ClientOutdated(_) => self.stop("outdated", "WhatsApp doesn't accept this version of PeetMail any more. Update PeetMail to connect again.", true),
-            Event::ConnectFailure(f) if !f.reason.should_reconnect() => {
-                self.stop("refused", "WhatsApp refused the connection. Check that WhatsApp works on your phone before you connect again.", true);
-            }
-            _ => {}
+            Event::Cleared { chat, until, whole } => self.change(move |who, state| Ok(vec![state.chats.wa_clear(&who.acct, &chat, &until, whole)?])).await?,
+            Event::Removed { chat, message } => self.change(move |who, state| Ok(vec![state.chats.remove_message(&who.acct, &chat, &message)?])).await?,
         }
+        Ok(())
     }
 
-    /// WhatsApp doesn't let the user write to people who haven't written to them, for a while.
-    pub fn restricted(&self, on: bool, until: Option<i64>) {
-        let until = until.filter(|_| on).or_else(|| on.then_some(i64::MAX)).unwrap_or(0);
-        self.strangers.store(until, Ordering::SeqCst);
-        self.say(Phase::Live, on.then(|| "WhatsApp has stopped you from writing to people who haven't written to you, for now. Your other chats work.".into()));
-    }
-
-    /// Whether that's so now.
+    /// Whether WhatsApp keeps the user from writing to people who haven't written to them.
     pub fn no_strangers(&self) -> bool {
         self.strangers.load(Ordering::SeqCst) > crate::chat::now()
     }
+}
 
-    pub fn banned(&self, left: Duration) {
-        let until = chrono::Local::now() + chrono::Duration::from_std(left).unwrap_or_default();
-        let words = format!("WhatsApp has restricted your number until {}. PeetMail won't connect until you tell it to. Look in WhatsApp on your phone for the reason.", until.format("%-d %B, %H:%M"));
-        self.stop("banned", &words, true);
+/// Why linking didn't work.
+pub fn unlinkable(why: &str) -> &'static str {
+    match why {
+        "unscanned" => "Nobody scanned the code. Try again when you have your phone at hand.",
+        "elsewhere" => "This code isn't good any more, because another PC has begun to link a phone to your chat bridge.",
+        "linking" => "Your phone is still being linked. Wait a moment, then try again.",
+        "unknown" => "Your chat bridge is too old for WhatsApp. Update it, then try again.",
+        "away" => "Your chat bridge isn't connected at the moment.",
+        _ => "Linking didn't work. Try again.",
     }
+}
+
+/// Why it stopped, for this PC's own link or, with `bridged`, for the chat bridge.
+pub fn refused(why: &str, until: Option<i64>, bridged: bool) -> String {
+    let who = if bridged { "your chat bridge" } else { "PeetMail" };
+    match why {
+        why::LIMITED => format!("WhatsApp says {who} is asking too much of it. Wait a few hours, and check that WhatsApp works on your phone, before you connect again."),
+        why::BANNED => {
+            let until = until.and_then(chrono::DateTime::from_timestamp_millis).map(|t| format!(" until {}", t.with_timezone(&chrono::Local).format("%-d %B, %H:%M"))).unwrap_or_default();
+            format!("WhatsApp has restricted your number{until}. PeetMail won't connect until you tell it to. Look in WhatsApp on your phone for the reason.")
+        }
+        why::REPLACED if bridged => "Another copy of your chat bridge is using this WhatsApp link. Stop that one, then connect again.".into(),
+        why::REPLACED => "Another copy of PeetMail is using this WhatsApp link. Close it, then connect again.".into(),
+        why::OUTDATED if bridged => "WhatsApp doesn't accept this version of your chat bridge any more. Update it, then connect again.".into(),
+        why::OUTDATED => "WhatsApp doesn't accept this version of PeetMail any more. Update PeetMail to connect again.".into(),
+        _ => format!("WhatsApp refused {who}. Check that WhatsApp works on your phone before you connect again."),
+    }
+}
+
+/// What the chat bridge couldn't do, for what isn't about a message.
+pub fn words(code: &str) -> String {
+    wire::words(code, "doing that")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whatsapp_rust::protobuf::MessageField;
 
     #[test]
-    fn what_was_done_on_the_phone_counts_up_to_the_message_it_was_about() {
-        let range = |last: Option<i64>, messages: &[(i64, &str)]| {
-            let key = |id: &str| if id.is_empty() { MessageField::none() } else { MessageField::some(built!(wa::MessageKey { id: Some(id.into()) })) };
-            let messages = messages.iter().map(|(t, id)| built!(wa::sync_action_value::SyncActionMessage { key: key(id), timestamp: Some(*t) })).collect();
-            built!(wa::sync_action_value::SyncActionMessageRange { last_message_timestamp: last, messages: messages })
-        };
-        let all_of = |t: i64| Some(Span { through: t * 1000 + 999, with: vec![] });
-        const T: i64 = 1_800_000_000;
-        assert_eq!(through(Some(&range(Some(T), &[])), Some(1_900_000_000)), all_of(T), "not when it was done");
-        assert_eq!(through(Some(&range(Some(T * 1000 + 123), &[])), None), all_of(T), "in milliseconds");
-        assert_eq!(through(Some(&range(None, &[(5, "a"), (T, "")])), None), all_of(T));
-        assert_eq!(through(Some(&range(None, &[])), Some(T)), all_of(T));
-        assert_eq!(through(Some(&range(Some(T), &[(T - 9, "a"), (T, "b")])), None), Some(Span { through: T * 1000 - 1, with: vec!["b".into()] }), "of the last second only what's named");
-        assert_eq!(through(Some(&range(Some(T + 5), &[(T, "b")])), None), all_of(T + 5), "names of earlier ones don't end it");
-        assert_eq!((through(None, None), through(None, Some(0))), (None, None), "nothing goes on a guess");
+    fn a_restriction_says_when_it_ends_if_thats_known() {
+        let words = refused(why::BANNED, Some(1_800_000_000_000), true);
+        assert!(words.contains("restricted your number until 1"), "{words}");
+        assert!(refused(why::BANNED, None, false).contains("restricted your number."));
+        assert!(refused(why::OUTDATED, None, true).contains("chat bridge") && !refused(why::OUTDATED, None, false).contains("bridge"));
     }
 }

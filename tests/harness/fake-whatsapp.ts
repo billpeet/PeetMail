@@ -1,6 +1,7 @@
-// Stands in for WhatsApp: the app (debug builds, PEETMAIL_WHATSAPP_URL) asks here for what
-// happens on its linked device and sends here what the user does (src-tauri/src/chat/whatsapp/
-// fake.rs, which also lists the shapes). Everything after that is the real thing.
+// Stands in for WhatsApp: the app, or a chat bridge's program for it (debug builds,
+// PEETMAIL_WHATSAPP_URL), asks here for what happens on its linked device and sends here what the
+// user does (bridge/whatsapp/src/fake.rs, which also lists the shapes). Everything after that is
+// the real thing.
 
 import { createServer } from "node:http";
 import { PIXEL_PNG } from "./fixtures.ts";
@@ -17,7 +18,8 @@ export const HIDDEN = "555000111@lid";
 export const NEWCOMER = "61400000009@s.whatsapp.net";
 export const FAMILY = "120363000000000001@g.us";
 
-export async function startFakeWhatsApp() {
+/** `phone`: another stand-in for a device of the same phone, with the same history. */
+export async function startFakeWhatsApp(phone?: { history: Json }) {
   /** What happens, by session (one per time a phone is linked), in order. */
   const events = new Map<number, Json[]>();
   /** How many of them the app has stored. */
@@ -71,7 +73,10 @@ export async function startFakeWhatsApp() {
     }
   };
 
+  const history = phone?.history ?? past();
+
   const fake = {
+    history,
     url: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
     calls,
     tried,
@@ -107,7 +112,7 @@ export async function startFakeWhatsApp() {
     },
     /** The phone scans the code and sends what it has. */
     async link() {
-      await fake.happen({ type: "linked", pn: ME, lid: "900@lid" }, { type: "connected" }, past(), { type: "contact", id: ROSA, name: "Rosa Diaz", lid: "777@lid" });
+      await fake.happen({ type: "linked", pn: ME, lid: "900@lid" }, { type: "connected" }, history, { type: "contact", id: ROSA, name: "Rosa Diaz", lid: "777@lid" });
     },
     close: () => new Promise<void>((done) => (server.closeAllConnections(), server.close(() => done()))),
   };

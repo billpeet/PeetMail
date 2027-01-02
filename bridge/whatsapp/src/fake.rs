@@ -1,30 +1,29 @@
 //! Stands in for WhatsApp in debug builds, for the tests (tests/harness/fake-whatsapp.ts):
-//! with PEETMAIL_WHATSAPP_URL set, what arrives is fetched from there and what's sent goes
-//! there, in the harness's own JSON. Everything between that and the window is the real thing.
+//! what arrives is fetched from there and what's sent goes there, in the harness's own JSON.
+//! Everything between that and the window is the real thing, with a chat bridge or without.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use super::db::{Group, Incoming, Read, Span};
-use super::link::Session;
-use super::parse::Me;
-use super::wire::Ack;
-use crate::chat::kept::Called;
-use crate::error::{AppError, Result};
+use crate::Fault;
+use crate::device::Device;
+use crate::line::{Ack, Result, code};
+use crate::say::{Event, Group, Incoming, Me, Person, Span, why};
 
 #[derive(Clone)]
 pub struct Phone {
     url: String,
     session: i64,
     http: reqwest::Client,
+    me: Arc<Mutex<Option<Me>>>,
 }
 
 #[derive(Deserialize)]
@@ -32,7 +31,8 @@ pub struct Phone {
 enum Happening {
     Code { code: String },
     Linked { pn: String, lid: Option<String> },
-    Connected,
+    /// `behind`: something is still waiting for this device.
+    Connected { #[serde(default)] behind: bool },
     Disconnected,
     History { progress: Option<u32>, #[serde(default)] chats: Vec<Past>, #[serde(default)] push_names: HashMap<String, String>, #[serde(default)] aliases: Vec<(String, String)> },
     Messages { messages: Vec<Msg> },
@@ -41,6 +41,8 @@ enum Happening {
     LoggedOut,
     Banned { seconds: u64 },
     Limited,
+    /// Nothing is waiting for this device any more.
+    CaughtUp,
     /// A chat emptied on the phone, through this second.
     Cleared { chat: String, until: i64 },
 }
@@ -175,16 +177,21 @@ fn history(progress: Option<u32>, chats: Vec<Past>, push_names: HashMap<String, 
 }
 
 impl Phone {
-    pub fn new(session: i64) -> Option<Self> {
-        let url = crate::testenv::get("PEETMAIL_WHATSAPP_URL")?;
-        Some(Self { url, session, http: reqwest::Client::new() })
+    /// `url`: where the harness is. `session`: tells one time a phone is linked from another.
+    pub fn new(url: String, session: i64) -> Self {
+        Self { url, session, http: reqwest::Client::new(), me: Arc::default() }
+    }
+
+    pub fn me(&self) -> Option<Me> {
+        // The harness only says so when it's linked, and this may have started again since.
+        self.me.lock().unwrap().clone().or(Some(Me { pn: "61400000001@s.whatsapp.net".into(), lid: Some("900@lid".into()) }))
     }
 
     /// Everything the harness has for this session, in order. The next batch is only asked for
     /// once this one is stored: that's how it knows.
-    pub async fn run(self, s: Arc<Session>) {
+    pub(crate) async fn run(self, d: Arc<Device>) {
         let mut after = 0;
-        while !s.is_over() {
+        while !d.is_over() {
             let got = self.http.get(format!("{}/events?session={}&after={after}", self.url, self.session)).send().await;
             let events = match got {
                 Ok(r) => r.json::<Vec<Happening>>().await.unwrap_or_else(|e| {
@@ -197,11 +204,11 @@ impl Phone {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             for e in events {
-                if s.is_over() {
+                if d.is_over() {
                     break;
                 }
                 after += 1;
-                if let Err(e) = happen(&s, e).await {
+                if let Err(e) = self.happen(&d, e).await {
                     log::error!("the fake WhatsApp's event failed: {e}");
                 }
             }
@@ -211,11 +218,12 @@ impl Phone {
     async fn ask(&self, op: &str, mut what: Value) -> Result<Value> {
         what["op"] = op.into();
         what["session"] = self.session.into();
-        let r = self.http.post(format!("{}/call", self.url)).json(&what).send().await?;
+        let failed = |_| code::FAILED.to_string();
+        let r = self.http.post(format!("{}/call", self.url)).json(&what).send().await.map_err(failed)?;
         if !r.status().is_success() {
-            return Err(AppError::Other(format!("WhatsApp didn't take it: {op} failed. Check your connection and try again.")));
+            return Err(code::FAILED.into());
         }
-        Ok(r.json().await?)
+        r.json().await.map_err(failed)
     }
 
     pub async fn call(&self, op: &str, what: Value) -> Result<()> {
@@ -229,7 +237,7 @@ impl Phone {
     }
 
     pub async fn sent(&self, op: &str, what: Value) -> Result<()> {
-        super::wire::confirmed(self.answer(op, what).await?).map(|_| ())
+        crate::line::confirmed(self.answer(op, what).await?).map(|_| ())
     }
 
     pub async fn send(&self, chat: &str, id: &str, m: &wa::Message, vanish: u32) -> Result<Option<Ack>> {
@@ -261,22 +269,33 @@ impl Phone {
         let got = self.ask("download", json!({ "id": id })).await?;
         Ok(got["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()))
     }
-}
 
-async fn happen(s: &Arc<Session>, e: Happening) -> Result<()> {
-    match e {
-        Happening::Code { code } => s.code(&code),
-        Happening::Linked { pn, lid } => s.settle(Me { pn, lid }).await?,
-        Happening::Connected => s.connected(),
-        Happening::Disconnected => s.disconnected(),
-        Happening::History { progress, chats, push_names, aliases } => s.history(history(progress, chats, push_names, aliases)).await?,
-        Happening::Messages { messages } => s.arrived(messages.iter().map(Msg::incoming).collect()).await?,
-        Happening::Read { chat, ids } => s.read_elsewhere(chat, Read::These(ids)).await,
-        Happening::Contact { id, name, lid } => s.called(vec![Called { id: id.clone(), saved: Some(name), push: None, number: None }], lid.map(|l| (l, id)).into_iter().collect()).await,
-        Happening::LoggedOut => s.stop("unlinked", super::link::UNLINKED, false),
-        Happening::Banned { seconds } => s.banned(Duration::from_secs(seconds)),
-        Happening::Limited => s.limited(),
-        Happening::Cleared { chat, until } => s.cleared(chat, Span { through: until * 1000 + 999, with: vec![] }, false).await,
+    async fn happen(&self, d: &Arc<Device>, e: Happening) -> std::result::Result<(), Fault> {
+        let refused = |why: &str, until| Event::Refused { why: why.into(), until };
+        match e {
+            Happening::Code { code } => d.code(&code).await,
+            Happening::Linked { pn, lid } => {
+                let me = Me { pn, lid };
+                *self.me.lock().unwrap() = Some(me.clone());
+                d.settle(me).await?;
+            }
+            Happening::Connected { behind } => {
+                d.connected().await;
+                if !behind {
+                    d.tell(Event::CaughtUp).await?;
+                }
+            }
+            Happening::CaughtUp => d.tell(Event::CaughtUp).await?,
+            Happening::Disconnected => d.tell(Event::Disconnected).await?,
+            Happening::History { progress, chats, push_names, aliases } => d.history(history(progress, chats, push_names, aliases)).await?,
+            Happening::Messages { messages } => d.host()?.arrived(messages.iter().map(Msg::incoming).collect()).await?,
+            Happening::Read { chat, ids } => d.tell(Event::Read { chat, messages: ids, until: None }).await?,
+            Happening::Contact { id, name, lid } => d.tell(Event::People { people: vec![Person { id, saved: Some(name), push: None, lid }] }).await?,
+            Happening::LoggedOut => d.tell(Event::LoggedOut).await?,
+            Happening::Banned { seconds } => d.tell(refused(why::BANNED, Some(crate::ids::now() + seconds as i64 * 1000))).await?,
+            Happening::Limited => d.tell(refused(why::LIMITED, None)).await?,
+            Happening::Cleared { chat, until } => d.tell(Event::Cleared { chat, until: Span { through: until * 1000 + 999, with: vec![] }, whole: false }).await?,
+        }
+        Ok(())
     }
-    Ok(())
 }

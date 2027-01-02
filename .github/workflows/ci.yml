@@ -146,6 +146,7 @@ jobs:
             src-tauri/target-harness/debug/.harness-build-stamp
             server/build/
             bridge/target/debug/peetmail-bridge.exe
+            bridge/target/debug/peetmail-whatsapp.exe
           include-hidden-files: true
           compression-level: 1
           retention-days: 7
@@ -446,7 +447,7 @@ jobs:
     # It runs on Linux. The app on Windows uses the same protocol, and the E2E suite runs the
     # bridge itself there.
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -482,6 +483,13 @@ jobs:
 
       - name: Tests
         run: cargo test --manifest-path bridge/Cargo.toml --workspace --locked
+
+      # As the image has it: the program for WhatsApp, with what encrypts its file.
+      - name: The program for WhatsApp, encrypted
+        if: runner.os == 'Linux'
+        run: |
+          cargo clippy --manifest-path bridge/Cargo.toml -p peetmail-whatsapp --features cipher --all-targets --locked -- -D warnings
+          cargo test --manifest-path bridge/Cargo.toml -p peetmail-whatsapp --features cipher --locked
 
   audit:
     name: Dependency audit

@@ -6,6 +6,10 @@ use whatsapp_rust::protobuf::Message as _;
 use whatsapp_rust::wacore::proto_helpers::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
+use peetmail_whatsapp::device::PartKey;
+use peetmail_whatsapp::ids::ms;
+use peetmail_whatsapp::say::{Group, Incoming, Span};
+
 use super::parse::{self, bare, Content, Me, Said};
 use crate::chat::kept::{self, *};
 use crate::chat::model::{Chat, Message, Person};
@@ -19,37 +23,6 @@ const BATCH: usize = 300;
 /// The account's name in the store, from the user's own number.
 pub fn acct_of(pn: &str) -> String {
     format!("whatsapp:{}", pn.split('@').next().unwrap_or_default())
-}
-
-/// A message on its way in, from the phone's history, from somebody, or from here.
-#[derive(Debug, Clone, Default)]
-pub struct Incoming {
-    /// As WhatsApp addressed them.
-    pub chat: String,
-    pub sender: String,
-    pub from_me: bool,
-    pub id: String,
-    /// Seconds since 1970, which is all WhatsApp says.
-    pub at: i64,
-    /// What the sender calls themselves.
-    pub push_name: Option<String>,
-    pub message: wa::Message,
-    /// Ids that turned out to be a number: (lid, pn).
-    pub aliases: Vec<(String, String)>,
-    /// It disappears after so many seconds.
-    pub vanish: Option<u32>,
-    /// WhatsApp says an administrator of the group is behind this.
-    pub by_admin: bool,
-}
-
-/// What's known of a group.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Group {
-    pub id: String,
-    pub subject: Option<String>,
-    /// Everyone in it, me included; None when that isn't known.
-    pub people: Option<Vec<String>>,
-    pub vanish: Option<u32>,
 }
 
 /// A message as answering, reacting to, changing or downloading it needs it.
@@ -120,6 +93,7 @@ fn receive(c: &Connection, acct: &str, me: &Me, m: &Incoming) -> Result<Option<S
         Said::Nothing => return Ok(gone),
         Said::Content(content) => {
             if !shows || is_gone(c, acct, &chat, &m.id, m.at * 1000)? {
+                note_gone(c, acct, &chat, &m.id)?;
                 return Ok(gone);
             }
             list(c, acct, &chat, &address)?;
@@ -247,11 +221,6 @@ fn seconds(t: Option<u64>) -> i64 {
     t.and_then(|t| i64::try_from(t).ok()).unwrap_or(0)
 }
 
-/// A time from WhatsApp in milliseconds: some come in seconds.
-pub fn ms(t: i64) -> i64 {
-    if t > 100_000_000_000 { t } else { t.saturating_mul(1000) }
-}
-
 /// Whether a chat is muted, and when that ends by itself. "Always" comes as nothing, as less
 /// than nothing, or as further off than anyone will be around for.
 pub fn muting(muted: bool, until: Option<i64>) -> (bool, Option<i64>) {
@@ -339,26 +308,14 @@ fn settle(c: &Connection, acct: &str, chat: &str, new: bool, h: &wa::Conversatio
     Ok(())
 }
 
-/// How far something done on the phone goes. WhatsApp's times are whole seconds, so for the
-/// last one it names the messages.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Span {
-    /// Everything up to and with this, in milliseconds.
-    pub through: i64,
-    /// And these, from the second after.
-    pub with: Vec<String>,
-}
-
-impl Span {
-    /// The last of its messages that's here, or the time it goes to.
-    fn end(&self, c: &Connection, acct: &str, chat: &str) -> Result<i64> {
-        let mut end = self.through;
-        for id in &self.with {
-            let at: Option<i64> = c.query_row("SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat, id], |r| r.get(0)).optional()?;
-            end = end.max(at.unwrap_or(0));
-        }
-        Ok(end)
+/// The last of its messages that's here, or the time it goes to.
+fn end(span: &Span, c: &Connection, acct: &str, chat: &str) -> Result<i64> {
+    let mut end = span.through;
+    for id in &span.with {
+        let at: Option<i64> = c.query_row("SELECT at FROM messages WHERE acct = ?1 AND chat_id = ?2 AND id = ?3", [acct, chat, id], |r| r.get(0)).optional()?;
+        end = end.max(at.unwrap_or(0));
     }
+    Ok(end)
 }
 
 /// How far a chat was read on the phone.
@@ -366,9 +323,6 @@ pub enum Read {
     These(Vec<String>),
     Until(Span),
 }
-
-/// What tells one part of the history from another: chat, sender and id of its announcement.
-pub type PartKey = (String, String, String);
 
 impl Store {
     // ---------- accounts ----------
@@ -600,8 +554,8 @@ impl Store {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
             let through = match read {
-                Read::Until(span) => span.end(c, acct, &chat)?,
-                Read::These(ids) => Span { through: 0, with: ids.clone() }.end(c, acct, &chat)?,
+                Read::Until(span) => end(span, c, acct, &chat)?,
+                Read::These(ids) => end(&Span { through: 0, with: ids.clone() }, c, acct, &chat)?,
             };
             if through == 0 {
                 return Ok(None);
@@ -643,7 +597,7 @@ impl Store {
     pub fn wa_archived(&self, acct: &str, chat: &str, span: &Span) -> Result<String> {
         self.with(|c| {
             let chat = canon(c, acct, chat)?;
-            let until = span.end(c, acct, &chat)?;
+            let until = end(span, c, acct, &chat)?;
             c.execute("UPDATE chats SET done_at = ?3, wake_at = NULL, woke = 0 WHERE acct = ?1 AND id = ?2", params![acct, chat, until])?;
             Ok(chat)
         })
@@ -812,6 +766,7 @@ fn members(c: &Connection, acct: &str, me: &Me, chat: &str, people: &[String]) -
 mod tests {
     use super::super::SERVICE;
     use super::*;
+    use peetmail_whatsapp::built;
     use whatsapp_rust::protobuf::MessageField;
 
     const ME: &str = "61400000001@s.whatsapp.net";

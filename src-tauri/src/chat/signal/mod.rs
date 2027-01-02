@@ -75,7 +75,7 @@ pub fn offered() -> bool {
 
 /// Starts linking a phone: to the chat bridge, if there is one.
 pub fn link(app: &AppHandle) -> Result<i64> {
-    if bridge::on() { bridge::link(app) } else { link::link(app) }
+    if bridge::on() { bridge::link(app, Provider::Signal) } else { link::link(app) }
 }
 
 pub fn cancel(id: i64) {
