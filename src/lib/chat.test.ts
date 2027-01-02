@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, emptyDraft, isEmptyDraft, hitParts, latestFirst, pendingBubble, rows, toggleReaction, tone, type Chat, type ChatMessage, type Pending, type Person } from "./chat";
+import { dayLabel, filterChats, initials, matchPeople, mentionAt, mentionsIn, emptyDraft, isEmptyDraft, hitParts, latestFirst, pendingBubble, rows, toggleReaction, tone, type Chat, type ChatMessage, type Pending, type Person, olderCount } from "./chat";
 
 const at = (min: number) => new Date(Date.UTC(2026, 11, 1, 2, min)).toISOString();
 const msg = (id: string, min: number, extra: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -118,4 +118,12 @@ it("makes initials and filters by title, name or address", () => {
   expect(ids(filterChats(list, "laun"))).toEqual(["Launch"]);
   expect(ids(filterChats(list, "fabrikam"))).toEqual(["x"]);
   expect(filterChats(list, " ")).toHaveLength(2);
+});
+
+describe("olderCount", () => {
+  it("says how many there are, and leaves out what there's none of", () => {
+    expect(olderCount({ messages: 12345, pictures: 1 }, "en-AU")).toBe("12,345 messages and 1 picture");
+    expect(olderCount({ messages: 1, pictures: 0 }, "en-AU")).toBe("1 message");
+    expect(olderCount({ messages: 0, pictures: 20 }, "en-AU")).toBe("20 pictures");
+  });
 });

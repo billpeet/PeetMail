@@ -1,7 +1,7 @@
 // WhatsApp through the chat bridge (docs/CHAT-BRIDGE.md): through the real sync server, the real
 // bridge and its program for WhatsApp, with a stand-in for WhatsApp itself.
 import type { Page } from "@playwright/test";
-import { expect, snap } from "./fixtures";
+import { expect, openSettings, snap } from "./fixtures";
 import { it, input, live, removed, secondPc, turnOnSync, type WhatsApp } from "./chatBridge";
 import { bubble, chatRow, open, openWindow, type App } from "./chatWindow";
 import { FAMILY, ME, ROSA, startFakeWhatsApp, TOM } from "../harness/fake-whatsapp.ts";
@@ -254,6 +254,79 @@ it.describe("a PC that's linked to WhatsApp itself", () => {
       for (const x of [w, onB]) await expect(chatRow(x, ROSA)).toContainText("To both");
       await open(w, ROSA);
       await expect(bubble(w, "Only this PC has this")).toHaveCount(1);
+    } finally {
+      await second.close();
+    }
+  });
+
+  own("adds its older messages for the other PCs, whatever happens to the server meanwhile", async ({ inbox: a, app, fake, server, whatsapp: phone, direct, addBridge }, testInfo) => {
+    own.setTimeout(180_000);
+    await turnOnSync(a, server);
+    const w = await openWindow(app);
+    await linkItself(w, direct);
+    // What a phone doesn't send to a new device any more: a chat with one person, and a group.
+    const old = "61400000044@s.whatsapp.net";
+    const crew = "120363000000000055@g.us";
+    const day = (n: number) => Math.floor(Date.now() / 1000) - n * 86_400;
+    const many = Array.from({ length: 700 }, (_, i) => ({ chat: old, id: `O${i + 1}`, at: day(400) + i, fromMe: i % 2 === 1, text: `Ancient ${i + 1}` }));
+    await direct.happen({ type: "messages", messages: [...many, { chat: crew, id: "C1", from: TOM, pushName: "Tommy", at: day(300), text: "The old boat", image: [640, 480] }, { chat: ROSA, id: "R0", at: day(390), text: "Long ago" }] });
+    await open(w, crew);
+    await expect(bubble(w, "The old boat").locator("img")).toHaveAttribute("src", /^data:image\/png/);
+    await expect(chatRow(w, crew)).toContainText("Group 5");
+
+    await addBridge(a);
+    await a.keyboard.press("Escape");
+    await use(w);
+    await expect(w.getByTestId("chat-link-shared")).toBeVisible();
+    await scan(w, phone);
+    await expect(w.getByTestId("chat-account-bridged")).toHaveText("via chat bridge", { timeout: 20_000 });
+    // Only what the bridge didn't get from the phone.
+    await expect(w.getByTestId("chat-add-older")).toBeVisible({ timeout: 20_000 });
+    await w.getByTestId("chat-add-older").click();
+    await expect(w.getByTestId("chat-ask-older")).toContainText("702 messages and 1 picture");
+    await snap(w, testInfo, "bridge-older-ask");
+    await openSettings(a, "bridge");
+    const row = a.getByTestId("bridge-older");
+    await expect(row).toHaveAttribute("data-state", "offered");
+    await snap(a, testInfo, "bridge-older-offered");
+    await w.getByTestId("chat-ask-older-yes").click();
+    await expect(row).toHaveAttribute("data-state", "adding");
+    await server.restart();
+    await expect(row).toHaveAttribute("data-state", "done", { timeout: 60_000 });
+    await snap(a, testInfo, "bridge-older-done");
+    await expect(w.getByTestId("chat-add-older")).toHaveCount(0);
+
+    // WhatsApp has none of those files any more.
+    phone.fail = /download/;
+    const second = await secondPc(fake, server);
+    try {
+      const onB = await openWindow(second as unknown as App);
+      await live(onB);
+      await expect(chatRow(onB, ROSA)).toContainText("Rosa Diaz");
+      await expect(chatRow(onB, ROSA)).not.toContainText("Long ago");
+      // They were all seen long ago.
+      await expect(chatRow(onB, old)).toHaveCount(0);
+      await onB.keyboard.press("g");
+      await onB.keyboard.press("e");
+      await expect(chatRow(onB, old)).toContainText("Ancient 700", { timeout: 20_000 });
+      await expect(chatRow(onB, old)).toHaveAttribute("data-unread", "false");
+      await expect(chatRow(onB, crew)).toContainText("Group 5");
+      await open(onB, crew);
+      await expect(bubble(onB, "The old boat")).toContainText("Tommy");
+      await expect(bubble(onB, "The old boat").locator("img")).toHaveAttribute("src", /^data:image\/png/);
+      await open(onB, old);
+      await expect(bubble(onB, "Ancient 700")).toHaveCount(1);
+      await expect(bubble(onB, "Ancient 699")).toHaveCount(1);
+      // It has them all now, so there's nothing for this one to add.
+      await expect(onB.getByTestId("chat-add-older")).toHaveCount(0);
+
+      // One that's taken back goes from the server as well.
+      const before = removed(server);
+      await phone.receive(old, "", { revoke: "O699" });
+      await expect(bubble(onB, "Ancient 699")).toHaveCount(0);
+      await expect.poll(() => removed(server), { timeout: 20_000 }).toBe(before + 1);
+      const there = server.databaseBytes().toString("latin1") + server.log();
+      for (const secret of ["Ancient", "The old boat", "Group 5", old.split("@")[0]]) expect(there, secret).not.toContain(secret);
     } finally {
       await second.close();
     }

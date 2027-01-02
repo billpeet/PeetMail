@@ -36,13 +36,13 @@ pub struct Original {
 }
 
 /// The id somebody goes by here, whichever way WhatsApp addresses them.
-fn canon(c: &Connection, acct: &str, id: &str) -> Result<String> {
+pub(super) fn canon(c: &Connection, acct: &str, id: &str) -> Result<String> {
     let id = bare(id).unwrap_or_else(|| id.to_string());
     if id.ends_with("@lid") { kept::canon(c, acct, &id) } else { Ok(id) }
 }
 
 /// A hidden id turned out to be a number.
-fn learn(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()> {
+pub(super) fn learn(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()> {
     let (Some(lid), Some(pn)) = (bare(lid), bare(pn)) else { return Ok(()) };
     if !lid.ends_with("@lid") || !pn.ends_with("@s.whatsapp.net") {
         return Ok(());
@@ -50,7 +50,7 @@ fn learn(c: &Connection, acct: &str, lid: &str, pn: &str) -> Result<()> {
     same_person(c, acct, &lid, &pn)
 }
 
-fn call(c: &Connection, acct: &str, who: &Called) -> Result<()> {
+pub(super) fn call(c: &Connection, acct: &str, who: &Called) -> Result<()> {
     let Some(id) = bare(&who.id) else { return Ok(()) };
     kept::call(c, acct, &Called { id, ..who.clone() })
 }
@@ -229,7 +229,7 @@ pub fn muting(muted: bool, until: Option<i64>) -> (bool, Option<i64>) {
 }
 
 /// One message out of the phone's history.
-fn past(c: &Connection, acct: &str, me: &Me, chat: &str, address: &str, w: &wa::WebMessageInfo) -> Result<()> {
+pub(super) fn past(c: &Connection, acct: &str, me: &Me, chat: &str, address: &str, w: &wa::WebMessageInfo) -> Result<()> {
     let Some(key) = w.key.as_option() else { return Ok(()) };
     let (Some(id), at) = (key.id.clone(), seconds(w.message_timestamp)) else { return Ok(()) };
     if at == 0 {
@@ -751,7 +751,7 @@ impl Store {
 
 }
 
-fn members(c: &Connection, acct: &str, me: &Me, chat: &str, people: &[String]) -> Result<()> {
+pub(super) fn members(c: &Connection, acct: &str, me: &Me, chat: &str, people: &[String]) -> Result<()> {
     let mut all = Vec::new();
     for p in people {
         let id = canon(c, acct, p)?;

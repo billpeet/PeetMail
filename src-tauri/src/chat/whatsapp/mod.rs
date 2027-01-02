@@ -11,6 +11,7 @@ use peetmail_whatsapp::built;
 
 mod db;
 pub(super) mod link;
+pub(super) mod older;
 pub(super) mod parse;
 mod wire;
 

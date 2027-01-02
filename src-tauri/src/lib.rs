@@ -828,6 +828,8 @@ pub fn run() {
             chat::bridge::chat_bridge_replace,
             #[cfg(desktop)]
             chat::bridge::chat_bridge_use,
+            chat::bridge::chat_bridge_older,
+            chat::bridge::chat_bridge_older_do,
             #[cfg(desktop)]
             chat::chat_link,
             #[cfg(desktop)]

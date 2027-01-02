@@ -2,7 +2,7 @@
 
 WhatsApp allows four linked devices and Signal five. Each PeetMail install takes one of each, and both halves of a dual-boot PC count. A **bridge** is a small service on your own server that is the linked device for all of them. It passes messages to your PCs through the sync server, which can't read them.
 
-Built so far: a bridge for Signal and WhatsApp, PCs that use it, and changing over to it. Uploading older WhatsApp history is still to come. It has run on futura with the real Signal since 2 January 2027. How chat works otherwise: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md). For people using it: [user/chat-bridge.md](user/chat-bridge.md).
+Built so far: a bridge for Signal and WhatsApp, PCs that use it, and changing over to it. A PC can add older WhatsApp messages for the others. It has run on futura with the real Signal since 2 January 2027. How chat works otherwise: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md). For people using it: [user/chat-bridge.md](user/chat-bridge.md).
 
 ## Decisions
 
@@ -307,14 +307,16 @@ Unlinking a PC by hand and keeping its messages does the same, without those che
 
 ### Older WhatsApp history
 
-WhatsApp's phone sends only recent months when a device is linked, so a PC that's been linked for long knows more than the bridge. When **Use your chat bridge** finds messages older than the bridge's oldest, it offers to **add them for your other PCs**. Do that on the PC with the most history. It's possible on more than one, as messages with the same name become one.
+WhatsApp's phone sends only recent months when a device is linked, so a PC that's been linked for long knows more than the bridge. Once it uses the bridge, the chat window offers to **add this PC's older messages** for the others. So does **Settings → Chat bridge**, also for a few. It's best done on the PC with the most history. Another one then only has to add what that didn't have. (`bridge/engine/older.rs`, `whatsapp/older.rs`.)
 
-- The PC reads the bridge's log to the end first. So what was deleted since isn't brought back.
-- It writes a log of its own: the raw messages it kept (`chat.db` has those for WhatsApp) and the pictures it still has. They're encrypted to the log key like the bridge's, and signed with the command key. When it's finished, it notes in the chat keys where the log ends. PCs read no log from a PC before that, and nothing after its end, so a lost PC can't make up history.
-- PCs read such a log beside the bridge's. Nothing in it is announced or marks a chat as unread.
-- An upload that was cut off goes on where it stopped.
+- **What's missing** is whatever is in no log this PC has read (`bridge_records`). So nothing has to be compared with the bridge, and an upload that was cut off goes on by itself. The PC reads every log to its end first: then it knows what was deleted since. Messages of the last hour don't count, as they may still be on their way through the log. And it only looks once the phone's history has been quiet for ten minutes, so it doesn't offer what the bridge is still getting.
+- **It writes a log of its own,** signed with the command key. First who is who (`people`), then a `past` event for each message, with its reactions, as the phone would have had it. Then the pictures it still has, also of messages that the bridge has without one. Last the groups.
+- **Nobody reads it before it's finished.** The PC notes in the chat keys where it ends (`close`). Nothing after that is believed, so a lost PC can't make up history. **Stop** finishes it where it is. So do new chat keys: the rest goes in another log, with those.
+- **What was sent is saved first,** as the bridge does it. A record can only be removed once the server is known to have it: a message that's deleted here in the meantime is removed right after. If the server was put back to an older copy, the PC starts anew with another log.
+- **Other PCs** read such a log beside the bridge's, so nothing that's new waits for it. It goes straight into `chat.db`. Nothing in it is announced, marks a chat as unread, or brings one back from Done. And names and addresses that are known already stay, as those are newer. What was deleted there stays away, and is removed from the server.
+- **Not in it:** messages deleted for everyone, what happened in groups (who came and left), and files other than pictures. Those still come from WhatsApp, if it has them.
 
-The bridge never sees any of this.
+The bridge never sees any of this, and the sync server needed nothing new for it.
 
 **Stop using the bridge** goes the other way: link the PC again, and its chats carry on.
 
@@ -328,12 +330,10 @@ Each ships on its own and leaves `pnpm verify` green.
 | 2 (done) | Sync server: tables, calls, `BRIDGE_PORT` |
 | 3 (done) | The bridge with Signal, and the app reading from it: pairing, linking, messages, sending, pictures and files, removal. Its Docker image. Help pages and a changelog line |
 | 4 (done) | Changing over an account that's already linked, and replacing the chat keys. Then **a few weeks of real use** before going on |
-| 5a (built) | WhatsApp: linking, messages, pictures, files and changing over |
-| 5b | Uploading older WhatsApp history |
+| 5a (done) | WhatsApp: linking, messages, pictures, files and changing over |
+| 5b (built) | A PC adds its older WhatsApp messages for the others |
 | 6 | Done, snooze and mute the same on every PC |
 | Later | Chat on Android |
-
-**Stage 5b** can come after PCs have changed over: they keep the messages they have, as WhatsApp sent them, and upload them later.
 
 **Stage 6** isn't for the log, which only the bridge writes. One synced setting per chat fits, last change wins, if the limit of 10,000 settings is kept in mind.
 
@@ -353,6 +353,7 @@ Each ships on its own and leaves `pnpm verify` green.
   - changing over keeps what was there, and waits until nothing can get lost
   - after losing a PC: other keys, also when the bridge is off at first, and a PC that joins later reads everything
 - **E2E for WhatsApp** (`tests/e2e/chat-bridge-whatsapp.spec.ts`): the same, with the real program and a stand-in for WhatsApp behind it. And being restricted, over a restart. And a phone that had no place left.
+- **Older messages** (the same file): a PC with 700 from before adds them, the server restarts while it does, and a PC that joins later has them all, read and under Done, with a picture WhatsApp no longer has. One that's taken back then goes from that log as well.
 - **The program for WhatsApp's file:** nothing in it can be read without the key, and not with another.
 - **Canary:** no message text, name, number or chat id in the server's database, WAL or log, nor in the bridge's folder or log.
 

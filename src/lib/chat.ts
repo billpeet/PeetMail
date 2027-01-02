@@ -101,7 +101,30 @@ export const bridgeApi = {
   /** Has an account this PC is linked to itself go on through the bridge. False: that has to be
    * linked to the phone first. */
   use: (accountId: AccountId) => invoke<boolean>("chat_bridge_use", { accountId }),
+  /** What this PC could add for the others, or is adding. `chat-bridge-older` says when it changes. */
+  older: () => invoke<Older[]>("chat_bridge_older"),
+  /** "stop" keeps what's been added so far. */
+  olderDo: (accountId: AccountId, what: "add" | "stop" | "decline") => invoke<void>("chat_bridge_older_do", { accountId, what }),
 };
+/** Messages of an account that this PC has from before the bridge was linked, and that aren't on the
+ * sync server for the others. `done`: it added what it had, and there can be more since. */
+export type Older = {
+  accountId: AccountId;
+  name: string;
+  messages: number;
+  pictures: number;
+  state: "offered" | "declined" | "adding" | "done";
+  sent: number;
+  total: number;
+  trouble: string | null;
+};
+/** "12,345 messages and 1 picture" */
+export function olderCount(o: Pick<Older, "messages" | "pictures">, locale?: string): string {
+  const n = (count: number, what: string) => count && `${count.toLocaleString(locale)} ${what}${count === 1 ? "" : "s"}`;
+  return [n(o.messages, "message"), n(o.pictures, "picture")].filter(Boolean).join(" and ");
+}
+/** Fewer than this aren't worth asking about in the chat window. Settings has them all the same. */
+export const WORTH_ADDING = 20;
 /** What there is to say of a bridge that's there. */
 export function bridgeLine(b: ChatBridge, locale?: string): string {
   const started = b.startedAt && `started ${new Date(b.startedAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}`;

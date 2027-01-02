@@ -5,6 +5,8 @@
 //! wrong that another connection may put right, it ends and starts over: everything that has to
 //! last is in `chat.db`, and hearing something twice is harmless.
 
+pub(super) mod older;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -199,7 +201,7 @@ async fn session(app: &AppHandle) -> Ended {
         show(app, Shown { state: Phase::Connecting, ..Shown::default() });
     }
     let wrap = Key::from_bytes(joined.key.chat_keys());
-    let engine = Arc::new(Engine { app: app.clone(), joined, wrap, inner: Mutex::new(Inner { linking: CARRIED.lock().unwrap_or_else(|e| e.into_inner()).take(), ..Inner::default() }), waiting: Mutex::default(), read: Notify::new(), hand_over: Notify::new(), reading: Turn::default(), uploading: Turn::default(), began: Instant::now() });
+    let engine = Arc::new(Engine { app: app.clone(), joined, wrap, inner: Mutex::new(Inner { linking: CARRIED.lock().unwrap_or_else(|e| e.into_inner()).take(), ..Inner::default() }), waiting: Mutex::default(), read: Notify::new(), hand_over: Notify::new(), reading: Turn::default(), uploading: Turn::default(), older: Notify::new(), reading_older: Turn::default(), began: Instant::now() });
     let (tell, heard) = mpsc::unbounded_channel();
     *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine.clone());
     tokio::select! {
@@ -208,6 +210,7 @@ async fn session(app: &AppHandle) -> Ended {
         e = engine.keep_reading() => Ended::Dropped(e),
         e = engine.keep_tidy() => Ended::Dropped(e),
         () = engine.keep_handing_over() => unreachable!("it goes on for ever"),
+        () = engine.keep_older() => unreachable!("it goes on for ever"),
     }
 }
 
@@ -259,6 +262,10 @@ struct Inner {
     stuck: HashSet<String>,
     /// Logs closed at this mark.
     closed: HashMap<String, Mark>,
+    /// It's known what this PC has that the others don't.
+    counted: bool,
+    /// Why older messages aren't getting on.
+    older_trouble: Option<String>,
 }
 
 type Answer = std::result::Result<Value, String>;
@@ -282,6 +289,9 @@ pub struct Engine {
     hand_over: Notify,
     reading: Turn<()>,
     uploading: Turn<()>,
+    /// There may be something to do about older messages (older.rs).
+    older: Notify,
+    reading_older: Turn<()>,
     began: Instant,
 }
 
@@ -416,7 +426,9 @@ impl Engine {
             live::set_status(&self.app, service::id(&a), live::Phase::Problem, Some(REMOVED.into()));
         }
         accounts_changed(&self.app);
-        state.chats.forget_bridge()
+        state.chats.forget_bridge()?;
+        older::show(&self.app, vec![]);
+        Ok(())
     }
 
     // ---------- the conversation ----------
@@ -429,6 +441,8 @@ impl Engine {
                 LiveEvent::Bridges => return Ended::Again,
                 LiveEvent::Keys { .. } => self.look().await.map(|_| {
                     self.tell();
+                    // Another PC may have finished a log.
+                    self.older.notify_one();
                     self.hand_over.notify_one();
                 }),
                 LiveEvent::Log { .. } => {
@@ -883,6 +897,7 @@ impl Engine {
         self.finish_linking()?;
         self.move_on()?;
         self.tell();
+        self.older.notify_one();
         Ok(())
     }
 
@@ -930,7 +945,7 @@ impl Engine {
         if self.inner().stuck.contains(log.as_str()) {
             return Ok(());
         }
-        let mut r = Reader { log: log.clone(), at: Mark::default(), held: vec![], from: 0, asked: false };
+        let mut r = Reader { log: log.clone(), at: Mark::default(), held: vec![], from: 0, asked: false, written: 0 };
         match state.chats.log_place(log)? {
             // The first record wasn't readable: it says so again further on, if the server lost it.
             None => {}
@@ -986,6 +1001,28 @@ impl Engine {
 
     /// Deals with one entry. False when the log can't be read any further.
     async fn entry(&self, r: &mut Reader, entry: &Entry, bridge: &str) -> Result<bool> {
+        match self.open(r, entry).await? {
+            Opened::Not { stop } => return Ok(!stop),
+            Opened::Removed(after) => {
+                if r.held.is_empty() {
+                    self.state().chats.log_read(&r.log, &after, &[])?;
+                }
+                r.at = after;
+            }
+            Opened::Lost(after) => r.at = after,
+            Opened::Event(event, file, after) => {
+                if !self.take(r, entry.seq, event, file, after, bridge).await? {
+                    return Ok(false);
+                }
+                r.at = after;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Checks and decrypts one entry.
+    async fn open(&self, r: &mut Reader, entry: &Entry) -> Result<Opened> {
+        let stop = |stop| Ok(Opened::Not { stop });
         // Another bridge was paired, and nobody has closed this log yet. Its container has been signed
         // out, so what's there is all there is: it's read to the end, and closed there.
         let read = |k: &mut Known| match k.keys.read(&r.log, &r.at, entry) {
@@ -1001,49 +1038,38 @@ impl Engine {
         }
         let (read, after) = match got {
             Ok(got) => got,
-            Err(Error::Gap { .. }) => return Ok(true),
-            Err(Error::PastEnd | Error::NotClosed) => return Ok(false),
+            Err(Error::Gap { .. }) => return stop(false),
+            Err(Error::PastEnd | Error::NotClosed) => return stop(true),
             Err(e) if entry.removed && e != Error::Newer => match self.with(|k| k.keys.skip_removed(&r.at, entry))? {
                 Ok(after) => {
                     odd("a removed record nobody can vouch for", &e);
                     (Read::Removed, after)
                 }
-                Err(Error::Gap { .. }) => return Ok(true),
-                Err(e) => return self.stuck(&r.log, &e),
+                Err(Error::Gap { .. }) => return stop(false),
+                Err(e) => return self.stuck(&r.log, &e).and_then(|()| stop(true)),
             },
-            Err(e) => return self.stuck(&r.log, &e),
+            Err(e) => return self.stuck(&r.log, &e).and_then(|()| stop(true)),
         };
-        let state = self.state();
-        match read {
-            Read::Removed => {
-                if r.held.is_empty() {
-                    state.chats.log_read(&r.log, &after, &[])?;
-                }
-            }
-            Read::Record(rec) => {
-                let (event, file) = match rec.event {
-                    Event::Big(file) => match self.fetch(&file).await? {
-                        Some(data) => match serde_json::from_slice::<Event>(&data) {
-                            Ok(event) => (Some(event), Some(file.id)),
-                            Err(_) => return self.stuck(&r.log, &Error::Newer),
-                        },
-                        // Lost with an older copy of the server, or removed a moment ago.
-                        None => (None, None),
-                    },
-                    event => (Some(event), None),
-                };
-                if let Some(event) = event
-                    && !self.take(r, entry.seq, event, file, after, bridge).await?
-                {
-                    return Ok(false);
-                }
-            }
+        if let Read::Record(rec) = &read {
+            r.written = rec.at;
         }
-        r.at = after;
-        Ok(true)
+        Ok(match read {
+            Read::Removed => Opened::Removed(after),
+            Read::Record(rec) => match rec.event {
+                Event::Big(file) => match self.fetch(&file).await? {
+                    Some(data) => match serde_json::from_slice::<Event>(&data) {
+                        Ok(event) => Opened::Event(event, Some(file.id), after),
+                        Err(_) => return self.stuck(&r.log, &Error::Newer).and_then(|()| stop(true)),
+                    },
+                    // Lost with an older copy of the server, or removed a moment ago.
+                    None => Opened::Lost(after),
+                },
+                event => Opened::Event(event, None, after),
+            },
+        })
     }
 
-    fn stuck(&self, log: &LogId, e: &Error) -> Result<bool> {
+    fn stuck(&self, log: &LogId, e: &Error) -> Result<()> {
         odd("a log can't be read on", e);
         if *e == Error::Newer {
             self.with(|k| k.trouble = Some(NEWER))?;
@@ -1051,7 +1077,7 @@ impl Engine {
             self.inner().stuck.insert(log.as_str().into());
         }
         self.tell();
-        Ok(false)
+        Ok(())
     }
 
     /// Passes an event on to where it belongs. False to leave the log alone.
@@ -1091,12 +1117,16 @@ impl Engine {
                     if !self.account(&r.log, &v, bridge)? {
                         return Ok(false);
                     }
+                    state.chats.log_history(&r.log, r.written)?;
                     state.chats.log_read(&r.log, &after, &[])?;
                     return Ok(true);
                 }
                 let which = state.chats.log_place(&r.log)?.and_then(|p| p.acct).map_or(Provider::Signal, |a| service::of(&a));
                 r.held.push((Noted { seq, about: service::about(which, &v), file }, v));
                 let Some((noted, v)) = together(&mut r.held) else { return Ok(true) };
+                if v["type"] == "past" {
+                    state.chats.log_history(&r.log, r.written)?;
+                }
                 return self.pass_on(&r.log, &noted, v, after).await;
             }
         }
@@ -1237,6 +1267,16 @@ impl Engine {
     }
 }
 
+/// What an entry turned out to be.
+enum Opened {
+    Event(Event, Option<String>, Mark),
+    Removed(Mark),
+    /// There's nothing left of it.
+    Lost(Mark),
+    /// It can't be read: nor what follows, with `stop`.
+    Not { stop: bool },
+}
+
 /// One log being read.
 struct Reader {
     log: LogId,
@@ -1246,6 +1286,8 @@ struct Reader {
     /// How far the server's copy has been looked at.
     from: u64,
     asked: bool,
+    /// When the record it's at was written.
+    written: i64,
 }
 
 fn part(v: &Value) -> bool {
@@ -1300,7 +1342,7 @@ pub async fn carry_out(acct: &str, op: &str, mut what: Value) -> Answer {
         for image in images {
             let Value::String(data) = image["data"].take() else { continue };
             let data = STANDARD.decode(data).map_err(|_| "other".to_string())?;
-            let file = engine.put(&data).await.map_err(failed)?;
+            let file = engine.put(&data, None).await.map_err(failed)?;
             image["file"] = serde_json::to_value(file).map_err(|_| "other".to_string())?;
             if let Some(o) = image.as_object_mut() {
                 o.remove("data");
@@ -1319,13 +1361,14 @@ pub async fn carry_out(acct: &str, op: &str, mut what: Value) -> Answer {
 }
 
 impl Engine {
-    async fn put(&self, data: &[u8]) -> Result<StoredFile> {
+    /// `log`: one of this PC's, that it stays with.
+    async fn put(&self, data: &[u8], log: Option<&LogId>) -> Result<StoredFile> {
         let state = self.state();
         let api = self.joined.client(&state.http);
         let file = StoredFile::new(data.len() as u64);
         for (n, piece) in data.chunks(PIECE as usize).enumerate() {
             let sealed = file.seal(n as u64, piece).map_err(|e| other(&e.to_string()))?;
-            api.put_piece(&file.id, n as u64, sealed).await?;
+            api.put_piece(&file.id, n as u64, sealed, log.map(LogId::as_str)).await?;
         }
         Ok(file)
     }
@@ -1420,7 +1463,10 @@ pub async fn take_over(id: AccountId) -> Result<bool> {
     accounts_changed(&engine.app);
     // There may have been another connection since.
     if let Some(engine) = now() {
-        engine.inner().caught_up = false;
+        {
+            let mut inner = engine.inner();
+            (inner.caught_up, inner.counted) = (false, false);
+        }
         engine.tell();
         engine.read.notify_one();
     }
@@ -1610,6 +1656,7 @@ pub async fn remove(state: &AppState) -> Result<Option<String>> {
     }
     // What had been written by then, this PC still gets.
     engine.read_logs().await?;
+    engine.read_older().await?;
     engine.joined.client(&state.http).remove_bridge(&engine.with(|k| k.id.clone())?).await?;
     engine.gone()?;
     engine.inner().known = None;

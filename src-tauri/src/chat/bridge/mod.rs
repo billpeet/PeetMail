@@ -15,6 +15,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use engine::link;
+pub use engine::older::Older;
 pub use engine::{connect, of, on, picture, refresh, settling, start, wake};
 pub use line::end;
 
@@ -134,6 +135,18 @@ pub async fn chat_bridge_use(account_id: AccountId) -> Result<bool> {
         return Err(crate::error::AppError::Other("Teams doesn't need the chat bridge.".into()));
     }
     engine::take_over(account_id).await
+}
+
+/// What this PC could add for the others, or is adding.
+#[tauri::command]
+pub async fn chat_bridge_older() -> Result<Vec<Older>> {
+    Ok(engine::older::shown())
+}
+
+/// `what`: "add" it, "stop" with what's been added so far, or "decline".
+#[tauri::command]
+pub async fn chat_bridge_older_do(account_id: AccountId, what: String) -> Result<()> {
+    engine::older::act(account_id, &what).await
 }
 
 /// Gives up linking a phone.

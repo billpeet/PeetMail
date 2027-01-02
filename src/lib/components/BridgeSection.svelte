@@ -1,14 +1,16 @@
 <script lang="ts">
   // Settings → Chat bridge (docs/user/chat-bridge.md): adding the one linked device that all
-  // the user's PCs share, how it is, pairing it again, and removing it.
+  // the user's PCs share, how it is, pairing it again, and removing it. And adding the messages
+  // only this PC has from before it.
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
-  import { bridgeApi, bridgeLine, type ChatBridge } from "#lib/chat.js";
+  import { bridgeApi, bridgeLine, olderCount, type ChatBridge, type Older } from "#lib/chat.js";
   import { mail } from "#lib/mail.svelte.js";
   import SettingRow from "./SettingRow.svelte";
   import SettingsCard from "./SettingsCard.svelte";
 
   let bridge = $state.raw<ChatBridge | null>(null);
+  let older = $state.raw<Older[] | null>(null);
   let busy = $state(false);
   let error = $state<string | null>(null);
   let copied = $state(false);
@@ -18,8 +20,10 @@
 
   onMount(() => {
     const off = listen<ChatBridge>("chat-bridge", (e) => (bridge = e.payload));
+    const offOlder = listen<Older[]>("chat-bridge-older", (e) => (older = e.payload));
     bridgeApi.status().then((b) => (bridge ??= b), (e) => (error = String(e)));
-    return () => void off.then((f) => f());
+    bridgeApi.older().then((o) => (older ??= o), () => {});
+    return () => [off, offOlder].forEach((o) => void o.then((f) => f()));
   });
 
   async function act(what: () => Promise<unknown>) {
@@ -40,6 +44,13 @@
     await navigator.clipboard.writeText(bridge?.code ?? "");
     copied = true;
     setTimeout(() => (copied = false), 2000);
+  }
+
+  const lacking = (o: Older) => o.messages + o.pictures > 0;
+  function olderHint(o: Older): string {
+    if (o.state === "adding") return o.trouble ?? "Your other PCs get them once they're all there. You can go on using PeetMail. If you close it, it goes on the next time.";
+    if (!lacking(o)) return "This PC has added what it had. Your other PCs get them by themselves.";
+    return `This PC has ${olderCount(o)} that your other PCs don't, from before your bridge was linked. Add them on the PC that's had WhatsApp the longest. They're encrypted before they go to your sync server.`;
   }
 
   const button = "rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:text-ink-100 disabled:opacity-50";
@@ -116,6 +127,24 @@
           </SettingRow>
         {/if}
       </SettingsCard>
+      {#if older?.length}
+        <SettingsCard title="Older WhatsApp messages">
+          {#each older as o (o.accountId)}
+            <div data-testid="bridge-older" data-state={o.state}>
+              <SettingRow label={o.name} hint={olderHint(o)}>
+                {#if o.state === "adding"}
+                  <span class="flex items-center gap-3">
+                    <span data-testid="bridge-older-progress" class="text-sm text-ink-300 tabular-nums">{Math.min(o.sent, o.total).toLocaleString()} of {o.total.toLocaleString()}</span>
+                    <button data-testid="bridge-older-stop" class={button} disabled={busy} title="Your other PCs get what's been added so far" onclick={() => act(() => bridgeApi.olderDo(o.accountId, "stop"))}>Stop</button>
+                  </span>
+                {:else if lacking(o)}
+                  <button data-testid="bridge-older-add" class={primary} disabled={busy} onclick={() => act(() => bridgeApi.olderDo(o.accountId, "add"))}>Add them</button>
+                {/if}
+              </SettingRow>
+            </div>
+          {/each}
+        </SettingsCard>
+      {/if}
       <SettingsCard>
         <SettingRow label="Pair it again" hint="When it has lost its storage, runs somewhere else, or someone may have broken into it. You link your phone again after that. Your PCs keep their messages.">
           {#if asking === "pair"}
