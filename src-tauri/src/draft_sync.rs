@@ -552,7 +552,7 @@ pub async fn pull(state: &AppState, account_id: i64) -> Result<bool> {
         let applied = state.db.with(|conn| {
             let tx = conn.transaction()?;
             let c = &tx;
-            let applied = drafts::apply_remote(c, account_id, rid, version, &pulled.meta, &doc)?;
+            let applied = drafts::apply_remote(c, account_id, local.map(|l| l.id), rid, version, &pulled.meta, &doc)?;
             if let Some(id) = applied.filter(|_| corrected) {
                 drafts::set_dirty(c, id)?;
                 crate::outbox::enqueue_push_draft(c, account_id, id)?;

@@ -252,7 +252,8 @@ pub fn list(conn: &Connection) -> Result<Vec<SavedDraft>> {
     Ok(out)
 }
 
-/// Removes a draft. `keep_files`: its attachments now belong to something else (a send).
+/// Removes a draft, and its files if nothing else has them: the composer can have saved it again
+/// as another one. `keep_files`: its attachments now belong to something else (a send).
 /// Returns its account and server id, if it had a server copy (to delete there too).
 pub fn delete(conn: &Connection, id: i64, keep_files: bool) -> Result<Option<(i64, String)>> {
     let row: Option<(i64, Option<String>, String)> = conn
@@ -261,9 +262,21 @@ pub fn delete(conn: &Connection, id: i64, keep_files: bool) -> Result<Option<(i6
     let Some((account_id, remote_id, data)) = row else { return Ok(None) };
     if !keep_files {
         let doc: DraftDoc = serde_json::from_str(&data).unwrap_or_default();
-        draft_files::remove(conn, &doc.attachments.iter().map(|f| f.id).collect::<Vec<_>>())?;
+        draft_files::purge_these(conn, &doc.attachments.iter().map(|f| f.id).collect::<Vec<_>>())?;
     }
     Ok(remote_id.map(|r| (account_id, r)))
+}
+
+/// Brings back a draft that was discarded, under the number it had (those are never used again).
+/// `seq`: what it was then, so that it's later now whatever else has gone. `remote`: its copy on
+/// the server, if that's still there: id and version.
+#[cfg(desktop)]
+pub fn put_back(conn: &Connection, id: i64, account_id: i64, seq: i64, doc: &DraftDoc, remote: Option<(&str, Option<&str>)>, meta: &RemoteMeta) -> Result<()> {
+    conn.execute(
+        &format!("INSERT INTO drafts (id, account_id, data, seq, remote_id, remote_version, remote_meta, dirty) VALUES (?1, ?2, ?3, MAX({NEXT_SEQ}, ?7 + 1), ?4, ?5, ?6, 1)"),
+        params![id, account_id, serde_json::to_string(doc)?, remote.map(|r| r.0), remote.and_then(|r| r.1), serde_json::to_string(meta)?, seq],
+    )?;
+    Ok(())
 }
 
 /// A push of `row` landed: the server's copy is `remote_id` at `version` (None: it has
@@ -327,8 +340,9 @@ pub fn set_hidden(conn: &Connection, id: i64, hidden: bool) -> Result<()> {
 /// The server's version of a draft, pulled: replaces what's here, or adds it if it's new.
 /// Checked again here, in the same write: a draft changed here (or being sent) since the
 /// pull looked keeps its local version (the later save), and None is returned. Files the new
-/// version no longer has stay until the next start, as in `delete_if_unchanged`.
-pub fn apply_remote(conn: &Connection, account_id: i64, remote_id: &str, version: &str, meta: &RemoteMeta, doc: &DraftDoc) -> Result<Option<i64>> {
+/// version no longer has stay until the next start, as in `delete_if_unchanged`. `was`: the draft
+/// it was when the pull looked. Without that one it was discarded or sent since, and isn't new.
+pub fn apply_remote(conn: &Connection, account_id: i64, was: Option<i64>, remote_id: &str, version: &str, meta: &RemoteMeta, doc: &DraftDoc) -> Result<Option<i64>> {
     let data = serde_json::to_string(doc)?;
     let meta = serde_json::to_string(meta)?;
     let existing: Option<(i64, bool, bool)> = conn
@@ -350,6 +364,7 @@ pub fn apply_remote(conn: &Connection, account_id: i64, remote_id: &str, version
             )?;
             Ok(Some(id))
         }
+        None if was.is_some() => Ok(None),
         None => Ok(Some(conn.query_row(
             &format!(
                 "INSERT INTO drafts (account_id, data, seq, remote_id, remote_version, remote_meta, dirty)
@@ -471,7 +486,7 @@ mod tests {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             let b = db::upsert_account(c, "microsoft", "b@y.com", None, b"t")?.id;
             let theirs = DraftDoc { imported: true, conversation_id: Some("c1".into()), ..doc("from Outlook") };
-            let id = apply_remote(c, a, "R1", "v1", &RemoteMeta::default(), &theirs)?.unwrap();
+            let id = apply_remote(c, a, None, "R1", "v1", &RemoteMeta::default(), &theirs)?.unwrap();
             save(c, Some(id), a, &doc("edited after Undo"))?;
             let now = get(c, id)?.unwrap().doc;
             assert_eq!((now.imported, now.conversation_id.as_deref(), now.subject.as_str()), (true, Some("c1"), "edited after Undo"));
@@ -522,13 +537,13 @@ mod tests {
         db.with(|c| {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             let meta = RemoteMeta::default();
-            let id = apply_remote(c, a, "R1", "v1", &meta, &DraftDoc { imported: true, ..doc("from Outlook") })?.unwrap();
+            let id = apply_remote(c, a, None, "R1", "v1", &meta, &DraftDoc { imported: true, ..doc("from Outlook") })?.unwrap();
             detach(c, id, "R2")?;
             assert_eq!(get(c, id)?.unwrap().remote_id.as_deref(), Some("R1"), "another one's");
             detach(c, id, "R1")?;
             let row = get(c, id)?.unwrap();
             assert_eq!((row.remote_id, row.dirty), (None, true));
-            assert_ne!(apply_remote(c, a, "R1", "v2", &meta, &doc("edited in Outlook"))?, Some(id));
+            assert_ne!(apply_remote(c, a, None, "R1", "v2", &meta, &doc("edited in Outlook"))?, Some(id));
             assert_eq!(list(c)?.len(), 2);
             Ok(())
         })
@@ -543,10 +558,10 @@ mod tests {
             let old = draft_files::add(c, "old.txt", "text/plain", b"o")?;
             let new = draft_files::add(c, "new.txt", "text/plain", b"n")?;
             let meta = RemoteMeta::default();
-            let id = apply_remote(c, a, "R1", "v1", &meta, &DraftDoc { attachments: vec![old.clone()], imported: true, ..doc("from Outlook") })?.unwrap();
+            let id = apply_remote(c, a, None, "R1", "v1", &meta, &DraftDoc { attachments: vec![old.clone()], imported: true, ..doc("from Outlook") })?.unwrap();
             let row = get(c, id)?.unwrap();
             assert!(!row.dirty && row.doc.imported);
-            assert_eq!(apply_remote(c, a, "R1", "v2", &meta, &DraftDoc { attachments: vec![new.clone()], imported: true, ..doc("edited in Outlook") })?, Some(id));
+            assert_eq!(apply_remote(c, a, None, "R1", "v2", &meta, &DraftDoc { attachments: vec![new.clone()], imported: true, ..doc("edited in Outlook") })?, Some(id));
             let row = get(c, id)?.unwrap();
             assert_eq!((row.doc.subject.as_str(), row.remote_version.as_deref()), ("edited in Outlook", Some("v2")));
             assert!(draft_files::data(c, old.id)?.is_some(), "an open composer may still have it");
@@ -570,10 +585,10 @@ mod tests {
         db.with(|c| {
             let a = db::upsert_account(c, "microsoft", "b@x.com", None, b"t")?.id;
             let meta = RemoteMeta::default();
-            let id = apply_remote(c, a, "R1", "v1", &meta, &doc("server"))?.unwrap();
+            let id = apply_remote(c, a, None, "R1", "v1", &meta, &doc("server"))?.unwrap();
             // Edited here after the pull read the row, before it wrote.
             save(c, Some(id), a, &doc("typed here"))?;
-            assert_eq!(apply_remote(c, a, "R1", "v2", &meta, &doc("server, newer"))?, None);
+            assert_eq!(apply_remote(c, a, None, "R1", "v2", &meta, &doc("server, newer"))?, None);
             assert_eq!(get(c, id)?.unwrap().doc.subject, "typed here");
             assert!(!delete_if_unchanged(c, id)?, "deleted on the server, but edited here since: kept");
             assert!(get(c, id)?.is_some());
@@ -595,6 +610,20 @@ mod tests {
             assert_eq!(saved.moved_from, Some((work, "R-work".to_string())));
             let row = get(c, id)?.unwrap();
             assert_eq!((row.account_id, row.remote_id, row.dirty), (home, None, true));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_draft_discarded_while_its_newer_version_was_fetched_stays_discarded() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "google", "b@x.com", None, b"t")?.id;
+            let id = apply_remote(c, a, None, "R1", "v1", &RemoteMeta::default(), &doc("one"))?;
+            delete(c, id.unwrap(), true)?;
+            assert_eq!(apply_remote(c, a, id, "R1", "v2", &RemoteMeta::default(), &doc("two"))?, None);
+            assert!(list(c)?.is_empty());
             Ok(())
         })
         .unwrap();

@@ -42,6 +42,12 @@ pub fn read(html: &str, quotes: bool) -> Text {
     Text { text: without_unseen(&text), hidden, quotes: left_out, unsure }
 }
 
+/// What PeetMail's composer makes: a paragraph is a line there, and an empty one an empty line. In
+/// other mail a paragraph has room around it.
+pub fn read_composed(html: &str) -> Text {
+    read(&html.replace("</p><p>", "<br>"), true)
+}
+
 fn has_words(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric) || smuggles(text)
 }

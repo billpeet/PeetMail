@@ -126,7 +126,7 @@ pub fn set_many(conn: &mut Connection, targets: &[(i64, String)], until: Option<
         let before = replace(&tx, *account_id, conversation_id, f.as_ref())?;
         if f.is_some() || before.is_some() {
             let label = if f.is_some() { "Reminder set" } else { REMOVED };
-            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some(Change { conversation_id: conversation_id.clone(), before, after: f }), after: None });
+            out.push(UndoEntry { label: label.into(), account_id: *account_id, before: vec![], ops: vec![], snooze: None, followup: Some(Change { conversation_id: conversation_id.clone(), before, after: f }), ..UndoEntry::default() });
         }
     }
     crate::actions::note_after(&tx, &mut out)?;

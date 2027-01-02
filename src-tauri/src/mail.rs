@@ -124,6 +124,10 @@ pub async fn sync_all(app: impl Into<Core>) -> Result<()> {
 async fn sync_all_accounts(app: &Core) -> Result<()> {
     let state = app.state();
     let accounts = state.db.with(|c| db::list_accounts(c))?;
+    #[cfg(desktop)]
+    if let Err(e) = state.db.with(|c| crate::agent::forget_old_steps(c)) {
+        log::warn!("forgetting agents' old steps: {e}");
+    }
     let _ = app.emit(EVENT_SYNC_STATUS, SyncStatus { state: "syncing", message: None });
 
     let mut last_error = None;

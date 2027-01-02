@@ -15,10 +15,10 @@ use crate::state::AppState;
 
 /// Three conversations in the inbox of a ticked account (c1 with two messages), one each in Done,
 /// Trash, Junk and a folder, and a second account.
-struct Mail {
-    core: Core,
-    a: i64,
-    b: i64,
+pub struct Mail {
+    pub core: Core,
+    pub a: i64,
+    pub b: i64,
 }
 
 fn put(c: &Connection, account: i64, folder: i64, id: &str, conversation: &str, at: &str, read: bool) {
@@ -27,7 +27,7 @@ fn put(c: &Connection, account: i64, folder: i64, id: &str, conversation: &str, 
 }
 
 impl Mail {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with(Db::open_in_memory().unwrap())
     }
 
@@ -61,11 +61,11 @@ impl Mail {
         Self { core: Core::headless(AppState::new(db)), a, b }
     }
 
-    fn db<T>(&self, f: impl FnOnce(&mut Connection) -> crate::error::Result<T>) -> T {
+    pub fn db<T>(&self, f: impl FnOnce(&mut Connection) -> crate::error::Result<T>) -> T {
         self.core.state().db.with(f).unwrap()
     }
 
-    fn id(&self, remote: &str) -> String {
+    pub fn id(&self, remote: &str) -> String {
         format!("msg:{}", self.db(|c| Ok(c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [remote], |r| r.get::<_, i64>(0))?)))
     }
 
@@ -78,17 +78,17 @@ impl Mail {
         format!("{kind}:{}", self.db(|c| Ok(c.query_row(&format!("SELECT id FROM {kind}s WHERE account_id = ?1 {filter}"), [account], |r| r.get::<_, i64>(0))?)))
     }
 
-    async fn ask(&self, r: Request) -> Answered {
+    pub async fn ask(&self, r: Request) -> Answered {
         answer(&self.core, &r).await
     }
 
     /// Has it done, and gives its step.
-    async fn step(&self, r: Request) -> String {
+    pub async fn step(&self, r: Request) -> String {
         let got = self.ask(r).await.unwrap();
         got["step"].as_str().unwrap_or_else(|| panic!("{got}")).into()
     }
 
-    async fn undo(&self, step: &str) -> Value {
+    pub async fn undo(&self, step: &str) -> Value {
         self.ask(Request::Undo(Undo { step: step.parse().unwrap() })).await.unwrap()
     }
 
@@ -336,12 +336,12 @@ async fn a_step_can_be_undone_after_a_restart_and_goes_with_its_account() {
     let step = m.step(Request::Archive(m.these(&["m2", "m3"]))).await;
     drop(m);
     let m = Mail { core: Core::headless(AppState::new(Db::open(&file).unwrap())), a, b };
-    let shown = serde_json::to_value(steps::list(m.core.state()).unwrap()).unwrap();
+    let shown = serde_json::to_value(steps::list(m.core.state(), 50).unwrap()).unwrap()["steps"].clone();
     assert_eq!((&shown[0]["label"], &shown[0]["subjects"], &shown[0]["undone"]), (&json!("Archived 2 conversations"), &json!(["About c1", "About c2"]), &json!(false)));
     assert_eq!((&m.undo(&step).await["undone"], m.now()), (&json!(2), before));
-    assert_eq!(serde_json::to_value(steps::list(m.core.state()).unwrap()).unwrap()[0]["undone"], true);
+    assert_eq!(serde_json::to_value(steps::list(m.core.state(), 50).unwrap()).unwrap()["steps"][0]["undone"], true);
     m.db(|c| db::delete_account(c, a));
-    assert!(steps::list(m.core.state()).unwrap().is_empty());
+    assert_eq!(serde_json::to_value(steps::list(m.core.state(), 50).unwrap()).unwrap()["steps"], json!([]));
     drop(m);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -356,4 +356,253 @@ async fn old_steps_go_and_their_numbers_are_never_used_again() {
     m.db(|c| Ok(c.execute("DELETE FROM agent_steps", [])?));
     let third = m.step(Request::Flag(m.these(&["m2"]))).await;
     assert!(first != second && second != third && first != third);
+}
+
+#[test]
+fn what_fails_halfway_leaves_nothing_behind() {
+    let m = Mail::new();
+    let access = Access::granted(m.core.state()).unwrap();
+    let before = m.now();
+    let failed: Result<(), _> = super::triage::in_one(m.core.state(), &access, |tx, _| {
+        crate::actions::apply_in(tx, m.a, "c1", Action::Archive, None)?;
+        Err(super::access::not_found("folder"))
+    });
+    assert_eq!((failed.unwrap_err().code, m.now(), m.count("outbox")), (Code::NotFound, before, 0));
+}
+
+#[tokio::test]
+async fn to_the_inbox_goes_what_the_agent_was_shown() {
+    let travel = |m: &Mail| m.place("folder", m.a).split_once(':').unwrap().1.parse::<i64>().unwrap();
+    let to = |m: &Mail, remote: &str, role: &str| {
+        m.db(|c| Ok(c.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND role = ?2) WHERE remote_id = ?3", rusqlite::params![m.a, role, remote])?));
+    };
+    // Its newest message is snoozed or in a folder, and an older one in Done.
+    for snoozed in [true, false] {
+        let m = Mail::new();
+        to(&m, "m1", "archive");
+        if snoozed {
+            triage::snooze(&m.core, &[(m.a, "c1".into())], "2098-01-01T09:00:00Z".parse().unwrap(), None, false).unwrap();
+        } else {
+            let travel = travel(&m);
+            m.db(|c| Ok(c.execute("UPDATE messages SET folder_id = ?1 WHERE remote_id = 'm2'", [travel])?));
+        }
+        let before = m.now();
+        let step = m.step(Request::Inbox(m.these(&["m2"]))).await;
+        assert_eq!(m.where_is("m2"), "inbox:u", "snoozed: {snoozed}");
+        assert_eq!((&m.undo(&step).await["undone"], m.now()), (&json!(1), before));
+    }
+    // One that came since is in Trash, where the agent hasn't looked.
+    for r in ["inbox", "read", "flag", "trash"] {
+        let m = Mail::new();
+        to(&m, "m1", "archive");
+        to(&m, "m2", "deleteditems");
+        m.db(|c| Ok(c.execute("UPDATE messages SET is_read = 0 WHERE remote_id = 'm1'", [])?));
+        let these = m.these(&["m1"]);
+        m.step(match r { "inbox" => Request::Inbox(these), "read" => Request::Read(these), "flag" => Request::Flag(these), _ => Request::Trash(these) }).await;
+        assert_eq!(m.where_is("m2"), "deleteditems:u", "{r}");
+    }
+    // It's there already, and stays filed or done as it was.
+    let m = Mail::new();
+    to(&m, "m1", "archive");
+    assert_eq!(m.ask(Request::Inbox(m.these(&["m2"]))).await.unwrap()["changed"], 0);
+}
+
+#[tokio::test]
+async fn whats_unread_already_gets_nothing_else_marked() {
+    let m = Mail::new();
+    // m1 before it was read.
+    let got = m.ask(Request::Unread(m.these(&["m2", "m4"]))).await.unwrap();
+    assert_eq!((&got["changed"], &got["unchanged"]), (&json!(1), &json!([m.id("m2")])));
+    assert_eq!((m.where_is("m1"), m.where_is("m4")), ("inbox".into(), "inbox:u".into()));
+}
+
+#[tokio::test]
+async fn all_of_a_conversation_is_undone_or_nothing_of_it() {
+    let labels = |m: &Mail| m.count("message_labels");
+    let label = |m: &Mail| m.place("label", m.a);
+    // The agent gives it a label and takes it out of the inbox, and you delete it.
+    let m = Mail::new();
+    let step = m.step(Request::Move(Move { messages: m.these(&["m3"]).messages, to: label(&m).parse().unwrap() })).await;
+    m.yours("c2", Action::Trash);
+    let (before, had) = (m.now(), labels(&m));
+    let undone = m.undo(&step).await;
+    assert_eq!((&undone["undone"], &undone["leftAlone"]), (&json!(0), &json!([m.id("m3")])), "{undone}");
+    assert_eq!((m.now(), labels(&m), had), (before, 1, 1));
+    // You take that back, and then it can be undone. It doesn't say it was left alone any more.
+    triage::undo(&m.core).unwrap();
+    assert_eq!((&m.undo(&step).await["undone"], m.where_is("m3"), labels(&m)), (&json!(1), "inbox:u".into(), 0));
+    assert_eq!(serde_json::to_value(steps::list(m.core.state(), 50).unwrap()).unwrap()["steps"][0]["kept"], 0);
+    // The other way round.
+    let m = Mail::new();
+    triage::label(&m.core, &[(m.a, "c2".into())], label(&m).split_once(':').unwrap().1.parse().unwrap(), true, true, None).unwrap();
+    m.step(Request::Trash(m.these(&["m3"]))).await;
+    assert_eq!(triage::undo(&m.core).unwrap().unwrap().kept, 1);
+    assert_eq!((m.where_is("m3"), labels(&m)), ("deleteditems:u:l".into(), 1));
+}
+
+#[tokio::test]
+async fn yours_undone_after_an_agents_was_doesnt_bring_the_agents_back() {
+    let m = Mail::new();
+    let step = m.step(Request::Archive(m.these(&["m3"]))).await;
+    m.yours("c2", Action::Flag);
+    assert_eq!(m.where_is("m3"), "archive:u:f");
+    m.undo(&step).await;
+    triage::undo(&m.core).unwrap();
+    assert_eq!(m.where_is("m3"), "inbox:u");
+}
+
+#[tokio::test]
+async fn mail_thats_gone_since_is_left_to_whoever_took_it() {
+    let requests = |m: &Mail| {
+        let label = || Label { messages: m.these(&["m3"]).messages, label: m.place("label", m.a).parse().unwrap() };
+        [Request::Archive(m.these(&["m3"])), Request::Label(label()), Request::Unlabel(label())]
+    };
+    for i in 0..3 {
+        let m = Mail::new();
+        if i == 2 {
+            m.step(requests(&m)[1].clone()).await;
+        }
+        let step = m.step(requests(&m)[i].clone()).await;
+        m.db(|c| {
+            c.execute("DELETE FROM outbox", [])?;
+            Ok(c.execute("DELETE FROM messages WHERE remote_id = 'm3'", [])?)
+        });
+        assert_eq!((&m.undo(&step).await["undone"], m.count("outbox")), (&json!(0), 0), "{i}");
+    }
+}
+
+#[tokio::test]
+async fn a_sender_you_blocked_is_blocked_as_before_once_its_undone() {
+    let m = Mail::new();
+    let rule = || m.db(|c| db::get_setting(c, "blocked_sender:spam@x.com"));
+    m.db(|c| {
+        c.execute("UPDATE messages SET from_address = 'spam@x.com' WHERE remote_id = 'm7'", [])?;
+        db::set_setting(c, "blocked_sender:spam@x.com", r#"{"since":"2026-10-01T00:00:00.000Z"}"#)
+    });
+    let before = rule();
+    let step = m.step(Request::Inbox(m.these(&["m7"]))).await;
+    assert_ne!(rule(), before, "or it would go back to Junk on another PC");
+    m.undo(&step).await;
+    assert_eq!((rule(), m.where_is("m7")), (before, "junkemail".into()));
+}
+
+#[tokio::test]
+async fn every_step_of_the_last_thirty_days_is_there_to_undo() {
+    let m = Mail::new();
+    let first = m.step(Request::Archive(m.these(&["m2"]))).await;
+    m.db(|c| {
+        for _ in 0..600 {
+            c.execute("INSERT INTO agent_steps (label) VALUES ('Flagged')", [])?;
+            c.execute("INSERT INTO agent_step_parts (step_id, account_id, part) SELECT MAX(s.id), ?1, (SELECT part FROM agent_step_parts LIMIT 1) FROM agent_steps s", [m.a])?;
+        }
+        Ok(())
+    });
+    m.step(Request::Flag(m.these(&["m3"]))).await;
+    let listed = |most| serde_json::to_value(steps::list(m.core.state(), most).unwrap()).unwrap();
+    let (some, all) = (listed(50), listed(602));
+    assert_eq!((some["steps"].as_array().unwrap().len(), &some["more"]), (50, &json!(true)));
+    assert_eq!((all["steps"].as_array().unwrap().len(), &all["more"]), (602, &json!(false)));
+    assert_eq!(m.undo(&first).await["undone"], 1);
+    // And none that's older, whether anything has cleaned up since or not.
+    let old = m.step(Request::Archive(m.these(&["m2"]))).await;
+    m.db(|c| Ok(c.execute("UPDATE agent_steps SET at = '2020-01-01T00:00:00.000Z'", [])?));
+    assert_eq!(m.ask(Request::Undo(Undo { step: old.parse().unwrap() })).await.unwrap_err().code, Code::NotFound);
+    assert_eq!(listed(50)["steps"], json!([]));
+    m.db(|c| steps::forget_old(c));
+    assert_eq!((m.count("agent_steps"), m.count("agent_step_parts")), (0, 0));
+}
+
+#[tokio::test]
+async fn a_step_isnt_undone_if_its_mail_was_moved_and_the_folder_it_went_to_has_gone() {
+    let m = Mail::new();
+    let step = m.step(Request::Move(Move { messages: m.these(&["m3"]).messages, to: m.place("folder", m.a).parse().unwrap() })).await;
+    m.yours("c2", Action::Trash);
+    m.db(|c| Ok(c.execute("DELETE FROM folders WHERE account_id = ?1 AND name = 'Travel'", [m.a])?));
+    let before = m.count("outbox");
+    assert_eq!((&m.undo(&step).await["undone"], m.where_is("m3"), m.count("outbox")), (&json!(0), "deleteditems:u".into(), before));
+}
+
+#[tokio::test]
+async fn what_an_agent_does_just_after_you_isnt_undone_with_yours() {
+    let m = Mail::new();
+    // Yours is done, and not yet noted for `z`, when the agent's comes.
+    let agents = triage::agents_so_far(m.core.state());
+    let yours = m.db(|c| crate::actions::apply_many(c, &[(m.a, "c2".into())], Action::Flag, None));
+    m.step(Request::Archive(m.these(&["m3"]))).await;
+    triage::push_undo(m.core.state(), agents, crate::actions::UndoGroup { label: "Flagged".into(), entries: yours, rules: vec![] });
+    triage::undo(&m.core).unwrap();
+    assert_eq!(m.where_is("m3"), "archive:u");
+}
+
+#[tokio::test]
+async fn a_conversation_is_one_also_if_its_label_and_its_move_were_of_different_messages() {
+    let m = Mail::new();
+    let label: i64 = m.place("label", m.a).split_once(':').unwrap().1.parse().unwrap();
+    // One is in Done without the label, and one in the inbox with it.
+    m.db(|c| {
+        c.execute("UPDATE messages SET folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND role = 'archive') WHERE remote_id = 'm1'", [m.a])?;
+        Ok(c.execute("INSERT INTO message_labels (message_id, label) SELECT id, 'L' FROM messages WHERE remote_id = 'm2'", [])?)
+    });
+    triage::label(&m.core, &[(m.a, "c1".into())], label, true, true, None).unwrap();
+    assert_eq!((m.where_is("m1"), m.where_is("m2")), ("archive:l".into(), "archive:u:l".into()));
+    m.step(Request::Trash(m.these(&["m2"]))).await;
+    let before = m.now();
+    assert_eq!((triage::undo(&m.core).unwrap().unwrap().kept, m.now()), (1, before));
+}
+
+#[tokio::test]
+async fn a_rule_is_as_it_was_whichever_is_undone_first() {
+    let rule = |m: &Mail| m.db(|c| db::get_setting(c, "blocked_sender:spam@x.com"));
+    let two_in_junk = || {
+        let m = Mail::new();
+        m.db(|c| {
+            let junk = db::folder_by_role(c, m.a, db::JUNK_ROLE)?.unwrap().id;
+            put(c, m.a, junk, "m9", "junk2", "2026-10-09T10:00:00Z", true);
+            c.execute("UPDATE messages SET from_address = 'spam@x.com' WHERE remote_id IN ('m7', 'm9')", [])?;
+            db::set_setting(c, "blocked_sender:spam@x.com", r#"{"since":"2026-10-01T00:00:00.000Z"}"#)
+        });
+        m
+    };
+    let m = two_in_junk();
+    let before = (rule(&m), m.now());
+    let first = m.step(Request::Inbox(m.these(&["m7"]))).await;
+    let second = m.step(Request::Inbox(m.these(&["m9"]))).await;
+    // The rule is the second one's now, so that has to go back first.
+    let undone = m.undo(&first).await;
+    assert_eq!((&undone["undone"], &undone["leftAlone"], m.where_is("m7")), (&json!(0), &json!([m.id("m7")]), "inbox".into()));
+    for step in [&second, &first] {
+        assert_eq!(m.undo(step).await["undone"], 1);
+    }
+    assert_eq!((rule(&m), m.now()), before);
+    // Both in one step.
+    let m = two_in_junk();
+    let step = m.step(Request::Inbox(m.these(&["m7", "m9"]))).await;
+    assert_eq!(m.undo(&step).await["undone"], 2);
+    assert_eq!((rule(&m), m.now()), before);
+}
+
+#[tokio::test]
+async fn old_mail_an_agent_changed_stays_here_as_long_as_that_can_be_undone() {
+    let m = Mail::new();
+    let here = || m.db(|c| Ok(c.query_row("SELECT group_concat(remote_id, ' ') FROM (SELECT remote_id FROM messages WHERE remote_id IN ('m3', 'm5') ORDER BY 1)", [], |r| r.get::<_, Option<String>>(0))?)).unwrap_or_default();
+    // m3 is here for a search only, and the mail window has passed both.
+    let clean_up = |m: &Mail| {
+        m.db(|c| {
+            c.execute("INSERT INTO search_cache (message_id, added) SELECT id, 1 FROM messages WHERE remote_id IN ('m3', 'm5')", [])?;
+            db::clear_search_cache(c)?;
+            for folder in ["archive", "deleteditems", "inbox"] {
+                let id = db::folder_by_role(c, m.a, folder)?.unwrap().id;
+                db::prune_older_than(c, id, "2027-01-01T00:00:00Z")?;
+            }
+            Ok(())
+        })
+    };
+    let step = m.step(Request::Trash(m.these(&["m3"]))).await;
+    m.db(|c| Ok(c.execute("DELETE FROM outbox", [])?));
+    clean_up(&m);
+    assert_eq!(here(), "m3");
+    assert_eq!((&m.undo(&step).await["undone"], m.where_is("m3")), (&json!(1), "inbox:u".into()));
+    m.db(|c| Ok(c.execute("DELETE FROM outbox", [])?));
+    clean_up(&m);
+    assert_eq!(here(), "");
 }

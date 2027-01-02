@@ -146,16 +146,29 @@ pub fn remove(conn: &Connection, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// Drops files no saved draft or waiting send refers to: left behind by a send that failed
-/// for good, or added in the moment before a crash. Run at startup, when no composer is open.
+/// Drops files no saved draft, waiting send or draft as it was before an agent's step
+/// (agent/steps.rs) refers to: left behind by a send that failed for good, or added in the moment
+/// before a crash. Run at startup, when no composer is open.
 pub fn purge_orphans(conn: &Connection) -> Result<usize> {
+    purge(conn, None)
+}
+
+/// `purge_orphans`, for no more than these files.
+pub fn purge_these(conn: &Connection, ids: &[i64]) -> Result<usize> {
+    if ids.is_empty() { Ok(0) } else { purge(conn, Some(serde_json::to_string(ids)?)) }
+}
+
+fn purge(conn: &Connection, only: Option<String>) -> Result<usize> {
     Ok(conn.execute(
         "DELETE FROM draft_files WHERE id NOT IN (
            SELECT json_extract(f.value, '$.id') FROM outbox o, json_each(o.op, '$.attachments') f
            WHERE o.status IN ('pending', 'inflight') AND json_extract(o.op, '$.type') = 'send'
            UNION
-           SELECT json_extract(f.value, '$.id') FROM drafts d, json_each(d.data, '$.attachments') f)",
-        [],
+           SELECT json_extract(f.value, '$.id') FROM drafts d, json_each(d.data, '$.attachments') f
+           UNION
+           SELECT json_extract(f.value, '$.id') FROM agent_step_parts p, json_each(p.part, '$.draft.before.doc.attachments') f)
+         AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1)))",
+        [only],
     )?)
 }
 

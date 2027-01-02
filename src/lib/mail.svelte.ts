@@ -45,7 +45,7 @@ import { folderLabel } from "./folders";
 import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
-import { count, formatSendAt, senderName } from "./format";
+import { formatSendAt, senderName } from "./format";
 import { bareSubject, guestsOf } from "./meeting";
 
 const PAGE = 200;
@@ -188,7 +188,7 @@ export type Toast = { text: string; undo?: boolean; error?: boolean; step?: numb
 
 /** "Undid: archived 3 conversations". */
 function undid({ label, kept }: { label: string; kept: number }): string {
-  const but = kept ? `, except ${count(kept, "conversation")} changed since` : "";
+  const but = kept ? `, except ${kept} changed since` : "";
   return `Undid: ${label[0].toLowerCase()}${label.slice(1)}${but}`;
 }
 
@@ -2068,14 +2068,19 @@ class MailStore {
 
   async refreshDrafts() {
     const asked = ++this.#draftsAsked;
+    let gone = false;
     try {
       const drafts = await api.listDrafts();
       if (asked !== this.#draftsAsked) return; // a newer list is on its way, or here
+      const open = this.#composer;
+      gone = this.drafts.some((d) => d.id === open?.draftId) && !drafts.some((d) => d.id === open?.draftId);
       this.drafts = drafts.filter((d) => ![...this.#discarding].some((c) => c.draftId === d.id));
     } catch {
       return;
     }
+    if (gone) this.#closeGone();
     this.#takeFiles();
+    this.#takeText();
     // The Inbox's draft rows follow, the selection staying where it was.
     if (this.#draftRowsHere || this.threads.some((t) => t.draftId !== undefined)) {
       const keep = this.current;
@@ -2117,6 +2122,39 @@ class MailStore {
       const where = this.accountOf(c.accountId)?.provider === "google" ? "Gmail" : "Outlook";
       this.showToast({ text: `Attached in ${where}: ${merged.came.map((f) => f.name).join(", ")}` });
     }
+  }
+
+  /** The open composer, when you aren't writing in it and there's nothing of yours to save. */
+  get #untouched(): ComposerState | null {
+    const c = this.#composer;
+    if (!c || this.#sending === c || this.composerActive || this.pendingFiles > 0) return null;
+    return JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) === lastSaved.get(c) ? c : null;
+  }
+
+  /** The open draft was discarded by an agent, or in Outlook or Gmail. It closes, or it would look
+   * as if it's still there. With something of yours in it, it stays and is saved anew. */
+  #closeGone() {
+    const c = this.#composer;
+    if (!c || this.#sending === c) return;
+    if (this.#untouched) {
+      this.#composer = null;
+      return;
+    }
+    c.draftId = null;
+    lastSaved.delete(c);
+  }
+
+  /** The open draft was changed by an agent, or in Outlook or Gmail. While it's untouched, it shows
+   * as it is now. */
+  #takeText() {
+    const c = this.#untouched;
+    const d = this.drafts.find((x) => x.id === c?.draftId && x.accountId === c.accountId);
+    if (!c || !d) return;
+    const now: ComposerState = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id, focus: false };
+    const text = (x: ComposerState) => JSON.stringify([x.to, x.cc, x.bcc, x.subject, x.html]);
+    if (text(now) === text(c)) return;
+    this.#composer = now;
+    lastSaved.set(this.#composer!, JSON.stringify([d.accountId, draftDoc(now)]));
   }
 
   #openDraftRow(id: number) {

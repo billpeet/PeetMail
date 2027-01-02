@@ -5,6 +5,7 @@ use peetmail_cli::ids::{self, Gate};
 use peetmail_cli::{Code, Failure};
 use rusqlite::{Connection, OptionalExtension};
 
+use super::steps::Whose;
 use crate::chat::AccountId;
 use crate::db;
 use crate::error::Result;
@@ -32,7 +33,7 @@ pub struct Access {
 }
 
 /// A ticked chat account, and its key in the store.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChatAccount {
     pub id: AccountId,
     pub acct: String,
@@ -137,7 +138,8 @@ impl Access {
     pub fn still(&self, c: &Connection) -> Opened<()> {
         let ticked = Self::ticked(c)?;
         let all = self.mail.iter().all(|id| ticked.iter().any(|(t, _)| *t == format!("mail:{id}")));
-        if Self::is_on(c)? && Self::may_change(c)? && all {
+        let chats = self.chats.iter().all(|a| ticked.iter().any(|(t, acct)| *t == a.id.to_string() && acct.as_deref() == Some(a.acct.as_str())));
+        if Self::is_on(c)? && Self::may_change(c)? && all && chats {
             return Ok(());
         }
         Err(Failure::new(Code::TryAgain, "What agents may do has just changed. Nothing was done. Ask again."))
@@ -198,7 +200,12 @@ impl Access {
     pub fn step(&self, c: &Connection, id: &ids::Step) -> Opened<i64> {
         let Some(id) = number(id.open(self), "step") else { return Err(not_found("step")) };
         let accounts = super::steps::accounts_of(c, id)?;
-        if accounts.is_empty() || !accounts.iter().all(|a| self.allows_mail(*a)) {
+        let allowed = |w: &Whose| match w {
+            Whose::Mail(account) => self.allows_mail(*account),
+            // Its key too: a number can be another account's by now.
+            Whose::Chat(account) => self.chats.contains(account),
+        };
+        if accounts.is_empty() || !accounts.iter().all(allowed) {
             return Err(not_found("step"));
         }
         Ok(id)

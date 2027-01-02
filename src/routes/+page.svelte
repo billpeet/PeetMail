@@ -188,6 +188,10 @@
   const signedIn = $derived(mail.ownAccounts.map((a) => a.id).join(" "));
   $effect(() => (signedIn ? untrack(() => outOfOffice.watch(() => mail.ownAccounts.map((a) => a.id))) : undefined));
 
+  // Agents leave the draft alone that you're writing in.
+  const writing = $derived(mail.composerActive ? (mail.composer?.draftId ?? null) : null);
+  $effect(() => void api.writingDraft(writing).catch(() => {}));
+
   onMount(() => {
     const back = platform === "android" ? onBackButtonPress(androidBack) : null;
     const stopAndroid = startAndroid();

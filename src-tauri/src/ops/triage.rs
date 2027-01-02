@@ -1,9 +1,11 @@
 //! Archiving, snoozing, moving and marking conversations. Local state changes immediately; the
 //! server catches up through the outbox.
 
+use std::sync::atomic::Ordering;
+
 use crate::actions::{self, Action, ActionOutcome, UndoEntry, UndoGroup};
 use crate::context::Core;
-use crate::db::{self, Mailbox};
+use crate::db::Mailbox;
 use crate::error::Result;
 use crate::state::AppState;
 use crate::{mail, outbox};
@@ -11,10 +13,15 @@ use crate::{mail, outbox};
 /// A conversation: its account and its id there.
 pub type Target = (i64, String);
 
+/// How often agents have changed something, for `push_undo`.
+pub fn agents_so_far(state: &AppState) -> u64 {
+    state.agent_changes.load(Ordering::SeqCst)
+}
+
 /// Adds a step to the undo stack (keeping the last 50). It's for what you do yourself: agents'
-/// steps are kept apart (agent/steps.rs), or `z` could take back one of theirs.
-pub fn push_undo(state: &AppState, group: UndoGroup) {
-    let agents = state.db.with(|c| db::last_agent_step(c)).unwrap_or_default();
+/// steps are kept apart (agent/steps.rs), or `z` could take back one of theirs. `agents`:
+/// `agents_so_far` from before it was done. After is too late: one can change something in between.
+pub fn push_undo(state: &AppState, agents: u64, group: UndoGroup) {
     let mut undo = state.undo.lock().expect("undo mutex");
     undo.push((agents, group));
     let excess = undo.len().saturating_sub(50);
@@ -34,9 +41,9 @@ pub fn changed(core: &Core, accounts: impl IntoIterator<Item = i64>) {
 }
 
 /// Makes one undo step of what was done to these conversations.
-fn done(core: &Core, label: String, entries: Vec<UndoEntry>) -> ActionOutcome {
+fn done(core: &Core, agents: u64, label: String, entries: Vec<UndoEntry>) -> ActionOutcome {
     let changed = entries.len();
-    push_undo(core.state(), UndoGroup { label: label.clone(), entries, rules: vec![] });
+    push_undo(core.state(), agents, UndoGroup { label: label.clone(), entries, rules: vec![] });
     ActionOutcome { label: Some(label), changed }
 }
 
@@ -67,10 +74,11 @@ const NOTHING: ActionOutcome = ActionOutcome { label: None, changed: 0 };
 /// Applies a triage action to several conversations at once, as one undo step. `changed` counts
 /// the conversations that changed. `folder_id`: the custom folder they were taken in.
 pub fn apply(core: &Core, targets: &[Target], action: Action, folder_id: Option<i64>) -> Result<ActionOutcome> {
+    let agents = agents_so_far(core.state());
     let entries = core.state().db.with(|c| actions::apply_many(c, targets, action, folder_id))?;
     let Some(label) = applied(&entries) else { return Ok(NOTHING) };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    let out = done(core, label, entries);
+    let out = done(core, agents, label, entries);
     changed(core, accounts);
     Ok(out)
 }
@@ -78,24 +86,26 @@ pub fn apply(core: &Core, targets: &[Target], action: Action, folder_id: Option<
 /// Moves conversations to one of their account's folders, as one undo step. `from`: Trash or
 /// Junk, when that's where they were picked.
 pub fn move_to(core: &Core, targets: &[Target], folder_id: i64, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    let agents = agents_so_far(core.state());
     let (name, entries) = core.state().db.with(|c| actions::move_many(c, targets, folder_id, from))?;
     let Some(first) = entries.first() else { return Ok(NOTHING) };
     let label = if entries.len() == 1 { first.label.clone() } else { moved(&name, entries.len()) };
     let accounts: Vec<i64> = entries.iter().map(|e| e.account_id).collect();
-    let out = done(core, label, entries);
+    let out = done(core, agents, label, entries);
     changed(core, accounts);
     Ok(out)
 }
 
 /// Puts a Gmail label on conversations or takes it off, as one undo step (`labels::label_many`).
 pub fn label(core: &Core, targets: &[Target], label_id: i64, on: bool, archive: bool, from: Option<Mailbox>) -> Result<ActionOutcome> {
+    let agents = agents_so_far(core.state());
     let did = core.state().db.with(|c| crate::labels::label_many(c, targets, label_id, on, archive, from))?;
     if did.entries.is_empty() {
         return Ok(NOTHING);
     }
     let label = labelled(&did.name, did.changed, on, archive);
     let accounts: Vec<i64> = did.entries.iter().map(|e| e.account_id).collect();
-    let out = ActionOutcome { changed: did.changed, ..done(core, label, did.entries) };
+    let out = ActionOutcome { changed: did.changed, ..done(core, agents, label, did.entries) };
     changed(core, accounts);
     Ok(out)
 }
@@ -103,11 +113,12 @@ pub fn label(core: &Core, targets: &[Target], label_id: i64, on: bool, archive: 
 /// Snoozes conversations until `until`, as one undo step. `in_snoozed`: they were picked in the
 /// Snoozed view.
 pub fn snooze(core: &Core, targets: &[Target], until: chrono::DateTime<chrono::Utc>, folder_id: Option<i64>, in_snoozed: bool) -> Result<ActionOutcome> {
+    let agents = agents_so_far(core.state());
     let entries = core.state().db.with(|c| {
         if in_snoozed { actions::snooze_again(c, targets, until) } else { actions::snooze_many(c, targets, until, folder_id) }
     })?;
     let label = actions::batch_label("Snoozed", entries.len());
-    let out = if entries.is_empty() { NOTHING } else { done(core, label, entries) };
+    let out = if entries.is_empty() { NOTHING } else { done(core, agents, label, entries) };
     // All of them: one that couldn't be snoozed has gone, and the list showed it still.
     changed(core, targets.iter().map(|t| t.0));
     Ok(out)
@@ -139,8 +150,9 @@ pub fn undo(core: &Core) -> Result<Option<Undone>> {
     let state = core.state();
     let Some((agents, group)) = state.undo.lock().expect("undo mutex").pop() else { return Ok(None) };
     let kept = state.db.with(|c| {
-        // The newest thing of all can always be taken back. After an agent's, it may not be that.
-        if db::last_agent_step(c)? > agents { actions::undo_group_unless_changed(c, &group) } else { actions::undo_group(c, &group).map(|()| 0) }
+        // The newest thing of all can always be taken back. If an agent did something since, or its
+        // step was undone, it may not be that. Agents only change things while they hold the database.
+        if state.agent_changes.load(Ordering::SeqCst) != agents { actions::undo_group_unless_changed(c, &group) } else { actions::undo_group(c, &group).map(|()| 0) }
     })?;
     changed(core, group.entries.iter().map(|e| e.account_id));
     Ok(Some(Undone { label: group.label, kept }))
@@ -149,7 +161,7 @@ pub fn undo(core: &Core) -> Result<Option<Undone>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Db, MessageUpsert};
+    use crate::db::{self, Db, MessageUpsert};
 
     /// PeetMail with conversations c1, c2 and c3 in the inbox.
     fn mailbox() -> (Core, i64) {
@@ -262,7 +274,7 @@ mod tests {
     fn the_undo_stack_keeps_the_last_fifty() {
         let (core, _) = mailbox();
         for i in 0..60 {
-            push_undo(core.state(), UndoGroup { label: i.to_string(), entries: vec![], rules: vec![] });
+            push_undo(core.state(), 0, UndoGroup { label: i.to_string(), entries: vec![], rules: vec![] });
         }
         let left: Vec<String> = std::iter::from_fn(|| undo(&core).unwrap()).map(|u| u.label).collect();
         assert_eq!((left.len(), left[0].as_str(), left[49].as_str()), (50, "59", "10"));

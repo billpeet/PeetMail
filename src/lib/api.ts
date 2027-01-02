@@ -554,6 +554,8 @@ export const api = {
   /** `had`: the ids of the files it had when it was last saved or opened. What a sync attached to it
    * since, or took out, stays that way. */
   saveDraft: (id: number | null, accountId: number, draft: DraftDoc, had: number[] | null) => invoke<number>("save_draft", { id, accountId, draft, had }),
+  /** The draft you're writing in just now (null: none). Agents leave it alone. */
+  writingDraft: (id: number | null) => invoke<void>("writing_draft", { id }),
   listDrafts: () => invoke<SavedDraft[]>("list_drafts"),
   /** Discards a draft and its files. */
   deleteDraft: (id: number) => invoke<boolean>("delete_draft", { id }),
@@ -814,7 +816,7 @@ export type Agents = {
 };
 
 /** Something an agent changed. */
-export type AgentStep = { id: number; at: string; label: string; subjects: string[]; conversations: number; undone: boolean; kept: number };
+export type AgentStep = { id: number; at: string; label: string; subjects: string[]; things: number; undone: boolean; kept: number };
 
 /** An agent changed something, or (null) a step of theirs was undone. */
 export const onAgentStep = (cb: (step: { id: number; label: string } | null) => void): Promise<UnlistenFn> =>
@@ -822,7 +824,8 @@ export const onAgentStep = (cb: (step: { id: number; label: string } | null) => 
 
 export const agentsApi = {
   change: (on: boolean) => invoke<Agents>("let_agents_change", { on }),
-  steps: () => invoke<AgentStep[]>("agent_steps"),
+  /** The latest, up to `most`. */
+  steps: (most: number) => invoke<{ steps: AgentStep[]; more: boolean }>("agent_steps", { most }),
   undo: (id: number) => invoke<{ label: string; undone: number; kept: number; already: boolean }>("undo_agent_step", { id }),
   status: () => invoke<Agents>("agents"),
   set: (on: boolean) => invoke<Agents>("set_agents", { on }),

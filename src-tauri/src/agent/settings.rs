@@ -62,10 +62,10 @@ pub async fn let_agents_change(app: AppHandle, on: bool) -> Result<Agents> {
     look(&core).await
 }
 
-/// What they changed lately.
+/// What they changed lately, up to `most` of it.
 #[tauri::command]
-pub fn agent_steps(state: State<'_, AppState>) -> Result<Vec<steps::Shown>> {
-    steps::list(&state)
+pub fn agent_steps(state: State<'_, AppState>, most: u32) -> Result<steps::Listed> {
+    steps::list(&state, most)
 }
 
 #[tauri::command]
@@ -75,15 +75,8 @@ pub fn undo_agent_step(app: AppHandle, id: i64) -> Result<steps::Undone> {
 
 /// Whatever is ticked now: it's yours to undo.
 fn undo(core: &Core, id: i64) -> Result<steps::Undone> {
-    let (undone, accounts) = core.state().db.with(|c| {
-        let tx = c.transaction()?;
-        let accounts = steps::accounts_of(&tx, id)?;
-        let undone = steps::undo_in(&tx, id)?.ok_or_else(|| AppError::Other("That's too long ago to undo.".into()))?;
-        tx.commit()?;
-        Ok((undone, accounts))
-    })?;
-    crate::ops::triage::changed(core, accounts);
-    steps::tell(core, None);
+    let undone = steps::together(core.state(), |tx, moved| steps::undo_in(core.state(), tx, moved, id)?.ok_or_else(|| AppError::Other("That's too long ago to undo.".into())))?;
+    super::triage::tell_undone(core, &undone);
     Ok(undone)
 }
 

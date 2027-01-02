@@ -932,13 +932,14 @@ async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
     state.db.with(|c| {
         let mut busy = outbox::busy_remote_ids(c, account_id)?;
         busy.extend(state.settled.since(account_id, asked));
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT m.remote_id FROM messages m JOIN folders f ON f.id = m.folder_id
              WHERE m.account_id = ?1 AND f.role IN ('inbox', 'sentitems', 'archive', 'deleteditems', 'junkemail')
                AND m.id NOT IN (SELECT message_id FROM search_cache)
-               -- Older than the listing goes: kept for its \"no reply\" reminder, not unlisted.
-               AND NOT (m.received_at < ?2 AND EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = m.account_id AND fu.conversation_id = m.conversation_id))",
-        )?;
+               -- Older than the listing goes: kept for its \"no reply\" reminder or to undo what an agent did, not unlisted.
+               AND NOT (m.received_at < ?2 AND (EXISTS (SELECT 1 FROM followups fu WHERE fu.account_id = m.account_id AND fu.conversation_id = m.conversation_id) OR {}))",
+            db::kept_for_undo("m"),
+        ))?;
         let oldest = chrono::DateTime::from_timestamp(after, 0).unwrap_or_default().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let local: Vec<String> = stmt.query_map(rusqlite::params![account_id, oldest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         for id in local.iter().filter(|id| !seen_set.contains(*id) && !busy.contains(*id)) {
@@ -1085,7 +1086,7 @@ async fn modify(state: &AppState, account_id: i64, id: &str, add: &[&str], remov
     call(state, account_id, Method::POST, &format!("{}/messages/{id}/modify", base()), Some(&body)).await
 }
 
-/// Sets labels on a message (moving it to Archive or Spam), first taking it out of Trash if
+/// Sets labels on a message (moving it to Archive, Snoozed or Spam), first taking it out of Trash if
 /// it's there: undoing a delete. Only untrash leaves Trash, and it can put the message back
 /// in the inbox, so the labels are set again after.
 async fn out_of_trash(state: &AppState, account_id: i64, id: &str, add: &[&str], remove: &[&str]) -> Result<Value> {
@@ -1167,7 +1168,7 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
                 }
                 d if d == crate::actions::SNOOZE_DEST => {
                     let label = snooze_label(state, account_id).await?;
-                    modify(state, account_id, id, &[&label], &["INBOX", "SPAM"]).await
+                    out_of_trash(state, account_id, id, &[&label], &["INBOX", "SPAM"]).await
                 }
                 other => Err(AppError::Graph { status: 400, message: format!("can't move Gmail mail to {other}") }),
             }

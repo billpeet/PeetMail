@@ -3,7 +3,7 @@
   // chats, in which accounts, whether they may sort it too, what they did, and how they get at it.
   import { onMount } from "svelte";
   import { agentsApi, onAgentStep, type Agents, type AgentStep } from "#lib/api.js";
-  import { count, recentTime } from "#lib/format.js";
+  import { recentTime } from "#lib/format.js";
   import { platform } from "#lib/platform.js";
   import { mail } from "#lib/mail.svelte.js";
   import SettingRow from "./SettingRow.svelte";
@@ -34,7 +34,18 @@
   act(agentsApi.status);
 
   let steps = $state.raw<AgentStep[]>([]);
-  const look = () => agentsApi.steps().then((s) => (steps = s)).catch((e) => (error = String(e)));
+  /** How many to show, and whether there are older ones. */
+  let most = 50;
+  let older = $state(false);
+  const look = () =>
+    agentsApi
+      .steps(most)
+      .then((s) => ((steps = s.steps), (older = s.more)))
+      .catch((e) => (error = String(e)));
+  function showOlder() {
+    most += 50;
+    look();
+  }
   onMount(() => {
     look();
     const listening = onAgentStep(look);
@@ -43,8 +54,8 @@
   /** When it was, and to what. */
   function about(s: AgentStep): string {
     const named = s.subjects.map((t) => t || "(no subject)").join(", ");
-    const more = s.conversations - s.subjects.length;
-    const left = s.kept ? `. ${count(s.kept, "conversation")} had changed since and stayed as ${s.kept === 1 ? "it was" : "they were"}` : "";
+    const more = s.things - s.subjects.length;
+    const left = s.kept ? `. ${s.kept} had changed since and stayed as ${s.kept === 1 ? "it was" : "they were"}` : "";
     return `${recentTime(s.at)}: ${named}${more > 0 ? ` and ${more} more` : ""}${left}`;
   }
   let undoing = $state(false);
@@ -62,8 +73,8 @@
   // The path as it is: how it's quoted is up to the shell the agent uses.
   const tell = $derived.by(() => {
     if (!program) return "";
-    if (program.onPath) return "Use peetmail-cli to read my mail. Run it with --help first.";
-    return `Use the program at ${program.path} to read my mail. Run it with --help first.${program.data ? ` Give it --data ${program.data} each time.` : ""}`;
+    if (program.onPath) return "Use peetmail-cli to work with my mail. Run `peetmail-cli skill` first.";
+    return `Use the program at ${program.path} to work with my mail. Run it with \`skill\` first.${program.data ? ` Give it --data ${program.data} each time.` : ""}`;
   });
 
   let copied = $state(false);
@@ -90,8 +101,8 @@
         <input type="checkbox" aria-label="Let agents use PeetMail" data-testid="agents-on" checked={agents.on} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.set, () => !!agents?.on)} class={box} />
       </SettingRow>
       {#if agents.on}
-        <SettingRow label="Let them sort your mail" hint="Archive, snooze, move, label, flag, mark as read and delete, without asking you in PeetMail each time. You can undo what they did below.">
-          <input type="checkbox" aria-label="Let agents sort your mail" data-testid="agents-changes" checked={agents.changes} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.change, () => !!agents?.changes)} class={box} />
+        <SettingRow label="Let them sort your mail and write drafts" hint="Archive, snooze, move, label, flag, mark as read and delete, write drafts, and put chats in Done. PeetMail doesn't ask you each time. You can undo what they did below.">
+          <input type="checkbox" aria-label="Let agents sort your mail and write drafts" data-testid="agents-changes" checked={agents.changes} disabled={busy} onchange={(e) => flip(e.currentTarget, agentsApi.change, () => !!agents?.changes)} class={box} />
         </SettingRow>
       {/if}
       <SettingRow label="How it works" hint="What to tell your agent, and what this doesn't protect you from.">
@@ -127,6 +138,11 @@
             {/if}
           </SettingRow>
         {/each}
+        {#if older}
+          <SettingRow label="There are older ones">
+            <button type="button" data-testid="agents-steps-older" onclick={showOlder} class={button}>Show more</button>
+          </SettingRow>
+        {/if}
       </SettingsCard>
     {/if}
   {:else if !error}
