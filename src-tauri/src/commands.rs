@@ -1519,11 +1519,92 @@ pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String, 
     let mut failed = Vec::new();
     for a in accounts.iter().filter(|a| a.signed_in && a.shared_via.is_none()) {
         if let Err(e) = crate::calendar::fetch_range(&state, a, &range).await {
-            log::warn!("days outside the synced calendar failed for account {}: {e}", a.id);
+            log::warn!("days outside the synced calendar failed for account {}: {}", a.id, crate::people::for_log(&e));
             failed.push(a.email.clone());
         }
     }
     Ok(failed)
+}
+
+/// Events with every word of `query`, on this PC. Off the main thread: it reads them all.
+#[tauri::command(async)]
+pub fn search_events(state: State<'_, AppState>, query: String) -> Result<Vec<crate::calendar::Event>> {
+    state.db.with(|c| crate::calendar::search(c, &query))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundEvents {
+    events: Vec<crate::calendar::Event>,
+    /// Accounts that couldn't be asked.
+    failed: Vec<String>,
+}
+
+/// The same from the services, for what's too far away to be on this PC. `hidden`: accounts that
+/// don't show, which aren't told what you look for.
+#[tauri::command]
+pub async fn search_events_server(state: State<'_, AppState>, query: String, hidden: Vec<i64>) -> Result<FoundEvents> {
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    let mut found = FoundEvents { events: vec![], failed: vec![] };
+    for a in accounts.iter().filter(|a| a.signed_in && a.shared_via.is_none() && !hidden.contains(&a.id)) {
+        match crate::calendar::search_server(&state, a, &query).await {
+            Ok((events, complete)) => {
+                found.events.extend(events);
+                if !complete {
+                    found.failed.push(a.email.clone());
+                }
+            }
+            Err(e) => {
+                // Not the error itself: the address asked has what you typed in it.
+                log::warn!("searching the calendar of account {} failed: {}", a.id, crate::people::why(&e));
+                found.failed.push(a.email.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarList {
+    /// The permission to ask the account for first.
+    needs: Option<&'static str>,
+    calendars: Vec<crate::gcal::Calendar>,
+}
+
+/// A Google account's calendars. `fresh`: as Google has them now, rather than since the last look.
+#[tauri::command]
+pub async fn list_calendars(app: AppHandle, state: State<'_, AppState>, account_id: i64, fresh: bool) -> Result<CalendarList> {
+    if state.db.with(|c| db::account_provider(c, account_id))? != "google" {
+        return Ok(CalendarList { needs: None, calendars: vec![] });
+    }
+    let needs = Some(crate::gcal::LIST_SCOPE);
+    if !crate::gcal::can_list(&state, account_id).await? {
+        return Ok(CalendarList { needs, calendars: vec![] });
+    }
+    if fresh {
+        crate::gcal::refresh_list(&Core::from(&app), &state, account_id, true).await?;
+    }
+    if crate::gcal::was_refused(account_id) {
+        return Ok(CalendarList { needs, calendars: vec![] });
+    }
+    Ok(CalendarList { needs: None, calendars: state.db.with(|c| crate::gcal::calendars(c, account_id))? })
+}
+
+/// Turns one of a Google account's calendars on or off, and gets what's in it.
+#[tauri::command]
+pub async fn set_calendar_shown(app: AppHandle, state: State<'_, AppState>, account_id: i64, id: String, shown: bool) -> Result<()> {
+    state.db.with(|c| {
+        let tx = c.transaction()?;
+        crate::gcal::set_shown(&tx, account_id, &id, shown)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, serde_json::json!({ "accountId": account_id }));
+    if shown && state.db.with(|c| crate::gcal::others_shown(c, account_id))?.contains(&id) {
+        crate::gcal::sync_calendar(&Core::from(&app), &state, account_id, Some(&id)).await?;
+    }
+    Ok(())
 }
 
 /// Creates an event (quick add). It shows at once; the outbox creates it on the server.
@@ -1624,8 +1705,8 @@ pub fn delete_calendar_event(
 /// The online meeting a new event on this account can have ("teamsForBusiness",
 /// "hangoutsMeet"...), or None.
 #[tauri::command]
-pub async fn meeting_provider(state: State<'_, AppState>, account_id: i64) -> Result<Option<String>> {
-    crate::event_edit::meeting_provider(&state, account_id).await
+pub async fn meeting_provider(state: State<'_, AppState>, account_id: i64, calendar: Option<String>) -> Result<Option<String>> {
+    crate::event_edit::meeting_provider(&state, account_id, calendar.as_deref()).await
 }
 
 /// When people and rooms are busy in `[from, to)` (UTC), as this account may see it.
@@ -1657,15 +1738,12 @@ pub fn respond_to_event(
     response: crate::outbox::Rsvp,
     series: Option<bool>,
 ) -> Result<()> {
-    let target = if series.unwrap_or(false) {
-        state
-            .db
-            .with(|c| crate::calendar::event_by_remote(c, account_id, &event_remote_id))?
-            .and_then(|e| e.series_master_id)
-            .unwrap_or(event_remote_id)
-    } else {
-        event_remote_id
-    };
+    let event = state.db.with(|c| crate::calendar::event_by_remote(c, account_id, &event_remote_id))?;
+    // In somebody else's calendar it's their invitation.
+    if event.as_ref().is_some_and(|e| !e.yours) {
+        return Err(AppError::Other("That's an invitation to somebody else".into()));
+    }
+    let target = if series.unwrap_or(false) { event.and_then(|e| e.series_master_id).unwrap_or(event_remote_id) } else { event_remote_id };
     state.db.with(|c| crate::calendar::respond(c, account_id, &target, response))?;
     outbox::emit_status(&app, &state);
     outbox::kick(&app);

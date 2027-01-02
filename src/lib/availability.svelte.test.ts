@@ -81,7 +81,7 @@ test("free times can always be looked for a whole fortnight on from the day chos
   expect(searchEnd(addDays(today, -3)), "what's been is no use").toEqual(addDays(today, AHEAD));
 });
 
-const e = (remoteId: string, h: number, over = {}) => ({ remoteId, subject: remoteId, organizerAddress: null, seriesMasterId: null, startAt: new Date(today.getTime() + h * 3_600_000).toISOString(), endAt: new Date(today.getTime() + (h + 1) * 3_600_000).toISOString(), isAllDay: false, isCancelled: false, isOrganizer: true, response: "organizer", showAs: "busy", accountId: 1, ...over });
+const e = (remoteId: string, h: number, over = {}) => ({ remoteId, subject: remoteId, organizerAddress: null, seriesMasterId: null, startAt: new Date(today.getTime() + h * 3_600_000).toISOString(), endAt: new Date(today.getTime() + (h + 1) * 3_600_000).toISOString(), isAllDay: false, isCancelled: false, isOrganizer: true, response: "organizer", showAs: "busy", accountId: 1, yours: true, ...over });
 const hour = (b: { start: number }) => (b.start - today.getTime()) / 3_600_000;
 async function own(editing: Parameters<FreeBusy["want"]>[3]) {
   const f = new FreeBusy();
@@ -92,7 +92,7 @@ async function own(editing: Parameters<FreeBusy["want"]>[3]) {
 
 test("your own events count, hidden calendars too, but not the one being edited or its series", async () => {
   // The last is another account's, that happens to have the same id.
-  api.listEvents.mockResolvedValue([e("it", 9), e("other", 11), e("s1", 13, { seriesMasterId: "s" }), e("s2", 15, { seriesMasterId: "s" }), e("it", 17, { accountId: 2, seriesMasterId: "s" })]);
+  api.listEvents.mockResolvedValue([e("it", 9), e("other", 11), e("s1", 13, { seriesMasterId: "s" }), e("s2", 15, { seriesMasterId: "s" }), e("it", 17, { accountId: 2, seriesMasterId: "s" }), e("holiday", 18, { yours: false })]);
   expect(await own({ accountId: 1, remoteId: "it", seriesMasterId: null, series: false })).toEqual({ own: [11, 13, 15, 17], its: [9] });
   expect(await own({ accountId: 1, remoteId: "s1", seriesMasterId: "s", series: false })).toEqual({ own: [9, 11, 15, 17], its: [13] });
   expect(await own({ accountId: 1, remoteId: "s1", seriesMasterId: "s", series: true })).toEqual({ own: [9, 11, 17], its: [13, 15] });
@@ -100,10 +100,10 @@ test("your own events count, hidden calendars too, but not the one being edited 
   expect(await own({ accountId: 1, remoteId: "s", seriesMasterId: null, series: true })).toEqual({ own: [9, 11, 17], its: [13, 15] });
 });
 
-test("the invitation to it in another of your accounts isn't in its way; another meeting then is", async () => {
+test("the invitation to it in another of your accounts or calendars isn't in its way; another meeting then is", async () => {
   const mine = { organizerAddress: "me@x.com", subject: "Budget" };
-  api.listEvents.mockResolvedValue([e("it", 9, mine), e("copy", 9, { ...mine, organizerAddress: "ME@x.com", accountId: 2 }), e("else", 9, { ...mine, subject: "Roof", accountId: 2 })]);
-  expect(await own({ accountId: 1, remoteId: "it", seriesMasterId: null, series: false })).toEqual({ own: [9], its: [9, 9] });
+  api.listEvents.mockResolvedValue([e("it", 9, mine), e("copy", 9, { ...mine, organizerAddress: "ME@x.com", accountId: 2 }), e("team/it", 9, { ...mine, calendarId: "team" }), e("else", 9, { ...mine, subject: "Roof", accountId: 2 })]);
+  expect(await own({ accountId: 1, remoteId: "it", seriesMasterId: null, series: false })).toEqual({ own: [9], its: [9, 9, 9] });
 });
 
 test("you aren't known to be free until your calendar is here, nor when some of it couldn't be had", async () => {

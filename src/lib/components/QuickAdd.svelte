@@ -60,7 +60,7 @@
       mail.showToast({ text: `Created “${e.title}”` });
       // Show where it landed.
       await calendar.goToDay(e.start);
-      if (mail.view === "calendar") await calendar.showWeekOf(e.start);
+      if (mail.view === "calendar") await calendar.show(e.start);
     } catch (err) {
       mail.showToast({ text: String(err), error: true });
     } finally {

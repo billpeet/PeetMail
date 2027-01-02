@@ -107,7 +107,7 @@
   );
 
   // ----- answering -----
-  const canRespond = $derived(!!e && !e.isOrganizer && !!e.response && !["organizer", "none"].includes(e.response) && !e.isCancelled);
+  const canRespond = $derived(!!e && e.yours && !e.isOrganizer && !!e.response && !["organizer", "none"].includes(e.response) && !e.isCancelled);
   const RESPONSE: Record<string, string> = { accepted: "Accepted", tentativelyAccepted: "Tentative", declined: "Declined", notResponded: "Not answered yet" };
   /** Something waiting for "this occurrence or the series?". */
   type Pending = { kind: "rsvp"; r: Rsvp } | { kind: "edit" } | { kind: "delete" };
@@ -131,7 +131,8 @@
   }
 
   // ----- edit and delete -----
-  const canEdit = $derived(!!e && !e.remoteId.startsWith("local:"));
+  const canEdit = $derived(!!e && e.canEdit && !e.remoteId.startsWith("local:"));
+  const canDelete = $derived(!!e && e.canEdit);
   /** A delete waiting for confirmation (and, for meetings you organise, a message). */
   let deleting = $state<{ series: boolean } | null>(null);
   let deleteMessage = $state("");
@@ -152,7 +153,7 @@
   }
 
   function askDelete() {
-    if (!e) return;
+    if (!e || !canDelete) return;
     deleteMessage = "";
     if (isMaster) deleting = { series: true };
     else if (inSeries) pending = { kind: "delete" };
@@ -202,8 +203,8 @@
       { id: "event.scope.one", keys: "o", label: "This occurrence", group: "Event", when: () => open() && pending !== null, run: () => resolve(false) },
       { id: "event.scope.series", keys: "s", label: "The whole series", group: "Event", when: () => open() && pending !== null, run: () => resolve(true) },
       { id: "event.edit", keys: "e", label: "Edit event", group: "Event", when: () => open() && canEdit && !deleting, run: edit },
-      { id: "event.delete", keys: "#", label: "Delete event", group: "Event", when: () => open() && !deleting, run: askDelete },
-      { id: "event.delete.key", keys: "Delete", label: "Delete event", group: "Event", when: () => open() && !deleting, run: askDelete },
+      { id: "event.delete", keys: "#", label: "Delete event", group: "Event", when: () => open() && canDelete && !deleting, run: askDelete },
+      { id: "event.delete.key", keys: "Delete", label: "Delete event", group: "Event", when: () => open() && canDelete && !deleting, run: askDelete },
       { id: "event.delete.confirm", keys: "ctrl+Enter", label: "Confirm delete", group: "Event", when: () => open() && !!deleting, run: confirmDelete },
       { id: "event.join", keys: "j", label: "Join online meeting", group: "Event", when: () => open() && !!joinUrl, run: () => joinUrl && api.openExternal(joinUrl) },
     ]);
@@ -246,8 +247,8 @@
           <div class="flex gap-3"><Clock size={16} class="mt-0.5 shrink-0 text-ink-500" /><span data-testid="event-when" class="text-ink-100">{when}</span></div>
           {#if account}
             <div data-testid="event-calendar" class="flex items-center gap-3">
-              <span class="flex w-4 shrink-0 justify-center"><span class={["size-2.5 rounded-full", mail.accountColor(account.id)]}></span></span>
-              <span>{account.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {account.email}</span>
+              <span class="flex w-4 shrink-0 justify-center"><span style:background-color={e.calendarId ? e.calendarColor : null} class={["size-2.5 rounded-full", mail.accountColor(account.id)]}></span></span>
+              <span>{#if e.calendarId}{e.calendarName}{" · "}{/if}{account.provider === "google" ? "Google Calendar" : "Outlook calendar"} · {account.email}</span>
             </div>
           {/if}
           {#if e.location}
@@ -395,9 +396,11 @@
             <ExternalLink size={15} /> {account?.provider === "google" ? "Open in Google Calendar" : "Open in Outlook"}
           </button>
         {/if}
-        <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-danger/60 hover:text-danger">
-          <Trash2 size={15} /> {cancelsMeeting ? "Cancel meeting" : !e.isOrganizer && guests.length ? "Remove" : "Delete"}
-        </button>
+        {#if canDelete}
+          <button data-testid="event-delete" onclick={askDelete} title="Delete (#)" class="ml-auto flex items-center gap-2 rounded-md border border-ink-700 px-3 py-1.5 text-sm text-ink-300 hover:border-danger/60 hover:text-danger">
+            <Trash2 size={15} /> {cancelsMeeting ? "Cancel meeting" : !e.isOrganizer && guests.length ? "Remove" : "Delete"}
+          </button>
+        {/if}
       </div>
     </div>
   </div>

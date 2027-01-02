@@ -1,4 +1,4 @@
-// Calendar state for the day view (right pane) and, later, the week view.
+// Calendar state: the day in the right pane, and the full calendar (a day, a week or a month).
 import { visibility } from "./accounts.svelte";
 import { api, type CalendarEvent, type EditAttendee } from "./api";
 
@@ -32,11 +32,14 @@ export function eventTimes(e: CalendarEvent): { start: Date; end: Date } {
   return { start: new Date(e.startAt), end: new Date(e.endAt) };
 }
 
+/** Neither its account nor its calendar is turned off. */
+export const isShown = (e: CalendarEvent) => e.shown && !visibility.isHidden(e.accountId);
+
 /** Events overlapping local days `[from, to)`. */
 export async function fetchEvents(from: Date, to: Date): Promise<CalendarEvent[]> {
   // Accounts toggled off in the footer legend stay out of the calendar.
   const events = await api.listEvents(from.toISOString(), to.toISOString(), localDate(from), localDate(to));
-  return events.filter((e) => !visibility.isHidden(e.accountId));
+  return events.filter(isShown);
 }
 
 /** Asks for the days of `[from, to)` that the synced calendar doesn't cover, if there are any. */
@@ -83,17 +86,42 @@ const SLOW_MS = 400;
 /** Going through the calendar quickly asks only about where it stops. */
 const SETTLE_MS = 200;
 
+/** How much the full calendar shows at once. */
+export type Span = "day" | "week" | "month";
+const SPAN_KEY = "peetmail.calendarSpan";
+function savedSpan(): Span {
+  try {
+    const v = localStorage.getItem(SPAN_KEY);
+    return v === "day" || v === "month" ? v : "week";
+  } catch {
+    return "week";
+  }
+}
+
+/** The day, week or month around `d`, and the days on screen: a month's whole weeks. */
+export function period(span: Span, d: Date, weekStartsOn: number): { start: Date; end: Date; from: Date; to: Date } {
+  if (span === "month") {
+    const start = new Date(d.getFullYear(), d.getMonth(), 1);
+    const end = new Date(d.getFullYear(), d.getMonth() + 1, 1);
+    return { start, end, from: startOfWeek(start, weekStartsOn), to: addDays(startOfWeek(addDays(end, -1), weekStartsOn), 7) };
+  }
+  const start = span === "day" ? startOfDay(d) : startOfWeek(d, weekStartsOn);
+  const end = addDays(start, span === "day" ? 1 : 7);
+  return { start, end, from: start, to: end };
+}
+
 class CalendarStore {
   /** Day shown in the day view (local midnight). */
   day = $state(startOfDay(new Date()));
   dayEvents = $state.raw<CalendarEvent[]>([]);
   /** First day of the week (0 = Sunday ... 6 = Saturday); from preferences. */
   weekStartsOn = $state(1);
-  /** First day of the week shown in the week view. */
-  weekStart = $state(startOfWeek(new Date()));
-  weekEvents = $state.raw<CalendarEvent[]>([]);
+  span = $state<Span>(savedSpan());
+  /** What the full calendar shows. */
+  period = $state.raw(period(this.span, new Date(), 1));
+  events = $state.raw<CalendarEvent[]>([]);
   dayBeyond = $state.raw<Beyond>({ loading: false, failed: [] });
-  weekBeyond = $state.raw<Beyond>({ loading: false, failed: [] });
+  beyond = $state.raw<Beyond>({ loading: false, failed: [] });
   /** Event whose details are open. */
   selected = $state.raw<CalendarEvent | null>(null);
   /** What the event editor is doing (overlay "editevent"). */
@@ -105,7 +133,7 @@ class CalendarStore {
   focus = $state.raw<CalendarEvent | null>(null);
   #dayBeforeFocus: Date | null = null;
   #seq = 0;
-  #weekSeq = 0;
+  #periodSeq = 0;
   /** Today (local midnight) as of the last check: the views label and highlight by it. */
   todayStart = $state(startOfDay(new Date()));
 
@@ -116,6 +144,7 @@ class CalendarStore {
   rollover(now = new Date()) {
     const today = startOfDay(now);
     const was = this.todayStart;
+    const showedToday = this.isNow;
     if (today.getTime() === was.getTime()) return;
     this.todayStart = today;
     // An open invite holds the day view; closing it goes back to the new today instead.
@@ -124,10 +153,7 @@ class CalendarStore {
     } else if (this.day.getTime() === was.getTime()) {
       this.goToDay(today);
     }
-    // Compared as instants, not recomputed: after a time zone change, "was" and the week on
-    // screen are both midnights in the old zone, and the week is rebuilt in the new one.
-    const showedToday = this.weekStart.getTime() <= was.getTime() && was.getTime() < addDays(this.weekStart, 7).getTime();
-    if (showedToday && this.weekStart.getTime() !== startOfWeek(today, this.weekStartsOn).getTime()) this.showWeekOf(today);
+    if (showedToday && this.period.start.getTime() !== period(this.span, today, this.weekStartsOn).start.getTime()) this.show(today);
   }
 
   /** Checks for a new day every half minute and whenever the window comes back. Returns a stop function. */
@@ -143,47 +169,66 @@ class CalendarStore {
     };
   }
 
-  get isThisWeek(): boolean {
-    return this.weekStart.getTime() === startOfWeek(this.todayStart, this.weekStartsOn).getTime();
+  /**
+   * The full calendar is on today's day, week or month. Compared as instants, not recomputed:
+   * after a time zone change today and what's on screen are both midnights in the old zone.
+   */
+  get isNow(): boolean {
+    return this.period.start <= this.todayStart && this.todayStart < this.period.end;
   }
 
-  /** Applies the week-start preference, keeping the same week on screen. */
+  /** Applies the week-start preference, keeping the same days on screen. */
   setWeekStartsOn(day: number) {
     if (day === this.weekStartsOn) return;
-    const anchor = this.isThisWeek ? this.todayStart : this.weekStart;
     this.weekStartsOn = day;
-    this.weekStart = startOfWeek(anchor, day);
-    return this.loadWeek();
+    return this.show(this.#around());
   }
 
-  /** Shows the week containing `d`. */
-  showWeekOf(d: Date) {
-    this.weekStart = startOfWeek(d, this.weekStartsOn);
-    return this.loadWeek();
+  /** The day to keep in sight when what's shown changes: today if it's there. */
+  #around(): Date {
+    return this.isNow ? this.todayStart : this.period.start;
   }
 
-  async loadWeek() {
-    const seq = ++this.#weekSeq;
-    const from = this.weekStart;
-    await this.#show(from, addDays(from, 7), () => seq === this.#weekSeq, (events) => (this.weekEvents = events), this.weekBeyond, (b) => (this.weekBeyond = b));
+  setSpan(span: Span) {
+    return this.show(this.#around(), span);
   }
 
-  shiftWeek(n: number) {
-    this.weekStart = addDays(this.weekStart, 7 * n);
-    return this.loadWeek();
+  /** Shows the day, week or month with `d` in it. */
+  show(d: Date, span: Span = this.span) {
+    if (span !== this.span) {
+      this.span = span;
+      try {
+        localStorage.setItem(SPAN_KEY, span);
+      } catch {
+        // Until the window closes, then.
+      }
+    }
+    this.period = period(span, d, this.weekStartsOn);
+    return this.loadPeriod();
   }
 
-  thisWeek() {
+  async loadPeriod() {
+    const seq = ++this.#periodSeq;
+    const { from, to } = this.period;
+    await this.#show(from, to, () => seq === this.#periodSeq, (events) => (this.events = events), this.beyond, (b) => (this.beyond = b));
+  }
+
+  /** The next day, week or month, or the one before. */
+  shift(n: 1 | -1) {
+    return this.show(n > 0 ? this.period.end : addDays(this.period.start, -1));
+  }
+
+  goToNow() {
     this.rollover();
-    return this.showWeekOf(this.todayStart);
+    return this.show(this.todayStart);
   }
 
   /** Reloads everything that's showing (after a sync or a change). */
   async refresh() {
-    await Promise.all([this.load(), this.loadWeek()]);
+    await Promise.all([this.load(), this.loadPeriod()]);
     if (this.selected) {
       const id = this.selected.id;
-      const fresh = [...this.dayEvents, ...this.weekEvents].find((e) => e.id === id);
+      const fresh = [...this.dayEvents, ...this.events].find((e) => e.id === id);
       if (fresh) this.selected = fresh;
     }
   }

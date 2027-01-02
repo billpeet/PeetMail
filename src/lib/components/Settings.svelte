@@ -20,6 +20,7 @@
   import ClientIdForm from "./ClientIdForm.svelte";
   import GoogleClientForm from "./GoogleClientForm.svelte";
   import OutOfOffice from "./OutOfOffice.svelte";
+  import GoogleCalendars from "./GoogleCalendars.svelte";
   import PeopleAccess from "./PeopleAccess.svelte";
   import SettingRow from "./SettingRow.svelte";
   import SettingsCard from "./SettingsCard.svelte";
@@ -252,7 +253,7 @@
         {/each}
       </SettingsCard>
     {:else if page === "calendar"}
-      {@render heading("Calendar", "How weeks are shown.")}
+      {@render heading("Calendar", "How weeks are shown, and which calendars.")}
       <SettingsCard>
         <SettingRow label="Week starts on">
           <select data-testid="week-start-select" value={mail.boot?.preferences.weekStartsOn ?? 1} onchange={(e) => mail.setPreference("weekStartsOn", Number(e.currentTarget.value))} class={select}>
@@ -262,6 +263,15 @@
           </select>
         </SettingRow>
       </SettingsCard>
+      {#if mail.ownAccounts.some((a) => a.provider === "google")}
+        <SettingsCard title="Google calendars" description="Which calendars show. A Google account can have several, and see ones other people share.">
+          {#each mail.ownAccounts.filter((a) => a.provider === "google") as a (a.id)}
+            <SettingRow>
+              {#snippet block()}<GoogleCalendars account={a} />{/snippet}
+            </SettingRow>
+          {/each}
+        </SettingsCard>
+      {/if}
     {:else if page === "appearance"}
       {@render heading("Appearance", "Light or dark, and the colours of the app. Emails keep their own colours.")}
       <AppearanceSection />
