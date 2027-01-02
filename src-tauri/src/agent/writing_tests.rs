@@ -124,6 +124,16 @@ async fn a_draft_changed_since_stays_as_it_is_when_its_step_is_undone() {
 }
 
 #[tokio::test]
+async fn a_draft_thats_on_its_way_out_isnt_taken_back() {
+    let m = Mail::new();
+    let (step, _) = m.wrote(new(&m, "One")).await;
+    let id = m.drafts()[0].0;
+    m.db(|c| drafts::set_hidden(c, id, true));
+    assert_eq!(m.undo(&step).await["undone"], 0);
+    assert!(m.db(|c| drafts::get(c, id)).is_some());
+}
+
+#[tokio::test]
 async fn the_draft_youre_writing_in_is_left_alone() {
     let m = Mail::new();
     let (step, draft) = m.wrote(new(&m, "One")).await;

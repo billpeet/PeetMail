@@ -357,3 +357,15 @@ async fn old_steps_go_and_their_numbers_are_never_used_again() {
     let third = m.step(Request::Flag(m.these(&["m2"]))).await;
     assert!(first != second && second != third && first != third);
 }
+
+#[test]
+fn what_fails_halfway_leaves_nothing_behind() {
+    let m = Mail::new();
+    let access = Access::granted(m.core.state()).unwrap();
+    let before = m.now();
+    let failed: Result<(), _> = super::triage::in_one(m.core.state(), &access, |tx| {
+        crate::actions::apply_in(tx, m.a, "c1", Action::Archive, None)?;
+        Err(super::access::not_found("folder"))
+    });
+    assert_eq!((failed.unwrap_err().code, m.now(), m.count("outbox")), (Code::NotFound, before, 0));
+}
