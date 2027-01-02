@@ -275,8 +275,9 @@ fn compile_clauses(clauses: Vec<Clause>) -> Filter {
                 let (folder, _) = path_ends_with("replace(f.parent_path, ' / ', '/') || '/' || f.name", &v);
                 params.extend([name.clone(), name]);
                 format!(
-                    "((m.account_id, m.conversation_id) IN (
-                        SELECT x.account_id, x.conversation_id FROM labels l CROSS JOIN message_labels ml ON ml.label = l.remote_id
+                    // One value, not a pair: NOT IN with a pair goes through the whole list each time.
+                    "(m.account_id || ':' || m.conversation_id IN (
+                        SELECT x.account_id || ':' || x.conversation_id FROM labels l CROSS JOIN message_labels ml ON ml.label = l.remote_id
                         CROSS JOIN messages x ON x.id = ml.message_id AND x.account_id = l.account_id
                         CROSS JOIN folders xf ON xf.id = x.folder_id
                         WHERE {label} AND COALESCE(xf.role, '') NOT IN ('deleteditems', 'junkemail'))

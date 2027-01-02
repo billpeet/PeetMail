@@ -183,7 +183,7 @@ To find an event, press **/** in the calendar and type part of its name, its pla
 
 A Google account can have several calendars. To show more than your own, choose **Allow** under **Settings → Calendar**. The ones that show in Google Calendar then show here, and you can turn each on or off. Events carry a dot in their calendar's colour. When you make an event in the event editor, you can put it in any calendar that shows and that you may change. One that's off doesn't count when PeetMail looks for a free time, and neither do other people's. With Outlook, PeetMail shows your own calendar.
 
-To give an event an online meeting, tick **Teams meeting** (**Google Meet** on a Google calendar) in the event editor, or press **Ctrl+M** there. The join link is added when you save.
+To give an event an online meeting, tick **Teams meeting** (**Google Meet** on a Google calendar) in the event editor, or press **Ctrl+M** there. The join link is added when you save. If Google won't add one (some organisations turn Meet off), the event is saved without it and PeetMail tells you.
 
 To meet with the people of a conversation, press **E** (Shift+E) on it, or choose **Schedule a meeting** in its menu. The event editor opens with them as guests, anyone in Cc as optional, and the subject as the title. The invitation goes out when you save.
 

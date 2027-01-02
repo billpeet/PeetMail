@@ -4,16 +4,17 @@ import type { MailFolder, ThreadRow } from "./api";
 const folder = (id: number, accountId: number, name: string, role: string | null = null): MailFolder => ({ id, accountId, name, parentPath: "", role, unread: 0 });
 const thread = (id: number, accountId: number) => ({ accountId, conversationId: `c${id}`, messageId: id, sortAt: `2026-10-0${id}T10:00:00.000Z`, unreadCount: 0, isFlagged: false }) as ThreadRow;
 
-const h = vi.hoisted(() => ({ folders: [] as unknown[], moves: [] as unknown[][], labelled: [] as unknown[][], made: [] as unknown[][], lists: [] as unknown[][] }));
+const h = vi.hoisted(() => ({ folders: [] as unknown[], moves: [] as unknown[][], labelled: [] as unknown[][], made: [] as unknown[][], lists: [] as unknown[][], threads: [] as unknown[] }));
 vi.mock("./api", () => ({
   api: {
     listSplits: () => Promise.resolve([{ name: "Inbox", query: "", builtin: true, count: 0, unread: 0 }]),
     recentOpens: () => Promise.resolve([]),
     listDrafts: () => Promise.resolve([]),
     listMailFolders: () => Promise.resolve(h.folders),
-    listThreads: (...args: unknown[]) => (h.lists.push(args), Promise.resolve([])),
+    listThreads: (...args: unknown[]) => (h.lists.push(args), Promise.resolve(h.threads)),
     labelThreads: (...args: unknown[]) => (h.labelled.push(args), Promise.resolve({ label: "Added Acme", changed: 1 })),
     createLabel: (...args: unknown[]) => (h.made.push(args), Promise.resolve(77)),
+    getThread: () => Promise.resolve([{ id: 1 }]),
     moveThreads: (...args: unknown[]) => (h.moves.push(args), Promise.resolve({ label: "Moved to Clients", changed: 1 })),
   },
 }));
@@ -27,6 +28,7 @@ const names = (list: MailFolder[]) => list.map((f) => f.name);
 beforeEach(async () => {
   mail.boot = { accounts: [{ id: 1, provider: "microsoft", email: "a@b.c", signedIn: true }, { id: 2, provider: "microsoft", email: "d@e.f", signedIn: true }], preferences: {} } as never;
   h.folders = [folder(1, 1, "Inbox", "inbox"), folder(2, 1, "Archive", "archive"), folder(3, 1, "Clients"), folder(4, 1, "Old"), folder(5, 2, "Theirs")];
+  h.threads = [];
   h.moves.length = h.lists.length = h.labelled.length = h.made.length = 0;
   mail.overlay = null;
   mail.clearChecked();
@@ -110,11 +112,44 @@ describe("Gmail labels", () => {
   });
 
   it("keep the selection for the next one, unless it was archived", async () => {
+    h.threads = mail.threads;
     mail.checkRangeTo(1);
     mail.startMove();
     await mail.labelPicked(mail.moveChoices[0], true);
     expect(h.labelled).toEqual([[[{ accountId: 3, conversationId: "c1" }, { accountId: 3, conversationId: "c2" }], 3, true, false, null]]);
     expect(mail.overlay).toBeNull();
+    expect(mail.batch).toHaveLength(2);
+    mail.startMove();
+    await mail.labelPicked(mail.moveChoices[0], true, true);
+    expect(mail.batch).toHaveLength(0);
+  });
+
+  it("leave a conversation from Recent Opens on screen", async () => {
+    mail.pinned = thread(9, 3);
+    mail.view = "reader";
+    mail.startMove();
+    await mail.labelPicked(mail.moveChoices[0], true);
+    expect([mail.view, mail.pinned?.conversationId]).toEqual(["reader", "c9"]);
+    // Archived, it's done with.
+    mail.startMove();
+    await mail.labelPicked(mail.moveChoices[0], true, true);
+    expect([mail.view, mail.pinned]).toEqual(["list", null]);
+  });
+
+  it("go on what was picked in Trash, though you've left it while the label was made", async () => {
+    await mail.goTo("trash");
+    mail.threads = [thread(1, 3)];
+    mail.startMove();
+    const made = mail.labelNew("New");
+    await mail.goTo("inbox");
+    await made;
+    expect(h.labelled).toEqual([[[{ accountId: 3, conversationId: "c1" }], 77, true, false, "trash"]]);
+  });
+
+  it("without one to show is the inbox, not all mail", async () => {
+    await mail.goTo("sent");
+    await mail.goTo("label");
+    expect(mail.mailbox).toBe("inbox");
   });
 
   it("are made in Gmail, then put on", async () => {

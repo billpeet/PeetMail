@@ -6,6 +6,7 @@ CREATE TABLE labels (
   remote_id  TEXT NOT NULL,
   name       TEXT NOT NULL, -- the whole of it: "Clients/Acme"
   color      TEXT,          -- #rrggbb, as in Gmail
+  looked_at  TEXT,          -- when its colour was last asked for: the list doesn't say
   UNIQUE (account_id, remote_id)
 );
 

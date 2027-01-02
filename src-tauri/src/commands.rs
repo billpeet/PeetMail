@@ -627,10 +627,11 @@ pub fn always_load_images(state: State<'_, AppState>, address: String, on: bool)
     state.db.with(|c| crate::screen::always_load_images(c, &address, on))
 }
 
-/// Folders mail can be moved to or opened, of every signed-in account.
+/// Folders mail can be moved to or opened, and Gmail labels, of every signed-in account.
+/// `counted`: with how much is unread in each label.
 #[tauri::command]
-pub fn list_mail_folders(state: State<'_, AppState>) -> Result<Vec<db::MailFolder>> {
-    state.db.with(|c| Ok([db::mail_folders(c)?, crate::labels::list(c)?].concat()))
+pub fn list_mail_folders(state: State<'_, AppState>, counted: bool) -> Result<Vec<db::MailFolder>> {
+    state.db.with(|c| Ok([db::mail_folders(c)?, crate::labels::list(c, counted)?].concat()))
 }
 
 /// How many of these conversations have each Gmail label any of them has: (label, how many).

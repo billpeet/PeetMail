@@ -502,17 +502,19 @@ pub const WITHOUT_MEET: &str = "peetmailWithoutMeet";
 pub const EVENT_WITHOUT_MEET: &str = "saved-without-meet";
 
 /// Saves an event. Some Workspace domains turn Meet off, and asking for it there fails the whole
-/// save: then it goes again without, rather than be lost.
+/// save: then it goes again without, rather than be lost. A save that fails for something else
+/// does so again.
 async fn save(state: &AppState, account_id: i64, method: Method, url: &str, mut body: Value, calendar: Option<&str>) -> Result<Value> {
     let asked = body.get("conferenceData").is_some();
     match call(state, account_id, method.clone(), url, Some(&body)).await {
-        Err(AppError::Graph { status: 400, .. }) if asked => {
+        Err(AppError::Graph { status: 400, message }) if asked => {
             if let Value::Object(b) = &mut body {
                 b.remove("conferenceData");
             }
             let mut saved = call(state, account_id, method, url, Some(&body)).await?;
-            log::warn!("google calendar: account {account_id} can't add Meet, saved without");
-            if calendar.is_none() {
+            log::warn!("google calendar: account {account_id}: no Meet link, saved without");
+            // "Invalid conference type value."
+            if calendar.is_none() && message.to_ascii_lowercase().contains("conference") {
                 NO_MEET.lock().expect("meet mutex").insert(account_id);
             }
             saved[WITHOUT_MEET] = json!(true);

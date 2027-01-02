@@ -103,7 +103,7 @@ pub fn cost(method: &Method, url: &str) -> f64 {
     let tail = path.strip_prefix(base()).unwrap_or(path);
     if tail.starts_with("/history") {
         2.0
-    } else if tail == "/profile" || (tail == "/labels" && method == Method::GET) {
+    } else if tail == "/profile" || (tail.starts_with("/labels") && method == Method::GET) {
         1.0
     } else if tail.ends_with("/send") {
         100.0
@@ -658,8 +658,12 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
     sync_mail(app, state, account_id).await?;
     match labels {
         Ok(_) => {
-            if crate::labels::backfill(state, account_id).await? {
-                changed_event(app, account_id);
+            for done in [crate::labels::backfill(state, account_id).await, crate::labels::colors(state, account_id).await] {
+                match done {
+                    Ok(true) => changed_event(app, account_id),
+                    Ok(false) => {}
+                    Err(e) => log::warn!("gmail labels of account {account_id}: {e}"),
+                }
             }
         }
         Err(e) => log::warn!("gmail labels of account {account_id}: {e}"),
@@ -944,8 +948,10 @@ async fn full(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
         for (name, _) in BACKFILLS {
             db::set_setting(c, &backfill_key(name, account_id), "1")?;
         }
-        // All of it was fetched afresh, with its labels.
-        db::set_setting(c, &crate::labels::backfilled_key(account_id), "1")?;
+        // All of it was fetched afresh, with its labels, but for what was being changed.
+        if busy.is_empty() {
+            db::set_setting(c, &crate::labels::backfilled_key(account_id), "1")?;
+        }
         Ok(())
     })?;
     prune(app, state, account_id)?;
@@ -1223,6 +1229,7 @@ mod tests {
         assert_eq!(cost(&Method::GET, &format!("{b}/messages/m1?format=full")), 5.0);
         assert_eq!(cost(&Method::GET, &format!("{b}/history?startHistoryId=1")), 2.0);
         assert_eq!(cost(&Method::GET, &format!("{b}/profile")), 1.0);
+        assert_eq!(cost(&Method::GET, &format!("{b}/labels/Label_1")), 1.0);
         assert_eq!(cost(&Method::POST, &format!("{b}/messages/send")), 100.0);
     }
 

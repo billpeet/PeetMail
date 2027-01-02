@@ -91,6 +91,18 @@ test("Enter before it's known what they have waits for that", async () => {
   expect(fake.did).toEqual([["label", "To do", false, false]]);
 });
 
+test("the row under the cursor is the same one after the list changes", async () => {
+  show();
+  await settle();
+  key("ArrowDown"); // To do
+  type("");
+  key("ArrowDown");
+  const before = all("folder-item").find((e) => e.dataset.active === "true")!.textContent;
+  fake.choices = [item(9, "Aardvark"), ...fake.choices];
+  await settle();
+  expect(all("folder-item").find((e) => e.dataset.active === "true")!.textContent).toBe(before);
+});
+
 test("a name that isn't there can be made, below what matches", async () => {
   show();
   await settle();

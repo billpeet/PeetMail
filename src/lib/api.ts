@@ -420,8 +420,8 @@ export const api = {
   /** `everywhere` (settings sync): sign it out on every PC that syncs, not just this one. */
   signOut: (accountId: number, everywhere = false) => invoke<void>("sign_out", { accountId, everywhere }),
   listFolders: (accountId: number) => invoke<Folder[]>("list_folders", { accountId }),
-  /** Folders to open or move mail to, in every signed-in account. */
-  listMailFolders: () => invoke<MailFolder[]>("list_mail_folders"),
+  /** Folders to open or move mail to, and Gmail labels, in every signed-in account. `counted`: with how much is unread in each label. */
+  listMailFolders: (counted = false) => invoke<MailFolder[]>("list_mail_folders", { counted }),
   /** Moves conversations to one of their account's folders, as one undo step. `from`: Trash or Junk, when picked there. */
   /** How many of these conversations have each Gmail label any of them has: [label, how many]. */
   labelsOn: (targets: ThreadRef[], from: Mailbox | null = null) => invoke<[number, number][]>("labels_on", { targets, from }),

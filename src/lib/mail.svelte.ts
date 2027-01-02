@@ -193,6 +193,16 @@ interface Place {
   above: string[];
 }
 
+/** What a folder or label was picked for. */
+type Picked = {
+  targets: ThreadRow[];
+  place: Place;
+  /** Trash or Junk, when that's where they were picked. */
+  from: Mailbox | null;
+  wasCurrent: boolean;
+  wasListed: boolean;
+};
+
 class MailStore {
   boot = $state<Bootstrap | null>(null);
   /** Signed-in accounts; their inboxes make up the unified inbox. */
@@ -1076,6 +1086,8 @@ class MailStore {
 
   /** Shows a mailbox (Inbox opens on the tab you were on), or the custom folder or label `folderId`. */
   async goTo(mailbox: MailView, folderId = mailbox === "folder" || mailbox === "label" ? this.folderId : null) {
+    // Without one it would be all mail, under the wrong name.
+    if ((mailbox === "folder" || mailbox === "label") && folderId === null) mailbox = "inbox";
     this.#leaveView();
     this.clearChecked();
     this.search = null;
@@ -1529,7 +1541,8 @@ class MailStore {
 
   async refreshFolders() {
     try {
-      this.folders = await api.listMailFolders();
+      // How much is unread shows only where one is picked to open.
+      this.folders = await api.listMailFolders(this.overlay === "folders");
     } catch {
       return;
     }
@@ -1591,13 +1604,11 @@ class MailStore {
   }
 
   async moveTo(f: MailFolder) {
-    const targets = this.#takePicked();
-    if (!targets.length) return;
-    const cur = this.current;
-    const wasCurrent = !!cur && targets.some((t) => t.conversationId === cur.conversationId && t.accountId === cur.accountId);
-    const place = this.#place();
+    const picked = this.#takePicked();
+    if (!picked) return;
+    const { targets, place, from, wasCurrent } = picked;
     try {
-      const out = await api.moveThreads(targets.map(ref), f.id, this.#openedFrom);
+      const out = await api.moveThreads(targets.map(ref), f.id, from);
       this.clearChecked();
       this.showToast(out.label ? { text: out.label, undo: true } : { text: `Nothing to move to ${folderLabel(f)}. Mail you sent stays in Sent.` });
       if (!out.changed) return;
@@ -1615,43 +1626,48 @@ class MailStore {
 
   /** Puts a label on the picked conversations, or takes it off. `archive`: a move, out of the inbox. */
   async labelPicked(l: MailFolder, on: boolean, archive = false) {
-    const targets = this.#takePicked();
-    if (targets.length) await this.#label(targets, l.id, on, archive);
+    const picked = this.#takePicked();
+    if (picked) await this.#label(picked, l.id, on, archive);
   }
 
   /** Makes a label in Gmail and puts it on the picked conversations. */
   async labelNew(name: string, archive = false) {
-    const targets = this.#takePicked();
-    if (!targets.length) return;
+    const picked = this.#takePicked();
+    if (!picked) return;
     try {
-      const id = await api.createLabel(targets[0].accountId, name);
+      const id = await api.createLabel(picked.targets[0].accountId, name);
       await this.refreshFolders();
-      await this.#label(targets, id, true, archive);
+      await this.#label(picked, id, true, archive);
     } catch (e) {
       this.showToast({ text: `Couldn't make the label ${name}: ${e}`, error: true });
     }
   }
 
-  #takePicked(): ThreadRow[] {
+  /** Closes the picker and gives what it was for, and where that was: making a label takes a
+   * moment, in which you can go elsewhere. */
+  #takePicked(): Picked | null {
     const targets = this.moveTargets;
     if (this.overlay === "move") this.overlay = null;
     this.moveTargets = [];
-    return targets;
+    const cur = this.current;
+    const place = this.#place();
+    return targets.length ? { targets, place, from: this.#openedFrom, wasCurrent: !!cur && targets.some((t) => same(t, cur)), wasListed: this.#indexOf(place.current) >= 0 } : null;
   }
 
-  async #label(targets: ThreadRow[], id: number, on: boolean, archive: boolean) {
-    const cur = this.current;
-    const wasCurrent = !!cur && targets.some((t) => same(t, cur));
-    const place = this.#place();
+  async #label({ targets, place, from, wasCurrent, wasListed }: Picked, id: number, on: boolean, archive: boolean) {
     try {
-      const out = await api.labelThreads(targets.map(ref), id, on, archive, this.#openedFrom);
+      const out = await api.labelThreads(targets.map(ref), id, on, archive, from);
       // A selection stays for the next label, as it does for u and s, unless it has left.
-      if (archive) this.clearChecked();
+      if (archive) {
+        const gone = new Set(targets.map(selection.keyOf));
+        this.checked = new Set([...this.checked].filter((k) => !gone.has(k)));
+      }
       this.showToast(out.label ? { text: out.label, undo: true } : { text: "Nothing to change" });
       if (!out.changed) return;
       await this.refresh();
-      // Taken off in the label's own view, it has left that too.
-      if (wasCurrent && (archive || this.#indexOf(place.current) < 0)) await this.#afterRemoval(place);
+      // Taken off in the label's own view, it has left that too. One from Recent Opens wasn't in
+      // the list to begin with.
+      if (wasCurrent && (archive || (!place.pinned && wasListed && this.#indexOf(place.current) < 0))) await this.#afterRemoval(place);
     } catch (e) {
       this.showToast({ text: String(e), error: true });
     }

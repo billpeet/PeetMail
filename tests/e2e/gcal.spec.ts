@@ -281,8 +281,11 @@ test("a Google event can get a Meet link, and one without Meet still gets the ev
   const plan = async (text: string) => {
     await page.keyboard.press("Shift+C");
     await page.getByTestId("quick-add-input").fill(text);
-    await page.keyboard.press("Control+Tab");
-    await expect(page.getByTestId("quick-add-account")).toContainText("Google Calendar");
+    // It remembers the calendar used last.
+    const calendar = page.getByTestId("quick-add-account");
+    await expect(calendar).toBeVisible();
+    if (!(await calendar.textContent())?.includes("Google Calendar")) await page.keyboard.press("Control+Tab");
+    await expect(calendar).toContainText("Google Calendar");
     await page.keyboard.press("Tab");
     await expect(page.getByTestId("event-editor")).toBeVisible();
   };
@@ -292,8 +295,10 @@ test("a Google event can get a Meet link, and one without Meet still gets the ev
   await page.keyboard.press("Control+Enter");
   await closed(page, "event-editor");
   // The event isn't lost with its link, and PeetMail says so.
-  await expect(page.getByTestId("toast")).toContainText("Saved without a Meet link", { timeout: 10_000 });
-  const made = gmail.state.sent.find((s) => s.kind === "create-event")!;
+  await expect(page.getByTestId("toast")).toContainText("Google wouldn't add a Meet link", { timeout: 10_000 });
+  // Turned down once, then made once.
+  expect(gmail.state.requests.filter((r) => r.method === "POST" && r.path.endsWith("/events")).map((r) => r.status)).toEqual([400, 200]);
+  const [made] = gmail.state.sent.filter((s) => s.kind === "create-event");
   expect(made.body.summary).toBe("Stand-up");
   expect(made.body.conferenceData).toBeUndefined();
   // It isn't offered again.

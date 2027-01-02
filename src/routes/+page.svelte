@@ -202,7 +202,7 @@
       onDraftsChanged(() => mail.refreshDrafts()),
       settingsSync.init(),
       onSettingsChanged((keys) => mail.reloadSettings(keys)),
-      onSavedWithoutMeet(() => mail.showToast({ text: "Saved without a Meet link: Google Meet is turned off for this account" })),
+      onSavedWithoutMeet(() => mail.showToast({ text: "The event is saved, but Google wouldn't add a Meet link" })),
       onOutbox((s) => {
         if (s.failed > mail.outbox.failed && s.lastError) mail.showToast({ text: `Couldn't sync a change: ${s.lastError}`, error: true });
         mail.setOutbox(s);

@@ -68,7 +68,7 @@ pub struct UndoEntry {
 impl UndoEntry {
     /// Nothing needed doing.
     pub fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.snooze.is_none() && self.followup.is_none()
+        self.before.is_empty() && self.ops.is_empty() && self.snooze.is_none() && self.followup.is_none()
     }
 }
 
@@ -144,7 +144,7 @@ fn move_messages(tx: &Connection, account_id: i64, all: &[MessageState], origin:
         } else {
             None
         };
-        let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None };
+        let remote = Op::Move { destination: target.1.into(), snoozed_until, only_from: None, back_to: None };
         db::set_folder(tx, m.id, target.0)?;
         if target.1 == "inbox" {
             screen::let_back(tx, m.id)?;
@@ -563,6 +563,10 @@ fn undo_in(tx: &Connection, entry: &UndoEntry) -> Result<()> {
     };
     let mut ops = Vec::with_capacity(entry.ops.len());
     for (outbox_id, remote_id, inverse) in &entry.ops {
+        // A label the server turned down was taken back then (labels::take_back).
+        if matches!(inverse, Op::Label { .. }) && outbox::was_refused(tx, *outbox_id)? {
+            continue;
+        }
         let mut inverse = inverse.clone();
         if let Op::Move { destination, snoozed_until, .. } = &mut inverse
             && destination != SNOOZE_DEST

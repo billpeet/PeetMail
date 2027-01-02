@@ -66,6 +66,7 @@ test("labels show on mail and open with g l, and follow what changes in Gmail", 
   await page.getByTestId("rail-folders").click();
   await expect(page.getByTestId("folder-name")).toHaveText(["Acme", "To do"]);
   await expect(page.getByTestId("folder-item").first()).toContainText("in Clients");
+  await expect(page.getByTestId("folder-item").nth(1).locator("span").first()).toHaveCSS("background-color", "rgb(22, 167, 101)");
   await snap(page, testInfo, "label-picker");
   await page.keyboard.press("Escape");
 
@@ -154,8 +155,8 @@ test("Ctrl+Enter labels and archives in one step, and a new name makes a label",
   await expect(page.getByTestId("thread-list-empty")).toHaveText("No mail with this label from the last 90 days.");
 });
 
-test("a label that's gone from Gmail comes off here again", async ({ inbox: page, gmail }) => {
-  const { todo } = await start(page, gmail);
+test("a label that's gone from Gmail comes off here again, and mail moved to it stays put", async ({ inbox: page, gmail }) => {
+  const { acme, todo } = await start(page, gmail);
   await selectWithKeys(page, "g-thread-photos");
   gmail.state.labels = gmail.state.labels.filter((l) => l.id !== todo); // deleted a moment ago
   await pick(page, "to do");
@@ -163,6 +164,14 @@ test("a label that's gone from Gmail comes off here again", async ({ inbox: page
   await expect(chips(page, "g-thread-photos")).toHaveText(["To do"]);
   await expect(page.getByTestId("toast").filter({ hasText: "Invalid label" })).toBeVisible({ timeout: 10_000 });
   await expect(chips(page, "g-thread-photos")).toHaveCount(0);
+
+  gmail.state.labels = gmail.state.labels.filter((l) => l.id !== acme);
+  await pick(page, "acme");
+  await page.keyboard.press("Control+Enter");
+  await expect(row(page, "g-thread-photos")).toHaveCount(0);
+  await expect(row(page, "g-thread-photos")).toBeVisible({ timeout: 10_000 });
+  await waitForSyncIdle(page);
+  expect(await labelsOf(gmail, "g-4")).toContain("INBOX");
 });
 
 test("label: finds mail here and, for older mail, in Gmail", async ({ inbox: page, gmail }) => {

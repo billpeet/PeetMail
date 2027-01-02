@@ -1590,7 +1590,9 @@ pub fn conversation_row(conn: &Connection, account_id: i64, conversation_id: &st
             })
         })
         .optional()?;
-    Ok(row)
+    let Some(mut row) = row else { return Ok(None) };
+    row.labels = crate::labels::of_conversation(conn, account_id, conversation_id, None)?;
+    Ok(Some(row))
 }
 
 // ---------- contacts ----------

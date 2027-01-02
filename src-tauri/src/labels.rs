@@ -56,15 +56,12 @@ fn message(conn: &Connection, account_id: i64, remote_id: &str) -> Result<Option
 
 // ---------- which there are ----------
 
-/// Every signed-in account's labels, by name, to open or put on mail.
-pub fn list(conn: &Connection) -> Result<Vec<MailFolder>> {
+/// Every signed-in account's labels, by name, to open or put on mail. `counted`: with how many
+/// conversations in each have unread mail, which takes going through all of it.
+pub fn list(conn: &Connection, counted: bool) -> Result<Vec<MailFolder>> {
+    let unread = if counted { unread(conn)? } else { Default::default() };
     let mut stmt = conn.prepare_cached(
-        "SELECT l.id, l.account_id, l.name, l.color,
-                (SELECT COUNT(DISTINCT m.conversation_id) FROM message_labels ml
-                 CROSS JOIN messages m ON m.id = ml.message_id JOIN folders f ON f.id = m.folder_id
-                 WHERE ml.label = l.remote_id AND m.account_id = l.account_id AND m.is_read = 0
-                   AND COALESCE(f.role, '') NOT IN ('deleteditems', 'junkemail'))
-         FROM labels l WHERE l.account_id IN (SELECT id FROM signed_in)
+        "SELECT l.id, l.account_id, l.name, l.color FROM labels l WHERE l.account_id IN (SELECT id FROM signed_in)
          ORDER BY l.account_id, l.name COLLATE NOCASE, l.id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -74,8 +71,29 @@ pub fn list(conn: &Connection) -> Result<Vec<MailFolder>> {
             Some((parent, name)) if !name.is_empty() => (parent.replace('/', " / "), name.to_string()),
             _ => (String::new(), whole.clone()),
         };
-        Ok(MailFolder { id: r.get(0)?, account_id: r.get(1)?, name, parent_path: parent, role: None, unread: r.get(4)?, label: true, color: r.get(3)? })
+        let id = r.get(0)?;
+        Ok(MailFolder { id, account_id: r.get(1)?, name, parent_path: parent, role: None, unread: unread.get(&id).copied().unwrap_or(0), label: true, color: r.get(3)? })
     })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Conversations with unread mail in each label's view (`Scope::Label`).
+fn unread(conn: &Connection) -> Result<std::collections::HashMap<i64, i64>> {
+    // CROSS JOIN: from the unread mail to its conversations' labels, all in one go.
+    let mut stmt = conn.prepare_cached(
+        "WITH unread AS MATERIALIZED (
+           SELECT DISTINCT m.account_id, m.conversation_id FROM messages m JOIN folders f ON f.id = m.folder_id
+           WHERE m.is_read = 0 AND COALESCE(f.role, '') NOT IN ('deleteditems', 'junkemail') AND m.account_id IN (SELECT account_id FROM labels))
+         SELECT id, COUNT(*) FROM (
+           SELECT DISTINCT l.id, u.account_id, u.conversation_id FROM unread u
+           CROSS JOIN messages x ON x.account_id = u.account_id AND x.conversation_id = u.conversation_id
+           CROSS JOIN folders f ON f.id = x.folder_id
+           CROSS JOIN message_labels ml ON ml.message_id = x.id
+           CROSS JOIN labels l ON l.account_id = x.account_id AND l.remote_id = ml.label
+           WHERE COALESCE(f.role, '') NOT IN ('deleteditems', 'junkemail'))
+         GROUP BY id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -144,24 +162,59 @@ fn store_list(conn: &mut Connection, account_id: i64, listed: &Value) -> Result<
 }
 
 fn store_one(conn: &Connection, account_id: i64, l: &Value) -> Result<i64> {
-    // It ends up in a style, so nothing but a colour.
-    let color = l.pointer("/color/backgroundColor").and_then(Value::as_str).filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
     Ok(conn.query_row(
-        "INSERT INTO labels (account_id, remote_id, name, color) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, color = excluded.color RETURNING id",
-        params![account_id, l["id"].as_str(), l["name"].as_str(), color],
+        "INSERT INTO labels (account_id, remote_id, name) VALUES (?1, ?2, ?3)
+         ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name RETURNING id",
+        params![account_id, l["id"].as_str(), l["name"].as_str()],
         |r| r.get(0),
     )?)
+}
+
+/// Stores the colour of a label as Gmail has it on its own. Says whether it's another.
+fn store_color(conn: &Connection, id: i64, l: &Value) -> Result<bool> {
+    // It ends up in a style, so nothing but a colour.
+    let color = l.pointer("/color/backgroundColor").and_then(Value::as_str).filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+    conn.execute("UPDATE labels SET looked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1", [id])?;
+    Ok(conn.execute("UPDATE labels SET color = ?2 WHERE id = ?1 AND color IS NOT ?2", params![id, color])? > 0)
 }
 
 fn url() -> String {
     format!("{}/labels", gmail::base())
 }
 
+/// Held while labels are listed or one is made: a list from before one was made would take it
+/// away again.
+static LISTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Brings the list of an account's labels up to date. Says whether anything changed.
 pub async fn refresh(state: &AppState, account_id: i64) -> Result<bool> {
+    let _listing = LISTING.lock().await;
+    list_again(state, account_id).await
+}
+
+async fn list_again(state: &AppState, account_id: i64) -> Result<bool> {
     let listed = gmail::call(state, account_id, Method::GET, &url(), None).await?;
     state.db.with(|c| store_list(c, account_id, &listed))
+}
+
+/// Asks for the colours of labels that are new, and of each again after a day: the list leaves
+/// them out. Says whether anything changed.
+pub async fn colors(state: &AppState, account_id: i64) -> Result<bool> {
+    let due: Vec<(i64, String)> = state.db.with(|c| {
+        let mut stmt = c.prepare("SELECT id, remote_id FROM labels WHERE account_id = ?1 AND (looked_at IS NULL OR looked_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day'))")?;
+        let rows = stmt.query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
+    let mut any = false;
+    for (id, remote) in due {
+        match gmail::call(state, account_id, Method::GET, &format!("{}/{remote}", url()), None).await {
+            Ok(l) => any |= state.db.with(|c| store_color(c, id, &l))?,
+            // Deleted since it was listed.
+            Err(AppError::Graph { status: 400 | 404, .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(any)
 }
 
 /// Remembers that an account's mail has its labels.
@@ -180,7 +233,7 @@ pub async fn backfill(state: &AppState, account_id: i64) -> Result<bool> {
         let ids = stmt.query_map([account_id], |r| r.get(0))?;
         Ok(ids.collect::<rusqlite::Result<_>>()?)
     })?;
-    let mut any = false;
+    let (mut any, mut skipped) = (false, false);
     for label in labels {
         let asked = std::time::Instant::now();
         let ids = match gmail::list_window(state, account_id, &format!("includeSpamTrash=true&labelIds={label}")).await {
@@ -193,7 +246,13 @@ pub async fn backfill(state: &AppState, account_id: i64) -> Result<bool> {
             busy.extend(state.settled.since(account_id, asked));
             let tx = c.transaction()?;
             let mut stored = false;
-            for id in ids.iter().filter(|id| !busy.contains(*id)) {
+            for id in &ids {
+                // What's being changed is left alone, and asked about again next time: if the
+                // change is undone, nothing else would say.
+                if busy.contains(id) {
+                    skipped = true;
+                    continue;
+                }
                 change(&tx, account_id, id, std::slice::from_ref(&label), &[])?;
                 stored = true;
             }
@@ -201,7 +260,9 @@ pub async fn backfill(state: &AppState, account_id: i64) -> Result<bool> {
             Ok(stored)
         })?;
     }
-    state.db.with(|c| db::set_setting(c, &key, "1"))?;
+    if !skipped {
+        state.db.with(|c| db::set_setting(c, &key, "1"))?;
+    }
     Ok(any)
 }
 
@@ -215,12 +276,13 @@ pub async fn create(state: &AppState, account_id: i64, name: &str) -> Result<i64
     if state.db.with(|c| db::account_provider(c, account_id))? != "google" {
         return Err(AppError::Other("Only Gmail accounts have labels.".into()));
     }
+    let _listing = LISTING.lock().await;
     let body = json!({ "name": name, "labelListVisibility": "labelShow", "messageListVisibility": "show" });
     match gmail::call(state, account_id, Method::POST, &url(), Some(&body)).await {
         Ok(made) => state.db.with(|c| store_one(c, account_id, &made)),
         // There's one already, in other capitals or made elsewhere meanwhile.
         Err(AppError::Graph { status: 400 | 409, message }) => {
-            refresh(state, account_id).await?;
+            list_again(state, account_id).await?;
             let found = state.db.with(|c| {
                 let id = c.query_row("SELECT id FROM labels WHERE account_id = ?1 AND name = ?2 COLLATE NOCASE", params![account_id, name], |r| r.get(0));
                 Ok(id.optional()?)
@@ -268,12 +330,21 @@ pub fn label_many(conn: &mut Connection, targets: &[(i64, String)], label_id: i6
             }
             apply(&tx, *account_id, &m.remote_id, &op(on))?;
             let id = outbox::enqueue(&tx, *account_id, Some(&m.remote_id), &op(on), GRACE)?;
+            // Nothing about the message but its labels goes back with an undo (`actions::undo_in`).
             entry.ops.push((id, m.remote_id.clone(), op(!on)));
-            entry.before.push(m);
         }
         let moved = if on && archive {
             let done = db::ensure_local_folder(&tx, *account_id, "archive", "Archive")?.id;
-            actions::move_in(&tx, *account_id, conversation_id, done, from)?.1
+            let moved = actions::move_in(&tx, *account_id, conversation_id, done, from)?.1;
+            // Turned down with its label, a message stays where it was.
+            for (id, remote_id, back) in moved.iter().flat_map(|m| &m.ops) {
+                if let Op::Move { destination, .. } = back
+                    && entry.ops.iter().any(|(_, labelled, _)| labelled == remote_id)
+                {
+                    outbox::move_only_if_labelled(&tx, *id, destination)?;
+                }
+            }
+            moved
         } else {
             None
         };
@@ -290,9 +361,20 @@ pub fn apply(conn: &Connection, account_id: i64, remote_id: &str, op: &Op) -> Re
     if let Op::Label { add, remove } = op { change(conn, account_id, remote_id, add, remove) } else { Ok(()) }
 }
 
-/// An op Gmail turned down (the label was deleted there meanwhile): it's taken back here.
-pub fn take_back(conn: &Connection, account_id: i64, remote_id: &str, op: &Op) -> Result<()> {
-    if let Op::Label { add, remove } = op { change(conn, account_id, remote_id, remove, add) } else { Ok(()) }
+/// An op Gmail turned down (the label was deleted there meanwhile): it's taken back here, and so
+/// is the move that came with it. Says whether it was about labels.
+pub fn take_back(conn: &Connection, account_id: i64, remote_id: &str, op_id: i64, op: &Op) -> Result<bool> {
+    let Op::Label { add, remove } = op else { return Ok(false) };
+    change(conn, account_id, remote_id, remove, add)?;
+    if let Some(back_to) = outbox::drop_move_with_label(conn, account_id, remote_id, op_id)? {
+        let role = if back_to == actions::SNOOZE_DEST { actions::SNOOZED_ROLE } else { &back_to };
+        conn.execute(
+            "UPDATE messages SET folder_id = (SELECT id FROM folders WHERE account_id = ?1 AND role = ?3)
+             WHERE account_id = ?1 AND remote_id = ?2 AND EXISTS (SELECT 1 FROM folders WHERE account_id = ?1 AND role = ?3)",
+            params![account_id, remote_id, role],
+        )?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -332,8 +414,8 @@ mod tests {
     fn listed() -> Value {
         json!({ "labels": [
             { "id": "INBOX", "name": "INBOX", "type": "system" },
-            { "id": "L2", "name": "To do", "type": "user", "color": { "backgroundColor": "#16a765", "textColor": "#ffffff" } },
-            { "id": "L1", "name": "Clients/Acme", "type": "user", "color": { "backgroundColor": "red; x" } },
+            { "id": "L2", "name": "To do", "type": "user" },
+            { "id": "L1", "name": "Clients/Acme", "type": "user" },
             { "id": "L9", "name": gmail::SNOOZE_LABEL, "type": "user" },
         ] })
     }
@@ -365,18 +447,23 @@ mod tests {
     fn the_list_is_gmails_without_its_own_and_ours() {
         let (db, a) = gmail();
         db.with(|c| {
-            let all: Vec<_> = list(c)?.into_iter().map(|l| (l.parent_path, l.name, l.color, l.unread)).collect();
+            for (name, color) in [("Clients/Acme", "red; x"), ("To do", "#16a765")] {
+                let id = id_of(c, name);
+                assert_eq!(store_color(c, id, &json!({ "color": { "backgroundColor": color } }))?, name == "To do");
+            }
+            let all: Vec<_> = list(c, true)?.into_iter().map(|l| (l.parent_path, l.name, l.color, l.unread)).collect();
             assert_eq!(all, [
                 // Its only mail is in Trash, and what isn't a colour stays out of the page.
                 ("Clients".to_string(), "Acme".to_string(), None, 0),
                 (String::new(), "To do".into(), Some("#16a765".into()), 1),
             ]);
-            assert!(!store_list(c, a, &listed())?, "nothing changed");
+            assert!(!store_list(c, a, &listed())?, "nothing changed, and the colour stays though the list has none");
+            assert_eq!(list(c, false)?.iter().map(|l| l.unread).sum::<i64>(), 0);
             let acme = id_of(c, "Clients/Acme");
             let renamed = json!({ "labels": [{ "id": "L1", "name": "Acme", "type": "user" }] });
             assert!(store_list(c, a, &renamed)?);
             assert_eq!(id_of(c, "Acme"), acme, "renamed, it's the same one");
-            assert_eq!(list(c)?.len(), 1);
+            assert_eq!(list(c, true)?.len(), 1);
             // One deleted and made again isn't the one an open view or an undo knew.
             store_list(c, a, &json!({ "labels": [] }))?;
             store_list(c, a, &renamed)?;
@@ -410,6 +497,7 @@ mod tests {
             assert_eq!(rows[0].received_at, "2026-10-02T10:00:00Z", "its newest mail, labelled or not");
             // In Trash the deleted message's label shows.
             assert_eq!(db::list_threads(c, Scope::Role("deleteditems"), &query::compile(""), None, 50)?[0].labels, [acme, todo]);
+            assert_eq!(db::conversation_row(c, a, "trip")?.unwrap().labels, [todo]); // as listed in Snoozed
             let by_message: Vec<_> = db::get_thread(c, a, "trip", None)?.into_iter().map(|m| m.labels).collect();
             assert_eq!(by_message, [vec![todo], vec![]]);
             Ok(())
@@ -502,8 +590,83 @@ mod tests {
             let op = Op::Label { add: vec!["L1".into()], remove: vec!["L2".into()] };
             apply(c, a, "t1", &op)?;
             assert_eq!((with(c, "L1"), with(c, "L2")), ("t1 t3".to_string(), String::new()));
-            take_back(c, a, "t1", &op)?;
+            assert!(take_back(c, a, "t1", 1, &op)?);
             assert_eq!((with(c, "L1"), with(c, "L2")), ("t3".to_string(), "t1".to_string()));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_move_whose_label_is_turned_down_doesnt_happen() {
+        let (db, a) = gmail();
+        db.with(|c| {
+            let acme = id_of(c, "Clients/Acme");
+            let did = label_many(c, &one(a, "trip"), acme, true, true, None)?;
+            assert!(shown(c, Scope::Inbox, "").iter().all(|t| t != "trip"));
+            let (id, op): (i64, String) = c.query_row("SELECT id, op FROM outbox WHERE remote_id = 't2' ORDER BY id LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            c.execute("UPDATE outbox SET status = 'failed' WHERE id = ?1", [id])?;
+            take_back(c, a, "t2", id, &serde_json::from_str(&op)?)?;
+            assert_eq!(shown(c, Scope::Inbox, ""), ["trip", "bill"], "still in the inbox");
+            assert_eq!(c.query_row("SELECT COUNT(*) FROM outbox WHERE remote_id = 't2' AND status = 'pending'", [], |r| r.get::<_, i64>(0))?, 0);
+
+            // Undone after that, the label isn't touched again: here or in Gmail.
+            undo_group(c, &UndoGroup { label: String::new(), entries: did.entries, rules: vec![] })?;
+            assert_eq!(with(c, "L1"), "t3");
+            assert!(!queued(c).iter().skip(1).any(|(id, op)| id == "t2" && matches!(op, Op::Label { .. })));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn undoing_a_label_leaves_the_rest_of_the_message_as_it_is_now() {
+        let (db, a) = gmail();
+        db.with(|c| {
+            let did = label_many(c, &one(a, "bill"), id_of(c, "To do"), true, false, None)?;
+            c.execute("UPDATE messages SET is_read = 1, is_flagged = 1 WHERE remote_id = 'b1'", [])?;
+            undo_group(c, &UndoGroup { label: String::new(), entries: did.entries, rules: vec![] })?;
+            assert_eq!(c.query_row("SELECT is_read, is_flagged FROM messages WHERE remote_id = 'b1'", [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?, (1, 1));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unread_counts_are_of_what_the_view_shows() {
+        let (db, a) = gmail();
+        db.with(|c| {
+            // The labelled message is read; the reply to it isn't.
+            c.execute("UPDATE messages SET is_read = 1 WHERE remote_id = 't1'", [])?;
+            let count = |c: &Connection, name: &str| list(c, true).unwrap().into_iter().find(|l| l.name == name).unwrap().unread;
+            assert_eq!((count(c, "To do"), count(c, "Acme")), (1, 0));
+            c.execute("UPDATE messages SET is_read = 1 WHERE remote_id = 't2' AND account_id = ?1", [a])?;
+            assert_eq!(count(c, "To do"), 0, "what's unread is in Trash");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Splits count with this on every refresh, and the Inbox tab with its opposite.
+    #[test]
+    fn a_label_in_a_split_is_quick_in_a_large_mailbox() {
+        let (db, a) = gmail();
+        db.with(|c| {
+            let inbox = db::ensure_local_folder(c, a, "inbox", "Inbox")?.id;
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+                 INSERT INTO messages (id, account_id, folder_id, remote_id, conversation_id, subject, received_at, sort_at, preview, is_read)
+                 SELECT 1000 + i, ?1, ?2, 'x' || i, 'y' || i, '', '2026-10-01T10:00:00Z', '2026-10-01T10:00:00Z', '', i % 2 FROM n",
+                [a, inbox],
+            )?;
+            c.execute("INSERT INTO message_labels SELECT id, 'L2' FROM messages WHERE id > 1000 AND id % 2 = 0", [])?;
+            let started = std::time::Instant::now();
+            let queries = ["label:to-do".to_string()];
+            let (own, _) = db::count_threads(c, Scope::Inbox, &query::split_filter(&queries, 1))?;
+            let (rest, _) = db::count_threads(c, Scope::Inbox, &query::split_filter(&queries, 0))?;
+            assert_eq!((own, rest), (10_001, 10_001));
+            // Tens of milliseconds; it was over a second when it went through them all for each.
+            assert!(started.elapsed().as_millis() < 1000, "took {:?}", started.elapsed());
             Ok(())
         })
         .unwrap();

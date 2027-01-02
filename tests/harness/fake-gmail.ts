@@ -218,7 +218,8 @@ function payloadOf(m: FakeGmailMessage, format: string): Json {
 function searchMatcher(q: string, labels: { id: string; name: string }[]): (m: FakeGmailMessage) => boolean {
   const rest = q.replace(/-?in:\w+/g, "").replace(/(after|before):\d+/g, "");
   const terms = [...rest.matchAll(/(-?)(\{[^}]*\}|(?:(\w+):)?("[^"]*"|\S+))/g)].map((t) => {
-    const group = t[2].startsWith("{");
+    const group = t[2].startsWith("{") && !t[2].startsWith("{label:");
+    if (t[2].startsWith("{label:")) return { not: t[1] === "-", key: "label", value: t[2].slice(1, -1) };
     return { not: t[1] === "-", key: group ? "to" : t[3]?.toLowerCase(), value: (group ? t[2].match(/to:(\S+)/)?.[1] ?? "" : t[4]).replace(/^"|"$/g, "").toLowerCase() };
   });
   return (m) =>
@@ -228,7 +229,7 @@ function searchMatcher(q: string, labels: { id: string; name: string }[]): (m: F
         : t.key === "to" ? `${m.to} ${m.cc ?? ""}`.toLowerCase().includes(t.value)
         : t.key === "subject" ? m.subject.toLowerCase().includes(t.value)
         : t.key === "is" ? (t.value === "unread" ? m.labelIds.includes("UNREAD") : t.value === "read" ? !m.labelIds.includes("UNREAD") : m.labelIds.includes("STARRED"))
-        : t.key === "label" ? labels.some((l) => l.name.toLowerCase().replace(/[ /]/g, "-") === t.value && m.labelIds.includes(l.id))
+        : t.key === "label" ? labels.some((l) => t.value.split(" ").map((v) => v.replace(/^label:/, "")).includes(l.name.toLowerCase().replace(/[ /]/g, "-")) && m.labelIds.includes(l.id))
         : t.key === "has" ? !!m.attachments?.length
         : [m.subject, m.from, m.snippet, m.text ?? "", m.html ?? ""].join(" ").toLowerCase().includes(t.value);
       return hit !== t.not;
@@ -262,7 +263,7 @@ export function fillerGmail(n: number, now = Date.now()): FakeGmailMessage[] {
 /** Gmail's quota cost per call (developers.google.com/workspace/gmail/api/reference/quota). */
 function quotaCost(method: string, rest: string) {
   if (rest.startsWith("/history")) return 2;
-  if (rest === "/profile" || (rest === "/labels" && method === "GET")) return 1;
+  if (rest === "/profile" || (rest.startsWith("/labels") && method === "GET")) return 1;
   if (rest.endsWith("/send")) return 100;
   return 5;
 }
@@ -629,7 +630,11 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       if (start < state.minHistory) return reply(404, err(404, "Requested entity was not found."));
       return reply(200, { history: state.history.filter((h) => Number(h.id) > start), historyId: String(state.historyId) });
     }
-    if (rest === "/labels" && method === "GET") return reply(200, { labels: [{ id: "INBOX", name: "INBOX", type: "system" }, ...state.labels] });
+    if (rest === "/labels" && method === "GET") return reply(200, { labels: [{ id: "INBOX", name: "INBOX", type: "system" }, ...state.labels.map(({ color: _, ...l }) => l)] }); // without colours, as documented
+    if ((m = rest.match(/^\/labels\/([^/]+)$/)) && method === "GET") {
+      const label = state.labels.find((l) => l.id === m![1]);
+      return label ? reply(200, label) : reply(404, err(404, "Requested entity was not found."));
+    }
     if (rest === "/labels" && method === "POST") {
       const b = await readBody(req);
       if (state.labels.some((l) => l.name.toLowerCase() === b.name.toLowerCase())) return reply(409, err(409, "Label name exists or conflicts"));

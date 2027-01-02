@@ -1,7 +1,7 @@
 <script lang="ts">
   // Folders and Gmail labels by name: opens one (g l), or moves the conversations picked to a
   // folder (l). In Gmail l puts a label on them or takes it off; Ctrl+Enter archives them too.
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { Check, Folder, FolderInput, Minus, Plus, Tag } from "@lucide/svelte";
   import { mail } from "#lib/mail.svelte.js";
   import { folderKey, folderLabel, matchFolders, newLabelName } from "#lib/folders.js";
@@ -10,7 +10,6 @@
   let { mode }: { mode: "open" | "move" } = $props();
 
   let query = $state("");
-  let active = $state(0);
   let input: HTMLInputElement | undefined = $state();
   let list: HTMLUListElement | undefined = $state();
 
@@ -30,7 +29,10 @@
   });
   /** A label that isn't there yet, to make: the last row. */
   const fresh = $derived(labelling && !waiting ? newLabelName(choices.filter((f) => f.label), query) : null);
-  const rows = $derived(results.length + (fresh ? 1 : 0));
+  const keys = $derived([...results.map(folderKey), ...(fresh ? ["new"] : [])]);
+  /** The row the arrows or the mouse went to, by what it is: the list can change under it. */
+  let at = $state<string | null>(null);
+  const active = $derived(Math.max(0, at === null ? 0 : keys.indexOf(at)));
   /** What's being picked from. */
   const what = $derived(mail.foldersName === "Labels" ? "label" : mail.foldersName === "Folders and labels" ? "folder or label" : "folder");
   /** With folders in several accounts, say whose each one is. */
@@ -57,12 +59,12 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "ArrowDown") active = Math.max(0, Math.min(active + 1, rows - 1));
-    else if (e.key === "ArrowUp") active = Math.max(active - 1, 0);
+    if (e.key === "ArrowDown") at = keys[Math.min(active + 1, keys.length - 1)] ?? null;
+    else if (e.key === "ArrowUp") at = keys[Math.max(active - 1, 0)] ?? null;
     else if (e.key === "Enter") enter(e.ctrlKey || e.metaKey);
     else return;
     e.preventDefault();
-    list?.children[active]?.scrollIntoView({ block: "nearest" });
+    tick().then(() => list?.children[active]?.scrollIntoView({ block: "nearest" }));
   }
 
   onMount(() => {
@@ -87,7 +89,7 @@
         data-testid="folder-input"
         bind:this={input}
         bind:value={query}
-        oninput={() => (active = 0)}
+        oninput={() => (at = null)}
         {onkeydown}
         placeholder={labelling ? "Label, or move to…" : mode === "move" ? "Move to…" : `Open ${what}…`}
         aria-label={labelling ? "Label or move" : mode === "move" ? "Move to folder" : `Open ${what}`}
@@ -111,7 +113,7 @@
             data-on={labelling && f.label ? (on(f) === targets.length ? "all" : on(f) ? "some" : "none") : undefined}
             aria-pressed={labelling && f.label ? on(f) === targets.length : undefined}
             onclick={() => choose(f)}
-            onmousemove={() => (active = i)}
+            onmousemove={() => (at = folderKey(f))}
             class={["flex w-full items-baseline gap-2 px-4 py-2 text-left text-sm", i === active ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
           >
             {#if labelling}
@@ -133,7 +135,7 @@
             data-testid="folder-new"
             data-active={active === results.length}
             onclick={() => choose(undefined)}
-            onmousemove={() => (active = results.length)}
+            onmousemove={() => (at = "new")}
             class={["flex w-full items-center gap-2 px-4 py-2 text-left text-sm", active === results.length ? "bg-ink-800 text-ink-100" : "text-ink-300"]}
           >
             <Plus size={14} class="shrink-0 text-accent" /> <span class="truncate">New label “{fresh}”</span>
