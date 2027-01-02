@@ -53,7 +53,11 @@ async fn a_phone_is_linked_and_its_messages_come_along() {
     w.signal.asked("link", 1).await;
     w.pc.ask(Op::Link { service: "signal".into(), stop: true }).await.unwrap();
     until("the program has stopped", async || (w.signal.running() == 0).then_some(())).await;
+    // And of two, the first hears that it's over.
+    let first = w.pc.command(Op::Link { service: "signal".into(), stop: false }).await;
+    w.signal.asked("link", 2).await;
     w.pc.link(&w.signal).await;
+    assert!(w.pc.live.iter().any(|(about, e)| *about == first && e["why"] == "elsewhere"), "{:?}", w.pc.live);
 
     w.signal.say(&json!({ "type": "history", "state": "fetching" }));
     w.pc.until("how the history is", |pc| (pc.now() == ["connected", "history"]).then_some(())).await;
@@ -275,6 +279,30 @@ async fn it_goes_on_in_another_log_with_other_keys() {
     w.signal.told(message(3, "later")).await;
     assert_eq!(w.pc.texts().await, ["after", "later"]);
     assert_eq!(w.pc.read(&log).await.len(), 4);
+}
+
+#[tokio::test]
+async fn whats_said_while_the_keys_change_is_done_once() {
+    let mut w = linked().await;
+    let log = w.pc.log();
+    let op = |at: u64, text: &str| Op::Service { log: log.clone(), op: "send".into(), what: send(at, text) };
+    let now = peetmail_bridge_protocol::clock::now;
+    // One it has just before, and one it gets just after, signed with the old keys.
+    let before = w.pc.line.make(&w.pc.keys, op(1, "before"), now()).unwrap();
+    let after = w.pc.line.make(&w.pc.keys, op(2, "after"), now()).unwrap();
+    let old = w.pc.line.seal(&w.pc.keys, &after).unwrap();
+    w.pc.say(&w.pc.line.seal(&w.pc.keys, &before).unwrap()).await;
+    w.pc.until("it's done", |pc| pc.answers.remove(&before.id)).await.unwrap();
+    w.pc.keys.replace(2).unwrap();
+    let new = w.pc.keys.new_keys().unwrap();
+    w.pc.ask(Op::Replace(new)).await.unwrap();
+    w.pc.say(&old).await;
+    // So the PC says both again, as it doesn't know which the bridge had.
+    for c in [&before, &after] {
+        w.pc.say(&w.pc.line.seal(&w.pc.keys, c).unwrap()).await;
+    }
+    w.pc.until("it's done", |pc| pc.answers.remove(&after.id)).await.unwrap();
+    assert_eq!(w.signal.of("send").iter().map(|c| c["text"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["before", "after"]);
 }
 
 #[tokio::test]

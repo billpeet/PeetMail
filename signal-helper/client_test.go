@@ -82,3 +82,51 @@ func TestWhatsHiddenGoesOutHidden(t *testing.T) {
 		t.Errorf("%v", r)
 	}
 }
+
+func TestNothingIsWaitingWhenNothingComes(t *testing.T) {
+	calm = 60 * time.Millisecond
+	defer func() { calm = time.Minute }()
+	p, peet := talk(t)
+	c := &client{pipe: p, log: zerolog.Nop()}
+	said := make(chan any, 10)
+	go func() {
+		for {
+			v := map[string]any{}
+			if peet.in.Decode(&v) != nil {
+				return
+			}
+			said <- v["type"]
+		}
+	}()
+	hear := func(want any) {
+		t.Helper()
+		select {
+		case got := <-said:
+			if got != want {
+				t.Errorf("%v, not %v", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("never: %v", want)
+		}
+	}
+	start := time.Now()
+	c.upTo(true)
+	for range 4 {
+		time.Sleep(calm / 2)
+		// Something that there's nothing to say about.
+		c.event(&events.ReadSelf{})
+	}
+	hear("caughtUp")
+	if time.Since(start) < 3*calm {
+		t.Error("something was still coming")
+	}
+	// Signal says it first, or the connection goes: then it isn't said by itself.
+	c.upTo(true)
+	c.event(&events.QueueEmpty{})
+	hear("caughtUp")
+	c.upTo(true)
+	c.upTo(false)
+	time.Sleep(2 * calm)
+	p.say(map[string]any{"type": "end"})
+	hear("end")
+}

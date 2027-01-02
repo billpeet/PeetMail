@@ -2,7 +2,7 @@
 
 WhatsApp allows four linked devices and Signal five. Each PeetMail install takes one of each, and both halves of a dual-boot PC count. A **bridge** is a small service on your own server that is the linked device for all of them. It passes messages to your PCs through the sync server, which can't read them.
 
-Stages 1 to 3 are built: a bridge for Signal, and PCs that use it. It hasn't met the real Signal yet, only the tests' stand-in. How chat works otherwise: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md). For people using it: [user/chat-bridge.md](user/chat-bridge.md).
+Stages 1 to 4 are built: a bridge for Signal, PCs that use it, and changing over to it. It has run on futura with the real Signal since 2 January 2027. How chat works otherwise: [CHAT.md](CHAT.md). The sync server: [SYNC.md](SYNC.md). For people using it: [user/chat-bridge.md](user/chat-bridge.md).
 
 ## Decisions
 
@@ -89,7 +89,7 @@ The PCs and the bridge have a **set** of keys between them. Each side makes its 
 **Making a set** always goes the same way. A PC makes its half and a **code**: its public keys and a secret. The bridge answers with its own public keys and a MAC that only somebody with that secret can make (`hello`), so the server can't put other keys in their place.
 
 - **Pairing:** the user carries the code to the bridge, when it's new or has lost its disk.
-- **Replacing,** after losing a PC: the code goes along in a command, signed with the old command key. It can stop after any step without locking anybody out, and can be done again before the bridge has heard of the last one. Afterwards the old keys open nothing new: not with a lost PC, not with an old copy of the bridge's disk, and not with both.
+- **Replacing,** after losing a PC (**Settings → Chat bridge → Replace the keys**, `replace` in `engine.rs`): the code goes along in a command, signed with the old command key. Every PC that finds keys the bridge hasn't heard of gives it those when it's there (`keep_handing_over`), so the one that made them can be switched off. It can stop after any step without locking anybody out, and can be done again before the bridge has heard of the last one. Afterwards the old keys open nothing new: not with a lost PC, not with an old copy of the bridge's disk, and not with both.
 
 **Which set counts** is for the PCs to work out, and never for a bridge to say. Each set is made for one pairing, and comes after the ones made before it.
 
@@ -100,6 +100,8 @@ The PCs and the bridge have a **set** of keys between them. Each side makes its 
 
 What replacing doesn't do:
 
+- A PC that's still signed in to sync gets the new keys as well. So it's signed out first, and Settings says so in both places.
+- It can sign in to sync again with a mail account it's still signed in to, and it has the master key. So that sign-in has to be ended first, at Microsoft or Google. Only replacing the master key would make this needless.
 - A lost PC may have kept what it already had.
 - It has the master key too, and could open the new chat keys if it ever got hold of them. SYNC.md plans a button to replace that. It isn't built, and this needs it.
 - Until the bridge has heard of the new keys, the lost PC can give commands as well as you can, if it can still reach the server. It could even replace the keys first. Then the bridge has to be paired again.
@@ -281,15 +283,19 @@ It needs its volume and a way to reach `BRIDGE_PORT`. On another machine that me
 
 A PC that's linked already has messages the bridge may never get, so nothing is thrown away.
 
-So far that takes two steps. A PC that's linked itself leaves the bridge's log for that phone alone. Unlinked there, with its messages kept, the account goes on through the bridge at once (`account` in `engine.rs`). Stage 4 makes that one step and tests it with real accounts:
+A PC that's linked itself leaves the bridge's log for that phone alone, until the user chooses **Use your chat bridge** there (`take_over` in `engine.rs`):
 
-1. Link the bridge on the phone. It needs one free place.
-2. On each PC, **Use the bridge** on that account. PeetMail reads the log into the chats it has, under the same account key (`signal:…`), where messages with the same name become one. Then it unlinks itself.
+1. If the bridge doesn't have that phone yet, it's linked first. That needs one free place. It doesn't matter which PC does it.
+2. The PC unlinks itself, and reads the log into the chats it has, under the same account key (`signal:…`), where messages with the same name become one.
 3. What only that PC had stays on that PC.
+
+**Nothing gets lost on the way.** What was sent before the bridge was linked is only for the PC. So it lets go of the phone only when Signal has said that nothing is waiting for it any more (`caughtUp`), the phone's history is in, the bridge is connected, and its log can be read. If Signal turns down the unlinking, nothing changes. (Its library takes a connection that drops just then for a yes. Nothing is lost by that, but the phone may go on listing the PC.) If it did it all the same, or PeetMail is stopped right after it, the PC hears that it's unlinked, then or at the next start, and goes on through the bridge (`stop` in `signal/link.rs`). Messages that disappeared on this PC don't come back from the bridge's log: they're in `gone`, which is kept from when the bridge has that phone.
+
+Unlinking a PC by hand and keeping its messages does the same, without those checks.
 
 ### Older WhatsApp history
 
-WhatsApp's phone sends only recent months when a device is linked, so a PC that's been linked for long knows more than the bridge. When **Use the bridge** finds messages older than the bridge's oldest, it offers to **add them for your other PCs**. Do that on the PC with the most history. It's possible on more than one, as messages with the same name become one.
+WhatsApp's phone sends only recent months when a device is linked, so a PC that's been linked for long knows more than the bridge. When **Use your chat bridge** finds messages older than the bridge's oldest, it offers to **add them for your other PCs**. Do that on the PC with the most history. It's possible on more than one, as messages with the same name become one.
 
 - The PC reads the bridge's log to the end first. So what was deleted since isn't brought back.
 - It writes a log of its own: the raw messages it kept (`chat.db` has those for WhatsApp) and the pictures it still has. They're encrypted to the log key like the bridge's, and signed with the command key. When it's finished, it notes in the chat keys where the log ends. PCs read no log from a PC before that, and nothing after its end, so a lost PC can't make up history.
@@ -309,12 +315,10 @@ Each ships on its own and leaves `pnpm verify` green.
 | 1 (done) | `bridge/protocol`: encryption, records, commands, pairing, unlocking and replacing keys, tested without a network |
 | 2 (done) | Sync server: tables, calls, `BRIDGE_PORT` |
 | 3 (done) | The bridge with Signal, and the app reading from it: pairing, linking, messages, sending, pictures and files, removal. Its Docker image. Help pages and a changelog line |
-| 4 | Changing over an account that's already linked. Then **a few weeks of real use** before going on |
+| 4 (done) | Changing over an account that's already linked, and replacing the chat keys. Then **a few weeks of real use** before going on |
 | 5 | WhatsApp, and uploading older history |
 | 6 | Done, snooze and mute the same on every PC |
 | Later | Chat on Android |
-
-The button for replacing the chat keys comes before stage 4, as that's when real messages start to pile up.
 
 **Stage 5** is more work than it sounds. WhatsApp's library runs inside the app, and `whatsapp/link.rs` goes straight from its events to the database. That has to be split in two: what the library says, turned into events of our own, and those stored. The bridge takes the first half, and the app keeps both for PCs that link directly. The library's session file also has secrets in it that `keys.rs` leaves as they are. On the bridge they must be encrypted too, either the whole file or in the storage traits that `keys.rs` wraps already.
 
@@ -333,7 +337,8 @@ The button for replacing the chat keys comes before stage 4, as that's when real
   - a PC that joins later gets the whole history, with pictures Signal no longer has
   - a restarted bridge is unlocked and carries on
   - a deleted message's records are removed from the server
-  - changing over keeps what was there (stage 4)
+  - changing over keeps what was there, and waits until nothing can get lost
+  - after losing a PC: other keys, also when the bridge is off at first, and a PC that joins later reads everything
 - **Canary:** no message text, name, number or chat id in the server's database, WAL or log, nor in the bridge's folder or log.
 
 The E2E suite runs on Windows, so the bridge has to build there too, for tests only.
@@ -341,4 +346,4 @@ The E2E suite runs on Windows, so the bridge has to build there too, for tests o
 ## To find out
 
 - **How it does with a real history.** Made-up ones say: 100,000 messages take about 85 MB on the sync server, the bridge a minute or so to write, and a new PC 45 seconds to read and store (an unoptimised build, everything on one machine). Pictures take far more room, and may need a limit.
-- **What the real Signal does** that the stand-in doesn't. The image has shown a real linking code; no phone has scanned one yet.
+- **What the real Signal does** that the stand-in doesn't. The first phone's history was 13,400 records, and a new PC read them in half a minute. 25 older pictures weren't on Signal's servers any more.

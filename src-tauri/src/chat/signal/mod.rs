@@ -58,7 +58,7 @@ pub(super) fn account(id: i64) -> AccountId {
 pub fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     let one = |a: Linked| {
         let name = state.chats.sg_number(&a.acct)?;
-        Ok(ChatAccount { id: account(a.id), provider: Provider::Signal, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: a.bridge.is_some() })
+        Ok(ChatAccount { id: account(a.id), provider: Provider::Signal, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: a.bridge.is_some(), bridgeable: a.bridge.is_none() && a.linked && bridge::on() })
     };
     state.chats.links(SERVICE)?.into_iter().map(one).collect()
 }
@@ -86,12 +86,14 @@ pub fn cancel(id: i64) {
 /// Takes PeetMail off the phone's list of linked devices, and with `forget` its messages off
 /// this PC. Returns what the user still has to do, if anything.
 pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) -> Result<Option<String>> {
+    // Not while it's being changed over to the chat bridge: what's deleted here would come back.
+    let _one = bridge::settling().await;
     let acct = key_of(state, id)?;
     let was_linked = state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked);
     let bridged = bridge::of(state, id).is_some();
     let mut confirmed = !was_linked;
     if let Some(s) = link::session(id) {
-        confirmed = s.line.ask("unlink", json!({}), std::time::Duration::from_secs(15)).await.is_ok();
+        confirmed = s.unlink().await;
         s.end();
     } else {
         let files = app.clone();

@@ -13,7 +13,7 @@
   let error = $state<string | null>(null);
   let copied = $state(false);
   let notice = $state<string | null>(null);
-  let asking = $state<"pair" | "remove" | null>(null);
+  let asking = $state<"pair" | "replace" | "remove" | null>(null);
   let brokenInto = $state(false);
 
   onMount(() => {
@@ -66,7 +66,7 @@
             <p>Signal allows five linked devices. A chat bridge is one that all your PCs share: a small program on your own server, beside your sync server.</p>
             <p data-testid="bridge-off">{bridge!.detail}</p>
             <div class="flex justify-end gap-2">
-              <button class={button} onclick={() => mail.openSettings("sync")}>Go to Sync</button>
+              <button data-testid="bridge-to-sync" class={button} onclick={() => mail.openSettings("sync")}>Go to Sync</button>
             </div>
           </div>
         {/snippet}
@@ -132,6 +132,23 @@
                 <input data-testid="bridge-broken-into" type="checkbox" bind:checked={brokenInto} class="mt-0.5" />
                 <span>Someone may have broken into it. Your PCs believe nothing it says from now on. Unlink it on your phone first.</span>
               </label>
+            {/if}
+          {/snippet}
+        </SettingRow>
+        <SettingRow label="Replace the keys" hint="When you've lost a PC, or someone may have copied its files. Your phone stays linked, and your PCs keep their messages.">
+          {#if asking === "replace"}
+            <span class="flex gap-2">
+              <button class={button} onclick={() => (asking = null)}>Cancel</button>
+              <button data-testid="bridge-replace-confirm" class={primary} disabled={busy} onclick={() => act(bridgeApi.replace)}>{busy ? "Making keys…" : "Replace them"}</button>
+            </span>
+          {:else}
+            <button data-testid="bridge-replace" class={button} disabled={busy || !!bridge.code} onclick={() => (asking = "replace")}>Replace the keys…</button>
+          {/if}
+          {#snippet block()}
+            {#if asking === "replace"}
+              <p class="text-sm text-ink-300">Sign the PC out first, under <button class="underline hover:text-ink-100" onclick={() => mail.openSettings("sync")}>Sync</button>, and end its sign-in at your mail providers, such as Microsoft or Google. With either of those it can still get the new keys.</p>
+            {:else if bridge?.replacing}
+              <p data-testid="bridge-replacing" class="text-sm text-warning">There are new keys. Your bridge gets them as soon as it's connected; until then the old ones still work.</p>
             {/if}
           {/snippet}
         </SettingRow>
