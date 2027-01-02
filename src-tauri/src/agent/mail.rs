@@ -318,6 +318,12 @@ pub fn drafts(state: &AppState, access: &Access, r: &Drafts) -> Answered {
     Ok(json!({ "drafts": found, "next": places.get(found.len().saturating_sub(1)).filter(|_| more) }))
 }
 
+/// The one an agent has just written.
+pub fn one_draft(c: &Connection, access: &Access, id: i64) -> Result<Value> {
+    let d = drafts::list(c)?.into_iter().find(|d| d.id == id).ok_or_else(|| AppError::Other("the draft is gone".into()))?;
+    draft(c, access, d, Some(0))
+}
+
 /// `alone`: it's the only one, from this far into its text.
 fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> Result<Value> {
     let DraftDoc { kind, reference_message_id, to, cc, bcc, subject, body, html, attachments, imported, .. } = d.draft;
@@ -348,7 +354,17 @@ fn draft(c: &Connection, access: &Access, d: SavedDraft, alone: Option<u32>) -> 
     if files_in_all > FILES {
         out.insert("filesCount".into(), files_in_all.into());
     }
-    let text = if html.is_empty() { text::Text { text: body, ..text::Text::default() } } else if imported { text::read(&html, true) } else { text::read_composed(&html) };
+    let (text, signature) = if html.is_empty() {
+        (text::Text { text: body, ..text::Text::default() }, String::new())
+    } else if imported {
+        (text::read(&html, true), String::new())
+    } else {
+        super::drafts::without_signature(&html)
+    };
+    // By itself: an agent that changes the text gives all of it back, and it would be in there twice.
+    if !signature.is_empty() {
+        out.insert("signature".into(), super::start_of(&signature, DRAFT_TEXT).into());
+    }
     let most = if alone.is_some() { TEXT_ALONE } else { DRAFT_TEXT };
     put_text(&mut out, text, alone.unwrap_or(0), most);
     Ok(out.into())

@@ -1,9 +1,11 @@
 //! Archiving, snoozing, moving and marking conversations. Local state changes immediately; the
 //! server catches up through the outbox.
 
+use std::sync::atomic::Ordering;
+
 use crate::actions::{self, Action, ActionOutcome, UndoEntry, UndoGroup};
 use crate::context::Core;
-use crate::db::{self, Mailbox};
+use crate::db::Mailbox;
 use crate::error::Result;
 use crate::state::AppState;
 use crate::{mail, outbox};
@@ -14,7 +16,7 @@ pub type Target = (i64, String);
 /// Adds a step to the undo stack (keeping the last 50). It's for what you do yourself: agents'
 /// steps are kept apart (agent/steps.rs), or `z` could take back one of theirs.
 pub fn push_undo(state: &AppState, group: UndoGroup) {
-    let agents = state.db.with(|c| db::last_agent_step(c)).unwrap_or_default();
+    let agents = state.agent_changes.load(Ordering::SeqCst);
     let mut undo = state.undo.lock().expect("undo mutex");
     undo.push((agents, group));
     let excess = undo.len().saturating_sub(50);
@@ -139,8 +141,9 @@ pub fn undo(core: &Core) -> Result<Option<Undone>> {
     let state = core.state();
     let Some((agents, group)) = state.undo.lock().expect("undo mutex").pop() else { return Ok(None) };
     let kept = state.db.with(|c| {
-        // The newest thing of all can always be taken back. After an agent's, it may not be that.
-        if db::last_agent_step(c)? > agents { actions::undo_group_unless_changed(c, &group) } else { actions::undo_group(c, &group).map(|()| 0) }
+        // The newest thing of all can always be taken back. If an agent did something since, or its
+        // step was undone, it may not be that. Agents only change things while they hold the database.
+        if state.agent_changes.load(Ordering::SeqCst) != agents { actions::undo_group_unless_changed(c, &group) } else { actions::undo_group(c, &group).map(|()| 0) }
     })?;
     changed(core, group.entries.iter().map(|e| e.account_id));
     Ok(Some(Undone { label: group.label, kept }))
@@ -149,7 +152,7 @@ pub fn undo(core: &Core) -> Result<Option<Undone>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{Db, MessageUpsert};
+    use crate::db::{self, Db, MessageUpsert};
 
     /// PeetMail with conversations c1, c2 and c3 in the inbox.
     fn mailbox() -> (Core, i64) {

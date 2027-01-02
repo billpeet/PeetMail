@@ -12,7 +12,7 @@ use super::access::{Access, ChatAccount};
 use super::steps::{self, Part, Whose};
 use super::{mail, text, Answered};
 use crate::chat::live::{status, Phase};
-use crate::chat::store::{Before, PAGE};
+use crate::chat::store::{Before, PutAway, PAGE};
 use crate::chat::{self, AccountId, Chat, Message};
 use crate::context::Core;
 use crate::error::Result;
@@ -23,7 +23,7 @@ const CONTEXT: usize = 15;
 /// People of a chat that are listed. A meeting can have hundreds.
 const PEOPLE: usize = 10;
 
-fn chat_id(account: &ChatAccount, id: &str) -> String {
+pub(super) fn chat_id(account: &ChatAccount, id: &str) -> String {
     format!("{}/{id}", account.id)
 }
 
@@ -89,17 +89,17 @@ pub fn list(state: &AppState, access: &Access, r: &Chats) -> Answered {
     let mut found = Vec::new();
     if !chat::nothing_here(state) {
         for a in &accounts {
-            let chats = state.chats.chats(&a.acct)?.into_iter();
-            found.extend(chats.filter(|c| (!r.inbox || !c.done) && (!r.unread || c.unread) && named(c)).map(|c| (a, c)));
+            let chats = state.chats.chats_and_last(&a.acct)?.into_iter();
+            found.extend(chats.filter(|(c, _)| (!r.inbox || !c.done) && (!r.unread || c.unread) && named(c)).map(|(c, last)| (a, c, last)));
         }
     }
     let after = r.cursor.as_deref().map(place).transpose()?;
-    let mut found: Vec<(Place, _)> = found.into_iter().map(|(a, c)| ((Reverse(chat::millis(&c.last_at).unwrap_or(0)), chat_id(a, &c.id), String::new()), (a, c))).collect();
+    let mut found: Vec<(Place, _)> = found.into_iter().map(|(a, c, last)| ((Reverse(chat::millis(&c.last_at).unwrap_or(0)), chat_id(a, &c.id), String::new()), (a, c, last))).collect();
     found.retain(|(place, _)| after.as_ref().is_none_or(|after| place > after));
     found.sort_by(|(a, _), (b, _)| a.cmp(b));
     // One more, to see whether there is.
     found.truncate(limit + 1);
-    let found = found.into_iter().map(|(place, (a, c))| Ok((place, row(state, a, c)?))).collect::<Result<Vec<_>>>()?;
+    let found = found.into_iter().map(|(place, (a, c, last))| (place, row(a, c, last))).collect();
     let (chats, next) = page(found, limit);
     let accounts = accounts.iter().map(|a| recency(state, a)).collect::<Result<Vec<_>>>()?;
     Ok(json!({ "chats": chats, "next": next, "accounts": accounts }))
@@ -114,66 +114,54 @@ pub enum Put {
     Inbox,
 }
 
-/// Only PeetMail knows of this: no service has such a thing, and nobody is told. `last`: when its
-/// last message came, as the agent saw it.
+/// Only PeetMail knows of this: no service has such a thing, and nobody is told. `last`: the
+/// chat's, as the agent saw it.
 pub fn put(core: &Core, access: &Access, chat: &ids::Chat, last: Option<&str>, put: Put) -> Answered {
     let state = core.state();
     let (account, id) = access.chat(state, chat)?;
-    let (made, acct) = super::triage::in_one(state, access, |tx| {
-        let acct = account.acct.as_str();
-        let now = state.chats.last_seen(acct, &id)?;
-        if let Some(last) = last {
-            let seen = chat::millis(last).ok_or_else(|| Failure::new(Code::Usage, "--last has to be a chat's `last`, as `chats` or `chat` gave it."))?;
-            if now.is_some_and(|now| now > seen) {
-                return Err(Failure::new(Code::Changed, "Something has been written in that chat since. Nothing was changed. Read it, then give its new `last`."));
-            }
-        }
-        let gone = || super::access::not_found("chat");
-        let before = state.chats.away(acct, &id)?.ok_or_else(gone)?;
-        let label = match put {
-            Put::Done => "Put a chat in Done",
-            Put::Until(_) => "Snoozed a chat",
-            Put::Inbox => "Put a chat back in the inbox",
+    if last.is_some_and(|last| last.split('/').next().and_then(chat::millis).is_none()) {
+        return Err(Failure::new(Code::Usage, "--last has to be a chat's `last`, as `chats` or `chat` gave it."));
+    }
+    let (label, done, wake_at) = match put {
+        Put::Done => ("Put a chat in Done", true, None),
+        Put::Until(at) => ("Snoozed a chat", true, Some(at.timestamp_millis())),
+        Put::Inbox => ("Put a chat back in the inbox", false, None),
+    };
+    let made = super::triage::in_one(state, access, |tx, moved| {
+        let (before, after) = match state.chats.put_away_seen(&account.acct, &id, last, done, wake_at)? {
+            PutAway::Put { before, after } => (before, after),
+            PutAway::Changed => return Err(Failure::new(Code::Changed, "Something has been written in that chat since. Nothing was changed. Read it, then give its new `last`.")),
+            PutAway::Gone => return Err(super::access::not_found("chat")),
         };
-        match put {
-            Put::Done => state.chats.set_done(acct, &id, true)?,
-            Put::Until(at) => state.chats.snooze(acct, &id, at.timestamp_millis())?,
-            Put::Inbox => state.chats.set_done(acct, &id, false)?,
-        }
-        let after = state.chats.away(acct, &id)?.ok_or_else(gone)?;
+        moved.note(&account.acct, &id, &before, &after);
         if before == after {
-            return Ok((None, acct.to_string()));
+            return Ok(None);
         }
-        let part = Part::Chat { acct: acct.into(), chat: id.clone(), before: before.clone(), after };
-        let made = steps::record(tx, label, &[(Whose::Chat(account.id), part)]).inspect_err(|_| {
-            // That's in another database, and this didn't happen.
-            let _ = state.chats.set_away(acct, &id, &before);
-        })?;
-        Ok((Some(made), acct.to_string()))
+        let part = Part::Chat { acct: account.acct.clone(), chat: id.clone(), before, after };
+        Ok(Some(steps::record(tx, label, &[(Whose::Chat(account.clone()), part)])?))
     })?;
     if let Some(made) = &made {
-        tell(core, account.id, &acct, &id);
+        tell(core, &account, &id);
         steps::tell(core, Some(made));
     }
     Ok(json!({ "step": made.as_ref().map(|m| format!("step:{}", m.id)), "changed": usize::from(made.is_some()), "did": made.map(|m| m.label) }))
 }
 
 /// Shows the chat window how a chat is now.
-pub fn tell(core: &Core, account: AccountId, acct: &str, id: &str) {
-    if let Ok(Some(chat)) = core.state().chats.chat(acct, id) {
-        let _ = core.emit(chat::live::EVENT_LIVE, json!({ "accountId": account, "chats": [chat], "changed": [] }));
+pub fn tell(core: &Core, account: &ChatAccount, id: &str) {
+    let store = &core.state().chats;
+    // Of WhatsApp and Signal it's always told all of them: any that isn't there has gone, and what
+    // was being written in it too (`whole` in src/lib/chat.ts).
+    let chats = if account.id == AccountId::teams(account.id.id) { store.chat(&account.acct, id).map(|c| c.into_iter().collect()) } else { store.chats(&account.acct) };
+    match chats {
+        Ok(chats) => drop(core.emit(chat::live::EVENT_LIVE, json!({ "accountId": account.id, "chats": chats, "changed": [] }))),
+        Err(e) => log::warn!("agents: showing a chat they changed: {e}"),
     }
 }
 
-/// When a chat's last message came, to give back with a change (`put`).
-fn last(state: &AppState, account: &ChatAccount, id: &str) -> Result<Value> {
-    let at = state.chats.last_seen(&account.acct, id)?.and_then(chrono::DateTime::from_timestamp_millis);
-    Ok(at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).into())
-}
-
-fn row(state: &AppState, account: &ChatAccount, c: Chat) -> Result<Value> {
+fn row(account: &ChatAccount, c: Chat, last: Option<String>) -> Value {
     let mut out = json!({
-        "chat": chat_id(account, &c.id), "account": account.id.to_string(), "kind": c.kind, "title": c.title, "at": c.last_at, "unread": c.unread, "done": c.done, "last": last(state, account, &c.id)?,
+        "chat": chat_id(account, &c.id), "account": account.id.to_string(), "kind": c.kind, "title": c.title, "at": c.last_at, "unread": c.unread, "done": c.done, "last": last,
         "preview": c.preview, "previewFrom": if c.preview_mine { Some("You".into()) } else { c.preview_from },
         "people": c.members.iter().take(PEOPLE).map(|p| json!({ "name": p.name, "address": p.email })).collect::<Vec<_>>(),
     });
@@ -183,7 +171,7 @@ fn row(state: &AppState, account: &ChatAccount, c: Chat) -> Result<Value> {
     if let Some(at) = c.wake_at.filter(|_| c.done).and_then(chrono::DateTime::from_timestamp_millis) {
         out["snoozedUntil"] = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).into();
     }
-    Ok(out)
+    out
 }
 
 /// A message of a chat, by the id an agent gave.
@@ -197,6 +185,8 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     let (store, acct) = (&state.chats, account.acct.as_str());
     let older = |m: &Message| Ok::<_, Failure>(store.older(acct, &id, &Before { at: m.created_at.clone(), id: m.id.clone() })?.messages);
     let title = store.chat(acct, &id)?.map(|c| c.title);
+    // Before the messages: of one that comes just now, the agent may not see anything.
+    let last = store.last(acct, &id)?;
     // The one that's asked about, which stays whatever fits with it. And whether the answer goes on
     // from somewhere, or is the newest there is.
     let (mut kept, onwards) = (None, r.around.is_some() || r.after.is_some());
@@ -260,7 +250,7 @@ pub fn read(state: &AppState, access: &Access, r: &ChatRead) -> Answered {
     }
     // Only to somebody who has read up to there.
     if !later && r.only.is_none() && r.before.is_none() {
-        out.insert("last".into(), last(state, &account, &id)?);
+        out.insert("last".into(), last.into());
     }
     if elsewhere {
         out.insert("note".into(), "There may be older messages that aren't on this PC. Opening the chat in PeetMail can fetch them.".into());

@@ -149,6 +149,11 @@ fn installed() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux")).map(PathBuf::from).or_else(|| std::env::current_exe().ok())
 }
 
+/// Forgets what agents did too long ago to undo.
+pub fn forget_old_steps(c: &rusqlite::Connection) -> Result<()> {
+    steps::forget_old(c)
+}
+
 /// Does what an agent asks. The log and telemetry get the operation's name and how it went.
 pub async fn answer(core: &Core, request: &Request) -> Answered {
     let started = Instant::now();

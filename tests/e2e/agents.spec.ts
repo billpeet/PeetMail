@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { letAgentsIn, test, expect, openSettings, row, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
+import { letAgentsIn, test, expect, openSettings, row, selectWithKeys, snap, waitForQuiet, waitForSyncIdle } from "./fixtures";
 import { chatRequests, closeWindow, connected } from "./chatWindow";
 import { agentCli, connect, waitForCdp, waitForFreeProfile } from "../harness/app.ts";
 import { WORK_ACCOUNT } from "../harness/fake-pair.ts";
@@ -108,15 +108,30 @@ test("an agent sorts mail once that's on too, and what it did is undone from the
   await page.keyboard.press("Escape");
 
   // A reply, which is in Drafts to look over. While you write in it, it's yours.
-  const wrote = await ask("draft-reply", second.newest, "--text", "Tuesday works.\n\nSee you then");
+  const weekend = (await ask("search", "Weekend plans", "--in", "inbox")).conversations[0];
+  const wrote = await ask("draft-reply", weekend.newest, "--text", "Tuesday works.\n\nSee you then");
   expect(wrote.draft.text).toContain("Tuesday works.\n\nSee you then");
   await expect(page.getByTestId("toast")).toContainText("Agent: wrote a reply");
   const { draft, version } = wrote.draft;
   const shorter = (await ask("draft-edit", draft, "--version", String(version), "--text", "Tuesday works.")).draft;
   expect(shorter.text).not.toContain("See you");
   expect((await ask("draft-edit", draft, "--version", String(version), "--text", "Late")).error.code).toBe("changed");
+  await expect(row(page, "conv-plain").getByTestId("thread-draft-badge")).toBeVisible();
+  await selectWithKeys(page, "conv-plain");
+  await page.keyboard.press("Enter");
+  const composer = page.getByTestId("composer");
+  await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", /^Tuesday works\./);
+  await page.keyboard.press("r");
+  await expect(page.getByTestId("compose-body")).toBeFocused();
+  const late = ["draft-edit", draft, "--version", String(shorter.version), "--text", "Late"];
+  await expect.poll(async () => (await ask(...late)).error?.message).toContain("writing in that draft");
+  await expect(page.getByTestId("compose-body")).toHaveAttribute("data-text", /^Tuesday works\./);
+  // You leave it, and it still shows. Once it's discarded it doesn't.
+  await page.keyboard.press("Escape");
   expect((await ask("draft-delete", draft, "--version", String(shorter.version))).did).toBe("Discarded a draft");
+  await expect(composer).toHaveCount(0);
   expect((await ask("drafts")).drafts.map((d: { draft: string }) => d.draft)).not.toContain(draft);
+  await page.keyboard.press("Escape");
 
   // From the toast, and then the server has it as it was.
   await ask("trash", second.newest);

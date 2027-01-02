@@ -8,11 +8,11 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::access::{Access, Message, Place};
-use super::steps::{self, Part, Thing, Whose};
+use super::steps::{self, Moved, Part, Thing, Whose};
 use super::Answered;
 use crate::actions::{self, Action, UndoEntry};
 use crate::context::Core;
-use crate::db::{self, Mailbox};
+use crate::db::{self, Mailbox, MessageState};
 use crate::ops::triage;
 use crate::state::AppState;
 
@@ -31,16 +31,12 @@ pub enum Change {
     Label(Place, bool),
 }
 
-/// Runs `f` in a transaction that only counts if it goes well, and if agents may still do this.
-pub fn in_one<T>(state: &AppState, access: &Access, f: impl FnOnce(&Connection) -> Opened<T>) -> Opened<T> {
-    state.db.with(|c| {
-        let tx = c.transaction()?;
-        let got = access.still(&tx).and_then(|()| f(&tx));
-        if got.is_ok() {
-            tx.commit()?;
-        }
-        Ok(got)
-    })?
+/// `steps::together`, if agents may still do this.
+pub fn in_one<T>(state: &AppState, access: &Access, f: impl FnOnce(&Connection, &mut Moved) -> Opened<T>) -> Opened<T> {
+    steps::together(state, |tx, moved| {
+        access.still(tx)?;
+        f(tx, moved)
+    })
 }
 
 /// A conversation, as the message that was named shows it.
@@ -48,6 +44,8 @@ struct Target {
     message: Message,
     /// Trash or Junk, when it's there.
     from: Option<Mailbox>,
+    /// All the messages it's shown with, oldest first, and each one's folder by role.
+    shown: Vec<(MessageState, Option<String>)>,
 }
 
 /// The conversations these messages are in, each once. They have to be as the agent saw them: its
@@ -67,7 +65,8 @@ fn targets(tx: &Connection, access: &Access, messages: &[ids::Message]) -> Opene
             ));
         }
         if seen.insert((message.account, message.conversation.clone())) {
-            out.push(Target { message, from });
+            let shown = db::shown_messages(tx, message.account, &message.conversation, from)?;
+            out.push(Target { message, from, shown });
         }
     }
     Ok(out)
@@ -75,7 +74,7 @@ fn targets(tx: &Connection, access: &Access, messages: &[ids::Message]) -> Opene
 
 /// Does it to all of them, or to none.
 pub fn change(core: &Core, access: &Access, messages: &[ids::Message], with: impl FnOnce(&Connection) -> Opened<Change>) -> Answered {
-    let (made, accounts, unchanged, n) = in_one(core.state(), access, |tx| {
+    let (made, accounts, unchanged, n) = in_one(core.state(), access, |tx, _| {
         let change = with(tx)?;
         let targets = targets(tx, access, messages)?;
         if let Change::Move(place) | Change::Label(place, _) = &change
@@ -122,17 +121,23 @@ pub fn change(core: &Core, access: &Access, messages: &[ids::Message], with: imp
 fn one(tx: &Connection, t: &Target, change: &Change) -> crate::error::Result<(Vec<UndoEntry>, String)> {
     let (account, conversation) = (t.message.account, t.message.conversation.as_str());
     let some = |e: UndoEntry| (if e.is_empty() { vec![] } else { vec![e] }, String::new());
+    // Nothing of it in Trash or Junk, which the agent hasn't been shown, unless it's there.
+    let apply = |action| actions::apply_to(tx, account, conversation, t.shown.iter().map(|(m, _)| m.clone()).collect(), action, None).map(some);
     Ok(match change {
-        Change::Apply(action) => some(actions::apply_in(tx, account, conversation, *action, None)?),
-        Change::ToInbox => {
-            let action = if matches!(t.from, Some(Mailbox::Junk)) { Action::NotSpam } else { Action::MoveToInbox };
-            let entry = actions::apply_in(tx, account, conversation, action, None)?;
+        // One that's unread already would get an older message marked as well.
+        Change::Apply(Action::MarkUnread) if t.shown.iter().any(|(m, _)| !m.is_read) => (vec![], String::new()),
+        Change::Apply(action) => apply(*action)?,
+        // From where it is now, as its newest message has it. What you sent is somewhere else.
+        Change::ToInbox => match t.shown.iter().rev().map(|(_, role)| role.as_deref()).find(|role| !matches!(role, Some("sentitems" | "drafts"))) {
+            None | Some(Some("inbox")) => (vec![], String::new()),
+            Some(Some(db::JUNK_ROLE)) => apply(Action::NotSpam)?,
+            Some(Some("archive" | "deleteditems")) => apply(Action::MoveToInbox)?,
             // It's in a folder, or snoozed.
-            match db::folder_by_role(tx, account, "inbox")? {
-                Some(inbox) if entry.is_empty() => (actions::move_in(tx, account, conversation, inbox.id, t.from)?.1.into_iter().collect(), String::new()),
-                _ => some(entry),
+            _ => {
+                let inbox = db::ensure_local_folder(tx, account, "inbox", "Inbox")?.id;
+                (actions::move_in(tx, account, conversation, inbox, t.from)?.1.into_iter().collect(), String::new())
             }
-        }
+        },
         Change::Snooze(until) => some(actions::snooze_in(tx, account, conversation, *until, None)?),
         Change::Move(Place::Folder { id, .. }) => {
             let (name, entry) = actions::move_in(tx, account, conversation, *id, t.from)?;
@@ -176,22 +181,27 @@ pub fn tell_undone(core: &Core, undone: &steps::Undone) {
     }
     triage::changed(core, undone.accounts.iter().copied());
     let _ = core.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
-    for (account, acct, chat) in &undone.chats {
-        super::chats::tell(core, *account, acct, chat);
+    for (account, chat) in &undone.chats {
+        super::chats::tell(core, account, chat);
     }
     steps::tell(core, None);
 }
 
 pub fn undo(core: &Core, access: &Access, step: &ids::Step) -> Answered {
-    let (undone, kept) = in_one(core.state(), access, |tx| {
+    let (undone, kept) = in_one(core.state(), access, |tx, moved| {
         let id = access.step(tx, step)?;
-        let undone = steps::undo_in(core.state(), tx, id)?.ok_or_else(|| super::access::not_found("step"))?;
+        let undone = steps::undo_in(core.state(), tx, moved, id)?.ok_or_else(|| super::access::not_found("step"))?;
         let mut kept = Vec::new();
         for thing in &undone.kept_ones {
             kept.extend(match thing {
-                Thing::Conversation(account, conversation) => db::newest_message(tx, *account, conversation, None)?.map(|id| format!("msg:{id}")),
+                // One that's in Trash or Junk now has no others to show.
+                Thing::Conversation(account, conversation) => match db::newest_message(tx, *account, conversation, None)? {
+                    Some(id) => Some(id),
+                    None => db::conversation_states(tx, *account, conversation, None)?.last().map(|m| m.id),
+                }
+                .map(|id| format!("msg:{id}")),
                 Thing::Draft(id) => Some(format!("draft:{id}")),
-                Thing::Chat(account, _, chat) => Some(format!("{account}/{chat}")),
+                Thing::Chat(account, chat) => Some(super::chats::chat_id(account, chat)),
             });
         }
         Ok((undone, kept))

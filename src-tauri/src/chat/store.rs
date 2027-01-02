@@ -328,6 +328,40 @@ pub struct Away {
     wake_at: Option<i64>,
 }
 
+/// What came of putting a chat away (`Store::put_away_seen`).
+#[derive(Debug, PartialEq)]
+pub enum PutAway {
+    Put { before: Away, after: Away },
+    /// Something was written in it since.
+    Changed,
+    Gone,
+}
+
+fn listed(c: &Connection, acct: &str) -> Result<Vec<Chat>> {
+    chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 ORDER BY last_at DESC, id"), [acct])
+}
+
+fn away(c: &Connection, acct: &str, id: &str) -> Result<Option<Away>> {
+    Ok(c.query_row("SELECT done_at, wake_at FROM chats WHERE acct = ?1 AND id = ?2", params![acct, id], |r| Ok(Away { done_at: r.get(0)?, wake_at: r.get(1)? })).optional()?)
+}
+
+fn put_away(c: &Connection, acct: &str, id: &str, done: bool, wake_at: Option<i64>) -> Result<()> {
+    c.execute(
+        &format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END, wake_at = ?4, woke = 0 WHERE acct = ?1 AND id = ?2"),
+        params![acct, id, done, wake_at],
+    )?;
+    Ok(())
+}
+
+/// When the last message came, and how many came at that time: WhatsApp's are only told apart to
+/// the second.
+fn last(c: &Connection, acct: &str, id: &str) -> Result<Option<String>> {
+    let at: Option<i64> = c.prepare_cached(&format!("SELECT {LAST_SEEN} FROM chats WHERE acct = ?1 AND id = ?2"))?.query_row(params![acct, id], |r| r.get(0)).optional()?;
+    let Some(at) = at else { return Ok(None) };
+    let n: i64 = c.prepare_cached("SELECT COUNT(*) FROM messages WHERE acct = ?1 AND chat_id = ?2 AND at = ?3")?.query_row(params![acct, id, at], |r| r.get(0))?;
+    Ok(chrono::DateTime::from_timestamp_millis(at).map(|t| format!("{}/{n}", t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))))
+}
+
 /// The last message seen in a chat (`?1` account, `?2` chat). Opening a chat can show one
 /// the list hasn't caught up with yet.
 const LAST_SEEN: &str = "MAX(last_at, COALESCE(theirs_at, 0), COALESCE((SELECT MAX(at) FROM messages WHERE acct = ?1 AND chat_id = ?2), 0))";
@@ -438,7 +472,7 @@ impl Store {
 
     /// Latest message first.
     pub fn chats(&self, acct: &str) -> Result<Vec<Chat>> {
-        self.with(|c| chat_rows(c, &format!("SELECT {CHAT_COLS} FROM chats WHERE acct = ?1 ORDER BY last_at DESC, id"), [acct]))
+        self.with(|c| listed(c, acct))
     }
 
     /// How many chats in the inbox have something new.
@@ -513,36 +547,57 @@ impl Store {
         self.put_away(acct, id, true, Some(wake_at))
     }
 
-    /// When the last message in a chat came, as `set_done` takes it.
-    pub fn last_seen(&self, acct: &str, id: &str) -> Result<Option<i64>> {
-        self.with(|c| Ok(c.query_row(&format!("SELECT {LAST_SEEN} FROM chats WHERE acct = ?1 AND id = ?2"), params![acct, id], |r| r.get(0)).optional()?))
+    /// The last thing written in a chat, to say later whether anything was since (`put_away_seen`).
+    pub fn last(&self, acct: &str, id: &str) -> Result<Option<String>> {
+        self.with(|c| last(c, acct, id))
+    }
+
+    /// An account's chats, each with its `last` at that moment.
+    pub fn chats_and_last(&self, acct: &str) -> Result<Vec<(Chat, Option<String>)>> {
+        self.with(|c| {
+            let mut out = Vec::new();
+            for chat in listed(c, acct)? {
+                let last = last(c, acct, &chat.id)?;
+                out.push((chat, last));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Puts a chat away, or back in the inbox, if `seen` is still its `last`.
+    pub fn put_away_seen(&self, acct: &str, id: &str, seen: Option<&str>, done: bool, wake_at: Option<i64>) -> Result<PutAway> {
+        self.with(|c| {
+            let tx = c.transaction()?;
+            let Some(before) = away(&tx, acct, id)? else { return Ok(PutAway::Gone) };
+            if seen.is_some() && last(&tx, acct, id)?.as_deref() != seen {
+                return Ok(PutAway::Changed);
+            }
+            put_away(&tx, acct, id, done, wake_at)?;
+            let after = away(&tx, acct, id)?.unwrap_or_else(|| before.clone());
+            tx.commit()?;
+            Ok(PutAway::Put { before, after })
+        })
     }
 
     /// How a chat is put away, for undo. None: there's no such chat.
     pub fn away(&self, acct: &str, id: &str) -> Result<Option<Away>> {
-        self.with(|c| Ok(c.query_row("SELECT done_at, wake_at FROM chats WHERE acct = ?1 AND id = ?2", params![acct, id], |r| Ok(Away { done_at: r.get(0)?, wake_at: r.get(1)? })).optional()?))
+        self.with(|c| away(c, acct, id))
     }
 
-    /// Puts it back as it was.
-    pub fn set_away(&self, acct: &str, id: &str, away: &Away) -> Result<()> {
+    /// Puts it back as it was, if it's still as it was left. Says whether it was.
+    pub fn set_away(&self, acct: &str, id: &str, left: &Away, was: &Away) -> Result<bool> {
         self.with(|c| {
             // One whose snooze has run out meanwhile isn't told of again.
-            c.execute(
-                "UPDATE chats SET done_at = ?3, wake_at = ?4, woke = COALESCE(?4 <= unixepoch() * 1000, 0) WHERE acct = ?1 AND id = ?2",
-                params![acct, id, away.done_at, away.wake_at],
+            let n = c.execute(
+                "UPDATE chats SET done_at = ?3, wake_at = ?4, woke = COALESCE(?4 <= unixepoch() * 1000, 0) WHERE acct = ?1 AND id = ?2 AND done_at IS ?5 AND wake_at IS ?6",
+                params![acct, id, was.done_at, was.wake_at, left.done_at, left.wake_at],
             )?;
-            Ok(())
+            Ok(n > 0)
         })
     }
 
     fn put_away(&self, acct: &str, id: &str, done: bool, wake_at: Option<i64>) -> Result<()> {
-        self.with(|c| {
-            c.execute(
-                &format!("UPDATE chats SET done_at = CASE WHEN ?3 THEN {LAST_SEEN} END, wake_at = ?4, woke = 0 WHERE acct = ?1 AND id = ?2"),
-                params![acct, id, done, wake_at],
-            )?;
-            Ok(())
-        })
+        self.with(|c| put_away(c, acct, id, done, wake_at))
     }
 
     pub fn set_muted(&self, acct: &str, id: &str, muted: bool) -> Result<()> {

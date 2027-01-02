@@ -38,17 +38,17 @@ Agents use a program called `peetmail-cli`, which PeetMail puts on your computer
 With **Let them sort your mail and write drafts** on, an agent can, in the accounts you ticked:
 
 - archive, snooze, move, label, flag and delete mail, mark it as read or unread, and put it back in the inbox. Deleting moves it to Trash.
-- write drafts, change them and discard them. They're in your Drafts for you to look over and send, with your signature. They go to your Drafts at Outlook or Gmail too, and in a shared mailbox others can read them there. The draft you're writing in yourself is left alone.
+- write drafts, change them and discard them. They're in your Drafts for you to look over and send, with your signature. They go to your Drafts at Outlook or Gmail too, and in a shared mailbox others can read them there. The draft you're writing in yourself is left alone, and so is one you started in Outlook when it comes to discarding it, as that couldn't be undone whole.
 - put a chat in Done, snooze it, or put it back in the inbox. That's only in PeetMail, and nobody is told.
 
 An agent can't send anything, delete anything for good, block anyone or unsubscribe you.
 
 PeetMail doesn't ask you first, so tell your agent if you want it to. What it does shows in PeetMail as it happens, with **Undo**. Later you find it under **Settings → Agents**, for 30 days and also after a restart.
 
-- **Undo** takes back the whole step, such as all 12 conversations it archived. What you or an agent changed again since is left alone.
+- **Undo** takes back the whole step, such as all 12 conversations it archived. What you or an agent changed again since is left alone. So is mail that's no longer in PeetMail.
 - `z` is for what you did yourself. It never undoes something an agent did.
 - If new mail came in a conversation after the agent looked at it, PeetMail refuses to change it until the agent has read that too.
-- Marking mail as read can send the sender a read receipt, if they asked for one. Undo can't take that back.
+- Marking mail as read can send the sender a read receipt, if they asked for one. Deleting mail that's unread can too. Undo can't take that back.
 
 ## Turning it off
 

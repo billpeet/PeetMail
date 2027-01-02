@@ -55,7 +55,8 @@ async fn a_new_draft_is_text_with_the_signature_after_it_and_goes_to_the_server(
     m.sign(false);
     m.core.told();
     let (step, draft) = m.wrote(new(&m, "Hi Sam,\n\n<img src=x>")).await;
-    assert_eq!((&draft["to"], &draft["subject"], &draft["text"], &draft["account"]), (&json!("sam@x.com"), &json!("Lunch Bcc: eve@x.com"), &json!("Hi Sam,\n\n<img src=x>\n\nAna"), &json!(format!("mail:{}", m.a))));
+    assert_eq!((&draft["to"], &draft["subject"], &draft["text"], &draft["account"]), (&json!("sam@x.com"), &json!("Lunch Bcc: eve@x.com"), &json!("Hi Sam,\n\n<img src=x>"), &json!(format!("mail:{}", m.a))));
+    assert_eq!(draft["signature"], "Ana");
     let (_, doc) = m.drafts().pop().unwrap();
     assert_eq!(doc.html, r#"<p>Hi Sam,</p><p></p><p>&lt;img src=x&gt;</p><div class="peetmail_signature"><p>Ana</p></div>"#);
     assert_eq!((doc.kind, m.ops()), (DraftKind::New, vec!["pushDraft".to_string()]), "nothing is sent");
@@ -78,7 +79,7 @@ async fn a_reply_goes_to_who_the_composer_would_send_it_to() {
     m.db(|c| Ok(c.execute(r#"UPDATE messages SET from_address = 'sam@x.com', subject = 'Re: Plan', to_json = '[{"address":"Ana@x.com"},{"address":"lee@x.com"}]', cc_json = '[{"address":"kim@x.com"}]' WHERE remote_id = 'm3'"#, [])?));
     let id = || m.id("m3").parse().unwrap();
     let (_, one) = m.wrote(Request::DraftReply(DraftReply { message: id(), all: false, text: "Yes".into() })).await;
-    assert_eq!((&one["to"], &one["cc"], &one["subject"], &one["text"], &one["answers"], &one["kind"]), (&json!("sam@x.com"), &json!(""), &json!("RE: Plan"), &json!("Yes\n\nAna"), &json!(m.id("m3")), &json!("reply")));
+    assert_eq!((&one["to"], &one["cc"], &one["subject"], &one["text"], &one["answers"], &one["kind"]), (&json!("sam@x.com"), &json!(""), &json!("RE: Plan"), &json!("Yes"), &json!(m.id("m3")), &json!("reply")));
     let (_, all) = m.wrote(Request::DraftReply(DraftReply { message: id(), all: true, text: "Yes".into() })).await;
     assert_eq!((&all["to"], &all["cc"]), (&json!("sam@x.com, lee@x.com"), &json!("kim@x.com")));
     let (_, forward) = m.wrote(Request::DraftForward(DraftForward { message: id(), to: vec!["bo@x.com".into()], text: String::new() })).await;
@@ -95,7 +96,7 @@ async fn only_what_is_given_changes_and_undo_brings_back_the_text() {
     let (_, draft) = m.wrote(new(&m, "One")).await;
     let before = m.drafts();
     let (step, edited) = m.wrote(Request::DraftEdit(DraftEdit { text: Some("Two".into()), cc: Some(vec!["lee@x.com".into()]), ..edit(&draft) })).await;
-    assert_eq!((&edited["to"], &edited["cc"], &edited["text"]), (&json!("sam@x.com"), &json!("lee@x.com"), &json!("Two\n\nAna")));
+    assert_eq!((&edited["to"], &edited["cc"], &edited["text"]), (&json!("sam@x.com"), &json!("lee@x.com"), &json!("Two")));
     // By what it was before, nothing more is changed.
     let stale = m.ask(Request::DraftEdit(DraftEdit { text: Some("Three".into()), ..edit(&draft) })).await.unwrap_err();
     assert_eq!((stale.code, m.ask(delete(&draft)).await.unwrap_err().code), (Code::Changed, Code::Changed));
@@ -179,6 +180,123 @@ async fn a_discarded_draft_comes_back_with_its_files() {
     }
 }
 
+#[tokio::test]
+async fn a_draft_that_goes_from_another_account_now_is_left_alone() {
+    let m = Mail::new();
+    let (made, draft) = m.wrote(new(&m, "One")).await;
+    let (edited, _) = m.wrote(Request::DraftEdit(DraftEdit { subject: Some("Dinner".into()), ..edit(&draft) })).await;
+    let (id, doc) = m.drafts().pop().unwrap();
+    // You pick the other account, which agents may not use, and change nothing else.
+    ops::compose::save_draft(&m.core, Some(id), m.b, doc.clone(), None).unwrap();
+    let ops = m.ops();
+    for step in [edited, made] {
+        assert_eq!(m.undo(&step).await["undone"], 0);
+        let now = m.db(|c| drafts::get(c, id)).unwrap();
+        assert_eq!((now.account_id, now.doc, m.ops()), (m.b, doc.clone(), ops.clone()));
+    }
+}
+
+#[tokio::test]
+async fn a_file_you_left_out_of_a_forward_stays_out() {
+    let m = Mail::new();
+    let (_, draft) = m.wrote(Request::DraftForward(DraftForward { message: m.id("m3").parse().unwrap(), to: vec![], text: String::new() })).await;
+    let (step, _) = m.wrote(Request::DraftEdit(DraftEdit { subject: Some("FYI".into()), ..edit(&draft) })).await;
+    let (id, doc) = m.drafts().pop().unwrap();
+    ops::compose::save_draft(&m.core, Some(id), m.a, DraftDoc { dropped_attachments: vec!["salaries.xlsx".into()], ..doc }, None).unwrap();
+    assert_eq!(m.undo(&step).await["undone"], 0);
+    assert_eq!(m.drafts()[0].1.dropped_attachments, ["salaries.xlsx"]);
+}
+
+/// A draft the server has too, as the agent sees it.
+async fn on_the_server(m: &Mail, account: i64, doc: DraftDoc, meta: Value) -> (i64, Value) {
+    let id = m.db(|c| {
+        let id = drafts::save(c, None, account, &doc)?.id;
+        c.execute("UPDATE drafts SET remote_id = 'r1', remote_version = 'v1', remote_meta = ?2, dirty = 0 WHERE id = ?1", rusqlite::params![id, meta.to_string()])?;
+        Ok(id)
+    });
+    (id, m.ask(Request::Drafts(Drafts::default())).await.unwrap()["drafts"][0].clone())
+}
+
+#[tokio::test]
+async fn a_reply_started_in_gmail_still_answers_its_conversation_once_its_back() {
+    let m = Mail::new();
+    let (id, draft) = on_the_server(&m, m.a, DraftDoc { subject: "Re: Plan".into(), imported: true, ..DraftDoc::default() }, json!({ "thread_id": "t1", "in_reply_to": "<a@x.com>", "references": "<a@x.com>" })).await;
+    let got = m.ask(delete(&draft)).await.unwrap();
+    m.db(|c| Ok(c.execute("DELETE FROM outbox", [])?));
+    m.undo(got["step"].as_str().unwrap()).await;
+    let now = m.db(|c| drafts::get(c, id)).unwrap();
+    assert_eq!((now.remote_id, now.meta.thread_id.as_deref(), now.meta.in_reply_to.as_deref()), (None, Some("t1"), Some("<a@x.com>")));
+}
+
+#[tokio::test]
+async fn what_only_outlook_has_isnt_discarded() {
+    let others = json!({ "files": { "ids": [], "others": ["a1"] } });
+    let cases = [
+        (DraftDoc { imported: true, ..DraftDoc::default() }, json!({}), false),
+        (DraftDoc::default(), others.clone(), false),
+        (DraftDoc::default(), json!({ "files": { "ids": ["a1"], "others": [] } }), true),
+        // The original's attachments, which are got again.
+        (DraftDoc { kind: DraftKind::Forward, ..DraftDoc::default() }, others, true),
+    ];
+    for (doc, meta, goes) in cases {
+        let m = Mail::new();
+        m.db(|c| Access::tick_mail(c, m.b, true));
+        let (_, draft) = on_the_server(&m, m.b, DraftDoc { subject: "Plan".into(), ..doc.clone() }, meta).await;
+        let got = m.ask(delete(&draft)).await;
+        assert_eq!((got.is_ok(), m.drafts().is_empty()), (goes, goes), "{doc:?}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_version_is_never_used_again() {
+    let m = Mail::new();
+    let (_, first) = m.wrote(new(&m, "One")).await;
+    let (_, second) = m.wrote(Request::DraftEdit(DraftEdit { text: Some("Two".into()), ..edit(&first) })).await;
+    let gone = m.ask(delete(&second)).await.unwrap();
+    m.undo(gone["step"].as_str().unwrap()).await;
+    for old in [&first, &second] {
+        assert_eq!(m.ask(delete(old)).await.unwrap_err().code, Code::Changed);
+    }
+}
+
+#[tokio::test]
+async fn the_signature_is_apart_from_the_text() {
+    let m = Mail::new();
+    m.sign(false);
+    let (_, draft) = m.wrote(new(&m, "One")).await;
+    // What was read and given back is no more than that.
+    let (_, same) = m.wrote(Request::DraftEdit(DraftEdit { text: Some(draft["text"].as_str().unwrap().into()), ..edit(&draft) })).await;
+    assert_eq!((&same["text"], &same["signature"]), (&json!("One"), &json!("Ana")));
+    // You write on below it, with a picture in the text.
+    let (id, doc) = m.drafts().pop().unwrap();
+    let picture = m.db(|c| draft_files::add_with(c, "a.png", "image/png", b"png", Some("p1")));
+    let html = format!("{}<p>PS: call me</p><p><img src=\"cid:p1\"></p>", doc.html);
+    ops::compose::save_draft(&m.core, Some(id), m.a, DraftDoc { html, attachments: vec![picture.clone()], ..doc }, None).unwrap();
+    let now = m.ask(Request::Drafts(Drafts::default())).await.unwrap()["drafts"][0].clone();
+    assert!(now["text"].as_str().unwrap().contains("PS: call me") && now["signature"] == "Ana", "{now}");
+    let before = m.drafts();
+    let (step, _) = m.wrote(Request::DraftEdit(DraftEdit { text: Some("Two".into()), ..edit(&now) })).await;
+    let doc = &m.drafts()[0].1;
+    assert_eq!((doc.html.as_str(), doc.attachments.len()), (r#"<p>Two</p><div class="peetmail_signature"><p>Ana</p></div>"#, 0));
+    m.undo(&step).await;
+    assert_eq!(m.drafts(), before);
+    assert!(m.db(|c| draft_files::data(c, picture.id)).is_some());
+}
+
+#[tokio::test]
+async fn files_of_a_draft_go_with_the_step_that_kept_them() {
+    let m = Mail::new();
+    let file = m.db(|c| draft_files::add(c, "plan.pdf", "application/pdf", b"%PDF"));
+    let (_, draft) = on_the_server(&m, m.a, DraftDoc { attachments: vec![file.clone()], ..DraftDoc::default() }, json!({})).await;
+    m.ask(delete(&draft)).await.unwrap();
+    let there = || m.db(|c| draft_files::data(c, file.id)).is_some();
+    m.db(|c| steps::forget_old(c));
+    assert!(there());
+    m.db(|c| Ok(c.execute("UPDATE agent_steps SET at = '2020-01-01T00:00:00.000Z'", [])?));
+    m.db(|c| steps::forget_old(c));
+    assert!(!there());
+}
+
 // ---------- chats ----------
 
 /// A chat of the second account's Teams, which is ticked for chats only, and its `last`.
@@ -258,8 +376,68 @@ async fn a_step_in_a_chat_is_only_for_who_may_use_that_chat() {
         Access::tick_mail(c, m.b, true)
     });
     assert_eq!(undo().await.unwrap_err().code, Code::NotFound);
-    let shown = serde_json::to_value(steps::list(m.core.state()).unwrap()).unwrap();
+    let shown = serde_json::to_value(steps::list(m.core.state(), 50).unwrap()).unwrap()["steps"].clone();
     assert_eq!((&shown[0]["label"], &shown[0]["subjects"]), (&json!("Put a chat in Done"), &json!(["The crew"])), "you see it all the same");
     m.db(|c| Access::tick_chat(c, AccountId::teams(m.b), Some(ACCT)));
     assert_eq!(undo().await.unwrap()["undone"], 1);
+}
+
+#[tokio::test]
+async fn nothing_passes_unseen_in_a_chat() {
+    let m = Mail::new();
+    let (chat, last) = with_chat(&m).await;
+    let done = |last: &str| Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: last.into() });
+    for made_up in ["2099-01-01T00:00:00.000Z/1", "2099-01-01T00:00:00Z"] {
+        assert_eq!(m.ask(done(made_up)).await.unwrap_err().code, Code::Changed);
+    }
+    // In the same second, which is as far as WhatsApp tells them apart.
+    write(&m, "2", "2026-12-05T09:00:00Z");
+    assert_eq!(m.ask(done(&last)).await.unwrap_err().code, Code::Changed);
+    let now = m.ask(Request::Chats(Chats::default())).await.unwrap()["chats"][0]["last"].as_str().unwrap().to_string();
+    m.step(done(&now)).await;
+}
+
+#[tokio::test]
+async fn a_chat_stays_as_it_was_if_the_step_cant_be_kept() {
+    let m = Mail::new();
+    let (chat, last) = with_chat(&m).await;
+    let away = || m.core.state().chats.away(ACCT, "19:crew").unwrap().unwrap();
+    let fail = |on: &str| m.db(|c| Ok(c.execute_batch(&format!("CREATE TRIGGER full BEFORE {on} ON agent_steps BEGIN SELECT RAISE(ABORT, 'disk full'); END"))?));
+    let before = away();
+    fail("INSERT");
+    let done = || Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: last.clone() });
+    assert_eq!((m.ask(done()).await.unwrap_err().code, away()), (Code::Failed, before));
+    m.db(|c| Ok(c.execute_batch("DROP TRIGGER full")?));
+    let step = m.step(done()).await;
+    let before = away();
+    fail("UPDATE");
+    assert_eq!(m.ask(Request::Undo(peetmail_cli::Undo { step: step.parse().unwrap() })).await.unwrap_err().code, Code::Failed);
+    assert_eq!(away(), before);
+}
+
+#[tokio::test]
+async fn a_step_in_a_chat_isnt_for_the_account_that_has_its_number_now() {
+    let m = Mail::new();
+    let (chat, last) = with_chat(&m).await;
+    let step = m.step(Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last })).await;
+    m.db(|c| {
+        c.execute("UPDATE accounts SET email = 'someone@z.com' WHERE id = ?1", [m.b])?;
+        Access::tick_chat(c, AccountId::teams(m.b), Some("someone@z.com"))
+    });
+    assert_eq!(m.ask(Request::Undo(peetmail_cli::Undo { step: step.parse().unwrap() })).await.unwrap_err().code, Code::NotFound);
+}
+
+#[test]
+fn of_a_phones_chats_the_window_is_told_all() {
+    use super::access::ChatAccount;
+    let m = Mail::new();
+    write(&m, "1", "2026-12-05T09:00:00Z");
+    let other: Chat = serde_json::from_value(json!({ "id": "other", "kind": "oneOnOne", "title": "Lee", "members": [], "tenantId": null, "preview": "", "previewFrom": null, "previewMine": false, "previewEvent": false, "lastAt": "2026-12-04T09:00:00Z", "unread": false, "done": false, "webUrl": null })).unwrap();
+    m.core.state().chats.add_chat(ACCT, &other).unwrap();
+    // In WhatsApp and Signal a chat that isn't told of has gone, with what you were writing in it.
+    for (id, n) in [("whatsapp:1", 2), ("signal:1", 2), ("teams:1", 1)] {
+        m.core.told();
+        super::chats::tell(&m.core, &ChatAccount { id: id.parse().unwrap(), acct: ACCT.into() }, "19:crew");
+        assert_eq!(m.core.told()[0].1["chats"].as_array().unwrap().len(), n, "{id}");
+    }
 }

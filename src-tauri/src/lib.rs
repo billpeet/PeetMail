@@ -528,6 +528,10 @@ pub fn run() {
             }) {
                 log::warn!("queueing draft pushes: {e}");
             }
+            #[cfg(desktop)]
+            if let Err(e) = db.with(|c| agent::forget_old_steps(c)) {
+                log::warn!("forgetting agents' old steps: {e}");
+            }
             match db.with(|c| draft_files::purge_orphans(c)) {
                 Ok(n) if n > 0 => log::info!("dropped {n} attached files no send needs"),
                 Ok(_) => {}

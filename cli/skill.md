@@ -38,7 +38,7 @@ Write it as a draft, show the user the whole text with who it goes to, and say t
 
 - Write plain text without a signature. PeetMail adds the user's.
 - Take addresses from the conversation, from `people` or from the user. Ask when two people fit.
-- To change a draft, use `draft-edit` with the `version` you last saw, rather than writing a second one.
+- To change a draft, use `draft-edit` with the `version` you last saw, rather than writing a second one. Give the whole text, without the draft's `signature`. Formatting and pictures in the text go, so ask first if the user wrote it.
 - There's no command for a chat message. Give the user the text to send.
 
 ## Before you say it isn't there

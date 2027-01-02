@@ -824,7 +824,8 @@ export const onAgentStep = (cb: (step: { id: number; label: string } | null) => 
 
 export const agentsApi = {
   change: (on: boolean) => invoke<Agents>("let_agents_change", { on }),
-  steps: () => invoke<AgentStep[]>("agent_steps"),
+  /** The latest, up to `most`. */
+  steps: (most: number) => invoke<{ steps: AgentStep[]; more: boolean }>("agent_steps", { most }),
   undo: (id: number) => invoke<{ label: string; undone: number; kept: number; already: boolean }>("undo_agent_step", { id }),
   status: () => invoke<Agents>("agents"),
   set: (on: boolean) => invoke<Agents>("set_agents", { on }),

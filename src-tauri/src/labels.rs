@@ -336,7 +336,7 @@ pub fn label_in(tx: &Connection, account_id: i64, conversation_id: &str, label_i
         .map(|f| f.id)
         .collect();
     let op = |on: bool| if on { Op::Label { add: vec![remote.clone()], remove: vec![] } } else { Op::Label { add: vec![], remove: vec![remote.clone()] } };
-    let mut entry = UndoEntry { label: format!("{} {name}", if on { "Added" } else { "Removed" }), account_id, before: vec![], ops: vec![], snooze: None, followup: None, after: None };
+    let mut entry = UndoEntry { label: format!("{} {name}", if on { "Added" } else { "Removed" }), account_id, before: vec![], ops: vec![], snooze: None, followup: None, ..UndoEntry::default() };
     for m in db::conversation_states(tx, account_id, conversation_id, None)? {
         if hidden.contains(&m.folder_id) || has.contains(&m.id) == on {
             continue;

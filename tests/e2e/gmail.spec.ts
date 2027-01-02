@@ -225,6 +225,28 @@ test("Done and Trash are label changes too: back to the inbox, restore, and undo
   expect(await labelsOf(gmail, "g-7")).not.toContain("INBOX");
 });
 
+test("undoing a delete from Snoozed takes it out of Gmail's Trash, and it stays snoozed", async ({ inbox: page, gmail }) => {
+  await addGmail(page);
+  await selectWithKeys(page, "g-thread-latin");
+  await page.keyboard.press("h");
+  await page.getByTestId("snooze-preset").and(page.locator("[data-id=tomorrow]")).click();
+  await expect(row(page, "g-thread-latin")).toHaveCount(0);
+  await page.keyboard.press("g");
+  await page.keyboard.press("h");
+  await row(page, "g-thread-latin").click();
+  const before = gmail.state.sent.length;
+  await page.keyboard.press("#");
+  const sent = (kind: string) => gmail.state.sent.slice(before).filter((s) => s.kind === kind);
+  await expect.poll(() => sent("trash").length, { timeout: 10_000 }).toBe(1);
+  const { id } = sent("trash")[0];
+  await page.keyboard.press("z");
+  await expect.poll(() => labelsOf(gmail, id), { timeout: 10_000 }).not.toContain("TRASH");
+  await syncGmail(page, gmail);
+  expect(await labelsOf(gmail, id)).not.toContain("INBOX");
+  await page.keyboard.press("Escape");
+  await expect(row(page, "g-thread-latin")).toBeVisible();
+});
+
 test("triage becomes label changes: archive, read, star, delete, snooze, and undo", async ({ inbox: page, gmail }) => {
   await addGmail(page);
   await selectWithKeys(page, "g-thread-latin");

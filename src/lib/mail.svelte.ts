@@ -2068,13 +2068,17 @@ class MailStore {
 
   async refreshDrafts() {
     const asked = ++this.#draftsAsked;
+    let gone = false;
     try {
       const drafts = await api.listDrafts();
       if (asked !== this.#draftsAsked) return; // a newer list is on its way, or here
+      const open = this.#composer;
+      gone = this.drafts.some((d) => d.id === open?.draftId) && !drafts.some((d) => d.id === open?.draftId);
       this.drafts = drafts.filter((d) => ![...this.#discarding].some((c) => c.draftId === d.id));
     } catch {
       return;
     }
+    if (gone) this.#closeGone();
     this.#takeFiles();
     this.#takeText();
     // The Inbox's draft rows follow, the selection staying where it was.
@@ -2120,14 +2124,25 @@ class MailStore {
     }
   }
 
-  /** The open draft was changed by an agent, or in Outlook or Gmail. While you aren't writing in it
-   * and there's nothing of yours to save, it shows as it is now. */
-  #takeText() {
+  /** The open composer, when you aren't writing in it and there's nothing of yours to save. */
+  get #untouched(): ComposerState | null {
     const c = this.#composer;
-    const last = c && lastSaved.get(c);
+    if (!c || this.#sending === c || this.composerActive || this.pendingFiles > 0) return null;
+    return JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) === lastSaved.get(c) ? c : null;
+  }
+
+  /** The open draft was discarded by an agent, or in Outlook or Gmail. It closes, or it would look
+   * as if it's still there. With something of yours in it, it stays and is saved anew. */
+  #closeGone() {
+    if (this.#untouched) this.#composer = null;
+  }
+
+  /** The open draft was changed by an agent, or in Outlook or Gmail. While it's untouched, it shows
+   * as it is now. */
+  #takeText() {
+    const c = this.#untouched;
     const d = this.drafts.find((x) => x.id === c?.draftId && x.accountId === c.accountId);
-    if (!c || !last || !d || this.#sending === c || this.composerActive || this.pendingFiles > 0) return;
-    if (JSON.stringify([c.accountId, $state.snapshot(draftDoc(c))]) !== last) return;
+    if (!c || !d) return;
     const now: ComposerState = { ...d.draft, remindAt: stillAhead(d.draft.remindAt), accountId: d.accountId, draftId: d.id, focus: false };
     const text = (x: ComposerState) => JSON.stringify([x.to, x.cc, x.bcc, x.subject, x.html]);
     if (text(now) === text(c)) return;

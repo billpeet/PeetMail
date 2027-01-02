@@ -267,13 +267,14 @@ pub fn delete(conn: &Connection, id: i64, keep_files: bool) -> Result<Option<(i6
 }
 
 /// Brings back a draft that was discarded, under the number it had (those are never used again).
-/// `remote`: its copy on the server, if that's still there: id, version and what's known about it.
+/// `seq`: what it was then, so that it's later now whatever else has gone. `remote`: its copy on
+/// the server, if that's still there: id and version.
 #[cfg(desktop)]
-pub fn put_back(conn: &Connection, id: i64, account_id: i64, doc: &DraftDoc, remote: Option<(&str, Option<&str>, &RemoteMeta)>) -> Result<()> {
-    let meta = remote.map(|r| serde_json::to_string(r.2)).transpose()?;
+pub fn put_back(conn: &Connection, id: i64, account_id: i64, seq: i64, doc: &DraftDoc, remote: Option<(&str, Option<&str>)>, meta: Option<&RemoteMeta>) -> Result<()> {
+    let meta = meta.map(serde_json::to_string).transpose()?;
     conn.execute(
-        &format!("INSERT INTO drafts (id, account_id, data, seq, remote_id, remote_version, remote_meta, dirty) VALUES (?1, ?2, ?3, {NEXT_SEQ}, ?4, ?5, ?6, 1)"),
-        params![id, account_id, serde_json::to_string(doc)?, remote.map(|r| r.0), remote.and_then(|r| r.1), meta],
+        &format!("INSERT INTO drafts (id, account_id, data, seq, remote_id, remote_version, remote_meta, dirty) VALUES (?1, ?2, ?3, MAX({NEXT_SEQ}, ?7 + 1), ?4, ?5, ?6, 1)"),
+        params![id, account_id, serde_json::to_string(doc)?, remote.map(|r| r.0), remote.and_then(|r| r.1), meta, seq],
     )?;
     Ok(())
 }

@@ -17,7 +17,7 @@ vi.mock("#lib/api.js", async (original) => {
       status: async () => structuredClone(fake.agents),
       set: (on: boolean) => change((a) => (a.on = on))(),
       change: (on: boolean) => change((a) => (a.changes = on))(),
-      steps: async () => structuredClone(fake.steps),
+      steps: async (most: number) => structuredClone({ steps: fake.steps.slice(0, most), more: fake.steps.length > most }),
       tick: (id: string, on: boolean) => change((a) => (a.accounts.find((b) => b.id === id)!.ticked = on))(),
     },
   };
@@ -100,6 +100,16 @@ test("what agents changed can be undone here, also once they're shut out", async
   box("agents-step-undo").click();
   await vi.waitFor(() => expect(document.querySelectorAll("[data-testid=agents-step-undone]").length).toBe(2));
   expect(fake.undone).toEqual([7]);
+});
+
+test("all of what agents changed can be got at", async () => {
+  fake.steps = Array.from({ length: 60 }, (_, i) => ({ id: 60 - i, at: new Date().toISOString(), label: "Flagged", subjects: ["Plan"], things: 1, undone: false, kept: 0 }));
+  await show();
+  const count = () => document.querySelectorAll("[data-testid=agents-step-undo]").length;
+  await vi.waitFor(() => expect(count()).toBe(50));
+  await click("agents-steps-older");
+  await vi.waitFor(() => expect(count()).toBe(60));
+  expect(box("agents-steps-older")).toBeNull();
 });
 
 test("it says what a tick covers, and when agents can't get in", async () => {

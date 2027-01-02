@@ -33,7 +33,7 @@ pub struct Access {
 }
 
 /// A ticked chat account, and its key in the store.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChatAccount {
     pub id: AccountId,
     pub acct: String,
@@ -202,7 +202,8 @@ impl Access {
         let accounts = super::steps::accounts_of(c, id)?;
         let allowed = |w: &Whose| match w {
             Whose::Mail(account) => self.allows_mail(*account),
-            Whose::Chat(account) => self.chats.iter().any(|a| a.id == *account),
+            // Its key too: a number can be another account's by now.
+            Whose::Chat(account) => self.chats.contains(account),
         };
         if accounts.is_empty() || !accounts.iter().all(allowed) {
             return Err(not_found("step"));

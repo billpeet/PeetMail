@@ -518,3 +518,45 @@ describe("drafts in the Inbox", () => {
     expect(withDraftRows(once, [], true).map((r: { conversationId: string }) => r.conversationId)).toEqual(["a"]);
   });
 });
+
+it("a reply that's discarded elsewhere closes, unless you're in it or it has something of yours", async () => {
+  const lists = (drafts: unknown[]) => ((listDrafts = () => Promise.resolve(drafts)), mail.refreshDrafts());
+  const draft = {
+    kind: "reply", referenceMessageId: 1, conversationId: "both",
+    to: "p@x.com", cc: "", bcc: "", subject: "RE: both", body: "as it was", html: "", attachments: [], droppedAttachments: [], remindAt: null,
+  };
+  const reply = { id: 7, accountId: 1, updatedAt: "", draft } as never;
+  mail.threads = [{ ...(row("both") as object), accountId: 1 } as never];
+  mail.selected = 0;
+  await mail.open();
+  const said = () => (mail.composer as ComposerState | null)?.body ?? null;
+  /** What's in the composer once the draft has gone. */
+  const left = async (focused: boolean, typed: string) => {
+    mail.composer = null;
+    await lists([reply]);
+    mail.openDraft(reply);
+    expect(mail.composerInline).toBe(true);
+    mail.composerFocused = focused;
+    if (typed) mail.composer!.body = typed;
+    saved.length = 0;
+    await lists([]);
+    const body = said();
+    mail.composerFocused = false;
+    mail.followScreen();
+    return [body, said()];
+  };
+  expect(await left(false, "")).toEqual([null, null]);
+  expect([saved, deleted.includes(7)]).toEqual([[], false]);
+  expect(await left(true, "")).toEqual(["as it was", "as it was"]);
+  expect(await left(false, "and more")).toEqual(["and more", "and more"]);
+  // A list from before it was first saved doesn't have it either, and it hasn't gone.
+  mail.composer = null;
+  await lists([]);
+  mail.openDraft(reply);
+  await lists([]);
+  expect(mail.composer).not.toBeNull();
+  mail.composer = null;
+  mail.view = "list";
+  mail.threadFor = null;
+  mail.threads = [];
+});

@@ -34,7 +34,18 @@
   act(agentsApi.status);
 
   let steps = $state.raw<AgentStep[]>([]);
-  const look = () => agentsApi.steps().then((s) => (steps = s)).catch((e) => (error = String(e)));
+  /** How many to show, and whether there are older ones. */
+  let most = 50;
+  let older = $state(false);
+  const look = () =>
+    agentsApi
+      .steps(most)
+      .then((s) => ((steps = s.steps), (older = s.more)))
+      .catch((e) => (error = String(e)));
+  function showOlder() {
+    most += 50;
+    look();
+  }
   onMount(() => {
     look();
     const listening = onAgentStep(look);
@@ -127,6 +138,11 @@
             {/if}
           </SettingRow>
         {/each}
+        {#if older}
+          <SettingRow label="There are older ones">
+            <button type="button" data-testid="agents-steps-older" onclick={showOlder} class={button}>Show more</button>
+          </SettingRow>
+        {/if}
       </SettingsCard>
     {/if}
   {:else if !error}

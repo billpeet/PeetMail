@@ -1085,7 +1085,7 @@ async fn modify(state: &AppState, account_id: i64, id: &str, add: &[&str], remov
     call(state, account_id, Method::POST, &format!("{}/messages/{id}/modify", base()), Some(&body)).await
 }
 
-/// Sets labels on a message (moving it to Archive or Spam), first taking it out of Trash if
+/// Sets labels on a message (moving it to Archive, Snoozed or Spam), first taking it out of Trash if
 /// it's there: undoing a delete. Only untrash leaves Trash, and it can put the message back
 /// in the inbox, so the labels are set again after.
 async fn out_of_trash(state: &AppState, account_id: i64, id: &str, add: &[&str], remove: &[&str]) -> Result<Value> {
@@ -1167,7 +1167,7 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
                 }
                 d if d == crate::actions::SNOOZE_DEST => {
                     let label = snooze_label(state, account_id).await?;
-                    modify(state, account_id, id, &[&label], &["INBOX", "SPAM"]).await
+                    out_of_trash(state, account_id, id, &[&label], &["INBOX", "SPAM"]).await
                 }
                 other => Err(AppError::Graph { status: 400, message: format!("can't move Gmail mail to {other}") }),
             }

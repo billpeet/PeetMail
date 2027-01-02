@@ -1,13 +1,14 @@
 //! Writing for an agent: drafts, which you look over and send yourself. What's written is plain
 //! text, with your signature after it, so nothing can hide in how it looks.
 
+use std::ops::Range;
 use std::sync::LazyLock;
 
-use peetmail_cli::{ids, Code, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Failure};
+use peetmail_cli::{ids, Code, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Failure};
 use regex::Regex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::access::{not_found, Access};
 use super::steps::{self, Part};
@@ -15,6 +16,7 @@ use super::triage::in_one;
 use super::{text, Answered};
 use crate::commands::{signature_of, Signature};
 use crate::context::Core;
+use crate::db;
 use crate::draft_sync::EVENT_DRAFTS_CHANGED;
 use crate::drafts::{self, DraftDoc, DraftRow, RemoteMeta};
 use crate::error::Result;
@@ -30,6 +32,8 @@ type Opened<T> = std::result::Result<T, Failure>;
 #[serde(rename_all = "camelCase")]
 pub struct Before {
     doc: DraftDoc,
+    /// Its version.
+    seq: i64,
     /// Discarded: the server's copy, and the op that deletes it there.
     remote: Option<Remote>,
 }
@@ -51,8 +55,26 @@ struct Remote {
 // ---------- what it says ----------
 
 const SIGNATURE: &str = r#"<div class="peetmail_signature">"#;
-/// The composer's signature block, at the end (signatures.ts).
-static SIGNATURE_BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<div class="peetmail_signature">.*</div>\s*$"#).expect("regex"));
+
+/// Where the composer's signature block is (signatures.ts). You can have written more below it.
+fn signature_in(html: &str) -> Option<Range<usize>> {
+    static DIV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?div\b[^>]*>").expect("regex"));
+    let start = html.find(SIGNATURE)?;
+    let mut open = 0;
+    for tag in DIV.find_iter(&html[start..]) {
+        open += if tag.as_str().starts_with("</") { -1 } else { 1 };
+        if open == 0 {
+            return Some(start..start + tag.end());
+        }
+    }
+    None
+}
+
+/// What a draft from the composer says, and its signature by itself.
+pub fn without_signature(html: &str) -> (text::Text, String) {
+    let Some(at) = signature_in(html) else { return (text::read_composed(html), String::new()) };
+    (text::read_composed(&format!("{}{}", &html[..at.start], &html[at.end..])), text::read_composed(&html[at]).text)
+}
 
 /// The signature a message starts with, as in the composer (`startingSignature`).
 fn starting_signature(s: Option<Signature>, kind: DraftKind) -> String {
@@ -132,13 +154,14 @@ fn answering(core: &Core, access: &Access, message: &ids::Message, kind: DraftKi
 
 /// Saves a new one.
 fn add(core: &Core, access: &Access, label: &str, make: impl FnOnce(&Connection) -> Opened<(i64, DraftDoc)>) -> Answered {
-    let (made, row) = in_one(core.state(), access, |tx| {
+    let (made, draft) = in_one(core.state(), access, |tx, _| {
         let (account, doc) = make(tx)?;
         let id = compose::save_in(tx, None, account, &doc)?;
         let row = saved(tx, id)?;
-        Ok((steps::record(tx, label, &[(steps::Whose::Mail(account), Part::Draft { id, before: None, after: Some(Box::new(row.doc.clone())) })])?, row))
+        let made = steps::record(tx, label, &[(steps::Whose::Mail(account), Part::Draft { id, before: None, after: Some(Box::new(row.doc)) })])?;
+        Ok((made, super::mail::one_draft(tx, access, id)?))
     })?;
-    done(core, access, &made, Some(row.id))
+    done(core, access, &made, Some(draft))
 }
 
 fn saved(c: &Connection, id: i64) -> Opened<DraftRow> {
@@ -167,7 +190,7 @@ pub fn edit(core: &Core, access: &Access, r: &DraftEdit) -> Answered {
     if to.is_none() && cc.is_none() && bcc.is_none() && r.subject.is_none() && r.text.is_none() {
         return Err(Failure::new(Code::Usage, "Say what to change: --to, --cc, --bcc, --subject or --text."));
     }
-    let (made, row) = in_one(core.state(), access, |tx| {
+    let (made, draft) = in_one(core.state(), access, |tx, _| {
         let old = as_seen(core.state(), tx, access, &r.draft, r.version)?;
         let mut doc = old.doc.clone();
         doc.to = to.unwrap_or(doc.to);
@@ -177,81 +200,105 @@ pub fn edit(core: &Core, access: &Access, r: &DraftEdit) -> Answered {
             doc.subject = subject(s);
         }
         if let Some(text) = &r.text {
-            let signature = SIGNATURE_BLOCK.find(&doc.html).map(|b| b.as_str().trim_end().to_string()).unwrap_or_default();
+            let signature = signature_in(&doc.html).map(|at| doc.html[at].to_string()).unwrap_or_default();
             write(&mut doc, text, &signature);
+            // Pictures that were in the text go with it. Those of the signature aren't among these.
+            doc.attachments.retain(|f| f.content_id.as_ref().is_none_or(|id| doc.html.contains(&format!("cid:{id}"))));
         }
         compose::save_in(tx, Some(old.id), old.account_id, &doc)?;
         let row = saved(tx, old.id)?;
-        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, remote: None })), after: Some(Box::new(row.doc.clone())) };
-        Ok((steps::record(tx, "Changed a draft", &[(steps::Whose::Mail(old.account_id), part)])?, row))
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, remote: None })), after: Some(Box::new(row.doc)) };
+        let made = steps::record(tx, "Changed a draft", &[(steps::Whose::Mail(old.account_id), part)])?;
+        Ok((made, super::mail::one_draft(tx, access, old.id)?))
     })?;
-    done(core, access, &made, Some(row.id))
+    done(core, access, &made, Some(draft))
 }
 
 pub fn delete(core: &Core, access: &Access, r: &DraftDelete) -> Answered {
-    let made = in_one(core.state(), access, |tx| {
+    let made = in_one(core.state(), access, |tx, _| {
         let old = as_seen(core.state(), tx, access, &r.draft, r.version)?;
+        if !comes_back(tx, &old)? {
+            return Err(Failure::new(Code::Failed, "That draft was written in Outlook, or has something attached there, and PeetMail couldn't bring all of it back if this was a mistake. Nothing was changed. Ask the user to discard it themselves."));
+        }
         // Its files stay, for undo.
         let gone = drafts::delete(tx, old.id, true)?;
         let op = gone.map(|(account, remote)| outbox::enqueue(tx, account, Some(&remote), &Op::DeleteDraft, std::time::Duration::ZERO)).transpose()?;
         let remote = old.remote_id.zip(op).map(|(id, op)| Remote { id, version: old.remote_version, meta: old.meta, op });
-        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, remote })), after: None };
+        let part = Part::Draft { id: old.id, before: Some(Box::new(Before { doc: old.doc, seq: old.seq, remote })), after: None };
         Ok(steps::record(tx, "Discarded a draft", &[(steps::Whose::Mail(old.account_id), part)])?)
     })?;
     done(core, access, &made, None)
 }
 
-fn done(core: &Core, access: &Access, made: &steps::Made, draft: Option<i64>) -> Answered {
+/// Whether all of a draft is here, or can be got again, so that discarding it can be undone.
+/// Outlook keeps what a reply written there answers, and some attachments (`ServerFiles::others`),
+/// in its own copy only. One that answers or forwards gets those again from the original.
+fn comes_back(c: &Connection, draft: &DraftRow) -> Result<bool> {
+    let others = draft.meta.files.as_ref().is_some_and(|f| !f.others.is_empty());
+    let only_there = draft.doc.imported || (draft.doc.kind == DraftKind::New && others);
+    Ok(draft.remote_id.is_none() || !only_there || db::account_provider(c, draft.account_id)? == "google")
+}
+
+/// `draft`: as it was saved. It isn't looked at again: you can have written in it since.
+fn done(core: &Core, access: &Access, made: &steps::Made, draft: Option<Value>) -> Answered {
     outbox::kick(core);
     let _ = core.emit(EVENT_DRAFTS_CHANGED, ());
     steps::tell(core, Some(made));
     let mut out = json!({ "step": format!("step:{}", made.id), "did": made.label, "changed": 1 });
-    if let Some(id) = draft {
-        // So that it can be shown to the user without asking for it.
-        let one = Drafts { draft: format!("draft:{id}").parse().ok(), ..Drafts::default() };
-        out["draft"] = super::mail::drafts(core.state(), access, &one)?["drafts"][0].take();
+    // So that it can be shown to the user without asking for it. Unless agents may not see it any
+    // more: it has been done all the same, and the answer says so.
+    if let Some(draft) = draft.filter(|_| Access::load(core.state()).is_ok_and(|now| now.as_ref() == Some(access))) {
+        out["draft"] = draft;
     }
     Ok(out)
 }
 
 // ---------- undo ----------
 
-/// Whether two are the same message. What PeetMail keeps beside it can change by itself.
+/// Whether two would send the same message. What PeetMail keeps beside it can change by itself.
 fn same(a: &DraftDoc, b: &DraftDoc) -> bool {
     let files = |d: &DraftDoc| d.attachments.iter().map(|f| f.id).collect::<Vec<_>>();
-    (&a.to, &a.cc, &a.bcc, &a.subject, &a.html, &a.remind_at) == (&b.to, &b.cc, &b.bcc, &b.subject, &b.html, &b.remind_at) && files(a) == files(b)
+    (a.kind, a.reference_message_id, &a.dropped_attachments) == (b.kind, b.reference_message_id, &b.dropped_attachments)
+        && (&a.to, &a.cc, &a.bcc, &a.subject, &a.html, &a.remind_at) == (&b.to, &b.cc, &b.bcc, &b.subject, &b.html, &b.remind_at)
+        && files(a) == files(b)
 }
 
-/// Puts a draft back as it was before a step, if it's still as that left it. False: it isn't,
-/// or it's open or on its way, and so it was left alone.
-pub fn undo(state: &AppState, tx: &Connection, account: i64, id: i64, before: Option<&Before>, after: Option<&DraftDoc>) -> Result<bool> {
-    let now = drafts::get(tx, id)?;
-    match (now, after) {
-        (Some(now), Some(after)) if !now.hidden && !is_open(state, id) && same(&now.doc, after) => {}
+/// Whether a draft is still as a step left it, in the account it was in then, and neither open nor
+/// on its way.
+pub fn as_left(state: &AppState, tx: &Connection, account: i64, id: i64, after: Option<&DraftDoc>) -> Result<bool> {
+    Ok(match (drafts::get(tx, id)?, after) {
+        (Some(now), Some(after)) => now.account_id == account && !now.hidden && !is_open(state, id) && same(&now.doc, after),
         // Discarded, and nobody has brought it back.
-        (None, None) => {}
-        _ => return Ok(false),
-    }
-    match (before, after) {
+        (None, None) => true,
+        _ => false,
+    })
+}
+
+/// Puts a draft back as it was before a step, once it's known to be as that left it (`as_left`).
+pub fn undo(tx: &Connection, account: i64, id: i64, before: Option<&Before>) -> Result<()> {
+    let there = drafts::get(tx, id)?.is_some();
+    match (before, there) {
         (None, _) => {
             if let Some((account, remote)) = drafts::delete(tx, id, false)? {
                 outbox::enqueue(tx, account, Some(&remote), &Op::DeleteDraft, std::time::Duration::ZERO)?;
             }
         }
-        (Some(before), Some(_)) => {
+        (Some(before), true) => {
             compose::save_in(tx, Some(id), account, &before.doc)?;
         }
-        (Some(before), None) => {
+        (Some(before), false) => {
             // If the server's copy hasn't gone yet, it stays. Otherwise it gets a new one.
             let kept = match &before.remote {
-                Some(r) if outbox::cancel(tx, r.op)? => Some((r.id.as_str(), r.version.as_deref(), &r.meta)),
+                Some(r) if outbox::cancel(tx, r.op)? => Some((r.id.as_str(), r.version.as_deref())),
                 _ => None,
             };
-            drafts::put_back(tx, id, account, &before.doc, kept)?;
+            // A new one still belongs to the conversation it answers. Its attachments there are others.
+            let meta = before.remote.as_ref().map(|r| if kept.is_some() { r.meta.clone() } else { RemoteMeta { files: None, ..r.meta.clone() } });
+            drafts::put_back(tx, id, account, before.seq, &before.doc, kept, meta.as_ref())?;
             outbox::enqueue_push_draft(tx, account, id)?;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -269,7 +316,7 @@ mod tests {
         let block = starting_signature(s(false, false), DraftKind::New);
         write(&mut d, "Hi", &block);
         assert_eq!((d.html.as_str(), d.body.as_str()), (r#"<p>Hi</p><div class="peetmail_signature"><p>Ana</p><p>Peet</p></div>"#, "Hi\n\n-- \nAna\nPeet"));
-        assert_eq!(SIGNATURE_BLOCK.find(&d.html).unwrap().as_str(), block);
+        assert_eq!(&d.html[signature_in(&d.html).unwrap()], block);
         assert_eq!([starting_signature(s(false, false), DraftKind::Reply), starting_signature(s(true, true), DraftKind::New), starting_signature(None, DraftKind::New)], ["", "", ""]);
         assert_eq!(starting_signature(s(false, true), DraftKind::Forward), block);
     }
@@ -282,5 +329,15 @@ mod tests {
         for bad in ["sam", "Sam <sam@x.com>", "a@x.com, b@y.com", "a@x.com;b@y.com", "a@x.com\nbcc: b@y.com", "@x.com", "a@", "a@b@c"] {
             assert_eq!(all(&[bad]).unwrap_err().code, Code::Usage, "{bad}");
         }
+    }
+
+    #[test]
+    fn what_was_written_isnt_shown_once_agents_may_not_see_it() {
+        let m = crate::agent::triage_tests::Mail::new();
+        let access = Access::granted(m.core.state()).unwrap();
+        let said = || done(&m.core, &access, &steps::Made { id: 1, label: "Changed a draft".into() }, Some(json!({ "subject": "Lunch" }))).unwrap();
+        assert_eq!(said()["draft"]["subject"], "Lunch");
+        m.db(|c| Access::tick_mail(c, m.a, false));
+        assert_eq!((said().get("draft"), &said()["step"]), (None, &json!("step:1")));
     }
 }

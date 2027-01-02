@@ -58,7 +58,7 @@ pub enum Request {
     Inbox(Messages),
     /// Mark conversations as read.
     Read(Messages),
-    /// Mark conversations as unread (their newest message).
+    /// Mark conversations as unread (their newest message). One that's unread already stays as it is.
     Unread(Messages),
     /// Flag conversations.
     Flag(Messages),
@@ -84,8 +84,11 @@ pub enum Request {
     /// Write a forward, as a draft. The message and its files go along when the user sends it.
     DraftForward(DraftForward),
     /// Change a draft: only what you give.
+    ///
+    /// --text takes the place of all of its text. Formatting, pictures in the text and anything
+    /// below the signature go, so give back what should stay.
     DraftEdit(DraftEdit),
-    /// Discard a draft.
+    /// Discard a draft. One that was written in Outlook can't be: it wouldn't come back whole.
     DraftDelete(DraftDelete),
     /// Take back a step: something a command here changed.
     ///
@@ -485,7 +488,7 @@ pub struct DraftEdit {
     #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true))]
     #[serde(default)]
     pub subject: Option<String>,
-    /// Its new text, all of it, as plain text. The signature stays. `-` reads it from standard input.
+    /// Its new text, all of it, as plain text. Leave out the draft's `signature`: it stays. `-` reads the text from standard input.
     #[cfg_attr(feature = "cli", arg(long, allow_hyphen_values = true, value_parser = text))]
     #[serde(default)]
     pub text: Option<String>,

@@ -1396,11 +1396,6 @@ pub fn message_state(conn: &Connection, account_id: i64, remote_id: &str) -> Res
     Ok(row.optional()?)
 }
 
-/// The last step an agent made (agent/steps.rs), or 0. Later ones have higher numbers.
-pub fn last_agent_step(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'agent_steps'", [], |r| r.get(0)).optional()?.unwrap_or(0))
-}
-
 /// Notes that a sync which began at `at` got all of an account's mail.
 pub fn set_mail_checked(conn: &Connection, account_id: i64, at: chrono::DateTime<chrono::Utc>) -> Result<()> {
     conn.execute(
@@ -1700,6 +1695,20 @@ pub fn newest_message(conn: &Connection, account_id: i64, conversation_id: &str,
          ORDER BY m.received_at DESC, m.id DESC LIMIT 1"
     ))?;
     Ok(stmt.query_row(params![account_id, conversation_id, from.and_then(Mailbox::hidden_role)], |r| r.get(0)).optional()?)
+}
+
+/// The messages `newest_message` chooses from, oldest first, each with its folder's role.
+#[cfg(desktop)]
+pub fn shown_messages(conn: &Connection, account_id: i64, conversation_id: &str, from: Option<Mailbox>) -> Result<Vec<(MessageState, Option<String>)>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT m.id, m.remote_id, m.folder_id, m.is_read, m.is_flagged, f.role FROM messages m JOIN folders f ON f.id = m.folder_id
+         WHERE m.account_id = ?1 AND m.conversation_id = ?2 AND (f.role IS ?3 OR NOT {HIDDEN_ROLES})
+         ORDER BY m.received_at, m.id"
+    ))?;
+    let rows = stmt.query_map(params![account_id, conversation_id, from.and_then(Mailbox::hidden_role)], |r| {
+        Ok((MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? }, r.get(5)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The server id of the message a reply or forward answers. None if it's gone, or if the id
