@@ -266,6 +266,18 @@ pub fn delete(conn: &Connection, id: i64, keep_files: bool) -> Result<Option<(i6
     Ok(remote_id.map(|r| (account_id, r)))
 }
 
+/// Brings back a draft that was discarded, under the number it had (those are never used again).
+/// `remote`: its copy on the server, if that's still there: id, version and what's known about it.
+#[cfg(desktop)]
+pub fn put_back(conn: &Connection, id: i64, account_id: i64, doc: &DraftDoc, remote: Option<(&str, Option<&str>, &RemoteMeta)>) -> Result<()> {
+    let meta = remote.map(|r| serde_json::to_string(r.2)).transpose()?;
+    conn.execute(
+        &format!("INSERT INTO drafts (id, account_id, data, seq, remote_id, remote_version, remote_meta, dirty) VALUES (?1, ?2, ?3, {NEXT_SEQ}, ?4, ?5, ?6, 1)"),
+        params![id, account_id, serde_json::to_string(doc)?, remote.map(|r| r.0), remote.and_then(|r| r.1), meta],
+    )?;
+    Ok(())
+}
+
 /// A push of `row` landed: the server's copy is `remote_id` at `version` (None: it has
 /// something that hasn't come in, so the next pull looks). Still changed here if it was edited
 /// again while the push was on its way (`seq` moved on). False if the draft is gone, or has

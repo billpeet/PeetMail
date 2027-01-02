@@ -321,6 +321,13 @@ fn commit_if_listed(rows: usize, tx: rusqlite::Transaction) -> Result<()> {
     Ok(())
 }
 
+/// Whether a chat is in Done, and until when (`Store::away`).
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Away {
+    done_at: Option<i64>,
+    wake_at: Option<i64>,
+}
+
 /// The last message seen in a chat (`?1` account, `?2` chat). Opening a chat can show one
 /// the list hasn't caught up with yet.
 const LAST_SEEN: &str = "MAX(last_at, COALESCE(theirs_at, 0), COALESCE((SELECT MAX(at) FROM messages WHERE acct = ?1 AND chat_id = ?2), 0))";
@@ -504,6 +511,28 @@ impl Store {
     /// Done until `wake_at`.
     pub fn snooze(&self, acct: &str, id: &str, wake_at: i64) -> Result<()> {
         self.put_away(acct, id, true, Some(wake_at))
+    }
+
+    /// When the last message in a chat came, as `set_done` takes it.
+    pub fn last_seen(&self, acct: &str, id: &str) -> Result<Option<i64>> {
+        self.with(|c| Ok(c.query_row(&format!("SELECT {LAST_SEEN} FROM chats WHERE acct = ?1 AND id = ?2"), params![acct, id], |r| r.get(0)).optional()?))
+    }
+
+    /// How a chat is put away, for undo. None: there's no such chat.
+    pub fn away(&self, acct: &str, id: &str) -> Result<Option<Away>> {
+        self.with(|c| Ok(c.query_row("SELECT done_at, wake_at FROM chats WHERE acct = ?1 AND id = ?2", params![acct, id], |r| Ok(Away { done_at: r.get(0)?, wake_at: r.get(1)? })).optional()?))
+    }
+
+    /// Puts it back as it was.
+    pub fn set_away(&self, acct: &str, id: &str, away: &Away) -> Result<()> {
+        self.with(|c| {
+            // One whose snooze has run out meanwhile isn't told of again.
+            c.execute(
+                "UPDATE chats SET done_at = ?3, wake_at = ?4, woke = COALESCE(?4 <= unixepoch() * 1000, 0) WHERE acct = ?1 AND id = ?2",
+                params![acct, id, away.done_at, away.wake_at],
+            )?;
+            Ok(())
+        })
     }
 
     fn put_away(&self, acct: &str, id: &str, done: bool, wake_at: Option<i64>) -> Result<()> {

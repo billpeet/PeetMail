@@ -1248,6 +1248,12 @@ pub fn save_draft(app: AppHandle, id: Option<i64>, account_id: i64, draft: draft
     ops::compose::save_draft(&Core::from(&app), id, account_id, draft, had)
 }
 
+/// The draft you're writing in just now, or none. Agents leave that one alone.
+#[tauri::command]
+pub fn writing_draft(state: State<'_, AppState>, id: Option<i64>) {
+    *state.writing.lock().unwrap_or_else(|e| e.into_inner()) = id;
+}
+
 /// Saved drafts, most recently edited first.
 #[tauri::command]
 pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<drafts::SavedDraft>> {
@@ -1481,6 +1487,14 @@ fn clean_signatures(signatures: Vec<Signature>) -> Vec<Signature> {
         }
     }
     out
+}
+
+/// The signature of one account.
+#[cfg(desktop)]
+pub fn signature_of(c: &rusqlite::Connection, account_id: i64) -> Result<Option<Signature>> {
+    let address: String = c.query_row("SELECT lower(email) FROM accounts WHERE id = ?1", [account_id], |r| r.get(0))?;
+    let stored = items::load::<StoredSignature>(c, SIGNATURE_PREFIX)?.into_iter().find(|(a, _)| *a == address);
+    Ok(stored.map(|(address, s)| Signature { address, html: s.html, replies: s.replies, managed: s.managed }))
 }
 
 #[tauri::command]

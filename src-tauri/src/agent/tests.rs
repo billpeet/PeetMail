@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use peetmail_cli::client::{self, Left};
-use peetmail_cli::{ChatRead, ChatSearch, Chats, Drafts, Folders, Label, Mailbox, Messages, Move, People, Search, Snooze, Thread, Undo};
+use peetmail_cli::{ChatDone, ChatInbox, ChatRead, ChatSearch, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Search, Snooze, Thread, Undo};
 
 use super::*;
 use crate::chat::{AccountId, Chat, Message};
@@ -116,7 +116,7 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
     let msg = |remote: &str| format!("msg:{}", if n > 90 { n } else { m.id_of(n, remote) });
     let draft = m.core.state().db.with(|c| Ok(crate::drafts::list(c)?.into_iter().find(|d| d.account_id == n).map_or(n, |d| d.id))).unwrap();
     // Something an agent did there while it was ticked.
-    let step = m.core.state().db.with(|c| if n > 90 { Ok(n) } else { Ok(steps::record(c, &format!("Archived {word}"), &[(n, steps::Part::Mail { conversation: "c2".into(), undo: crate::actions::apply_in(c, n, "c2", Action::Flag, None)? })])?.id) }).unwrap();
+    let step = m.core.state().db.with(|c| if n > 90 { Ok(n) } else { Ok(steps::record(c, &format!("Archived {word}"), &[(steps::Whose::Mail(n), steps::Part::Mail { conversation: "c2".into(), undo: crate::actions::apply_in(c, n, "c2", Action::Flag, None)? })])?.id) }).unwrap();
     let place = |kind: &str| -> peetmail_cli::ids::Folder {
         let table = format!("{kind}s");
         let id: Option<i64> = m.core.state().db.with(|c| Ok(c.query_row(&format!("SELECT MAX(id) FROM {table} WHERE account_id = ?1"), [n], |r| r.get(0))?)).unwrap();
@@ -146,6 +146,14 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::Move(Move { messages: messages(), to: place("folder") }),
         Request::Label(Label { messages: messages(), label: place("label") }),
         Request::Unlabel(Label { messages: messages(), label: place("label") }),
+        Request::DraftNew(DraftNew { account: mail.parse().unwrap(), to: vec![], cc: vec![], bcc: vec![], subject: "x".into(), text: "x".into() }),
+        Request::DraftReply(DraftReply { message: msg("m3").parse().unwrap(), all: true, text: "x".into() }),
+        Request::DraftForward(DraftForward { message: msg("m3").parse().unwrap(), to: vec![], text: "x".into() }),
+        Request::DraftEdit(DraftEdit { draft: format!("draft:{draft}").parse().unwrap(), version: 1, to: None, cc: None, bcc: None, subject: Some("x".into()), text: None }),
+        Request::DraftDelete(DraftDelete { draft: format!("draft:{draft}").parse().unwrap(), version: 1 }),
+        Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into() }),
+        Request::ChatSnooze(ChatSnooze { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into(), until: "2099-01-01T09:00".into() }),
+        Request::ChatInbox(ChatInbox { chat: chat.parse().unwrap() }),
         Request::Undo(Undo { step: format!("step:{step}").parse().unwrap() }),
         Request::Chats(Chats { account: Some(teams.parse().unwrap()), ..Chats::default() }),
         Request::Chat(ChatRead { chat: chat.parse().unwrap(), before: None, around: None, after: None, only: None, offset: 0 }),

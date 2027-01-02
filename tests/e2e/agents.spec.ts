@@ -106,6 +106,17 @@ test("an agent sorts mail once that's on too, and what it did is undone from the
   expect((await ask("undo", did.step)).note).toContain("undone before");
   await page.keyboard.press("Escape");
 
+  // A reply, which is in Drafts to look over. While you write in it, it's yours.
+  const wrote = await ask("draft-reply", second.newest, "--text", "Tuesday works.\n\nSee you then");
+  expect(wrote.draft.text).toContain("Tuesday works.\n\nSee you then");
+  await expect(page.getByTestId("toast")).toContainText("Agent: wrote a reply");
+  const { draft, version } = wrote.draft;
+  const shorter = (await ask("draft-edit", draft, "--version", String(version), "--text", "Tuesday works.")).draft;
+  expect(shorter.text).not.toContain("See you");
+  expect((await ask("draft-edit", draft, "--version", String(version), "--text", "Late")).error.code).toBe("changed");
+  expect((await ask("draft-delete", draft, "--version", String(shorter.version))).did).toBe("Discarded a draft");
+  expect((await ask("drafts")).drafts.map((d: { draft: string }) => d.draft)).not.toContain(draft);
+
   // From the toast, and then the server has it as it was.
   await ask("trash", second.newest);
   await page.getByTestId("toast-undo-step").click();

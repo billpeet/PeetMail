@@ -15,7 +15,7 @@ use crate::notify::{self, Toast};
 use crate::state::AppState;
 
 /// Chats changed: `{accountId, chats, changed}`, the second being the chats whose messages did.
-const EVENT_LIVE: &str = "chat-live";
+pub const EVENT_LIVE: &str = "chat-live";
 
 /// Which accounts there are has changed.
 const EVENT_ACCOUNTS: &str = "chat-accounts";

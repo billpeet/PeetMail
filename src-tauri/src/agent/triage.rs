@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use serde_json::{json, Value};
 
 use super::access::{Access, Message, Place};
-use super::steps::{self, Part};
+use super::steps::{self, Part, Thing, Whose};
 use super::Answered;
 use crate::actions::{self, Action, UndoEntry};
 use crate::context::Core;
@@ -32,7 +32,7 @@ pub enum Change {
 }
 
 /// Runs `f` in a transaction that only counts if it goes well, and if agents may still do this.
-fn in_one<T>(state: &AppState, access: &Access, f: impl FnOnce(&Connection) -> Opened<T>) -> Opened<T> {
+pub fn in_one<T>(state: &AppState, access: &Access, f: impl FnOnce(&Connection) -> Opened<T>) -> Opened<T> {
     state.db.with(|c| {
         let tx = c.transaction()?;
         let got = access.still(&tx).and_then(|()| f(&tx));
@@ -104,7 +104,7 @@ pub fn change(core: &Core, access: &Access, messages: &[ids::Message], with: imp
             Change::Apply(_) | Change::Snooze(_) => triage::applied(&entries).unwrap_or_default(),
         };
         let accounts: Vec<i64> = parts.iter().map(|p| p.0).collect();
-        let parts: Vec<(i64, Part)> = parts.into_iter().zip(entries).map(|((a, conversation, _), undo)| (a, Part::Mail { conversation, undo })).collect();
+        let parts: Vec<(Whose, Part)> = parts.into_iter().zip(entries).map(|((a, conversation, _), undo)| (Whose::Mail(a), Part::Mail { conversation, undo })).collect();
         Ok((Some(steps::record(tx, &label, &parts)?), accounts, unchanged, n))
     })?;
     if let Some(made) = &made {
@@ -169,28 +169,41 @@ pub fn folders(state: &AppState, access: &Access, r: &Folders) -> Answered {
     Ok(json!({ "folders": found, "more": more }))
 }
 
-pub fn undo(core: &Core, access: &Access, step: &ids::Step) -> Answered {
-    let (undone, accounts, kept) = in_one(core.state(), access, |tx| {
-        let id = access.step(tx, step)?;
-        let accounts = steps::accounts_of(tx, id)?;
-        let undone = steps::undo_in(tx, id)?.ok_or_else(|| super::access::not_found("step"))?;
-        let mut kept = Vec::new();
-        for (account, conversation) in &undone.kept_ones {
-            kept.extend(db::newest_message(tx, *account, conversation, None)?.map(|id| format!("msg:{id}")));
-        }
-        Ok((undone, accounts, kept))
-    })?;
-    if undone.undone > 0 {
-        triage::changed(core, accounts);
-        steps::tell(core, None);
+/// Tells the window and the outbox that a step was undone.
+pub fn tell_undone(core: &Core, undone: &steps::Undone) {
+    if undone.undone == 0 {
+        return;
     }
+    triage::changed(core, undone.accounts.iter().copied());
+    let _ = core.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
+    for (account, acct, chat) in &undone.chats {
+        super::chats::tell(core, *account, acct, chat);
+    }
+    steps::tell(core, None);
+}
+
+pub fn undo(core: &Core, access: &Access, step: &ids::Step) -> Answered {
+    let (undone, kept) = in_one(core.state(), access, |tx| {
+        let id = access.step(tx, step)?;
+        let undone = steps::undo_in(core.state(), tx, id)?.ok_or_else(|| super::access::not_found("step"))?;
+        let mut kept = Vec::new();
+        for thing in &undone.kept_ones {
+            kept.extend(match thing {
+                Thing::Conversation(account, conversation) => db::newest_message(tx, *account, conversation, None)?.map(|id| format!("msg:{id}")),
+                Thing::Draft(id) => Some(format!("draft:{id}")),
+                Thing::Chat(account, _, chat) => Some(format!("{account}/{chat}")),
+            });
+        }
+        Ok((undone, kept))
+    })?;
+    tell_undone(core, &undone);
     let mut out = json!({ "undid": undone.label, "undone": undone.undone });
     if undone.already {
         out["note"] = "It was undone before.".into();
     }
     if undone.kept > 0 {
         out["leftAlone"] = kept.into();
-        out["note"] = format!("{} changed since, so that wasn't undone.", if undone.kept == 1 { "1 conversation has".into() } else { format!("{} conversations have", undone.kept) }).into();
+        out["note"] = format!("{} changed since, so that wasn't undone.", if undone.kept == 1 { "1 of them has".into() } else { format!("{} of them have", undone.kept) }).into();
     }
     Ok(out)
 }

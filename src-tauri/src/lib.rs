@@ -724,6 +724,7 @@ pub fn run() {
             commands::remove_draft_files,
             commands::save_draft,
             commands::list_drafts,
+            commands::writing_draft,
             commands::delete_draft,
             commands::scheduled_sends,
             commands::thread_action,

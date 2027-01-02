@@ -75,15 +75,13 @@ pub fn undo_agent_step(app: AppHandle, id: i64) -> Result<steps::Undone> {
 
 /// Whatever is ticked now: it's yours to undo.
 fn undo(core: &Core, id: i64) -> Result<steps::Undone> {
-    let (undone, accounts) = core.state().db.with(|c| {
+    let undone = core.state().db.with(|c| {
         let tx = c.transaction()?;
-        let accounts = steps::accounts_of(&tx, id)?;
-        let undone = steps::undo_in(&tx, id)?.ok_or_else(|| AppError::Other("That's too long ago to undo.".into()))?;
+        let undone = steps::undo_in(core.state(), &tx, id)?.ok_or_else(|| AppError::Other("That's too long ago to undo.".into()))?;
         tx.commit()?;
-        Ok((undone, accounts))
+        Ok(undone)
     })?;
-    crate::ops::triage::changed(core, accounts);
-    steps::tell(core, None);
+    super::triage::tell_undone(core, &undone);
     Ok(undone)
 }
 

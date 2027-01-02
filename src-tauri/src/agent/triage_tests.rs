@@ -15,10 +15,10 @@ use crate::state::AppState;
 
 /// Three conversations in the inbox of a ticked account (c1 with two messages), one each in Done,
 /// Trash, Junk and a folder, and a second account.
-struct Mail {
-    core: Core,
-    a: i64,
-    b: i64,
+pub struct Mail {
+    pub core: Core,
+    pub a: i64,
+    pub b: i64,
 }
 
 fn put(c: &Connection, account: i64, folder: i64, id: &str, conversation: &str, at: &str, read: bool) {
@@ -27,7 +27,7 @@ fn put(c: &Connection, account: i64, folder: i64, id: &str, conversation: &str, 
 }
 
 impl Mail {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self::with(Db::open_in_memory().unwrap())
     }
 
@@ -61,11 +61,11 @@ impl Mail {
         Self { core: Core::headless(AppState::new(db)), a, b }
     }
 
-    fn db<T>(&self, f: impl FnOnce(&mut Connection) -> crate::error::Result<T>) -> T {
+    pub fn db<T>(&self, f: impl FnOnce(&mut Connection) -> crate::error::Result<T>) -> T {
         self.core.state().db.with(f).unwrap()
     }
 
-    fn id(&self, remote: &str) -> String {
+    pub fn id(&self, remote: &str) -> String {
         format!("msg:{}", self.db(|c| Ok(c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [remote], |r| r.get::<_, i64>(0))?)))
     }
 
@@ -78,17 +78,17 @@ impl Mail {
         format!("{kind}:{}", self.db(|c| Ok(c.query_row(&format!("SELECT id FROM {kind}s WHERE account_id = ?1 {filter}"), [account], |r| r.get::<_, i64>(0))?)))
     }
 
-    async fn ask(&self, r: Request) -> Answered {
+    pub async fn ask(&self, r: Request) -> Answered {
         answer(&self.core, &r).await
     }
 
     /// Has it done, and gives its step.
-    async fn step(&self, r: Request) -> String {
+    pub async fn step(&self, r: Request) -> String {
         let got = self.ask(r).await.unwrap();
         got["step"].as_str().unwrap_or_else(|| panic!("{got}")).into()
     }
 
-    async fn undo(&self, step: &str) -> Value {
+    pub async fn undo(&self, step: &str) -> Value {
         self.ask(Request::Undo(Undo { step: step.parse().unwrap() })).await.unwrap()
     }
 

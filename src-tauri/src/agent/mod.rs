@@ -4,6 +4,7 @@
 
 mod access;
 mod chats;
+mod drafts;
 mod mail;
 pub mod program;
 pub mod settings;
@@ -196,6 +197,14 @@ fn kind(request: &Request) -> Kind {
         | Request::Label(_)
         | Request::Unlabel(_)
         | Request::Trash(_)
+        | Request::DraftNew(_)
+        | Request::DraftReply(_)
+        | Request::DraftForward(_)
+        | Request::DraftEdit(_)
+        | Request::DraftDelete(_)
+        | Request::ChatDone(_)
+        | Request::ChatSnooze(_)
+        | Request::ChatInbox(_)
         | Request::Undo(_) => Kind::Undoable,
     }
 }
@@ -269,6 +278,14 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
                 access::Place::Folder { .. } => Err(Failure::new(Code::Usage, "That's a folder. Use `move` for it.")),
             })
         }
+        Request::DraftNew(r) => drafts::new(core, access, r),
+        Request::DraftReply(r) => drafts::reply(core, access, r),
+        Request::DraftForward(r) => drafts::forward(core, access, r),
+        Request::DraftEdit(r) => drafts::edit(core, access, r),
+        Request::DraftDelete(r) => drafts::delete(core, access, r),
+        Request::ChatDone(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Done),
+        Request::ChatSnooze(r) => chats::put(core, access, &r.chat, Some(&r.last), chats::Put::Until(a_time(&r.until)?)),
+        Request::ChatInbox(r) => chats::put(core, access, &r.chat, None, chats::Put::Inbox),
         Request::Undo(r) => triage::undo(core, access, &r.step),
         Request::Chats(r) => chats::list(state, access, r),
         Request::Chat(r) => chats::read(state, access, r),
@@ -280,3 +297,5 @@ async fn perform(core: &Core, access: &Access, request: &Request) -> Answered {
 mod tests;
 #[cfg(test)]
 mod triage_tests;
+#[cfg(test)]
+mod writing_tests;
