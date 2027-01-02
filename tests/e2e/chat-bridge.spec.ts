@@ -356,12 +356,15 @@ it.describe("a PC that's linked itself", () => {
       await signal.receive(ROSA, ROSA, "For the bridge");
       await expect(chatRow(onB, ROSA)).toContainText("For the bridge");
       await expect(chatRow(w, ROSA), "that's not for this PC yet").toContainText("Only this PC has this");
+      await expect(onB.getByTestId("chat-account-bridged")).toHaveText("via chat bridge");
+      await expect(w.getByTestId("chat-account-bridged")).toHaveCount(0);
 
       await w.getByTestId("chat-unlink").click();
       await expect(w.getByTestId("chat-ask-unlink")).not.toContainText("none of your PCs");
       await w.getByTestId("chat-ask-unlink-yes").click();
       await expect(chatRow(w, ROSA)).toContainText("For the bridge", { timeout: 20_000 });
       await live(w);
+      await expect(w.getByTestId("chat-account-bridged")).toHaveText("via chat bridge");
       await expect(w.getByTestId("chat-live-problem")).toHaveCount(0);
       await open(w, ROSA);
       await expect(bubble(w, "Only this PC has this")).toHaveCount(1);
