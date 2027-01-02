@@ -5,9 +5,10 @@
   import { ChevronLeft, ChevronRight, Plus } from "@lucide/svelte";
   import { mail } from "#lib/mail.svelte.js";
   import BeyondNotice from "./BeyondNotice.svelte";
+  import CalendarDot from "./CalendarDot.svelte";
   import JoinChip from "./JoinChip.svelte";
   import { calendar, eventTimes } from "#lib/calendar.svelte.js";
-  import { layoutDay } from "#lib/eventLayout.js";
+  import { clockMinutes, layoutDay } from "#lib/eventLayout.js";
   import { eventTone, TONE_CLASSES } from "#lib/eventTone.js";
   import type { CalendarEvent } from "#lib/api.js";
 
@@ -24,7 +25,7 @@
       calendar.day,
     ),
   );
-  const nowTop = $derived(((now.getTime() - calendar.day.getTime()) / 3_600_000) * HOUR);
+  const nowTop = $derived((clockMinutes(now) / 60) * HOUR);
 
   const dayLabel = $derived.by(() => {
     const diff = Math.round((calendar.day.getTime() - calendar.todayStart.getTime()) / 86_400_000);
@@ -44,7 +45,7 @@
     // An invite in context: bring its event into view, an hour of lead-in above it.
     const focus = calendar.focus && !calendar.focus.isAllDay ? eventTimes(calendar.focus).start : null;
     const hour = focus
-      ? Math.max(0, (focus.getTime() - calendar.day.getTime()) / 3_600_000 - 1)
+      ? Math.max(0, clockMinutes(focus) / 60 - 1)
       : calendar.isToday
         ? Math.max(0, Math.min(now.getHours() - 1, 16))
         : 8;
@@ -91,7 +92,7 @@
   {#if allDay.length}
     <div class="space-y-1 border-b border-ink-800 px-4 pb-2">
       {#each allDay as e (e.id)}
-        <button data-testid="all-day-event" data-remote-id={e.remoteId} data-tone={eventTone(e)} onclick={() => onselect?.(e)} class="block w-full truncate rounded px-2 py-0.5 text-left text-xs {tone(e)}">{#if mail.ownAccounts.length > 1}<span data-testid="event-account" title={mail.accountOf(e.accountId)?.email} class={["mr-1 inline-block size-2 shrink-0 rounded-full align-middle", mail.accountColor(e.accountId)]}></span>{/if}{e.subject}</button>
+        <button data-testid="all-day-event" data-remote-id={e.remoteId} data-tone={eventTone(e)} onclick={() => onselect?.(e)} class="block w-full truncate rounded px-2 py-0.5 text-left text-xs {tone(e)}"><CalendarDot {e} />{e.subject}</button>
       {/each}
     </div>
   {/if}
@@ -132,7 +133,7 @@
             style:width="calc({100 / p.cols}% - 2px)"
           >
             <JoinChip {e} {now} testid="cal-join" compact={px < 16} />
-            <span class="block truncate font-semibold">{#if mail.ownAccounts.length > 1}<span data-testid="event-account" title={mail.accountOf(e.accountId)?.email} class={["mr-1 inline-block size-2 shrink-0 rounded-full align-middle", mail.accountColor(e.accountId)]}></span>{/if}{e.subject || "(no title)"}</span>
+            <span class="block truncate font-semibold"><CalendarDot {e} />{e.subject || "(no title)"}</span>
             <!-- Extra lines only when there's room for the whole line. -->
             {#if px >= 36}
               <span class="block truncate text-ink-300">{time(p.item.start)} – {time(p.item.end)}</span>

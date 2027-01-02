@@ -3,6 +3,8 @@
   import { api, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSettingsChanged, onSyncStatus } from "#lib/api.js";
   import { settingsSync } from "#lib/settingsSync.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
+  import { calendars } from "#lib/calendars.svelte.js";
+  import { eventSearch } from "#lib/eventSearch.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
   import { themes } from "#lib/themes.svelte.js";
@@ -22,7 +24,7 @@
   import Palette from "#lib/components/Palette.svelte";
   import { count } from "#lib/format.js";
   import { Columns2, MailCheck, PanelRight, Plane, Rows3, Search, Settings as SettingsIcon, SquarePen, X } from "@lucide/svelte";
-  import WeekView from "#lib/components/WeekView.svelte";
+  import CalendarView from "#lib/components/CalendarView.svelte";
   import Rail from "#lib/components/Rail.svelte";
   import EventDetails from "#lib/components/EventDetails.svelte";
   import QuickAdd from "#lib/components/QuickAdd.svelte";
@@ -55,6 +57,8 @@
   const base = () => !!mail.account && mail.overlay === null && !mail.composerActive;
   const ready = () => base() && mail.view !== "calendar";
   const inCalendar = () => base() && mail.view === "calendar";
+  /** The full calendar, not what a search of it found. A phone has a day at a time. */
+  const inPeriod = () => inCalendar() && !layout.compact && !eventSearch.open;
   /** An answerable invite is on screen (reader, or the reading pane). */
   const hasInvite = () =>
     ready() &&
@@ -147,6 +151,12 @@
 
   // A reply stays with its conversation: put away on leaving it, shown again on coming back.
   $effect(() => mail.followScreen());
+  // Another account, or one signed in again: its calendars.
+  const owners = $derived(mail.ownAccounts.map((a) => a.id).join());
+  $effect(() => {
+    void owners;
+    untrack(() => void calendars.load());
+  });
 
   /**
    * Android's back button: whatever Esc would do here (close a dialog, leave the
@@ -184,7 +194,7 @@
     const unlisten = [
       onMailChanged(() => mail.scheduleRefresh()),
       onSyncStatus((s) => (mail.sync = s)),
-      onCalendarChanged(() => calendar.refresh()),
+      onCalendarChanged(() => Promise.all([calendar.refresh(), calendars.load(), eventSearch.refresh()])),
       Promise.resolve(calendar.watchDate()),
       updates.init(mailReady),
       health.init(),
@@ -230,13 +240,19 @@
       { id: "section.mail", keys: "1", label: "Mail", group: "Go to", when: base, run: () => mail.showMail() },
       { id: "section.calendar", keys: "2", label: "Calendar", group: "Go to", when: base, run: () => (mail.view = "calendar") },
       { id: "section.chat", keys: "3", label: "Chat (its own window)", group: "Go to", when: () => base() && mail.hasChat, run: () => mail.openChat() },
-      { id: "search", keys: "/", label: "Search", group: "Go to", when: base, run: focusSearch },
+      { id: "search", keys: "/", label: "Search", group: "Go to", when: () => base() && !(mail.view === "calendar" && !layout.compact), run: focusSearch },
       { id: "search.server", keys: "ctrl+Enter", label: "Search the server", group: "Go to", when: () => inThreads() && mail.canSearchServer, run: () => mail.searchServer() },
       { id: "calendar.new", keys: "C", label: "New event", group: "Calendar", when: base, run: () => (mail.overlay = "quickadd") },
-      { id: "calendar.prev", keys: "ArrowLeft", label: "Previous week", group: "Calendar", when: inCalendar, run: () => calendar.shiftWeek(-1) },
-      { id: "calendar.next", keys: "ArrowRight", label: "Next week", group: "Calendar", when: inCalendar, run: () => calendar.shiftWeek(1) },
-      { id: "calendar.today", keys: "t", label: "This week", group: "Calendar", when: inCalendar, run: () => calendar.thisWeek() },
-      { id: "calendar.back", keys: "Escape", label: "Back to inbox", group: "Calendar", when: inCalendar, run: () => mail.back() },
+      { id: "calendar.day", keys: "d", label: "Show a day", group: "Calendar", when: inPeriod, run: () => calendar.setSpan("day") },
+      { id: "calendar.week", keys: "w", label: "Show a week", group: "Calendar", when: inPeriod, run: () => calendar.setSpan("week") },
+      { id: "calendar.month", keys: "m", label: "Show a month", group: "Calendar", when: inPeriod, run: () => calendar.setSpan("month") },
+      { id: "calendar.prev", keys: "ArrowLeft", label: "Previous day, week or month", group: "Calendar", when: inPeriod, run: () => calendar.shift(-1) },
+      { id: "calendar.next", keys: "ArrowRight", label: "Next day, week or month", group: "Calendar", when: inPeriod, run: () => calendar.shift(1) },
+      { id: "calendar.today", keys: "t", label: "Today", group: "Calendar", when: inPeriod, run: () => calendar.goToNow() },
+      { id: "calendar.search", keys: "/", label: "Search events", group: "Calendar", when: () => inCalendar() && !layout.compact, run: () => eventSearch.start() },
+      { id: "calendar.search.close", keys: "Escape", label: "Close the search", group: "Calendar", when: () => inCalendar() && eventSearch.open, run: () => eventSearch.end() },
+      { id: "calendar.choose", keys: "", label: "Choose calendars", group: "Calendar", when: () => base() && mail.ownAccounts.some((a) => a.provider === "google"), run: () => mail.openSettings("calendar") },
+      { id: "calendar.back", keys: "Escape", label: "Back to inbox", group: "Calendar", when: () => inCalendar() && !eventSearch.open, run: () => mail.back() },
 
       // A selection: triage keys act on all of it, and one z undoes it.
       { id: "select.toggle", keys: "x", label: "Select conversation", group: "Select", when: () => inList() && !!mail.current, run: () => mail.toggleChecked() },
@@ -402,7 +418,7 @@
     <div class="flex min-h-0 flex-1">
     <Rail />
     {#if mail.view === "calendar"}
-      <WeekView />
+      <CalendarView />
     {:else}
     <div class="flex min-w-0 flex-1 flex-col">
     <header data-testid="inbox" class="flex h-14 shrink-0 items-center gap-1 border-b border-ink-800 px-4 text-[15px]">

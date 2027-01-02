@@ -88,7 +88,8 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         // Dates and instants compare as text; a day or two of slack covers any time zone.
         let mut stmt = tx.prepare_cached(
             "SELECT id, account_id, remote_id, start_at, end_at, is_all_day, reminders,
-                    (SELECT default_reminders FROM calendar_sync s WHERE s.account_id = event_view.account_id),
+                    CASE WHEN calendar_id IS NULL THEN (SELECT default_reminders FROM calendar_sync s WHERE s.account_id = event_view.account_id)
+                         ELSE (SELECT default_reminders FROM calendars k WHERE k.account_id = event_view.account_id AND k.remote_id = calendar_id) END,
                     -- A series made here was one event until the server had it, and may have
                     -- reminded by then: that's on its master, and was about this start.
                     COALESCE(reminded_start, (SELECT m.reminded_start FROM events m WHERE m.account_id = event_view.account_id AND m.remote_id = event_view.series_master_id)),
@@ -96,6 +97,7 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
              FROM event_view
              WHERE account_id IN (SELECT id FROM accounts WHERE token_blob IS NOT NULL)
                AND start_at >= ?1 AND start_at < ?2
+               AND (calendar_id IS NULL OR calendar_shown = 1)
                AND reminders <> '[]' AND is_cancelled = 0 AND COALESCE(response, '') <> 'declined'
              ORDER BY start_at, account_id, id",
         )?;
@@ -152,14 +154,14 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
     Ok(out)
 }
 
-/// Whether the same meeting in another account has reminded about `event` already, now or
+/// Whether the same meeting in another account or calendar has reminded about `event` already, now or
 /// in an earlier check (the accounts sync separately), for a reminder due at `due`.
 fn reminded_elsewhere(conn: &Connection, event: &Event, due: &str) -> Result<bool> {
     let mut stmt = conn.prepare_cached(
         "SELECT account_id, remote_id FROM event_view
-         WHERE account_id <> ?1 AND start_at = ?2 AND reminded_start = ?2 AND reminded_at >= ?3",
+         WHERE (account_id <> ?1 OR calendar_id IS NOT ?4) AND start_at = ?2 AND reminded_start = ?2 AND reminded_at >= ?3",
     )?;
-    let rows = stmt.query_map(params![event.account_id, event.start_at, due], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map(params![event.account_id, event.start_at, due, event.calendar_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     for row in rows {
         let (account_id, remote_id) = row?;
         if calendar::event_by_remote(conn, account_id, &remote_id)?.is_some_and(|e| same_meeting(&e, event)) {
@@ -173,7 +175,7 @@ fn reminded_elsewhere(conn: &Connection, event: &Event, due: &str) -> Result<boo
 /// shared id, so it takes the same organizer too: one name at one time can be two meetings.
 fn same_meeting(a: &Event, b: &Event) -> bool {
     let organizer = |e: &Event| e.organizer_address.as_deref().map(str::to_lowercase);
-    a.account_id != b.account_id
+    (a.account_id, &a.calendar_id) != (b.account_id, &b.calendar_id)
         && (&a.subject, &a.start_at, &a.end_at) == (&b.subject, &b.start_at, &b.end_at)
         && organizer(a).is_some_and(|o| organizer(b) == Some(o))
 }
@@ -310,6 +312,7 @@ mod tests {
             series_master_id: None,
             has_details: true,
             reminders: Some(reminders),
+            calendar_id: None,
         }
     }
 
@@ -334,6 +337,32 @@ mod tests {
 
     const START: &str = "2026-10-27T03:00:00Z";
     const END: &str = "2026-10-27T03:30:00Z";
+
+    #[test]
+    fn another_google_calendars_reminders_are_its_own() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "google", "b@x.com", None, b"t").unwrap().id;
+            calendar::save_sync_state(c, a, &calendar::SyncState { delta_link: None, window_start: String::new(), window_end: String::new() }).unwrap();
+            calendar::save_default_reminders(c, a, None, &[15]).unwrap();
+            c.execute("INSERT INTO calendars (account_id, remote_id, name, role, shown) VALUES (?1, 'holidays', 'Holidays', 'reader', 1)", [a]).unwrap();
+            calendar::save_default_reminders(c, a, Some("holidays"), &[]).unwrap();
+            upsert_event(c, a, &event("mine", START, END, Reminders::Default)).unwrap();
+            upsert_event(c, a, &EventUpsert { calendar_id: Some("holidays".into()), ..event("holidays/theirs", START, END, Reminders::Default) }).unwrap();
+            assert_eq!(due(c, "2026-10-27T02:50:00Z"), ["mine"]);
+
+            // The same meeting in both reminds once; what a calendar that's off left behind doesn't.
+            let copy = |id: &str, calendar: Option<&str>| EventUpsert { calendar_id: calendar.map(String::from), subject: "Plan".into(), organizer_address: Some("team@g".into()), ..event(id, "2026-10-28T03:00:00Z", "2026-10-28T03:30:00Z", at(&[15])) };
+            upsert_event(c, a, &copy("plan", None)).unwrap();
+            upsert_event(c, a, &copy("holidays/plan", Some("holidays"))).unwrap();
+            assert_eq!(due(c, "2026-10-28T02:50:00Z").len(), 1);
+            c.execute("UPDATE calendars SET shown = 0", []).unwrap();
+            upsert_event(c, a, &EventUpsert { calendar_id: Some("holidays".into()), ..event("holidays/late", "2026-10-29T03:00:00Z", "2026-10-29T03:30:00Z", at(&[15])) }).unwrap();
+            assert!(due(c, "2026-10-29T02:50:00Z").is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn reminds_once_at_its_time_and_again_when_the_meeting_moves() {
@@ -422,7 +451,7 @@ mod tests {
             upsert_event(c, a, &event("g-day", "2026-10-27", "2026-10-28", Reminders::Default)).unwrap();
             assert!(due(c, "2026-10-27T05:55:00Z").is_empty(), "the calendar's reminders aren't known");
             calendar::save_sync_state(c, a, &calendar::SyncState { delta_link: None, window_start: String::new(), window_end: String::new() }).unwrap();
-            calendar::save_default_reminders(c, a, &[30]).unwrap();
+            calendar::save_default_reminders(c, a, None, &[30]).unwrap();
             assert_eq!(due(c, "2026-10-27T05:30:00Z"), ["g"]);
         });
     }

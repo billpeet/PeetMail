@@ -51,6 +51,8 @@ export type FakeGmailMessage = {
 };
 
 export type GEvent = Json;
+/** One of the account's other calendars. */
+type FakeCalendar = { summary: string; accessRole: "owner" | "writer" | "reader"; selected: boolean; backgroundColor: string; events: Map<string, GEvent>; changed: Map<string, number> };
 
 const gPerson = (name: string | null, value: string) => ({ resourceName: `people/${value}`, ...(name ? { names: [{ displayName: name }] } : {}), emailAddresses: [{ value }] });
 /** Saved in Google Contacts, noted down by Gmail itself, and in the Workspace directory. */
@@ -300,6 +302,11 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     quotaErrors: 0,
     events: new Map<string, GEvent>(),
     eventSeq: 1,
+    /** The account's calendars besides the primary one, by id. */
+    calendars: new Map<string, FakeCalendar>([
+      ["family@group.calendar.google.com", { summary: "Family", accessRole: "writer", selected: true, backgroundColor: "#16a765", events: new Map(), changed: new Map() }],
+      ["en.australian#holiday@group.v.calendar.google.com", { summary: "Holidays in Australia", accessRole: "reader", selected: false, backgroundColor: "#9a9cff", events: new Map(), changed: new Map() }],
+    ]),
     /** event id -> the seq of its last change (for sync tokens). */
     eventChanged: new Map<string, number>(),
     minSyncToken: 0,
@@ -655,28 +662,43 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       const calendars = b.items.map(({ id }: { id: string }) => [id, state.config.freeBusy[id] ? { busy: state.config.freeBusy[id] } : { errors: [{ domain: "global", reason: "notFound" }], busy: [] }]);
       return reply(200, { kind: "calendar#freeBusy", timeMin: b.timeMin, timeMax: b.timeMax, calendars: Object.fromEntries(calendars) });
     }
-    const rest = url.pathname.slice("/calendar/v3/calendars/primary/events".length);
+    if (url.pathname === "/calendar/v3/users/me/calendarList" && method === "GET") {
+      const scope = "calendar.calendarlist.readonly";
+      if (!state.scopes.some((s) => s.endsWith(`/auth/${scope}`)) || state.config.unticked.includes(scope)) return reply(403, { error: { code: 403, message: "Request had insufficient authentication scopes.", status: "PERMISSION_DENIED" } });
+      const others = [...state.calendars].map(([id, { events: _, changed: __, ...c }]) => ({ kind: "calendar#calendarListEntry", id, ...c }));
+      return reply(200, { kind: "calendar#calendarList", items: [{ kind: "calendar#calendarListEntry", id: GMAIL_ACCOUNT.email, summary: GMAIL_ACCOUNT.email, accessRole: "owner", primary: true, selected: true, backgroundColor: "#9fe1e7" }, ...others] });
+    }
+    const path = url.pathname.match(/^\/calendar\/v3\/calendars\/([^/]+)\/events(.*)$/);
+    const calendarId = decodeURIComponent(path?.[1] ?? "");
+    const other = state.calendars.get(calendarId);
+    if (!path || (calendarId !== "primary" && !other)) return reply(404, err(404, "Not Found"));
+    const events = other?.events ?? state.events;
+    const changed = other?.changed ?? state.eventChanged;
+    const touchEvent = (id: string) => void changed.set(id, ++state.eventSeq);
+    const note = (sent: Json) => void state.sent.push(other ? { ...sent, calendar: calendarId } : sent);
+    const rest = path[2];
     const q = url.searchParams;
+    if (other?.accessRole === "reader" && method !== "GET") return reply(403, err(403, "You need to have writer access to this calendar."));
     if (rest === "" && method === "GET") {
       if (q.get("iCalUID")) {
         // Like Google: the event itself (the series master for recurring ones).
-        const items = [...state.events.values()].filter((e) => e.iCalUID === q.get("iCalUID") && !e.recurringEventId);
+        const items = [...events.values()].filter((e) => e.iCalUID === q.get("iCalUID") && !e.recurringEventId);
         return reply(200, { kind: "calendar#events", items });
       }
       const sync = q.get("syncToken");
       if (sync !== null) {
         if (q.get("timeMin") || q.get("timeMax")) return reply(400, err(400, "syncToken can't be combined with timeMin/timeMax"));
         if (Number(sync) < state.minSyncToken) return reply(410, { error: { code: 410, message: "Sync token is no longer valid, a full sync is required.", errors: [{ reason: "fullSyncRequired" }] } });
-        const items = [...state.eventChanged.entries()]
+        const items = [...changed.entries()]
           .filter(([, seq]) => seq > Number(sync))
-          .map(([id]) => state.events.get(id) ?? { kind: "calendar#event", id, status: "cancelled" })
+          .map(([id]) => events.get(id) ?? { kind: "calendar#event", id, status: "cancelled" })
           .filter((e) => !e.recurrence);
         return reply(200, { kind: "calendar#events", defaultReminders: state.config.defaultReminders, items, nextSyncToken: String(state.eventSeq) });
       }
       const min = q.get("timeMin") ?? "0000", max = q.get("timeMax") ?? "9999";
       const startOf = (e: GEvent) => e.start.dateTime ?? `${e.start.date}T00:00:00Z`;
       const endOf = (e: GEvent) => e.end.dateTime ?? `${e.end.date}T00:00:00Z`;
-      const items = [...state.events.values()].filter((e) => !e.recurrence && e.status !== "cancelled" && startOf(e) < max && endOf(e) > min);
+      const items = [...events.values()].filter((e) => !e.recurrence && e.status !== "cancelled" && startOf(e) < max && endOf(e) > min && (!q.get("q") || (e.summary ?? "").toLowerCase().includes(q.get("q")!.toLowerCase())));
       return reply(200, { kind: "calendar#events", defaultReminders: state.config.defaultReminders, items, nextSyncToken: String(state.eventSeq) });
     }
     // Like Google: a conference request is only acted on with conferenceDataVersion=1, else dropped.
@@ -689,15 +711,15 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     };
     if (rest === "" && method === "POST") {
       const b = await readBody(req);
-      const id = `gcal-created-${state.events.size + 1}`;
+      const id = `gcal-created-${events.size + 1}`;
       const ev = { kind: "calendar#event", id, status: "confirmed", iCalUID: `${id}@google.com`, organizer: me, htmlLink: `https://calendar.google.com/${id}`, ...conference(b) };
-      state.events.set(id, ev);
+      events.set(id, ev);
       touchEvent(id);
-      state.sent.push({ kind: "create-event", id, body: b });
+      note({ kind: "create-event", id, body: b });
       return reply(200, ev);
     }
     const one = rest.match(/^\/([^/]+)$/);
-    const ev = one ? state.events.get(decodeURIComponent(one[1])) : undefined;
+    const ev = one ? events.get(decodeURIComponent(one[1])) : undefined;
     if (one && !ev) return reply(404, err(404, "Not Found"));
     if (one && method === "GET") return reply(200, ev);
     if (one && method === "PATCH") {
@@ -706,17 +728,17 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       touchEvent(ev!.id);
       // Only your answer changed: an RSVP. Anything else: an edit.
       const rsvp = Object.keys(b).length === 1 && "attendees" in b;
-      state.sent.push(rsvp ? { kind: "rsvp", id: ev!.id, sendUpdates: q.get("sendUpdates"), attendees: b.attendees } : { kind: "update-event", id: ev!.id, sendUpdates: q.get("sendUpdates"), body: b });
+      note(rsvp ? { kind: "rsvp", id: ev!.id, sendUpdates: q.get("sendUpdates"), attendees: b.attendees } : { kind: "update-event", id: ev!.id, sendUpdates: q.get("sendUpdates"), body: b });
       return reply(200, ev);
     }
     if (one && method === "DELETE") {
-      for (const x of [...state.events.values()]) {
+      for (const x of [...events.values()]) {
         if (x.id === ev!.id || x.recurringEventId === ev!.id) {
-          state.events.delete(x.id);
+          events.delete(x.id);
           touchEvent(x.id);
         }
       }
-      state.sent.push({ kind: "delete-event", id: ev!.id, sendUpdates: q.get("sendUpdates") });
+      note({ kind: "delete-event", id: ev!.id, sendUpdates: q.get("sendUpdates") });
       return reply(204, "");
     }
     reply(404, err(404, `No fake calendar route for ${method} ${rest}`));
@@ -778,7 +800,14 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
         return reply(200, {});
       }
       case "gcal-add": {
-        const e: GEvent = { kind: "calendar#event", status: "confirmed", organizer: me, ...b };
+        const { calendar, ...given } = b;
+        const e: GEvent = { kind: "calendar#event", status: "confirmed", organizer: me, ...given };
+        const other = calendar && state.calendars.get(calendar);
+        if (other) {
+          other.events.set(e.id, { ...e, organizer: { email: calendar, displayName: other.summary, self: true } });
+          other.changed.set(e.id, ++state.eventSeq);
+          return reply(200, e);
+        }
         state.events.set(e.id, e);
         touchEvent(e.id);
         return reply(200, e);
