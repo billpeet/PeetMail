@@ -4,7 +4,7 @@
 //! Not a TCP port, which any page in a browser and any user of the PC can reach. No password
 //! either: every program that runs as the user could read it.
 
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, Result};
 use std::path::Path;
 use std::time::Duration;
 
@@ -122,6 +122,7 @@ pub fn address(data: &Path) -> String {
 #[cfg(unix)]
 impl Listener {
     fn new(address: &str) -> Result<Self> {
+        use std::io::ErrorKind;
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let path = Path::new(address);
         if let Some(folder) = path.parent() {
@@ -145,7 +146,7 @@ impl Listener {
         let (stream, _) = self.0.accept().await?;
         // The folder keeps others out. This does too, should that ever go wrong.
         if stream.peer_cred()?.uid() != me() {
-            return Err(Error::new(ErrorKind::PermissionDenied, "it came from another user"));
+            return Err(Error::new(std::io::ErrorKind::PermissionDenied, "it came from another user"));
         }
         Ok(stream)
     }
