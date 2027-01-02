@@ -45,6 +45,7 @@ import { MAILBOX_TITLES } from "./mailboxes";
 import { chatApi } from "./chat";
 import { isDesktop } from "./platform";
 import { formatSendAt, senderName } from "./format";
+import { bareSubject, guestsOf } from "./meeting";
 
 const PAGE = 200;
 /** Most rows `list_threads` returns for one query. */
@@ -2067,6 +2068,25 @@ class MailStore {
       droppedAttachments: [],
       draftId: null,
     };
+  }
+
+  /** E: a meeting with the people of the message you're on, else of the conversation's newest from
+   * someone else: who wrote it and who it's to, and those in Cc as optional. */
+  async startMeeting() {
+    const t = this.current;
+    if (!t || t.draftId !== undefined) return;
+    const msgs = this.#onScreen && this.#shows(t) ? this.thread : await api.getThread(t.accountId, t.conversationId, this.#openedFrom);
+    if (!same(this.current, t) || this.overlay !== null) return; // you've gone on
+    const isMe = (a: string | null) => this.isMe(a, t.accountId);
+    const ref = (this.#shows(t) ? this.focusedMessage : undefined) ?? [...msgs].reverse().find((m) => !isMe(m.fromAddress)) ?? msgs.at(-1);
+    if (!ref) return;
+    calendar.editing = {
+      mode: "create",
+      // A shared mailbox has no calendar here: it's in yours.
+      accountId: this.accountOf(t.accountId)?.sharedVia ?? t.accountId,
+      meeting: { subject: bareSubject(ref.subject), guests: guestsOf(ref, isMe) },
+    };
+    this.overlay = "editevent";
   }
 
   /** Sends the composer's message after the undo delay, or at `sendAt` when scheduling. */

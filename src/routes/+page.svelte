@@ -267,6 +267,7 @@
       { id: "compose.reply", keys: "r", label: "Reply", group: "Write", when: hasOne, run: () => mail.respond("reply") },
       { id: "compose.replyAll", keys: "a", label: "Reply all", group: "Write", when: hasOne, run: () => mail.respond("replyAll") },
       { id: "compose.forward", keys: "f", label: "Forward", group: "Write", when: hasOne, run: () => mail.respond("forward") },
+      { id: "calendar.meeting", keys: "E", label: "Meeting with the people of this conversation", group: "Calendar", when: hasOne, run: () => mail.startMeeting() },
 
       { id: "layout.toggle", keys: "v", label: "Toggle reading pane", group: "App", when: ready, run: () => mail.toggleLayout() },
       { id: "calendar.pane", keys: "0", label: "Toggle calendar", group: "Calendar", when: base, run: () => mail.toggleCalendarPane() },

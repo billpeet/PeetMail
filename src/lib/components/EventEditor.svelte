@@ -5,15 +5,17 @@
   // front whether you're editing one occurrence or the whole series. Guests of a meeting
   // can only change their own show-as and reminder. Ctrl+Enter saves; Esc closes (twice
   // when there are unsaved changes).
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { DoorOpen, Repeat, Users, Video } from "@lucide/svelte";
   import { api, type Contact, type EditAttendee, type EditableEvent, type EventChanges, type EventTimes, type Room, type RoomList } from "#lib/api.js";
+  import { FreeBusy } from "#lib/availability.svelte.js";
   import { calendar, localDate } from "#lib/calendar.svelte.js";
   import { keymap } from "#lib/keys.svelte.js";
   import { mail } from "#lib/mail.svelte.js";
   import { describeRecurrence, recurrenceProblem, sameRecurrence, type Recurrence } from "#lib/recurrence.js";
   import { senderName } from "#lib/format.js";
   import { PeopleSearch } from "#lib/people.svelte.js";
+  import GuestTimes from "./GuestTimes.svelte";
   import PeopleSuggestions from "./PeopleSuggestions.svelte";
   import RichText from "./RichText.svelte";
   import RepeatEditor from "./RepeatEditor.svelte";
@@ -59,6 +61,7 @@
   let saving = $state(false);
   let armedDiscard = $state(false);
   let titleInput: HTMLInputElement | undefined = $state();
+  let startInput: HTMLInputElement | undefined = $state();
 
   const guestMode = $derived(!isOrganizer);
   /** The pattern can change when creating, or for your own event or whole series (not one occurrence). */
@@ -126,6 +129,29 @@
     lastStart = key;
   }
 
+  // ----- when everyone's free -----
+  const freeBusy = new FreeBusy();
+  onDestroy(() => freeBusy.stop());
+  /** The time chosen, while it's one whose people can be looked up: a timed event, a day at most.
+   * Typing 2027 goes past the years 2, 20 and 202. */
+  const chosen = $derived.by(() => {
+    if (allDay || loading) return null;
+    const [start, end] = [new Date(`${startDate}T${startTime}`), new Date(`${endDate}T${endTime}`)];
+    const long = end.getTime() - start.getTime();
+    return start.getFullYear() >= 2000 && long > 0 && long <= 86_400_000 ? { start, end } : null;
+  });
+  const saved = $derived.by(() => {
+    if (!original || original.times.allDay) return null;
+    const t = fromWire(original.times);
+    return { start: t.start, end: t.end, guests: original.attendees.filter((a) => a.response !== "declined").map((a) => a.address.toLowerCase()) };
+  });
+  function moveTo(start: Date) {
+    startDate = localDate(start);
+    startTime = timeOf(start);
+    onStartChange();
+    armedDiscard = false;
+  }
+
   function reminderValue(minutes: number | null, isDefault: boolean) {
     return isDefault ? "default" : minutes === null ? "none" : String(minutes);
   }
@@ -138,13 +164,19 @@
         location = p.location ?? "";
         setTimes({ start: p.start, end: p.end, allDay: p.allDay });
       } else {
+        if (req.meeting) {
+          subject = req.meeting.subject;
+          attendees = req.meeting.guests.map((g) => ({ ...g }));
+        }
         // The next half hour, for 30 minutes.
         const now = new Date();
         const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes() < 30 ? 30 : 60);
         setTimes({ start, end: new Date(start.getTime() + 30 * 60_000), allDay: false });
       }
       lastStart = `${startDate}T${startTime}`;
-      queueMicrotask(() => (req.focus === "location" ? locationInput : titleInput)?.focus());
+      untouched = schedule();
+      // A meeting from a conversation has its title and people: what's left is when.
+      queueMicrotask(() => (req.focus === "location" ? locationInput : req.meeting ? startInput : titleInput)?.focus());
     } else {
       api.eventForEdit(req.event.accountId, req.event.remoteId, req.series).then(
         (ev) => {
@@ -394,8 +426,18 @@
     return c;
   }
 
+  /** The rest of the form that a meeting from a conversation starts with. */
+  const schedule = () => JSON.stringify([allDay, startDate, startTime, endDate, endTime, recurrence, showAs, reminder, isPrivate, accountId]);
+  let untouched = $state<string | null>(null);
   const dirty = $derived.by(() => {
-    if (creating) return subject.trim() !== "" || descriptionDirty || attendees.length > 0 || location !== "" || online;
+    if (req.mode === "create") {
+      // What a conversation filled in is nothing you'd lose.
+      const given = req.meeting ?? { subject: "", guests: [] };
+      // For a meeting from one, when it is was the work.
+      if (req.meeting && untouched && schedule() !== untouched) return true;
+      const list = (a: EditAttendee[]) => a.map((x) => `${x.address} ${x.optional}`).join();
+      return subject.trim() !== given.subject.trim() || descriptionDirty || list(attendees) !== list(given.guests) || location !== "" || online;
+    }
     const t = toWire();
     return typeof t !== "string" && Object.keys(changes(t)).length > 0;
   });
@@ -554,7 +596,7 @@
 
           <span>Starts</span>
           <span class="flex flex-wrap items-center gap-2">
-            <input data-testid="editor-start-date" type="date" bind:value={startDate} onchange={onStartChange} disabled={guestMode} class={field} />
+            <input data-testid="editor-start-date" type="date" bind:this={startInput} bind:value={startDate} onchange={onStartChange} disabled={guestMode} class={field} />
             {#if !allDay}<input data-testid="editor-start-time" type="time" step="300" bind:value={startTime} onchange={onStartChange} disabled={guestMode} class={field} />{/if}
             <label class="ml-2 flex items-center gap-1.5">
               <input data-testid="editor-all-day" type="checkbox" bind:checked={allDay} disabled={guestMode} class="accent-accent" /> All day
@@ -708,6 +750,21 @@
             </div>
             <PeopleSuggestions {people} account={mail.accountOf(accountId)} testid="editor-attendee-suggestions" onpick={addSuggested} />
           </div>
+
+          {#if chosen && attendees.length && !guestMode}
+            <span class="self-start">Availability</span>
+            <GuestTimes
+              found={freeBusy}
+              {accountId}
+              guests={attendees}
+              start={chosen.start}
+              end={chosen.end}
+              repeats={!!recurrence && canEditRepeat}
+              editing={req.mode === "edit" ? { accountId: req.event.accountId, remoteId: req.event.remoteId, seriesMasterId: req.event.seriesMasterId, series: req.series } : null}
+              was={saved}
+              onpick={moveTo}
+            />
+          {/if}
 
           <span class="self-start pt-2">Description</span>
           <RichText
