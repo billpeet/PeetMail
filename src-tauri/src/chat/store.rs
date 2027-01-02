@@ -458,6 +458,13 @@ impl Store {
         })
     }
 
+    /// The latest message there is, in the list or in a chat.
+    #[cfg(desktop)]
+    pub fn newest_message(&self, acct: &str) -> Result<Option<i64>> {
+        let sql = "SELECT MAX(MAX(last_at, COALESCE((SELECT MAX(at) FROM messages m WHERE m.acct = chats.acct AND m.chat_id = chats.id), 0))) FROM chats WHERE acct = ?1";
+        self.with(|c| Ok(c.query_row(sql, [acct], |r| r.get(0))?))
+    }
+
     /// The latest message in any chat, as far as the list has shown.
     pub fn newest(&self, acct: &str) -> Result<Option<i64>> {
         self.with(|c| Ok(c.query_row("SELECT MAX(last_at) FROM chats WHERE acct = ?1", [acct], |r| r.get(0))?))
@@ -610,8 +617,23 @@ impl Store {
         self.window(acct, chat_id, from.as_deref())
     }
 
-    /// Messages with all these words (or words starting with them), newest first.
-    pub fn search(&self, acct: &str, words: &str, limit: usize) -> Result<Vec<Hit>> {
+    /// A message and those after it, `limit` at most.
+    #[cfg(desktop)]
+    pub fn from(&self, acct: &str, chat_id: &str, first: &Message, limit: usize) -> Result<Window> {
+        let mut messages = self.with(|c| {
+            message_rows(
+                c,
+                "SELECT json FROM messages WHERE acct = ?1 AND chat_id = ?2 AND (at, id) >= (?3, ?4) ORDER BY at, id LIMIT ?5",
+                params![acct, chat_id, millis(&first.created_at), first.id, limit as i64],
+            )
+        })?;
+        messages.reverse();
+        self.finish(acct, chat_id, messages)
+    }
+
+    /// Messages with all these words (or words starting with them), newest first, and by their
+    /// ids where that's the same. `after`: only what follows this (its time, chat and id).
+    pub fn search(&self, acct: &str, words: &str, limit: usize, after: Option<(i64, &str, &str)>) -> Result<Vec<Hit>> {
         let query = crate::query::fts_match(words);
         if query.is_empty() {
             return Ok(vec![]);
@@ -619,9 +641,10 @@ impl Store {
         self.with(|c| {
             let mut q = c.prepare_cached(
                 "SELECT m.json, m.chat_id, snippet(messages_fts, 0, ?4, ?5, '…', 14) FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
-                 WHERE messages_fts MATCH ?1 AND m.acct = ?2 ORDER BY m.at DESC LIMIT ?3",
+                 WHERE messages_fts MATCH ?1 AND m.acct = ?2 AND (?6 IS NULL OR m.at < ?6 OR (m.at = ?6 AND (m.chat_id, m.id) > (?7, ?8)))
+                 ORDER BY m.at DESC, m.chat_id, m.id LIMIT ?3",
             )?;
-            let rows = q.query_map(params![query, acct, limit as i64, HIT.0, HIT.1], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = q.query_map(params![query, acct, limit as i64, HIT.0, HIT.1, after.map(|a| a.0), after.map(|a| a.1), after.map(|a| a.2)], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut who = Names::new(acct);
             let mut hit = |(json, chat_id, text): (String, String, String)| {
                 let mut m: Message = serde_json::from_str(&json).ok()?;
@@ -1106,14 +1129,14 @@ mod tests {
         }
         let file = Message { attachments: vec![super::super::model::Attachment { name: "Floor plan.pdf".into(), url: None, kept: false }], ..says(3, "") };
         s.replace(ME, "a", &[says(1, "<p>The <b>café</b> quote &amp; plan</p>"), says(2, "<p>Quoted again</p>"), file], Some("w"), true).unwrap();
-        let find = |q: &str| s.search(ME, q, 10).unwrap().iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        let find = |q: &str| s.search(ME, q, 10, None).unwrap().iter().map(|h| h.id.clone()).collect::<Vec<_>>();
         assert_eq!(find("quot"), ["2", "1"]);
         assert_eq!(find("plan CAFE"), ["1"]);
         assert_eq!(find("floor"), ["3"]);
         assert!(find("b").is_empty() && find("amp").is_empty() && find("  ").is_empty(), "markup isn't text");
         assert!(find("\"quote OR (").is_empty(), "query syntax is just text");
-        assert_eq!(s.search(ME, "cafe", 1).unwrap()[0].text, "The \u{1}café\u{2} quote & plan");
-        assert!(s.search("other@contoso.com", "quote", 10).unwrap().is_empty());
+        assert_eq!(s.search(ME, "cafe", 1, None).unwrap()[0].text, "The \u{1}café\u{2} quote & plan");
+        assert!(s.search("other@contoso.com", "quote", 10, None).unwrap().is_empty());
 
         s.save_changes(ME, "a", &[says(1, "<p>Edited</p>")], Some("w2")).unwrap();
         s.edit_message(ME, "a", "2", |m| m.deleted = true).unwrap();
@@ -1143,9 +1166,9 @@ mod tests {
         c.execute("INSERT INTO messages (acct, chat_id, id, at, json) VALUES (?1, 'a', '1', 1, ?2)", [ME, &serde_json::to_string(&says(1, "<p>Old words</p>")).unwrap()]).unwrap();
         prepare(&mut c).unwrap();
         let s = Store { path: None, conn: OnceLock::from(Mutex::new(c)), ..Store::beside(None) };
-        assert_eq!(s.search(ME, "words", 10).unwrap().len(), 1);
+        assert_eq!(s.search(ME, "words", 10, None).unwrap().len(), 1);
         s.forget(ME).unwrap();
-        assert!(s.search(ME, "words", 10).unwrap().is_empty());
+        assert!(s.search(ME, "words", 10, None).unwrap().is_empty());
     }
 
     #[test]

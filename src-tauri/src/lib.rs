@@ -2,6 +2,8 @@
 #![recursion_limit = "512"]
 
 mod actions;
+#[cfg(desktop)]
+mod agent;
 #[cfg(target_os = "android")]
 mod android;
 mod auth;
@@ -476,6 +478,19 @@ pub fn run() {
                     log::warn!("couldn't make the data folder private: {e}");
                 }
             }
+            // A dev or test build isn't single-instance (above), and two on one folder would both
+            // send what's waiting. `peetmail-cli` can start one just as another comes up.
+            #[cfg(desktop)]
+            if is_test || dev_data {
+                let running = std::fs::File::create(dir.join("running.lock"))?;
+                if let Err(std::fs::TryLockError::WouldBlock) = running.try_lock() {
+                    log::warn!("PeetMail is already running on {}", dir.display());
+                    log::logger().flush();
+                    std::process::exit(0);
+                }
+                // Until this process ends.
+                std::mem::forget(running);
+            }
             match &dev_seed {
                 Ok(true) => log::info!("dev build: copied the installed app's database to {}", dir.display()),
                 Ok(false) => {}
@@ -582,6 +597,11 @@ pub fn run() {
             {
                 chat::whatsapp::start(app.handle());
                 chat::signal::start(app.handle());
+            }
+
+            #[cfg(desktop)]
+            if let Err(e) = agent::refresh(&context::Core::from(app.handle())) {
+                log::error!("agents can't reach PeetMail: {e}");
             }
 
             let handle = app.handle().clone();
@@ -785,7 +805,10 @@ pub fn run() {
         .run(|_app, event| {
             if let tauri::RunEvent::Exit = event {
                 #[cfg(desktop)]
-                chat::whatsapp::quit();
+                {
+                    agent::quit();
+                    chat::whatsapp::quit();
+                }
                 telemetry::shutdown();
                 crash::flush();
             }

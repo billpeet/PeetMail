@@ -35,7 +35,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-use model::{Chat, Edited, Outgoing, Person};
+pub use model::Chat;
+#[cfg(desktop)]
+pub use model::{millis, Message};
+use model::{Edited, Outgoing, Person};
 pub use provider::AccountId;
 use provider::ChatAccount;
 use store::{Before, Hit, Start, Window};
@@ -66,6 +69,28 @@ fn now() -> i64 {
 #[tauri::command]
 pub async fn chat_accounts(state: State<'_, AppState>) -> Result<Vec<ChatAccount>> {
     provider::accounts(&state).await
+}
+
+/// The accounts that come from a phone.
+#[cfg(desktop)]
+pub fn linked(state: &AppState) -> Result<Vec<AccountId>> {
+    let mut all = Vec::new();
+    for (service, provider) in [(whatsapp::SERVICE, provider::Provider::WhatsApp), (signal::SERVICE, provider::Provider::Signal)] {
+        all.extend(state.chats.links(service)?.into_iter().map(|a| AccountId { provider, id: a.id }));
+    }
+    Ok(all)
+}
+
+/// The same, with what they're called.
+#[cfg(desktop)]
+pub fn phone_accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
+    Ok(whatsapp::accounts(state)?.into_iter().chain(signal::accounts(state)?).collect())
+}
+
+/// Nobody has used chat on this PC, and looking would make the file for it.
+#[cfg(desktop)]
+pub fn nothing_here(state: &AppState) -> bool {
+    state.chats.unused()
 }
 
 /// Asks the user to give PeetMail access to an account's chats.
@@ -153,7 +178,7 @@ fn on_screen(state: &AppState, acct: &str, chat_id: &str, from: Option<String>) 
 /// Messages on this PC with these words. No network.
 #[tauri::command]
 pub async fn chat_search(state: State<'_, AppState>, account_id: AccountId, query: String) -> Result<Vec<Hit>> {
-    state.chats.search(&account_id.key(&state)?, &query, 20)
+    state.chats.search(&account_id.key(&state)?, &query, 20, None)
 }
 
 /// A chat brought up to date, from the oldest message on screen (`from`) on.

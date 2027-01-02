@@ -23,7 +23,7 @@ static CLEANER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
 });
 
 /// The ids Outlook gives the start of the messages it quotes. The only ones kept.
-const QUOTE_IDS: [&str; 3] = ["divRplyFwdMsg", "appendonsend", "mail-editor-reference-message-container"];
+pub(crate) const QUOTE_IDS: [&str; 3] = ["divRplyFwdMsg", "appendonsend", "mail-editor-reference-message-container"];
 
 pub fn clean_html(html: &str) -> String {
     CLEANER.clean(html).to_string()
@@ -243,7 +243,7 @@ fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
     haystack.to_ascii_lowercase().find(needle)
 }
 
-fn decode_entities(s: &str) -> String {
+pub(crate) fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
     }

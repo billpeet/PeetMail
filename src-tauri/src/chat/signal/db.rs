@@ -804,7 +804,7 @@ mod tests {
         // A late copy of the original doesn't bring it back.
         get(&s, &[says(CREW, SAM, t, "one")]);
         assert_eq!(shown(&s, CREW), ["(deleted)", "ok"]);
-        assert!(s.search(ACCT, "three", 5).unwrap().iter().all(|h| h.id != id));
+        assert!(s.search(ACCT, "three", 5, None).unwrap().iter().all(|h| h.id != id));
     }
 
     #[test]

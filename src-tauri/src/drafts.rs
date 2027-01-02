@@ -39,6 +39,9 @@ pub struct SavedDraft {
     pub account_id: i64,
     /// When it was last saved (UTC).
     pub updated_at: String,
+    /// Higher the later it was saved.
+    #[serde(skip)]
+    pub seq: i64,
     pub draft: DraftDoc,
 }
 
@@ -236,13 +239,13 @@ pub fn with_remote(conn: &Connection, account_id: i64) -> Result<Vec<DraftRow>> 
 
 /// Drafts to list, most recently edited first (not ones being sent).
 pub fn list(conn: &Connection) -> Result<Vec<SavedDraft>> {
-    let mut stmt = conn.prepare("SELECT id, account_id, updated_at, data FROM drafts WHERE hidden = 0 ORDER BY seq DESC")?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+    let mut stmt = conn.prepare("SELECT id, account_id, updated_at, data, seq FROM drafts WHERE hidden = 0 ORDER BY seq DESC")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, account_id, updated_at, data) = row?;
+        let (id, account_id, updated_at, data, seq) = row?;
         match serde_json::from_str(&data) {
-            Ok(draft) => out.push(SavedDraft { id, account_id, updated_at, draft }),
+            Ok(draft) => out.push(SavedDraft { id, account_id, updated_at, seq, draft }),
             Err(e) => log::warn!("draft {id} can't be read: {e}"),
         }
     }
