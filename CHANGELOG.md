@@ -13,13 +13,18 @@ Unreleased into that version's section when cutting a stable release.
 ## Unreleased
 
 - Coding agents on your PC, such as Claude Code, can read your mail, saved contacts and chats: turn it on under **Settings → Agents** and tick the accounts they may read. It's off until you do, and they can't change or send anything. Read **Help → Agents** first: what an agent reads also goes to the company that runs its model.
+- A chat bridge for Signal: if you run your own sync server, one linked device there can serve all your PCs, instead of each taking one of Signal's five places. What you send or read on one PC shows on the others. **Help → Chat bridge** has how to set it up, and what to know first.
 - On Hyprland, Sway and other tiling desktops, PeetMail fits its tile instead of looking squashed when the tile is narrow or short.
 - Signal in the chat window: link your phone with a code, bring your messages along, and read, answer and search your chats beside Teams and WhatsApp. Signal doesn't officially support other apps, so read about the risk under **Help → Chat** first. It's an early version.
 - WhatsApp in the chat window: link your phone with a code, and read, answer and search your chats beside Teams. WhatsApp doesn't officially allow other apps to connect, so read about the risk under **Help → Chat** first. It's an early version.
 - The chat window shows the chats of all your accounts in one list, Teams and WhatsApp together, each with a coloured dot for where it's from. Click an account at the bottom left to hide its chats or show them again, or press **a** to see one account at a time. It opens without a Microsoft account, too.
 - A program attached to a message can't get past PeetMail's refusal to open it by having an invisible character at the end of its name.
 - Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
-- Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it. Gmail labels aren't included yet.
+- Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it.
+- Gmail labels: they show on your mail, `g` then `l` opens one, and `l` adds one to a conversation or takes it off. **Ctrl+Enter** there archives it too, and typing a new name makes a label.
+- A message with large attachments sent from Gmail isn't returned to Drafts when Gmail is briefly too busy: PeetMail tries again.
+- Google Meet is offered for new events on your own Google calendar, which it wasn't for most accounts. If Google won't add a link, the event is saved without one and PeetMail says so.
+- Find mail by label or folder with `label:`, as in `label:acme is:unread`. It works in splits too.
 - Act on several conversations at once: **x** selects one, **Shift+J** / **Shift+K** select as you move, and **Ctrl+A** selects everything in the view. **e**, **#**, **u**, **s** and **h** then archive, delete, mark read, flag or snooze them all, and one **z** undoes the lot. **Esc** clears the selection. With the mouse, Ctrl+click and Shift+click.
 - Find in a conversation with **Ctrl+F**: it looks in every message, **Enter** goes to the next match and **Shift+Enter** to the one before. In the list, **Ctrl+F** searches your mail.
 - Step through the messages of a conversation with `.` and `,`. `r`, `a` and `f` then answer the message you're on, and so they do after you click an older one open. `o` opens or folds a message, `O` all of them.

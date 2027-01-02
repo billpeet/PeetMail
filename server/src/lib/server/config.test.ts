@@ -35,3 +35,12 @@ test("a self-hoster's own apps replace the defaults", () => {
   const c = loadConfig({ ALLOW_REGISTER: "none", MICROSOFT_CLIENT_IDS: "a, b", GOOGLE_CLIENT_IDS: "g" });
   expect(c.clientIds).toEqual({ microsoft: ["a", "b"], google: ["g"] });
 });
+
+test("chat bridges are off without a port, and a wrong one is refused", () => {
+  const port = (v?: string) => loadConfig({ ALLOW_REGISTER: "none", BRIDGE_PORT: v }).bridgePort;
+  expect([port(), port(" "), port("3001")]).toEqual([null, null, 3001]);
+  const host = (env: Record<string, string>) => loadConfig({ ALLOW_REGISTER: "none", ...env }).bridgeHost;
+  // Kept to this machine, it isn't opened up by the other port.
+  expect([host({}), host({ HOST: "127.0.0.1" }), host({ HOST: "0.0.0.0", BRIDGE_HOST: "10.0.0.2" })]).toEqual([null, "127.0.0.1", "10.0.0.2"]);
+  for (const bad of ["abc", "0", "70000", "3001.5"]) expect(() => port(bad)).toThrow(ConfigError);
+});

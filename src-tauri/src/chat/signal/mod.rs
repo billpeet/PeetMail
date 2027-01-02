@@ -7,9 +7,9 @@
 //! there. Only what the user does goes out.
 
 mod db;
-mod link;
-mod parse;
-mod wire;
+pub(super) mod link;
+pub(super) mod parse;
+pub(super) mod wire;
 
 use std::sync::Arc;
 
@@ -22,6 +22,7 @@ use link::Session;
 use parse::{id_of, PICTURE};
 use wire::{Edit, File, Msg, Quoted, Said, Target};
 
+use super::bridge;
 use super::kept::Linked;
 use super::live::{self, Phase};
 use super::model::{Chat, Edited, Message, Outgoing, Person};
@@ -30,7 +31,7 @@ use super::provider::{AccountId, ChatAccount, Provider};
 use crate::error::{AppError, Result};
 use crate::state::AppState;
 
-pub use link::{link, start};
+pub use link::start;
 
 /// Its name in the store.
 pub const SERVICE: &str = "signal";
@@ -49,7 +50,7 @@ fn other(text: &str) -> AppError {
     AppError::Other(text.into())
 }
 
-fn account(id: i64) -> AccountId {
+pub(super) fn account(id: i64) -> AccountId {
     AccountId { provider: Provider::Signal, id }
 }
 
@@ -57,7 +58,7 @@ fn account(id: i64) -> AccountId {
 pub fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
     let one = |a: Linked| {
         let name = state.chats.sg_number(&a.acct)?;
-        Ok(ChatAccount { id: account(a.id), provider: Provider::Signal, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)? })
+        Ok(ChatAccount { id: account(a.id), provider: Provider::Signal, name, connected: true, unlinked: !a.linked, unread: state.chats.unread(&a.acct)?, bridged: a.bridge.is_some() })
     };
     state.chats.links(SERVICE)?.into_iter().map(one).collect()
 }
@@ -66,13 +67,20 @@ pub fn key_of(state: &AppState, id: i64) -> Result<String> {
     Ok(state.chats.link(SERVICE, id)?.ok_or_else(|| other("that Signal account isn't here any more"))?.acct)
 }
 
-/// Whether this copy of PeetMail comes with the program that talks to Signal.
+/// Whether a phone can be linked: to a chat bridge, or with the program that talks to Signal,
+/// which not every copy of PeetMail comes with.
 pub fn offered() -> bool {
-    link::helper().is_some()
+    bridge::on() || link::helper().is_some()
+}
+
+/// Starts linking a phone: to the chat bridge, if there is one.
+pub fn link(app: &AppHandle) -> Result<i64> {
+    if bridge::on() { bridge::link(app) } else { link::link(app) }
 }
 
 pub fn cancel(id: i64) {
     link::cancel_link(id);
+    bridge::cancel_link(id);
 }
 
 /// Takes PeetMail off the phone's list of linked devices, and with `forget` its messages off
@@ -80,6 +88,7 @@ pub fn cancel(id: i64) {
 pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) -> Result<Option<String>> {
     let acct = key_of(state, id)?;
     let was_linked = state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked);
+    let bridged = bridge::of(state, id).is_some();
     let mut confirmed = !was_linked;
     if let Some(s) = link::session(id) {
         confirmed = s.line.ask("unlink", json!({}), std::time::Duration::from_secs(15)).await.is_ok();
@@ -89,6 +98,8 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
         tauri::async_runtime::spawn(async move { phone::delete_file(&files, SERVICE, id).await });
     }
     if forget {
+        // Or they'd all come back from the chat bridge, if that has the same phone.
+        state.chats.ignore_logs(&acct, true)?;
         // The row first: without it nothing more can be stored under the account.
         state.chats.link_gone(id)?;
         state.chats.forget(&acct)?;
@@ -96,14 +107,21 @@ pub async fn unlink(app: &AppHandle, state: &AppState, id: i64, forget: bool) ->
     } else {
         state.chats.link_stopped(id, false, Some(("unlinked", link::UNLINKED)))?;
         live::set_status(app, account(id), Phase::Problem, Some(link::UNLINKED.into()));
+        if !bridged {
+            // If the chat bridge has that phone too, it goes on from there.
+            bridge::refresh();
+        }
     }
     Ok((!confirmed).then(|| "Signal didn't confirm it. On your phone, look under Settings → Linked devices, and unlink PeetMail if it's still there.".into()))
 }
 
 /// Connects again after it stopped. Once the phone has let go of it that takes linking anew.
-pub fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
+pub async fn connect(app: &AppHandle, state: &AppState, id: i64) -> Result<()> {
     if !state.chats.link(SERVICE, id)?.is_some_and(|a| a.linked) {
         return Err(other(link::UNLINKED));
+    }
+    if let Some(acct) = bridge::of(state, id) {
+        return bridge::connect(&acct).await;
     }
     link::connect(app, id);
     Ok(())
@@ -340,6 +358,10 @@ async fn download(state: &AppState, id: i64, f: &File) -> Result<Vec<u8>> {
 
 pub async fn picture(state: &AppState, id: i64, url: &str) -> Result<Vec<u8>> {
     let (chat_id, message_id, n) = place(url).ok_or_else(|| other("that isn't a picture on Signal"))?;
+    // Also one that Signal no longer has.
+    if let Some(data) = bridge::picture(state, &key_of(state, id)?, url).await? {
+        return Ok(data);
+    }
     let o = original(state, id, chat_id, message_id)?;
     download(state, id, o.said.files.get(n).ok_or_else(|| other("That picture isn't there any more."))?).await
 }

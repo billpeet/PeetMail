@@ -6,6 +6,8 @@
 //! does. Sends go through an outbox there, so closing the window doesn't lose one.
 
 #[cfg(desktop)]
+pub mod bridge;
+#[cfg(desktop)]
 mod content;
 #[cfg(desktop)]
 mod kept;

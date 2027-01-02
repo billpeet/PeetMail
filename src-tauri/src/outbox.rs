@@ -35,6 +35,8 @@ pub const EVENT_OUTBOX: &str = "outbox-changed";
 pub enum Op {
     SetRead { value: bool },
     SetFlag { value: bool },
+    /// Puts Gmail labels (by their ids) on a message and takes others off (labels.rs).
+    Label { add: Vec<String>, remove: Vec<String> },
     /// `destination` is a Graph well-known folder name (inbox, archive, deleteditems) or folder id.
     /// `snoozed_until`: it's leaving Snoozed, where it was due back then.
     Move {
@@ -45,6 +47,10 @@ pub enum Op {
         /// blocked sender's mail or a muted conversation's (screen.rs), never goes over yours.
         #[serde(default, rename = "onlyFrom", skip_serializing_if = "Option::is_none")]
         only_from: Option<String>,
+        /// It goes with a label put on just before it. If that's turned down it doesn't happen,
+        /// and the message is back here (`drop_move_with_label`).
+        #[serde(default, rename = "backTo", skip_serializing_if = "Option::is_none")]
+        back_to: Option<String>,
     },
     Send(Draft),
     /// RSVP to a meeting; the outbox row's remote_id is the event's id.
@@ -259,6 +265,31 @@ pub fn enqueue(conn: &Connection, account_id: i64, remote_id: Option<&str>, op: 
     )?)
 }
 
+/// Has a queued move depend on the label put on the message just before it.
+pub fn move_only_if_labelled(conn: &Connection, id: i64, back_to: &str) -> Result<()> {
+    conn.execute("UPDATE outbox SET op = json_set(op, '$.backTo', ?2) WHERE id = ?1", params![id, back_to])?;
+    Ok(())
+}
+
+/// The label op `label` was turned down: takes the move that came with it, if one did, out of the
+/// queue and gives where the message was.
+pub fn drop_move_with_label(conn: &Connection, account_id: i64, remote_id: &str, label: i64) -> Result<Option<String>> {
+    let next: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT id, json_extract(op, '$.backTo') FROM outbox WHERE account_id = ?1 AND remote_id = ?2 AND id > ?3 AND status = 'pending' ORDER BY id LIMIT 1",
+            params![account_id, remote_id, label],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, Some(back_to))) = next else { return Ok(None) };
+    Ok(cancel(conn, id)?.then_some(back_to))
+}
+
+/// Whether an op was given up on.
+pub fn was_refused(conn: &Connection, id: i64) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM outbox WHERE id = ?1 AND status = 'failed')", [id], |r| r.get(0))?)
+}
+
 /// SQL for an event op's `series_id` (params: ?1 account, ?2 target, ?5 whether it's one):
 /// the series an occurrence belongs to, or the target itself (a series master, a single
 /// event). Queue it before deleting the event locally, while the occurrence is still known.
@@ -273,12 +304,12 @@ impl Op {
     }
 
     pub fn move_to(destination: &str) -> Self {
-        Op::Move { destination: destination.into(), snoozed_until: None, only_from: None }
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: None, back_to: None }
     }
 
     /// A move that only happens if the message is still in `folder` (a server id).
     pub fn move_from(folder: &str, destination: &str) -> Self {
-        Op::Move { destination: destination.into(), snoozed_until: None, only_from: Some(folder.into()) }
+        Op::Move { destination: destination.into(), snoozed_until: None, only_from: Some(folder.into()), back_to: None }
     }
 
     /// A move to a folder known by its id: one of the user's own, which can be deleted.
@@ -477,7 +508,7 @@ fn take_due(conn: &Connection) -> Result<Option<Row>> {
         )
         .optional()
     };
-    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move')")? {
+    let row = match next("AND json_extract(op, '$.type') NOT IN ('setRead', 'setFlag', 'move', 'label')")? {
         Some(row) => Some(row),
         None => next("")?,
     };
@@ -504,7 +535,7 @@ fn next_due_in(conn: &Connection) -> Result<Option<Duration>> {
 /// Whether mail of this account still has to be moved or marked on the server.
 pub fn triage_waiting(conn: &Connection, account_id: i64) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'inflight') AND json_extract(op, '$.type') IN ('move', 'setRead', 'setFlag'))",
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'inflight') AND json_extract(op, '$.type') IN ('move', 'setRead', 'setFlag', 'label'))",
         [account_id],
         |r| r.get(0),
     )?)
@@ -562,6 +593,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
         let calendar_op = matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. } | Op::DeleteEvent { .. });
         let calendar_touched = calendar_op && (result.is_ok() || result.as_ref().is_err_and(is_permanent));
         let mut lost_move = false;
+        let mut label_refused = false;
         let mut drafts_touched = false;
         let mut reminders_touched = false;
         state.db.with(|conn| {
@@ -645,6 +677,9 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                         c.execute("UPDATE calendar_sync SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                         c.execute("UPDATE calendars SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                     }
+                    if let Some(id) = row.remote_id.as_deref() {
+                        label_refused = crate::labels::take_back(c, row.account_id, id, row.id, &row.op)?;
+                    }
                     c.execute(
                         "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
                         params![row.id, if uncertain { format!("a message may have been sent: look in Sent before you send it again ({e})") } else { e.to_string() }],
@@ -664,15 +699,19 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
             tx.commit()?;
             Ok(())
         })?;
-        sent_any |= result.is_ok() || lost_move;
+        // A sync says which labels there are now.
+        sent_any |= result.is_ok() || lost_move || label_refused;
         if drafts_touched {
             let _ = app.emit(crate::draft_sync::EVENT_DRAFTS_CHANGED, ());
         }
-        if reminders_touched {
+        if reminders_touched || label_refused {
             let _ = app.emit(mail::EVENT_MAIL_CHANGED, json!({ "accountId": row.account_id, "folderId": null }));
         }
         if calendar_touched {
             let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": row.account_id }));
+        }
+        if result.as_ref().is_ok_and(|r| r[crate::gcal::WITHOUT_MEET] == true) {
+            let _ = app.emit(crate::gcal::EVENT_WITHOUT_MEET, ());
         }
         emit_status(app, state);
         if result.as_ref().is_err_and(|e| !is_permanent(e)) {
@@ -740,6 +779,7 @@ impl Op {
         match self {
             Op::SetRead { .. } => "set_read",
             Op::SetFlag { .. } => "set_flag",
+            Op::Label { .. } => "label",
             Op::Move { .. } => "move",
             Op::Send(_) => "send",
             Op::Respond { .. } => "respond",
@@ -875,6 +915,7 @@ async fn execute_mail_op(state: &AppState, row: &Row) -> Result<Value> {
         ),
         Op::DeleteEvent { cancel: false, .. } => (Method::DELETE, format!("{base}/me/events/{}", rid()?), Value::Null),
         Op::PushDraft { .. } | Op::DeleteDraft => return Err(AppError::Other("draft ops are handled by draft_sync".into())),
+        Op::Label { .. } => return Err(AppError::Graph { status: 400, message: "only Gmail has labels".into() }),
     };
     let prefer: &[&str] = if matches!(row.op, Op::CreateEvent(_) | Op::UpdateEvent { .. }) {
         &[PREFER_IMMUTABLE, r#"outlook.timezone="UTC""#]

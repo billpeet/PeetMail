@@ -4,6 +4,7 @@ export class SyncError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly more: { head?: number } = {},
   ) {
     super(message);
   }

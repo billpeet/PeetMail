@@ -676,6 +676,7 @@ pub fn parse_message(v: &Value) -> MessageUpsert {
             _ => None,
         },
         meeting_message_type: str_field(v, "meetingMessageType"),
+        labels: None,
     }
 }
 

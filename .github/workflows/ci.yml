@@ -123,14 +123,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: src-tauri -> target-harness
+          workspaces: |
+            src-tauri -> target-harness
+            bridge -> target
           # Only master writes the cache; PRs restore it.
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build the app and the sync server
+      - name: Build the app, the sync server and the chat bridge
         run: pnpm test:e2e:build
 
       # Paths in the artifact are relative to the checkout, so it unpacks into place.
@@ -143,6 +145,7 @@ jobs:
             src-tauri/target-harness/debug/peetmail-cli.exe
             src-tauri/target-harness/debug/.harness-build-stamp
             server/build/
+            bridge/target/debug/peetmail-bridge.exe
           include-hidden-files: true
           compression-level: 1
           retention-days: 7
@@ -438,6 +441,48 @@ jobs:
       - name: Docker image
         run: docker build -f server/Dockerfile -t peetmail-sync:ci .
 
+  bridge:
+    name: Chat bridge (clippy, tests, ${{ matrix.os }})
+    # It runs on Linux. The app on Windows uses the same protocol, and the E2E suite runs the
+    # bridge itself there.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # Its tests run the real sync server.
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter peetmail-sync
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bridge -> target
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Clippy
+        run: cargo clippy --manifest-path bridge/Cargo.toml --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --manifest-path bridge/Cargo.toml --workspace --locked
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
@@ -451,6 +496,13 @@ jobs:
           manifest-path: src-tauri/Cargo.toml
           command: check licenses bans sources
 
+      - name: The same for the chat bridge
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: bridge/Cargo.toml
+          arguments: --all-features --config src-tauri/deny.toml
+          command: check licenses bans sources
+
       # New advisories appear without any change here; report them without blocking
       # unrelated work. A release (a tag push, which calls this workflow) fails on them.
       - name: Security advisories (cargo-deny)
@@ -458,6 +510,14 @@ jobs:
         continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           manifest-path: src-tauri/Cargo.toml
+          command: check advisories
+
+      - name: The same for the chat bridge
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          manifest-path: bridge/Cargo.toml
+          arguments: --all-features --config src-tauri/deny.toml
           command: check advisories
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

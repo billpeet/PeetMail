@@ -7,7 +7,7 @@ export const PROTOCOL_VERSION = 1;
 
 export type Provider = "microsoft" | "google";
 
-/** `features`: what was added since the first version. "live": hooks and the live stream. */
+/** `features`: what was added since the first version. "live": hooks and the live stream. "bridge": the chat bridge. */
 export type Health = { ok: true; protocol: number; version: string; features: string[] };
 
 export type SessionRequest = { provider: Provider; idToken: string; deviceName: string };
@@ -44,9 +44,51 @@ export type LiveEvent =
   /** Events may have been missed: look for yourself. */
   | { type: "gap" }
   /** What was missed has been said; from here on it's live. */
-  | { type: "ready" };
+  | { type: "ready" }
+  // The chat bridge. None of these are said again to a device that missed them: on connecting
+  // it has to see for itself how far each log goes, and ask the bridge how it is.
+  /** A log goes as far as `seq` now. */
+  | { type: "log"; log: string; seq: number }
+  /** Another PC has changed the chat keys. */
+  | { type: "keys"; bridge: string; version: number }
+  /** A container that's this bridge has come or gone. */
+  | { type: "bridge"; bridge: string; device: number; connected: boolean }
+  /** The bridge says something: which of its containers, and what. */
+  | { type: "say"; bridge: string; device: number; word: string }
+  /** Another PC has added a bridge, or removed one. */
+  | { type: "bridges" };
 
-export type ErrorBody = { error: string; message: string };
+/** What the bridge's own stream says. */
+export type BridgeEvent = { type: "gap" } | { type: "ready" } | { type: "say"; from: number; name: string; word: string };
+
+/** What gets a container in as a bridge: part of the code the user gives it. */
+export type BridgeToken = { deviceId: number; token: string };
+export type NewBridge = BridgeToken & { id: string };
+/** `keys`: the chat keys, encrypted. More than one device while another is being paired. */
+export type Bridge = { id: string; keys: string | null; version: number; createdAt: string; devices: { id: number; connected: boolean; createdAt: string; lastSeenAt: string }[] };
+/** `version`: the one these were made from; 0 for the first. */
+export type ChatKeysRequest = { keys: string; version: number };
+export type ChatKeysResult = { status: "ok"; version: number } | { status: "conflict"; version: number; keys: string | null };
+
+/** `device`: what began it. */
+export type LogInfo = { id: string; bridge: string; device: number; writer: "bridge" | "pc"; hello: string | null; head: number };
+export type LogHead = { id: string; head: number };
+/** Of one that was removed, `blob` is the proof of that. */
+export type LogEntry = { seq: number; removed: boolean; blob: string };
+export type LogPage = { entries: LogEntry[]; head: number; more: boolean };
+/**
+ * `hello` comes with the first of a bridge's log, and `bridge` with the first of a PC's. `gap`:
+ * the writer knows that the server has lost what's between its last and these.
+ */
+export type AppendRequest = { entries: { seq: number; blob: string }[]; hello: string | null; bridge: string | null; gap: boolean };
+export type AppendResult = { head: number };
+export type RemoveRequest = { entries: { seq: number; blob: string }[]; files: string[] };
+/** `word` is for the other side to understand. */
+export type SayRequest = { word: string };
+export type BridgeSayRequest = { to: number | null; word: string };
+
+/** `head`: with `behind`, how far the server has the log. */
+export type ErrorBody = { error: string; message: string; head?: number };
 
 export const LIMITS = {
   /** Items in one push. */
@@ -67,6 +109,26 @@ export const LIMITS = {
   /** Changes in one call from Microsoft, and the characters in the name of one. */
   notices: 1000,
   resource: 1024,
+  /** Bridges a user may have, and containers that are one of them. */
+  userBridges: 10,
+  bridgeDevices: 5,
+  /** Characters of the chat keys, encrypted. They only grow, by about 1000 for each new set. */
+  chatKeys: 1024 * 1024,
+  /** Characters in a record; `MAX_RECORD` in bridge/protocol/src/log.rs is the same. */
+  record: 256 * 1024,
+  /** Records in one request or page, and about how many characters a page may have. */
+  records: 1000,
+  logPage: 3 * 1024 * 1024,
+  hello: 1024,
+  proof: 256,
+  word: 384 * 1024,
+  /** Files that can be deleted in one request. */
+  files: 1000,
+  /** Bytes in a piece (`PIECE` in bridge/protocol/src/file.rs, encrypted), and pieces in a file. */
+  piece: 3 * 1024 * 1024 + 64,
+  pieces: 40,
+  /** How long a file that doesn't belong to a log is kept. */
+  fileMs: 60 * 60 * 1000,
 };
 
 // ---------- checks ----------
@@ -171,4 +233,65 @@ export function parseCount(raw: string | null, fallback: number, max: number, na
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 0) throw badRequest(`"${name}" must be a whole number.`);
   return Math.min(n, max);
+}
+
+// ---------- the chat bridge ----------
+
+function count(o: Obj, key: string): number {
+  const v = o[key];
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) throw badRequest(`"${key}" must be a whole number.`);
+  return v;
+}
+
+const optional = (o: Obj, key: string, max: number, pattern?: RegExp) => ((o[key] ?? null) === null ? null : string(o, key, max, pattern));
+
+/** An id made by a device: of a log or a file. */
+export function parseId(id: string | undefined): string {
+  return string({ id }, "id", LIMITS.itemId, ITEM_ID);
+}
+
+export function parsePiece(n: string | undefined): number {
+  const v = Number(n);
+  if (!/^\d+$/.test(n ?? "") || v >= LIMITS.pieces) throw badRequest(`A file has at most ${LIMITS.pieces} pieces.`);
+  return v;
+}
+
+export function parseChatKeysRequest(body: unknown): ChatKeysRequest {
+  const o = object(body);
+  return { keys: string(o, "keys", LIMITS.chatKeys, BASE64), version: count(o, "version") };
+}
+
+function entries(o: Obj, max: number): { seq: number; blob: string }[] {
+  if (!Array.isArray(o.entries)) throw badRequest(`"entries" must be a list.`);
+  if (o.entries.length > LIMITS.records) throw badRequest(`At most ${LIMITS.records} records can go in one request.`);
+  return o.entries.map((raw, i) => {
+    const e = object(raw, `entries[${i}]`);
+    return { seq: count(e, "seq"), blob: string(e, "blob", max, BASE64) };
+  });
+}
+
+export function parseAppendRequest(body: unknown): AppendRequest {
+  const o = object(body);
+  const gap = o.gap ?? false;
+  if (typeof gap !== "boolean") throw badRequest(`"gap" must be true or false.`);
+  const all = entries(o, LIMITS.record);
+  if (!all.length) throw badRequest("There are no records.");
+  if (all[0].seq < 1 || all.some((e, i) => e.seq !== all[0].seq + i)) throw badRequest("Records must be numbered one after another, from 1.");
+  return { entries: all, hello: optional(o, "hello", LIMITS.hello), bridge: optional(o, "bridge", LIMITS.itemId, ITEM_ID), gap };
+}
+
+export function parseRemoveRequest(body: unknown): RemoveRequest {
+  const o = object(body);
+  const files = o.files ?? [];
+  if (!Array.isArray(files) || files.length > LIMITS.files) throw badRequest(`"files" must be a list of at most ${LIMITS.files}.`);
+  return { entries: entries(o, LIMITS.proof), files: files.map((f) => parseId(f as string)) };
+}
+
+export function parseSayRequest(body: unknown): SayRequest {
+  return { word: string(object(body), "word", LIMITS.word) };
+}
+
+export function parseBridgeSayRequest(body: unknown): BridgeSayRequest {
+  const o = object(body);
+  return { to: (o.to ?? null) === null ? null : count(o, "to"), ...parseSayRequest(o) };
 }

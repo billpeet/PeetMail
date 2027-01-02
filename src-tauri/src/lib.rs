@@ -34,6 +34,7 @@ mod health;
 #[cfg(target_os = "linux")]
 mod integration;
 mod items;
+mod labels;
 mod lifecycle;
 mod logging;
 mod mail;
@@ -597,6 +598,7 @@ pub fn run() {
             {
                 chat::whatsapp::start(app.handle());
                 chat::signal::start(app.handle());
+                chat::bridge::start(app.handle());
             }
 
             #[cfg(desktop)]
@@ -686,6 +688,9 @@ pub fn run() {
             commands::snooze_threads,
             commands::move_threads,
             commands::list_mail_folders,
+            commands::label_threads,
+            commands::labels_on,
+            commands::create_label,
             commands::unsnooze_thread,
             commands::remind_threads,
             commands::list_snoozed,
@@ -800,6 +805,14 @@ pub fn run() {
             agent::settings::tick_agents,
             #[cfg(desktop)]
             chat::chat_linkable,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_pair,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_cancel,
+            #[cfg(desktop)]
+            chat::bridge::chat_bridge_remove,
             #[cfg(desktop)]
             chat::chat_link,
             #[cfg(desktop)]

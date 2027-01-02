@@ -1,6 +1,6 @@
 # Chat
 
-An experiment: Teams (over Microsoft Graph), WhatsApp and Signal (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`.
+An experiment: Teams (over Microsoft Graph), WhatsApp and Signal (as a linked device), in a window of their own (`/chat`, window label `chat`). Whether it stays a window, moves into the main one or becomes its own app is open. For users: `docs/user/chat.md`. A plan to have one linked device for all your PCs, on your own server: [CHAT-BRIDGE.md](CHAT-BRIDGE.md).
 
 ## Shape
 
@@ -133,6 +133,8 @@ PeetMail links to the user's phone as Signal Desktop does. Desktop only.
 **A program of its own.** `signal-helper/` (Go) does the talking: [signalmeow](https://github.com/mautrix/signal), the client inside a well-used Matrix bridge, on Signal's own libsignal. Both are AGPL-3.0, so they aren't linked into PeetMail, which is MIT: PeetMail starts the program and they exchange lines of JSON over its stdin and stdout. Its source and licence are in that folder, and whoever gets the program has to be able to get those. `signal-helper/build.sh linux|windows` builds it in a container into `signal-helper/out/`, where debug builds find it. Without the program, PeetMail doesn't offer Signal.
 
 **In the installers.** `.github/workflows/signal-helper.yml` builds it for both systems, on Linux, and `src-tauri/tauri.programs.conf.json` puts it (and `peetmail-cli`) beside `peetmail` with its licence (about 15 MB more to download). That file is only merged in by the workflows, so a local `tauri build` doesn't need the program. On Windows it's signed with the rest, and `installer/hooks.nsh` closes PeetMail and then stops it before its file is replaced. The installer checks run it with `--check`, which needs no phone or network. What it's built with is pinned in the `Containerfile`. Signal's library is cached by `libsignal.commit`; a new one takes a quarter of an hour.
+
+**Through a chat bridge** the program runs on the user's server instead, for all their PCs, and its lines arrive by way of the sync server: [CHAT-BRIDGE.md](CHAT-BRIDGE.md).
 
 **What they say to each other** is `message.go` on one side and `wire.rs` on the other: change them together, and `protocol`/`PROTOCOL` when an older one wouldn't understand. The program turns Signal's protobufs, live or from the history, into one shape; everything about storing and showing them is PeetMail's. It ends when its stdin closes, so it can't outlive PeetMail.
 

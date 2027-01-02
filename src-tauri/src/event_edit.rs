@@ -449,7 +449,7 @@ pub fn pick_meeting_provider(calendar: &Value) -> Option<String> {
 /// what the Outlook calendar allows (Teams for work accounts).
 pub async fn meeting_provider(state: &AppState, account_id: i64, calendar: Option<&str>) -> Result<Option<String>> {
     if state.db.with(|c| crate::db::account_provider(c, account_id))? == "google" {
-        return crate::gcal::meeting_solution(state, account_id, calendar).await;
+        return crate::gcal::meeting_solution(state, account_id, calendar);
     }
     let url = format!("{}/me/calendar?$select=allowedOnlineMeetingProviders,defaultOnlineMeetingProvider", crate::graph::base());
     let v = crate::mail::graph_call(state, account_id, reqwest::Method::GET, &url, None, &[]).await?;

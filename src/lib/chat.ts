@@ -74,11 +74,40 @@ export const SERVICES: Record<Provider, Service> = {
     },
   },
 };
+/** The chat bridge (docs/CHAT-BRIDGE.md), as Rust's `chat-bridge` event says it. `off`: no sync
+ * server that does this, which `detail` is about; `none`: none has been added. `startedAt`:
+ * milliseconds. */
+export type ChatBridge = {
+  state: "off" | "connecting" | "none" | "away" | "on" | "problem";
+  detail: string | null;
+  code: string | null;
+  paired: boolean;
+  unlockedBy: string | null;
+  version: string | null;
+  startedAt: number | null;
+  fingerprint: string | null;
+};
+export const bridgeApi = {
+  status: () => invoke<ChatBridge>("chat_bridge"),
+  /** Adds one, or makes a code to pair it again. */
+  pair: (brokenInto = false) => invoke<string>("chat_bridge_pair", { brokenInto }),
+  cancel: () => invoke<void>("chat_bridge_cancel"),
+  /** Returns what's left for the user to do, if anything. */
+  remove: () => invoke<string | null>("chat_bridge_remove"),
+};
+/** What there is to say of a bridge that's there. */
+export function bridgeLine(b: ChatBridge, locale?: string): string {
+  const started = b.startedAt && `started ${new Date(b.startedAt).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}`;
+  const said = [b.version && `Version ${b.version}`, started, b.unlockedBy && `unlocked by ${b.unlockedBy}`].filter(Boolean);
+  return said.join(" · ");
+}
+
 /** An account at a service, as Rust names it: "teams:3". */
 export type AccountId = `${Provider}:${number}`;
 /** `name`: what the user knows it by, an address say. `connected`: there's something to show.
- * `unlinked`: connecting starts from scratch. `unread`: chats in the inbox with something new. */
-export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean; unlinked: boolean; unread: number };
+ * `unlinked`: connecting starts from scratch. `unread`: chats in the inbox with something new.
+ * `bridged`: it comes through the chat bridge, for all the user's PCs. */
+export type ChatAccount = { id: AccountId; provider: Provider; name: string; connected: boolean; unlinked: boolean; unread: number; bridged?: boolean };
 export const serviceOf = (id: AccountId): Service => SERVICES[id.slice(0, id.indexOf(":")) as Provider];
 /** What a chat, its draft and its messages go by in the window: two accounts can be in the same
  * chat, and then it's there twice. */

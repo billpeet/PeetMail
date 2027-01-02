@@ -494,6 +494,36 @@ fn listed_meet(conn: &Connection, account_id: i64, calendar: Option<&str>) -> Re
         .flatten())
 }
 
+/// Accounts whose own calendar turned out not to do Google Meet.
+static NO_MEET: std::sync::LazyLock<std::sync::Mutex<HashSet<i64>>> = std::sync::LazyLock::new(Default::default);
+
+/// Marks the answer to a save that Google only took without the Meet link it asked for.
+pub const WITHOUT_MEET: &str = "peetmailWithoutMeet";
+pub const EVENT_WITHOUT_MEET: &str = "saved-without-meet";
+
+/// Saves an event. Some Workspace domains turn Meet off, and asking for it there fails the whole
+/// save: then it goes again without, rather than be lost. A save that fails for something else
+/// does so again.
+async fn save(state: &AppState, account_id: i64, method: Method, url: &str, mut body: Value, calendar: Option<&str>) -> Result<Value> {
+    let asked = body.get("conferenceData").is_some();
+    match call(state, account_id, method.clone(), url, Some(&body)).await {
+        Err(AppError::Graph { status: 400, message }) if asked => {
+            if let Value::Object(b) = &mut body {
+                b.remove("conferenceData");
+            }
+            let mut saved = call(state, account_id, method, url, Some(&body)).await?;
+            log::warn!("google calendar: account {account_id}: no Meet link, saved without");
+            // "Invalid conference type value."
+            if calendar.is_none() && message.to_ascii_lowercase().contains("conference") {
+                NO_MEET.lock().expect("meet mutex").insert(account_id);
+            }
+            saved[WITHOUT_MEET] = json!(true);
+            Ok(saved)
+        }
+        other => other,
+    }
+}
+
 /// Turns a calendar on or off. The primary one keeps syncing: invitations need it.
 pub fn set_shown(conn: &Connection, account_id: i64, calendar: &str, shown: bool) -> Result<()> {
     conn.execute("UPDATE calendars SET shown = ?3, turned = turned + 1 WHERE account_id = ?1 AND remote_id = ?2", params![account_id, calendar, shown])?;
@@ -539,7 +569,7 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         // conferenceDataVersion=1: without it Google ignores a Meet request.
         Op::CreateEvent(e) => {
             let calendar = e.calendar.as_deref();
-            let made = call(state, account_id, Method::POST, &format!("{}?conferenceDataVersion=1", events_url(calendar)), Some(&create_body(e))).await?;
+            let made = save(state, account_id, Method::POST, &format!("{}?conferenceDataVersion=1", events_url(calendar)), create_body(e), calendar).await?;
             Ok(localise(made, calendar))
         }
         Op::Respond { response } => {
@@ -558,7 +588,7 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
             let id = remote_id.ok_or_else(|| AppError::Other("edit has no event".into()))?;
             // Guests hear about it (Google sends nothing for events without any).
             let url = format!("{}?sendUpdates=all&conferenceDataVersion=1", event_url(id));
-            call(state, account_id, Method::PATCH, &url, Some(&crate::event_edit::google_body(changes))).await
+            save(state, account_id, Method::PATCH, &url, crate::event_edit::google_body(changes), split_id(id).0).await
         }
         Op::DeleteEvent { cancel, .. } => {
             let id = remote_id.ok_or_else(|| AppError::Other("delete has no event".into()))?;
@@ -633,17 +663,14 @@ pub async fn free_busy(state: &AppState, account_id: i64, addresses: &[String], 
     crate::gmail::call(state, account_id, Method::POST, &format!("{}/freeBusy", *BASE), Some(&json!({ "timeMin": from, "timeMax": to, "items": items }))).await
 }
 
-/// Google Meet, if the calendar allows it (`conferenceProperties`): some Workspace domains turn
-/// conferencing off, and asking for it there fails the whole save.
-pub async fn meeting_solution(state: &AppState, account_id: i64, calendar: Option<&str>) -> Result<Option<String>> {
-    // The list says so for each.
+/// Google Meet, unless the calendar doesn't do it. The list of calendars says so for each, where
+/// PeetMail may see it. Asking for the calendar itself takes a permission of its own, so without
+/// the list the account's own calendar is taken to have it, as nearly all do, until a save
+/// shows otherwise (`save`).
+pub fn meeting_solution(state: &AppState, account_id: i64, calendar: Option<&str>) -> Result<Option<String>> {
     let listed = state.db.with(|c| listed_meet(c, account_id, calendar))?;
-    if listed.is_some() || calendar.is_some() {
-        return Ok(listed.unwrap_or(false).then(|| "hangoutsMeet".to_string()));
-    }
-    let v = call(state, account_id, Method::GET, &format!("{}/calendars/primary?fields=conferenceProperties", *BASE), None).await?;
-    let allowed = v.pointer("/conferenceProperties/allowedConferenceSolutionTypes").and_then(Value::as_array);
-    Ok(allowed.is_some_and(|a| a.iter().any(|t| t == "hangoutsMeet")).then(|| "hangoutsMeet".to_string()))
+    let guess = calendar.is_none() && !NO_MEET.lock().expect("meet mutex").contains(&account_id);
+    Ok(listed.unwrap_or(guess).then(|| "hangoutsMeet".to_string()))
 }
 
 // ---------- invites ----------
@@ -821,6 +848,26 @@ mod tests {
             json!({ "id": "hol@g", "summary": "Holidays", "accessRole": "reader", "selected": true, "backgroundColor": "red; x" }),
             json!({ "id": "old@g", "summary": "Old", "accessRole": "owner" }),
         ]
+    }
+
+    #[test]
+    fn meet_is_offered_until_google_says_or_shows_otherwise() {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        let a = db.with(|c| Ok(crate::db::upsert_account(c, "google", "me@gmail.com", None, b"t")?.id)).unwrap();
+        let state = AppState::new(db);
+        let offers = |calendar: Option<&str>| meeting_solution(&state, a, calendar).unwrap().is_some();
+        // The list can't be seen: a guess, for the account's own calendar only.
+        assert!(offers(None) && !offers(Some("team@g")));
+        let mut all = list();
+        all[0]["conferenceProperties"] = json!({ "allowedConferenceSolutionTypes": [] });
+        all[1]["conferenceProperties"] = json!({ "allowedConferenceSolutionTypes": ["hangoutsMeet"] });
+        state.db.with(|c| store_list(c, a, "me@gmail.com", &all)).unwrap();
+        assert!(!offers(None) && offers(Some("fam@g")));
+        // A save showed it doesn't (`save`), which the list, once seen, overrules.
+        state.db.with(|c| Ok(c.execute("DELETE FROM calendars", [])?)).unwrap();
+        NO_MEET.lock().unwrap().insert(a);
+        assert!(!offers(None));
+        NO_MEET.lock().unwrap().remove(&a);
     }
 
     #[test]

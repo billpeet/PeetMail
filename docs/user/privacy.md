@@ -17,6 +17,8 @@ If you link [WhatsApp](chat.md), PeetMail also connects to WhatsApp as one of yo
 
 If you link [Signal](chat.md), the same goes for Signal: PeetMail becomes one of your linked devices, and keeps your messages on this PC, unencrypted, until you delete them. When you start a chat with a number you typed, PeetMail asks Signal who has it, in a way that keeps the number from Signal itself.
 
+If you use a [chat bridge](chat-bridge.md), that runs on your own server and connects to Signal in PeetMail's place. Your messages, and pictures in them, are then on your sync server as well, encrypted with a key that only your PCs have. The server can see when messages come and how large they are, not what's in them or who they're from.
+
 PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and messages never pass through anyone else's servers. The exceptions are things you ask for: letting an [agent](agents.md) read them, loading a message's pictures (**i**), and unsubscribing from a mailing list (**U**), which sends that list a request.
 
 ## Agents

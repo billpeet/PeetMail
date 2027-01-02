@@ -139,6 +139,12 @@ fn toasts_for(chats: &[Chat], account_id: AccountId) -> Vec<Toast> {
     chats.iter().map(one).collect()
 }
 
+/// Something about the connection that the user should know.
+#[cfg(desktop)]
+pub fn mention(app: &AppHandle, title: String, body: String) {
+    toast(app, vec![Toast::chat(title, body, None)]);
+}
+
 fn reminders_for(chats: &[(Option<AccountId>, Chat)]) -> Vec<Toast> {
     chats.iter().map(|(account, c)| Toast::chat(format!("Reminder: {}", c.title), "Back in your chat inbox".into(), *account)).collect()
 }

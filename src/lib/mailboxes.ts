@@ -4,7 +4,7 @@
 import { AlarmClock, CircleCheck, Clock, Inbox, Mails, PencilLine, Send, ShieldAlert, Trash2 } from "@lucide/svelte";
 import type { MailView } from "./mail.svelte";
 
-export type Mailbox = { id: Exclude<MailView, "folder">; label: string; key: string; Icon: typeof Inbox };
+export type Mailbox = { id: Exclude<MailView, "folder" | "label">; label: string; key: string; Icon: typeof Inbox };
 
 export const MAILBOXES: Mailbox[] = [
   { id: "inbox", label: "Inbox", key: "g i", Icon: Inbox },

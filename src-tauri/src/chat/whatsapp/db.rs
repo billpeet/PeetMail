@@ -1459,7 +1459,7 @@ mod tests {
         let again = s.new_link(SERVICE).unwrap();
         assert_eq!(s.links(SERVICE).unwrap().len(), 1, "one being linked isn't listed");
         assert_eq!(s.wa_linked(again, &me()).unwrap(), Some(first));
-        assert_eq!(s.links(SERVICE).unwrap(), [Linked { id: again, acct: ACCT.into(), linked: true, stopped: None }]);
+        assert_eq!(s.links(SERVICE).unwrap(), [Linked { id: again, acct: ACCT.into(), linked: true, stopped: None, bridge: None }]);
         assert_eq!(shown(&s, SAM), ["kept"]);
         // Given up halfway: cleared away at the next start.
         let abandoned = s.new_link(SERVICE).unwrap();

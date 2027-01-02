@@ -138,7 +138,7 @@ pub async fn accounts(state: &AppState) -> Result<Vec<ChatAccount>> {
             let connected = has_access(state, a.id).await?;
             let id = AccountId::teams(a.id);
             let unread = if connected { state.chats.unread(&id.key(state)?)? } else { 0 };
-            out.push(ChatAccount { id, provider: Provider::Teams, name: a.email, connected, unlinked: !connected, unread });
+            out.push(ChatAccount { id, provider: Provider::Teams, name: a.email, connected, unlinked: !connected, unread, bridged: false });
         }
     }
     Ok(out)

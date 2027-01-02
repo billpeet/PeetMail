@@ -3,7 +3,7 @@
 //! Graph lists folders one level at a time, so the tree is walked with one `$batch` request
 //! per level. The listing carries each folder's counts, and a folder whose counts haven't
 //! moved isn't synced (`db::store_custom_folders`), so a quiet mailbox with many folders costs
-//! a request or two. Gmail's labels aren't folders; its accounts have none of these.
+//! a request or two. Gmail's labels aren't folders (labels.rs); its accounts have none of these.
 
 use std::collections::HashMap;
 

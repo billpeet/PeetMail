@@ -1,0 +1,41 @@
+# The chat bridge (docs/CHAT-BRIDGE.md): a service on the user's own server that's the one linked
+# device for all their PCs. `protocol/` is what it shares with the app.
+[workspace]
+members = ["protocol"]
+resolver = "3"
+
+[package]
+name = "peetmail-bridge"
+version = "0.1.0"
+description = "One linked Signal device for all your PeetMails"
+license = "MIT"
+edition = "2024"
+publish = false
+
+[dependencies]
+peetmail-bridge-protocol = { path = "protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+getrandom = "0.4"
+ring = "0.17"
+regex = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+# Only ever to the sync server's BRIDGE_PORT, which is plain HTTP on a private network.
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# The same as the app has.
+rusqlite = { version = "0.43", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# The tests encrypt a lot, and unoptimised that's slow.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# No unwinding: whatever goes wrong, it starts again from what's on disk.
+panic = "abort"
