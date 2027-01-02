@@ -289,6 +289,8 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
       quotaPerMinute: 15_000,
       /** The next N Gmail calls fail with a quota error regardless. */
       failQuotaNext: 0,
+      /** The same for the next N uploads of a big message. */
+      failUploads: 0,
       /** message id -> how many more GETs of it fail with 500. */
       failIds: {} as Record<string, number>,
       /** Taking this message out of the inbox finds it just deleted on the phone: "busy" while it's turned down for quota, "between" just before it's done. */
@@ -450,7 +452,9 @@ export async function startFakeGmail({ mailbox, extra = 0 }: { mailbox?: FakeGma
     state.usage = state.usage.filter((u) => now - u.at < 60_000);
     const used = (ms: number) => state.usage.filter((u) => now - u.at < ms).reduce((n, u) => n + u.cost, 0);
     const c = quotaCost(method, rest);
-    if (state.config.failQuotaNext > 0 || used(1000) + c > state.config.quotaPerSecond || used(60_000) + c > state.config.quotaPerMinute) {
+    const uploadFails = uploadSend && state.config.failUploads > 0;
+    if (uploadFails) state.config.failUploads--;
+    if (uploadFails || state.config.failQuotaNext > 0 || used(1000) + c > state.config.quotaPerSecond || used(60_000) + c > state.config.quotaPerMinute) {
       if (state.config.failQuotaNext > 0) state.config.failQuotaNext--;
       state.quotaErrors++;
       return reply(

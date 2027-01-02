@@ -388,7 +388,10 @@ pub async fn upload_to(state: &AppState, account_id: i64, method: Method, path: 
         }
         let v: Value = res.json().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(AppError::Graph { status: status.as_u16(), message: v["error"]["message"].as_str().unwrap_or("upload failed").into() });
+            // Google's "too fast" is a 403. Nothing was sent, and the outbox tries again later,
+            // which it doesn't for a real 403.
+            let status = if crate::graph::is_quota_error(&v) { 429 } else { status.as_u16() };
+            return Err(AppError::Graph { status, message: v["error"]["message"].as_str().unwrap_or("upload failed").into() });
         }
         return Ok(v);
     }

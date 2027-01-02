@@ -115,7 +115,7 @@ test("l puts a label on a conversation and takes it off; z undoes either", async
 
   await pick(page, "acme");
   await page.keyboard.press("Enter");
-  await expect(page.getByTestId("toast")).toContainText("Removed Acme");
+  await expect(page.getByTestId("toast")).toContainText("Removed Clients/Acme");
   await expect.poll(() => labelsOf(gmail, "g-1"), { timeout: 10_000 }).not.toContain(acme);
   await page.keyboard.press("z");
   await expect(page.getByTestId("reader-labels")).toContainText("Acme");

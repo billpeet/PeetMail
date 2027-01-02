@@ -20,6 +20,7 @@ Unreleased into that version's section when cutting a stable release.
 - Your Outlook folders are in PeetMail: press `g` then `l` (or **Folders** in the sidebar) and type part of a folder's name to open it. Mail in them, including what your rules file as it arrives, now shows in All mail and search. The first sync after updating can take longer while they're fetched.
 - Press `l` to move a conversation, or everything you've selected, to a folder. `z` undoes it.
 - Gmail labels: they show on your mail, `g` then `l` opens one, and `l` adds one to a conversation or takes it off. **Ctrl+Enter** there archives it too, and typing a new name makes a label.
+- A message with large attachments sent from Gmail isn't returned to Drafts when Gmail is briefly too busy: PeetMail tries again.
 - Google Meet is offered for new events on your own Google calendar, which it wasn't for most accounts. If Google won't add a link, the event is saved without one and PeetMail says so.
 - Find mail by label or folder with `label:`, as in `label:acme is:unread`. It works in splits too.
 - Act on several conversations at once: **x** selects one, **Shift+J** / **Shift+K** select as you move, and **Ctrl+A** selects everything in the view. **e**, **#**, **u**, **s** and **h** then archive, delete, mark read, flag or snooze them all, and one **z** undoes the lot. **Esc** clears the selection. With the mouse, Ctrl+click and Shift+click.

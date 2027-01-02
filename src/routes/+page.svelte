@@ -54,6 +54,14 @@
   // (every mail binding hangs off it, so mail keys don't act on a hidden conversation
   // while the calendar is showing).
   // The reader's keys work around a draft under its conversation, unless you're typing in it.
+  // Google can answer before the editor has closed and said the event is made: this comes after.
+  let withoutMeet = $state(false);
+  $effect(() => {
+    if (!withoutMeet || mail.overlay === "editevent") return;
+    withoutMeet = false;
+    untrack(() => mail.showToast({ text: "The event is saved, but Google wouldn't add a Meet link" }));
+  });
+
   const base = () => !!mail.account && mail.overlay === null && !mail.composerActive;
   const ready = () => base() && mail.view !== "calendar";
   const inCalendar = () => base() && mail.view === "calendar";
@@ -202,7 +210,7 @@
       onDraftsChanged(() => mail.refreshDrafts()),
       settingsSync.init(),
       onSettingsChanged((keys) => mail.reloadSettings(keys)),
-      onSavedWithoutMeet(() => mail.showToast({ text: "The event is saved, but Google wouldn't add a Meet link" })),
+      onSavedWithoutMeet(() => (withoutMeet = true)),
       onOutbox((s) => {
         if (s.failed > mail.outbox.failed && s.lastError) mail.showToast({ text: `Couldn't sync a change: ${s.lastError}`, error: true });
         mail.setOutbox(s);
