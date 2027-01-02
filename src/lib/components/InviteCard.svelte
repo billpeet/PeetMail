@@ -66,7 +66,7 @@
   ];
 
   function showInCalendar() {
-    calendar.showWeekOf(eventTimes(shown).start);
+    calendar.show(eventTimes(shown).start);
     mail.view = "calendar";
     calendar.selected = e;
     mail.overlay = "event";

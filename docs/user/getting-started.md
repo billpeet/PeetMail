@@ -79,6 +79,8 @@ Everything has a keyboard shortcut. The ones to start with:
 | **Ctrl+U** | Mark everything in the view as read |
 | **x** | Select a conversation (see below) |
 | **2** / **1** | Calendar / mail |
+| **D** / **W** / **M** | In the calendar: a day, a week, a month |
+| **/** | In the calendar: search events |
 | **3** | [Chat](chat.md) (Teams, WhatsApp and Signal), in its own window (early version) |
 | **Ctrl+K** | Every command, searchable |
 | **?** | All keyboard shortcuts |
@@ -172,6 +174,12 @@ On KDE Plasma, the down chevron minimises the window. The up chevron maximises i
 Closing the window keeps PeetMail running in the tray, so you still get new-mail notifications. **Ctrl+Q** quits. Click a notification to open its conversation. Mail that a rule puts straight into a folder isn't announced unless you turn on **Include mail filed in folders**. **Settings → Notifications & startup** changes both, and can start PeetMail when you sign in to your computer.
 
 Your calendar from a month back to about four months ahead is kept on your PC, so it works offline. Go further and PeetMail fetches the days as you open them, and says so if it can't.
+
+In the calendar (**2**), **D**, **W** and **M** show a day, a week or a month. **←** and **→** go to the one before or after, and **T** goes back to today. In a month, click a day's number to open that day.
+
+To find an event, press **/** in the calendar and type part of its name, its place or who's in it. PeetMail looks on your PC first, then asks Outlook and Google for events further back or ahead; Outlook looks only at their names, and Google two years each way. An event that repeats is listed once for the next time and once for the last.
+
+A Google account can have several calendars. To show more than your own, choose **Allow** under **Settings → Calendar**. The ones that show in Google Calendar then show here, and you can turn each on or off. Events carry a dot in their calendar's colour. When you make an event in the event editor, you can put it in any calendar you may change. With Outlook, PeetMail shows your own calendar.
 
 To give an event an online meeting, tick **Teams meeting** (**Google Meet** on a Google calendar) in the event editor, or press **Ctrl+M** there. The join link is added when you save.
 

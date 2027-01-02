@@ -1526,6 +1526,82 @@ pub async fn fetch_events(state: State<'_, AppState>, from: String, to: String, 
     Ok(failed)
 }
 
+/// Events with every word of `query`, on this PC.
+#[tauri::command]
+pub fn search_events(state: State<'_, AppState>, query: String) -> Result<Vec<crate::calendar::Event>> {
+    state.db.with(|c| crate::calendar::search(c, &query))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundEvents {
+    events: Vec<crate::calendar::Event>,
+    /// Accounts that couldn't be asked.
+    failed: Vec<String>,
+}
+
+/// The same from the services, for what's too far away to be on this PC.
+#[tauri::command]
+pub async fn search_events_server(state: State<'_, AppState>, query: String) -> Result<FoundEvents> {
+    let accounts = state.db.with(|c| db::list_accounts(c))?;
+    let mut found = FoundEvents { events: vec![], failed: vec![] };
+    for a in accounts.iter().filter(|a| a.signed_in && a.shared_via.is_none()) {
+        match crate::calendar::search_server(&state, a, &query).await {
+            Ok(events) => found.events.extend(events),
+            Err(e) => {
+                // Not the error itself: the address asked has what you typed in it.
+                log::warn!("searching the calendar of account {} failed: {}", a.id, crate::people::why(&e));
+                found.failed.push(a.email.clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarList {
+    /// The permission to ask the account for first.
+    needs: Option<&'static str>,
+    calendars: Vec<crate::gcal::Calendar>,
+}
+
+/// A Google account's calendars. `fresh`: as Google has them now, rather than since the last look.
+#[tauri::command]
+pub async fn list_calendars(app: AppHandle, state: State<'_, AppState>, account_id: i64, fresh: bool) -> Result<CalendarList> {
+    if state.db.with(|c| db::account_provider(c, account_id))? != "google" {
+        return Ok(CalendarList { needs: None, calendars: vec![] });
+    }
+    let needs = Some(crate::gcal::LIST_SCOPE);
+    if !crate::gcal::can_list(&state, account_id).await? {
+        return Ok(CalendarList { needs, calendars: vec![] });
+    }
+    if fresh {
+        match crate::gcal::refresh_list(&Core::from(&app), &state, account_id, true).await {
+            // Left unticked, whatever was asked for.
+            Err(AppError::Graph { status: 403, message }) if message.to_ascii_lowercase().contains("insufficient") => return Ok(CalendarList { needs, calendars: vec![] }),
+            other => other?,
+        }
+    }
+    Ok(CalendarList { needs: None, calendars: state.db.with(|c| crate::gcal::calendars(c, account_id))? })
+}
+
+/// Turns one of a Google account's calendars on or off, and gets what's in it.
+#[tauri::command]
+pub async fn set_calendar_shown(app: AppHandle, state: State<'_, AppState>, account_id: i64, id: String, shown: bool) -> Result<()> {
+    state.db.with(|c| {
+        let tx = c.transaction()?;
+        crate::gcal::set_shown(&tx, account_id, &id, shown)?;
+        tx.commit()?;
+        Ok(())
+    })?;
+    let _ = app.emit(crate::calendar::EVENT_CALENDAR_CHANGED, serde_json::json!({ "accountId": account_id }));
+    if shown && state.db.with(|c| crate::gcal::others_shown(c, account_id))?.contains(&id) {
+        crate::gcal::sync_calendar(&Core::from(&app), &state, account_id, Some(&id)).await?;
+    }
+    Ok(())
+}
+
 /// Creates an event (quick add). It shows at once; the outbox creates it on the server.
 #[tauri::command]
 pub fn create_event(

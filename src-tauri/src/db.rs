@@ -43,6 +43,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0031_draft_file_remote.sql"),
     include_str!("../migrations/0032_saved_contacts.sql"),
     include_str!("../migrations/0033_shared_mailboxes.sql"),
+    include_str!("../migrations/0034_google_calendars.sql"),
 ];
 
 pub struct Db {

@@ -80,7 +80,7 @@ fn is_gmail(email: &str) -> bool {
 }
 
 /// What went wrong, without the address asked for: that has what you typed in it.
-fn why(e: &AppError) -> String {
+pub fn why(e: &AppError) -> String {
     match e {
         AppError::Graph { status, .. } => format!("the server returned {status}"),
         AppError::Http(e) if e.is_timeout() => "it took too long".into(),

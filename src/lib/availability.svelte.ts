@@ -144,14 +144,14 @@ export class FreeBusy {
     }, PAUSE_MS);
   }
 
-  /** From all your calendars, also those not showing. False when they couldn't be read. */
+  /** From all the calendars you own, also those not showing: a shared one isn't your time. False when they couldn't be read. */
   async #readOwn(seq: number): Promise<boolean> {
     const [from, until] = [this.from!, this.until!];
     const events = await api.listEvents(from.toISOString(), until.toISOString(), localDate(from), localDate(until)).catch(() => null);
     if (!events || seq !== this.#ownSeq) return false;
     const its = this.#itself(events);
     this.its = events.filter((e) => its.has(e)).map((e) => eventTimes(e)).map((t) => ({ start: t.start.getTime(), end: t.end.getTime() }));
-    this.own = events.filter((e) => !its.has(e)).flatMap((e) => ownBusy(e, eventTimes(e)) ?? []);
+    this.own = events.filter((e) => e.yours && !its.has(e)).flatMap((e) => ownBusy(e, eventTimes(e)) ?? []);
     return true;
   }
 

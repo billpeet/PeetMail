@@ -291,7 +291,23 @@ export type CalendarEvent = {
   eventType: string;
   /** The series an occurrence belongs to. */
   seriesMasterId: string | null;
+  /** Another of a Google account's calendars than its own, which is null. */
+  calendarId: string | null;
+  calendarName: string | null;
+  /** #rrggbb */
+  calendarColor: string | null;
+  /** Its calendar is turned on. */
+  shown: boolean;
+  /** Its calendar is one you own, so it takes up your time. */
+  yours: boolean;
+  /** Its calendar lets you change what's in it. */
+  canEdit: boolean;
 };
+
+/** One of a Google account's calendars. */
+export type GoogleCalendar = { accountId: number; id: string; name: string; color: string | null; primary: boolean; shown: boolean; canEdit: boolean };
+/** `needs`: the permission to ask for before they can be seen. */
+export type CalendarList = { needs: string | null; calendars: GoogleCalendar[] };
 
 export type Availability = {
   /** `known` false: their calendar can't be seen, so they may be busy. `joined`: meetings that
@@ -439,6 +455,12 @@ export const api = {
   connectOutOfOffice: (accountId: number) => invoke<void>("connect_out_of_office", { accountId }),
   setOutOfOffice: (accountId: number, change: OutOfOfficeChange) => invoke<OutOfOffice>("set_out_of_office", { accountId, change }),
   reconnectAccount: (accountId: number, addScopes?: string[]) => invoke<Account>("reconnect_account", { accountId, addScopes: addScopes ?? null }),
+  /** Events with every word of `query`, on this PC. */
+  searchEvents: (query: string) => invoke<CalendarEvent[]>("search_events", { query }),
+  /** The same from the services; `failed`: accounts that couldn't be asked. */
+  searchEventsServer: (query: string) => invoke<{ events: CalendarEvent[]; failed: string[] }>("search_events_server", { query }),
+  listCalendars: (accountId: number, fresh: boolean) => invoke<CalendarList>("list_calendars", { accountId, fresh }),
+  setCalendarShown: (accountId: number, id: string, shown: boolean) => invoke<void>("set_calendar_shown", { accountId, id, shown }),
   createEvent: (accountId: number, event: NewEvent) => invoke<CalendarEvent>("create_event", { accountId, event }),
   eventDetail: (accountId: number, remoteId: string) => invoke<EventDetail>("event_detail", { accountId, remoteId }),
   eventForEdit: (accountId: number, remoteId: string, series: boolean) =>
@@ -605,6 +627,8 @@ export type NewEvent = {
   location: string | null;
   /** IANA zone the all-day dates belong to. */
   timeZone: string;
+  /** Another of a Google account's calendars than its own. */
+  calendar?: string;
   /** A full event's other fields (the editor). */
   details?: EventChanges;
 };

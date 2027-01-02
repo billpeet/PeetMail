@@ -113,6 +113,9 @@ pub struct NewEvent {
     pub location: Option<String>,
     /// IANA zone for all-day events (their dates are local to it).
     pub time_zone: String,
+    /// Another of a Google account's calendars than its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<String>,
     /// The rest of a full event (description, guests, show-as, reminder, privacy, repeat).
     #[serde(default, skip_serializing_if = "crate::event_edit::EventChanges::is_empty")]
     pub details: crate::event_edit::EventChanges,
@@ -634,6 +637,7 @@ async fn drain(app: &Core, state: &AppState) -> Result<()> {
                     // puts the server's version back.
                     if matches!(row.op, Op::UpdateEvent { .. } | Op::DeleteEvent { .. }) {
                         c.execute("UPDATE calendar_sync SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
+                        c.execute("UPDATE calendars SET delta_link = NULL WHERE account_id = ?1", [row.account_id])?;
                     }
                     c.execute(
                         "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?2 WHERE id = ?1",
@@ -1201,7 +1205,7 @@ mod tests {
     fn create_event_bodies() {
         let timed = NewEvent {
             subject: "Lunch".into(), start: "2026-10-30T02:00:00Z".into(), end: "2026-10-30T02:30:00Z".into(),
-            all_day: false, location: Some("Café".into()), time_zone: "Australia/Sydney".into(), details: Default::default(),
+            all_day: false, location: Some("Café".into()), time_zone: "Australia/Sydney".into(), calendar: None, details: Default::default(),
         };
         let b = create_body(&timed);
         assert_eq!(b["start"], json!({ "dateTime": "2026-10-30T02:00:00", "timeZone": "UTC" }));

@@ -88,7 +88,8 @@ fn take_due<Tz: TimeZone>(conn: &mut Connection, clock: &Clock<Tz>, ahead: Durat
         // Dates and instants compare as text; a day or two of slack covers any time zone.
         let mut stmt = tx.prepare_cached(
             "SELECT id, account_id, remote_id, start_at, end_at, is_all_day, reminders,
-                    (SELECT default_reminders FROM calendar_sync s WHERE s.account_id = event_view.account_id),
+                    CASE WHEN calendar_id IS NULL THEN (SELECT default_reminders FROM calendar_sync s WHERE s.account_id = event_view.account_id)
+                         ELSE (SELECT default_reminders FROM calendars k WHERE k.account_id = event_view.account_id AND k.remote_id = calendar_id) END,
                     -- A series made here was one event until the server had it, and may have
                     -- reminded by then: that's on its master, and was about this start.
                     COALESCE(reminded_start, (SELECT m.reminded_start FROM events m WHERE m.account_id = event_view.account_id AND m.remote_id = event_view.series_master_id)),
@@ -310,6 +311,7 @@ mod tests {
             series_master_id: None,
             has_details: true,
             reminders: Some(reminders),
+            calendar_id: None,
         }
     }
 
@@ -334,6 +336,23 @@ mod tests {
 
     const START: &str = "2026-10-27T03:00:00Z";
     const END: &str = "2026-10-27T03:30:00Z";
+
+    #[test]
+    fn another_google_calendars_reminders_are_its_own() {
+        let db = Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = db::upsert_account(c, "google", "b@x.com", None, b"t").unwrap().id;
+            calendar::save_sync_state(c, a, &calendar::SyncState { delta_link: None, window_start: String::new(), window_end: String::new() }).unwrap();
+            calendar::save_default_reminders(c, a, None, &[15]).unwrap();
+            c.execute("INSERT INTO calendars (account_id, remote_id, name, role, shown) VALUES (?1, 'holidays', 'Holidays', 'reader', 1)", [a]).unwrap();
+            calendar::save_default_reminders(c, a, Some("holidays"), &[]).unwrap();
+            upsert_event(c, a, &event("mine", START, END, Reminders::Default)).unwrap();
+            upsert_event(c, a, &EventUpsert { calendar_id: Some("holidays".into()), ..event("holidays/theirs", START, END, Reminders::Default) }).unwrap();
+            assert_eq!(due(c, "2026-10-27T02:50:00Z"), ["mine"]);
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn reminds_once_at_its_time_and_again_when_the_meeting_moves() {
@@ -422,7 +441,7 @@ mod tests {
             upsert_event(c, a, &event("g-day", "2026-10-27", "2026-10-28", Reminders::Default)).unwrap();
             assert!(due(c, "2026-10-27T05:55:00Z").is_empty(), "the calendar's reminders aren't known");
             calendar::save_sync_state(c, a, &calendar::SyncState { delta_link: None, window_start: String::new(), window_end: String::new() }).unwrap();
-            calendar::save_default_reminders(c, a, &[30]).unwrap();
+            calendar::save_default_reminders(c, a, None, &[30]).unwrap();
             assert_eq!(due(c, "2026-10-27T05:30:00Z"), ["g"]);
         });
     }

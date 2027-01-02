@@ -1,4 +1,10 @@
-//! Google Calendar (primary calendar), mapped onto the same `events` table as Graph.
+//! Google Calendar, mapped onto the same `events` table as Graph.
+//!
+//! The account's own (primary) calendar always syncs. Its others, listed in `calendars` once the
+//! account lets PeetMail see which there are, sync while they're turned on. The same event can be
+//! in several of them under one id, so outside the primary one an event goes by
+//! "<calendar>/<event>" here (`localise`), and everything that takes an event's id finds its
+//! calendar from it (`event_url`).
 //!
 //! Sync: the first run lists the rolling window with singleEvents=true (recurring series
 //! expanded into instances) and keeps the nextSyncToken; later runs send only that token
@@ -27,8 +33,36 @@ static BASE: std::sync::LazyLock<String> =
 /// The permission it takes (auth::GOOGLE_SCOPES). Google lets you leave out single ones.
 pub const SCOPE: &str = "calendar.events";
 
-fn events_url() -> String {
-    format!("{}/calendars/primary/events", *BASE)
+/// To see which calendars there are. Any of the others will do too.
+pub const LIST_SCOPE: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
+const LIST_ENOUGH: [&str; 4] = ["calendar.calendarlist.readonly", "calendar.calendarlist", "calendar.readonly", "calendar"];
+
+/// Of the primary calendar, or another.
+fn events_url(calendar: Option<&str>) -> String {
+    let id: String = calendar.map_or_else(|| "primary".into(), |c| url::form_urlencoded::byte_serialize(c.as_bytes()).collect());
+    format!("{}/calendars/{id}/events", *BASE)
+}
+
+/// The calendar in an event's id here, and Google's id of it. Google's have no "/".
+fn split_id(id: &str) -> (Option<&str>, &str) {
+    id.rsplit_once('/').map_or((None, id), |(calendar, event)| (Some(calendar), event))
+}
+
+fn event_url(id: &str) -> String {
+    let (calendar, event) = split_id(id);
+    format!("{}/{event}", events_url(calendar))
+}
+
+/// Gives an event from another calendar than the primary one the ids it goes by here.
+fn localise(mut event: Value, calendar: Option<&str>) -> Value {
+    if let Some(calendar) = calendar {
+        for key in ["id", "recurringEventId"] {
+            if let Some(id) = event[key].as_str() {
+                event[key] = json!(format!("{calendar}/{id}"));
+            }
+        }
+    }
+    event
 }
 
 /// Calendar call. A Google account that signed in before calendar access was requested
@@ -63,6 +97,7 @@ fn response_word(s: &str) -> &'static str {
 pub fn parse_event(v: &Value) -> Option<EventUpsert> {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map(String::from);
     let id = s("/id")?;
+    let calendar_id = split_id(&id).0.map(String::from);
     let (start_at, end_at, is_all_day) = match (s("/start/dateTime"), s("/start/date")) {
         (Some(st), _) => (to_utc(&st)?, to_utc(&s("/end/dateTime")?)?, false),
         (None, Some(d)) => (d, s("/end/date")?, true),
@@ -100,7 +135,8 @@ pub fn parse_event(v: &Value) -> Option<EventUpsert> {
     let recurring_master = v.get("recurrence").is_some_and(|r| r.is_array());
     Some(EventUpsert {
         remote_id: id,
-        subject: s("/summary").unwrap_or_default(),
+        // Somebody else's calendar can keep what's on to itself.
+        subject: s("/summary").unwrap_or_else(|| if calendar_id.is_some() && v["visibility"] == "private" { "Busy".into() } else { String::new() }),
         start_at,
         end_at,
         is_all_day,
@@ -129,6 +165,7 @@ pub fn parse_event(v: &Value) -> Option<EventUpsert> {
         } else {
             Reminders::At(popup_minutes(&v["reminders"]["overrides"]))
         }),
+        calendar_id,
     })
 }
 
@@ -140,7 +177,21 @@ fn popup_minutes(list: &Value) -> Vec<i64> {
 // ---------- sync ----------
 
 pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Result<()> {
-    let stored = state.db.with(|c| calendar::sync_state(c, account_id))?;
+    sync_calendar(app, state, account_id, None).await?;
+    // Trouble with one of the others leaves the rest.
+    if let Err(e) = refresh_list(app, state, account_id, false).await {
+        log::warn!("the list of google calendars failed for account {account_id}: {e}");
+    }
+    for calendar in state.db.with(|c| others_shown(c, account_id))? {
+        if let Err(e) = sync_calendar(app, state, account_id, Some(&calendar)).await {
+            log::warn!("one of account {account_id}'s other google calendars failed: {}", crate::people::why(&e));
+        }
+    }
+    Ok(())
+}
+
+pub async fn sync_calendar(app: &Core, state: &AppState, account_id: i64, calendar: Option<&str>) -> Result<()> {
+    let stored = state.db.with(|c| calendar::sync_state_of(c, account_id, calendar))?;
     let mut sync = match stored {
         Some(s) if !calendar::window_is_stale(&s.window_start, &s.window_end) => s,
         _ => {
@@ -167,7 +218,7 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
             if let Some(p) = &page_token {
                 q.push(("pageToken", p.clone()));
             }
-            let url = url::Url::parse_with_params(&events_url(), &q).expect("valid url").to_string();
+            let url = url::Url::parse_with_params(&events_url(calendar), &q).expect("valid url").to_string();
             let page = match call(state, account_id, Method::GET, &url, None).await {
                 Ok(p) => p,
                 Err(AppError::Graph { status: 410, .. }) if !restarted => {
@@ -182,7 +233,7 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
             if page["defaultReminders"].is_array() {
                 default_reminders = Some(popup_minutes(&page["defaultReminders"]));
             }
-            let items = page["items"].as_array().cloned().unwrap_or_default();
+            let items: Vec<Value> = page["items"].as_array().into_iter().flatten().map(|e| localise(e.clone(), calendar)).collect();
             if !items.is_empty() {
                 changed = true;
                 state.db.with(|c| {
@@ -217,11 +268,11 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
         }
         state.db.with(|c| {
             if full {
-                changed |= calendar::sweep_unseen(c, account_id, &seen)?;
+                changed |= calendar::sweep_unseen(c, account_id, calendar, &seen)?;
             }
-            calendar::save_sync_state(c, account_id, &sync)?;
+            calendar::save_sync_state_of(c, account_id, calendar, &sync)?;
             match &default_reminders {
-                Some(minutes) => calendar::save_default_reminders(c, account_id, minutes),
+                Some(minutes) => calendar::save_default_reminders(c, account_id, calendar, minutes),
                 None => Ok(()),
             }
         })?;
@@ -232,8 +283,9 @@ pub async fn sync_account(app: &Core, state: &AppState, account_id: i64) -> Resu
     }
 }
 
-/// Every event in `[from, to)`, for days outside the synced window (calendar::fetch_range).
-pub async fn list_range(state: &AppState, account_id: i64, from: &str, to: &str) -> Result<Vec<EventUpsert>> {
+/// Every event of a calendar in `[from, to)`, for days outside the synced window
+/// (calendar::fetch_range) and, with words to look for, searching.
+pub async fn list_range(state: &AppState, account_id: i64, calendar: Option<&str>, from: &str, to: &str, query: Option<&str>) -> Result<Vec<EventUpsert>> {
     let mut events = Vec::new();
     let mut page_token: Option<String> = None;
     loop {
@@ -241,14 +293,138 @@ pub async fn list_range(state: &AppState, account_id: i64, from: &str, to: &str)
         if let Some(p) = &page_token {
             q.push(("pageToken", p));
         }
-        let url = url::Url::parse_with_params(&events_url(), &q).expect("valid url").to_string();
+        if let Some(words) = query {
+            q.push(("q", words));
+        }
+        let url = url::Url::parse_with_params(&events_url(calendar), &q).expect("valid url").to_string();
         let page = call(state, account_id, Method::GET, &url, None).await?;
-        events.extend(page["items"].as_array().into_iter().flatten().filter(|e| e["status"] != "cancelled").filter_map(parse_event));
+        events.extend(page["items"].as_array().into_iter().flatten().filter(|e| e["status"] != "cancelled").filter_map(|e| parse_event(&localise(e.clone(), calendar))));
         match page["nextPageToken"].as_str() {
-            Some(p) => page_token = Some(p.to_string()),
-            None => return Ok(events),
+            // A search with this many answers needs more words, not more pages.
+            Some(p) if query.is_none() || events.len() < 1000 => page_token = Some(p.to_string()),
+            _ => return Ok(events),
         }
     }
+}
+
+// ---------- the other calendars ----------
+
+/// One of a Google account's calendars, for Settings and the event editor.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Calendar {
+    pub account_id: i64,
+    pub id: String,
+    pub name: String,
+    pub color: Option<String>,
+    pub primary: bool,
+    pub shown: bool,
+    /// New events can go in it.
+    pub can_edit: bool,
+}
+
+pub fn calendars(conn: &Connection, account_id: i64) -> Result<Vec<Calendar>> {
+    let mut stmt = conn.prepare_cached("SELECT remote_id, name, color, is_primary, shown, role FROM calendars WHERE account_id = ?1 ORDER BY is_primary DESC, position")?;
+    let rows = stmt.query_map([account_id], |r| {
+        let role: String = r.get(5)?;
+        Ok(Calendar { account_id, id: r.get(0)?, name: r.get(1)?, color: r.get(2)?, primary: r.get(3)?, shown: r.get(4)?, can_edit: role == "owner" || role == "writer" })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The calendars that sync besides the primary one.
+pub fn others_shown(conn: &Connection, account_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare_cached("SELECT remote_id FROM calendars WHERE account_id = ?1 AND shown = 1 AND is_primary = 0 ORDER BY position")?;
+    let rows = stmt.query_map([account_id], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the account lets PeetMail see which calendars it has.
+pub async fn can_list(state: &AppState, account_id: i64) -> Result<bool> {
+    let scopes = state.stored_scopes(account_id).await?.unwrap_or_default();
+    Ok(LIST_ENOUGH.iter().any(|s| crate::auth::has_scope(&scopes, s)))
+}
+
+/// The list rarely changes: not asked for with every sync.
+const LIST_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+static LISTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+
+/// Brings the list of calendars up to date, if it's been a while (or `now`) and it may be seen.
+pub async fn refresh_list(app: &Core, state: &AppState, account_id: i64, now: bool) -> Result<()> {
+    let recent = || LISTED.lock().expect("calendar list mutex").get(&account_id).is_some_and(|at| at.elapsed() < LIST_EVERY);
+    if (!now && recent()) || !can_list(state, account_id).await? {
+        return Ok(());
+    }
+    let mut items = Vec::new();
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut url = format!("{}/users/me/calendarList?maxResults=250", *BASE);
+        if let Some(p) = &page_token {
+            url.push_str("&pageToken=");
+            url.extend(url::form_urlencoded::byte_serialize(p.as_bytes()));
+        }
+        // Google's own words when it's refused (see `free_busy`).
+        let page = crate::gmail::call(state, account_id, Method::GET, &url, None).await?;
+        items.extend(page["items"].as_array().into_iter().flatten().cloned());
+        match page["nextPageToken"].as_str() {
+            Some(p) => page_token = Some(p.to_string()),
+            None => break,
+        }
+    }
+    let changed = state.db.with(|c| {
+        let tx = c.transaction()?;
+        let before = calendars(&tx, account_id)?;
+        store_list(&tx, account_id, &items)?;
+        let changed = calendars(&tx, account_id)? != before;
+        tx.commit()?;
+        Ok(changed)
+    })?;
+    LISTED.lock().expect("calendar list mutex").insert(account_id, std::time::Instant::now());
+    if changed {
+        let _ = app.emit(calendar::EVENT_CALENDAR_CHANGED, json!({ "accountId": account_id }));
+    }
+    Ok(())
+}
+
+/// Keeps the list. One that's new is on here if it's on in Google Calendar; after that it's yours
+/// to say. One that's gone takes its events along.
+fn store_list(conn: &Connection, account_id: i64, items: &[Value]) -> Result<()> {
+    let mut there = HashSet::new();
+    for (i, item) in items.iter().enumerate() {
+        let (Some(id), Some(role)) = (item["id"].as_str(), item["accessRole"].as_str()) else { continue };
+        if item["deleted"] == true {
+            continue;
+        }
+        there.insert(id.to_string());
+        let primary = item["primary"] == true;
+        let name = item["summaryOverride"].as_str().or(item["summary"].as_str()).unwrap_or(id);
+        let color = item["backgroundColor"].as_str().filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        conn.execute(
+            "INSERT INTO calendars (account_id, remote_id, name, color, role, is_primary, shown, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (account_id, remote_id) DO UPDATE SET name = excluded.name, color = excluded.color, role = excluded.role,
+               is_primary = excluded.is_primary, position = excluded.position",
+            params![account_id, id, name, color, role, primary, primary || item["selected"] == true, i as i64],
+        )?;
+    }
+    for gone in calendars(conn, account_id)?.iter().filter(|c| !there.contains(&c.id)) {
+        forget_events(conn, account_id, &gone.id)?;
+        conn.execute("DELETE FROM calendars WHERE account_id = ?1 AND remote_id = ?2", params![account_id, gone.id])?;
+    }
+    Ok(())
+}
+
+/// The events of a calendar that no longer syncs. Ones still being created stay until they are.
+fn forget_events(conn: &Connection, account_id: i64, calendar: &str) -> Result<()> {
+    conn.execute("DELETE FROM events WHERE account_id = ?1 AND calendar_id = ?2 AND remote_id NOT LIKE 'local:%'", params![account_id, calendar])?;
+    conn.execute("UPDATE calendars SET delta_link = NULL, window_start = NULL, window_end = NULL WHERE account_id = ?1 AND remote_id = ?2", params![account_id, calendar])?;
+    Ok(())
+}
+
+/// Turns a calendar on or off. The primary one keeps syncing: invitations need it.
+pub fn set_shown(conn: &Connection, account_id: i64, calendar: &str, shown: bool) -> Result<()> {
+    conn.execute("UPDATE calendars SET shown = ?3 WHERE account_id = ?1 AND remote_id = ?2", params![account_id, calendar, shown])?;
+    // Turned on, it starts afresh: a sync that was under way may have left some of it.
+    forget_events(conn, account_id, calendar)
 }
 
 // ---------- writes (outbox) ----------
@@ -273,7 +449,7 @@ fn create_body(e: &NewEvent) -> Value {
 
 /// One event, as Google has it now.
 pub async fn get_event(state: &AppState, account_id: i64, id: &str) -> Result<Value> {
-    call(state, account_id, Method::GET, &format!("{}/{id}", events_url()), None).await
+    Ok(localise(call(state, account_id, Method::GET, &event_url(id), None).await?, split_id(id).0))
 }
 
 fn google_status(r: Rsvp) -> &'static str {
@@ -287,10 +463,14 @@ fn google_status(r: Rsvp) -> &'static str {
 pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>, op: &Op) -> Result<Value> {
     match op {
         // conferenceDataVersion=1: without it Google ignores a Meet request.
-        Op::CreateEvent(e) => call(state, account_id, Method::POST, &format!("{}?conferenceDataVersion=1", events_url()), Some(&create_body(e))).await,
+        Op::CreateEvent(e) => {
+            let calendar = e.calendar.as_deref();
+            let made = call(state, account_id, Method::POST, &format!("{}?conferenceDataVersion=1", events_url(calendar)), Some(&create_body(e))).await?;
+            Ok(localise(made, calendar))
+        }
         Op::Respond { response } => {
             let id = remote_id.ok_or_else(|| AppError::Other("RSVP has no event".into()))?;
-            let url = format!("{}/{id}", events_url());
+            let url = event_url(id);
             let event = call(state, account_id, Method::GET, &url, None).await?;
             let mut attendees = event["attendees"].as_array().cloned().unwrap_or_default();
             let Some(me) = attendees.iter_mut().find(|a| a["self"].as_bool() == Some(true)) else {
@@ -303,12 +483,12 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
         Op::UpdateEvent { changes } => {
             let id = remote_id.ok_or_else(|| AppError::Other("edit has no event".into()))?;
             // Guests hear about it (Google sends nothing for events without any).
-            let url = format!("{}/{id}?sendUpdates=all&conferenceDataVersion=1", events_url());
+            let url = format!("{}?sendUpdates=all&conferenceDataVersion=1", event_url(id));
             call(state, account_id, Method::PATCH, &url, Some(&crate::event_edit::google_body(changes))).await
         }
         Op::DeleteEvent { cancel, .. } => {
             let id = remote_id.ok_or_else(|| AppError::Other("delete has no event".into()))?;
-            let url = format!("{}/{id}?sendUpdates={}", events_url(), if *cancel { "all" } else { "none" });
+            let url = format!("{}?sendUpdates={}", event_url(id), if *cancel { "all" } else { "none" });
             call(state, account_id, Method::DELETE, &url, None).await
         }
         _ => Err(AppError::Graph { status: 400, message: "not a calendar operation".into() }),
@@ -318,8 +498,7 @@ pub async fn execute(state: &AppState, account_id: i64, remote_id: Option<&str>,
 // ---------- full details ----------
 
 pub async fn event_detail(state: &AppState, account_id: i64, remote_id: &str) -> Result<calendar::EventDetail> {
-    let url = |id: &str| format!("{}/{id}", events_url());
-    let v = call(state, account_id, Method::GET, &url(remote_id), None).await?;
+    let v = get_event(state, account_id, remote_id).await?;
     let master_id = v["recurringEventId"].as_str().map(String::from);
     let lines = |ev: &Value| ev["recurrence"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect::<Vec<_>>());
     let start_date = |ev: &Value| {
@@ -331,7 +510,7 @@ pub async fn event_detail(state: &AppState, account_id: i64, remote_id: &str) ->
     };
     let recurrence = match (&master_id, lines(&v)) {
         (_, Some(l)) => crate::recurrence::from_rrule(&l, &start_date(&v)),
-        (Some(m), None) => match call(state, account_id, Method::GET, &url(m), None).await {
+        (Some(m), None) => match get_event(state, account_id, m).await {
             Ok(master) => lines(&master).and_then(|l| crate::recurrence::from_rrule(&l, &start_date(&master))),
             Err(e) => {
                 log::info!("series master {m}: {e}");
@@ -500,7 +679,7 @@ pub async fn invite_for_message(state: &AppState, message_id: i64, account_id: i
         }
     };
     let Some(ics) = ics else { return Ok(None) };
-    let url = url::Url::parse_with_params(&events_url(), &[("iCalUID", ics.uid.as_str())]).expect("valid url").to_string();
+    let url = url::Url::parse_with_params(&events_url(None), &[("iCalUID", ics.uid.as_str())]).expect("valid url").to_string();
     let found = call(state, account_id, Method::GET, &url, None).await?;
     let Some(item) = found["items"].as_array().and_then(|items| pick_invite_item(items, ics.recurrence_id.as_deref())) else { return Ok(None) };
     let Some(parsed) = parse_event(item) else { return Ok(None) };
@@ -532,6 +711,98 @@ pub async fn invite_for_message(state: &AppState, message_id: i64, account_id: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_goes_to_the_calendar_its_id_names() {
+        assert!(event_url("abc_1").ends_with("/calendars/primary/events/abc_1"));
+        assert!(event_url("en.au#holiday@group.v.calendar.google.com/abc").ends_with("/calendars/en.au%23holiday%40group.v.calendar.google.com/events/abc"));
+        let e = json!({ "id": "abc_1", "recurringEventId": "abc" });
+        assert_eq!(localise(e.clone(), None), e);
+        assert_eq!(localise(e, Some("fam@g")), json!({ "id": "fam@g/abc_1", "recurringEventId": "fam@g/abc" }));
+        let day = json!({ "date": "2027-01-26" });
+        let parsed = parse_event(&json!({ "id": "sam@x/e", "start": day, "end": day, "visibility": "private" })).unwrap();
+        assert_eq!((parsed.calendar_id.as_deref(), parsed.subject.as_str()), (Some("sam@x"), "Busy"));
+    }
+
+    fn with_list(items: &[Value], test: impl FnOnce(&mut Connection, i64)) {
+        let db = crate::db::Db::open_in_memory().unwrap();
+        db.with(|c| {
+            let a = crate::db::upsert_account(c, "google", "me@gmail.com", None, b"t")?.id;
+            store_list(c, a, items)?;
+            test(c, a);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn list() -> Vec<Value> {
+        vec![
+            json!({ "id": "me@gmail.com", "summary": "me@gmail.com", "accessRole": "owner", "primary": true, "backgroundColor": "#9fe1e7" }),
+            json!({ "id": "fam@g", "summary": "Family", "summaryOverride": "Us", "accessRole": "writer", "selected": true, "backgroundColor": "#16a765" }),
+            json!({ "id": "hol@g", "summary": "Holidays", "accessRole": "reader", "selected": true, "backgroundColor": "red; x" }),
+            json!({ "id": "old@g", "summary": "Old", "accessRole": "owner" }),
+        ]
+    }
+
+    #[test]
+    fn calendars_start_as_they_are_in_google_then_its_yours_to_say() {
+        with_list(&list(), |c, a| {
+            let seen: Vec<_> = calendars(c, a).unwrap().into_iter().map(|k| (k.name, k.shown, k.can_edit, k.color)).collect();
+            assert_eq!(seen, [
+                ("me@gmail.com".to_string(), true, true, Some("#9fe1e7".to_string())),
+                ("Us".into(), true, true, Some("#16a765".into())),
+                ("Holidays".into(), true, false, None),
+                ("Old".into(), false, true, None),
+            ]);
+            assert_eq!(others_shown(c, a).unwrap(), ["fam@g", "hol@g"]);
+            set_shown(c, a, "fam@g", false).unwrap();
+            set_shown(c, a, "old@g", true).unwrap();
+            store_list(c, a, &list()).unwrap();
+            assert_eq!(others_shown(c, a).unwrap(), ["hol@g", "old@g"]);
+        });
+    }
+
+    #[test]
+    fn a_calendar_turned_off_or_gone_takes_its_events_along_and_no_others() {
+        with_list(&list(), |c, a| {
+            let day = json!({ "date": "2027-01-26" });
+            // One event that's in three calendars.
+            let put = |c: &Connection| {
+                for calendar in [None, Some("fam@g"), Some("hol@g")] {
+                    calendar::upsert_event(c, a, &parse_event(&localise(json!({ "id": "e", "summary": "Picnic", "start": day, "end": { "date": "2027-01-27" } }), calendar)).unwrap()).unwrap();
+                }
+            };
+            let shown = |c: &Connection| -> Vec<(String, bool, bool)> { calendar::list_events(c, "2027-01-26T00:00:00Z", "2027-01-27T00:00:00Z", "2027-01-26", "2027-01-27").unwrap().into_iter().map(|e| (e.calendar_name.unwrap_or_default(), e.yours, e.can_edit)).collect() };
+            put(c);
+            let mut all = shown(c);
+            all.sort();
+            assert_eq!(all, [("Holidays".to_string(), false, false), ("Us".into(), false, true), ("me@gmail.com".into(), true, true)]);
+            set_shown(c, a, "hol@g", false).unwrap();
+            assert_eq!(shown(c).len(), 2);
+            store_list(c, a, &list()[..1]).unwrap();
+            assert_eq!(shown(c), [("me@gmail.com".to_string(), true, true)]);
+            // A full sync of one calendar leaves the others alone.
+            store_list(c, a, &list()).unwrap();
+            put(c);
+            calendar::sweep_unseen(c, a, Some("fam@g"), &HashSet::new()).unwrap();
+            assert_eq!(shown(c).len(), 2);
+            calendar::sweep_unseen(c, a, None, &HashSet::new()).unwrap();
+            assert_eq!(shown(c), [("Holidays".to_string(), false, false)]);
+        });
+    }
+
+    #[test]
+    fn a_new_event_in_another_calendar_is_there_under_its_id_once_made() {
+        with_list(&list(), |c, a| {
+            let new = NewEvent { subject: "Picnic".into(), start: "2027-01-26".into(), end: "2027-01-27".into(), all_day: true, location: None, time_zone: "UTC".into(), calendar: Some("fam@g".into()), details: Default::default() };
+            let placeholder = calendar::create(c, a, &new, ("me@gmail.com", None)).unwrap();
+            assert_eq!(placeholder.calendar_name.as_deref(), Some("Us"));
+            let made = localise(json!({ "kind": "calendar#event", "id": "e9", "summary": "Picnic", "start": { "date": "2027-01-26" }, "end": { "date": "2027-01-27" } }), Some("fam@g"));
+            calendar::finish_create(c, a, &placeholder.remote_id, &made).unwrap();
+            let e = calendar::event_by_remote(c, a, "fam@g/e9").unwrap().unwrap();
+            assert_eq!((e.calendar_id.as_deref(), e.can_edit, e.yours), (Some("fam@g"), true, false));
+        });
+    }
 
     #[test]
     fn reads_the_reminders_google_leaves_to_us() {
@@ -615,7 +886,7 @@ mod tests {
 
     #[test]
     fn create_bodies() {
-        let e = NewEvent { subject: "Lunch".into(), start: "2026-10-30T02:00:00Z".into(), end: "2026-10-30T02:30:00Z".into(), all_day: false, location: None, time_zone: "UTC".into(), details: Default::default() };
+        let e = NewEvent { subject: "Lunch".into(), start: "2026-10-30T02:00:00Z".into(), end: "2026-10-30T02:30:00Z".into(), all_day: false, location: None, time_zone: "UTC".into(), calendar: None, details: Default::default() };
         assert_eq!(create_body(&e)["start"], json!({ "dateTime": "2026-10-30T02:00:00Z", "timeZone": "UTC" }));
         let d = NewEvent { start: "2026-11-06".into(), end: "2026-11-07".into(), all_day: true, location: Some("Home".into()), ..e };
         let b = create_body(&d);
