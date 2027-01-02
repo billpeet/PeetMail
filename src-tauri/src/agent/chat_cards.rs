@@ -22,9 +22,10 @@ type Opened<T> = std::result::Result<T, Failure>;
 /// A message is waiting to go that wasn't typed in the chat window: `{accountId, pending}`.
 const EVENT_QUEUED: &str = "chat-queued";
 
-/// Messages of the chat on a card: enough to see what it's about, and for a chat to mark as read,
-/// more when more is new.
-const RECENT: usize = 8;
+/// Messages of the chat on a card: enough to see what it's about, with the newest in view without
+/// scrolling. A chat to mark as read has more, and more still when more is new.
+const RECENT: usize = 4;
+const READING: usize = 8;
 const UNREAD: usize = 40;
 /// People that are named. The card says how many there are.
 const PEOPLE: usize = 50;
@@ -282,7 +283,7 @@ pub fn card(state: &AppState, id: &str, asked_at: &str, ask: &Ask) -> Result<Opt
         let from = if chat.preview_mine { "You".into() } else { chat.preview_from.clone().unwrap_or_else(|| chat.title.clone()) };
         recent.push(Line { from, mine: chat.preview_mine, at: chat.last_at.clone(), text: chat.preview.clone(), event: chat.preview_event, unread: chat.unread && !chat.preview_mine });
     }
-    let wanted = if reading { recent.iter().position(|l| l.unread).map_or(0, |first| recent.len() - first).clamp(RECENT, UNREAD) } else { RECENT };
+    let wanted = if reading { recent.iter().position(|l| l.unread).map_or(0, |first| recent.len() - first).clamp(READING, UNREAD) } else { RECENT };
     let earlier = recent.len().saturating_sub(wanted);
     let more_unread = reading && recent[..earlier].iter().any(|l| l.unread);
     recent.drain(..earlier);
