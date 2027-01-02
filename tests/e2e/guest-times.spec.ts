@@ -33,6 +33,8 @@ async function setTime(page: Page, d: Date, start: string, end: string) {
 async function conversation(page: Page, fake: Fake) {
   const { ids } = await fake.control("deliver", { subject: "RE: Roof repairs", from: ["Priya Nair", PRIYA], to: [["Boris Dragon", "boris@peetmail.test"], ["Sam Carter", SAM]], cc: [["Ana Ruiz", ANA]] });
   await syncNow(page, fake);
+  // The sync is over a moment before the list has it, above what was at the top.
+  await expect(row(page, `conv-${ids[0]}`)).toBeVisible();
   return `conv-${ids[0]}`;
 }
 
