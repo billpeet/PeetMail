@@ -87,6 +87,11 @@ test.describe("with a telemetry collector", () => {
     expect((await agentCli(app, "thread", answer.conversations[0].message)).answer.messages[0].from.address).toContain("hannah");
     expect((await agentCli(app, "thread", "canary body 9c1e")).answer.error.code).toBe("not_found");
 
+    // And sorts.
+    await invoke(page, "let_agents_change", { on: true });
+    const did = await agentCli(app, "flag", answer.conversations[0].newest);
+    expect((await agentCli(app, "undo", did.answer.step)).answer.undone).toBe(1);
+
     // Archive.
     await page.keyboard.press("e");
     await waitForSyncIdle(page);

@@ -1,0 +1,196 @@
+//! Sorting mail for an agent: archiving, snoozing, moving, marking. Each command is one step
+//! (steps.rs), and all of it happens or none.
+
+use std::collections::HashSet;
+
+use peetmail_cli::{ids, Code, Failure, Folders};
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+use super::access::{Access, Message, Place};
+use super::steps::{self, Part};
+use super::Answered;
+use crate::actions::{self, Action, UndoEntry};
+use crate::context::Core;
+use crate::db::{self, Mailbox};
+use crate::ops::triage;
+use crate::state::AppState;
+
+/// Conversations in one command.
+const MOST: usize = 200;
+
+type Opened<T> = Result<T, Failure>;
+
+/// What to do with each conversation.
+pub enum Change {
+    Apply(Action),
+    /// Out of Done, Trash, Junk, Snoozed or a folder.
+    ToInbox,
+    Snooze(chrono::DateTime<chrono::Utc>),
+    Move(Place),
+    Label(Place, bool),
+}
+
+/// Runs `f` in a transaction that only counts if it goes well, and if agents may still do this.
+fn in_one<T>(state: &AppState, access: &Access, f: impl FnOnce(&Connection) -> Opened<T>) -> Opened<T> {
+    state.db.with(|c| {
+        let tx = c.transaction()?;
+        let got = access.still(&tx).and_then(|()| f(&tx));
+        if got.is_ok() {
+            tx.commit()?;
+        }
+        Ok(got)
+    })?
+}
+
+/// A conversation, as the message that was named shows it.
+struct Target {
+    message: Message,
+    /// Trash or Junk, when it's there.
+    from: Option<Mailbox>,
+}
+
+/// The conversations these messages are in, each once. They have to be as the agent saw them: its
+/// newest message is named, or nobody has read what came since.
+fn targets(tx: &Connection, access: &Access, messages: &[ids::Message]) -> Opened<Vec<Target>> {
+    if messages.len() > MOST {
+        return Err(Failure::new(Code::Usage, format!("That's too many at once. Do up to {MOST} at a time.")));
+    }
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for id in messages {
+        let message = access.message(tx, id)?;
+        let from = super::mail::hidden_mailbox(message.folder.as_deref());
+        if db::newest_message(tx, message.account, &message.conversation, from)? != Some(message.id) {
+            return Err(Failure::new(
+                Code::Changed,
+                format!("msg:{0} isn't the newest message of its conversation, or something has come since. Nothing was changed. Read it again (`thread msg:{0}`) and name its `newest`.", message.id),
+            ));
+        }
+        if seen.insert((message.account, message.conversation.clone())) {
+            out.push(Target { message, from });
+        }
+    }
+    Ok(out)
+}
+
+/// Does it to all of them, or to none.
+pub fn change(core: &Core, access: &Access, messages: &[ids::Message], with: impl FnOnce(&Connection) -> Opened<Change>) -> Answered {
+    let (made, accounts, unchanged, n) = in_one(core.state(), access, |tx| {
+        let change = with(tx)?;
+        let targets = targets(tx, access, messages)?;
+        if let Change::Move(place) | Change::Label(place, _) = &change
+            && targets.iter().any(|t| t.message.account != place.account())
+        {
+            return Err(Failure::new(Code::Usage, "A conversation can only go to a folder or label of its own account. Nothing was changed."));
+        }
+        let (mut parts, mut unchanged, mut name) = (Vec::new(), Vec::new(), String::new());
+        for t in targets {
+            let (did, to) = one(tx, &t, &change)?;
+            name = to;
+            if did.is_empty() {
+                unchanged.push(format!("msg:{}", t.message.id));
+            }
+            parts.extend(did.into_iter().map(|undo| (t.message.account, t.message.conversation.clone(), undo)));
+        }
+        let conversations: HashSet<(i64, &str)> = parts.iter().map(|(a, c, _)| (*a, c.as_str())).collect();
+        let n = conversations.len();
+        let mut entries: Vec<UndoEntry> = parts.iter().map(|p| p.2.clone()).collect();
+        actions::note_after(tx, &mut entries)?;
+        let label = match &change {
+            _ if n == 0 => return Ok((None, vec![], unchanged, 0)),
+            Change::Label(_, on) => triage::labelled(&name, n, *on, false),
+            Change::Move(_) => triage::moved(&name, n),
+            Change::ToInbox => triage::moved("Inbox", n),
+            Change::Apply(_) | Change::Snooze(_) => triage::applied(&entries).unwrap_or_default(),
+        };
+        let accounts: Vec<i64> = parts.iter().map(|p| p.0).collect();
+        let parts: Vec<(i64, Part)> = parts.into_iter().zip(entries).map(|((a, conversation, _), undo)| (a, Part::Mail { conversation, undo })).collect();
+        Ok((Some(steps::record(tx, &label, &parts)?), accounts, unchanged, n))
+    })?;
+    if let Some(made) = &made {
+        triage::changed(core, accounts);
+        steps::tell(core, Some(made));
+    }
+    let mut out = json!({ "step": made.as_ref().map(|m| format!("step:{}", m.id)), "did": made.map(|m| m.label), "changed": n });
+    if !unchanged.is_empty() {
+        out["unchanged"] = unchanged.into();
+    }
+    Ok(out)
+}
+
+/// Does it to one: what undoes it, and where it went.
+fn one(tx: &Connection, t: &Target, change: &Change) -> crate::error::Result<(Vec<UndoEntry>, String)> {
+    let (account, conversation) = (t.message.account, t.message.conversation.as_str());
+    let some = |e: UndoEntry| (if e.is_empty() { vec![] } else { vec![e] }, String::new());
+    Ok(match change {
+        Change::Apply(action) => some(actions::apply_in(tx, account, conversation, *action, None)?),
+        Change::ToInbox => {
+            let action = if matches!(t.from, Some(Mailbox::Junk)) { Action::NotSpam } else { Action::MoveToInbox };
+            let entry = actions::apply_in(tx, account, conversation, action, None)?;
+            // It's in a folder, or snoozed.
+            match db::folder_by_role(tx, account, "inbox")? {
+                Some(inbox) if entry.is_empty() => (actions::move_in(tx, account, conversation, inbox.id, t.from)?.1.into_iter().collect(), String::new()),
+                _ => some(entry),
+            }
+        }
+        Change::Snooze(until) => some(actions::snooze_in(tx, account, conversation, *until, None)?),
+        Change::Move(Place::Folder { id, .. }) => {
+            let (name, entry) = actions::move_in(tx, account, conversation, *id, t.from)?;
+            (entry.into_iter().collect(), name)
+        }
+        Change::Move(Place::Label { id, .. }) => swap(crate::labels::label_in(tx, account, conversation, *id, true, true, t.from)?),
+        Change::Label(place, on) => swap(crate::labels::label_in(tx, account, conversation, place.id(), *on, false, t.from)?),
+    })
+}
+
+fn swap<A, B>((a, b): (A, B)) -> (B, A) {
+    (b, a)
+}
+
+/// Where mail can be moved, and Gmail's labels.
+pub fn folders(state: &AppState, access: &Access, r: &Folders) -> Answered {
+    let accounts = access.mail(r.account.as_ref())?;
+    let all = state.db.with(|c| Ok([db::mail_folders(c)?, crate::labels::list(c, false)?].concat()))?;
+    let mut found: Vec<Value> = all
+        .into_iter()
+        .filter(|f| accounts.contains(&f.account_id))
+        .map(|f| {
+            let name = match f.role.as_deref() {
+                Some("archive") => "Done".into(),
+                Some("inbox") => "Inbox".into(),
+                _ if f.parent_path.is_empty() => f.name,
+                _ => format!("{} / {}", f.parent_path, f.name),
+            };
+            json!({ "id": format!("{}:{}", if f.label { "label" } else { "folder" }, f.id), "account": format!("mail:{}", f.account_id), "name": name })
+        })
+        .collect();
+    // There's no paging: nobody has that many, and the account can be given.
+    let more = super::fit(&mut found);
+    Ok(json!({ "folders": found, "more": more }))
+}
+
+pub fn undo(core: &Core, access: &Access, step: &ids::Step) -> Answered {
+    let (undone, accounts, kept) = in_one(core.state(), access, |tx| {
+        let id = access.step(tx, step)?;
+        let accounts = steps::accounts_of(tx, id)?;
+        let undone = steps::undo_in(tx, id)?.ok_or_else(|| super::access::not_found("step"))?;
+        let mut kept = Vec::new();
+        for (account, conversation) in &undone.kept_ones {
+            kept.extend(db::newest_message(tx, *account, conversation, None)?.map(|id| format!("msg:{id}")));
+        }
+        Ok((undone, accounts, kept))
+    })?;
+    if undone.undone > 0 {
+        triage::changed(core, accounts);
+        steps::tell(core, None);
+    }
+    let mut out = json!({ "undid": undone.label, "undone": undone.undone });
+    if undone.already {
+        out["note"] = "It was undone before.".into();
+    }
+    if undone.kept > 0 {
+        out["leftAlone"] = kept.into();
+        out["note"] = format!("{} changed since, so that wasn't undone.", if undone.kept == 1 { "1 conversation has".into() } else { format!("{} conversations have", undone.kept) }).into();
+    }
+    Ok(out)
+}

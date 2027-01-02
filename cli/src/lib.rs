@@ -14,7 +14,7 @@ pub mod windows;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use ids::{Chat, ChatAccount, ChatMessage, Draft, Mail, Message};
+use ids::{Chat, ChatAccount, ChatMessage, Draft, Folder, Mail, Message, Step};
 
 /// Goes up when an older `peetmail-cli` or PeetMail would misunderstand the other.
 pub const PROTOCOL: u32 = 1;
@@ -45,6 +45,39 @@ pub enum Request {
     Drafts(Drafts),
     /// Find somebody's address among the people in your mail and contacts.
     People(People),
+    /// The folders mail can be moved to, and Gmail's labels.
+    Folders(Folders),
+    /// Archive conversations: out of the inbox, into Done.
+    ///
+    /// Each is named by its newest message, as `search` (`newest`) and `thread` gave it. If
+    /// something has come since, nothing is changed and the answer is `changed`: read it, then
+    /// decide again. All of them are one step, which `undo` takes back. That goes for every command
+    /// that changes mail.
+    Archive(Messages),
+    /// Put conversations back in the inbox, from Done, Trash, Junk, Snoozed or a folder.
+    Inbox(Messages),
+    /// Mark conversations as read.
+    Read(Messages),
+    /// Mark conversations as unread (their newest message).
+    Unread(Messages),
+    /// Flag conversations.
+    Flag(Messages),
+    /// Take the flag off conversations.
+    Unflag(Messages),
+    /// Snooze conversations: away until a time, then back in the inbox.
+    Snooze(Snooze),
+    /// Move conversations to a folder. With a Gmail label they get it and leave the inbox.
+    Move(Move),
+    /// Put a Gmail label on conversations, and leave them where they are.
+    Label(Label),
+    /// Take a Gmail label off conversations.
+    Unlabel(Label),
+    /// Move conversations to Trash.
+    Trash(Messages),
+    /// Take back a step: something a command here changed.
+    ///
+    /// What was changed again since, by anybody, is left alone (`leftAlone`).
+    Undo(Undo),
     /// List chats (Teams, WhatsApp, Signal), latest first.
     ///
     /// Chats are read from this PC only. For each account, `live` says whether new messages
@@ -63,7 +96,7 @@ pub enum Request {
 
 impl Request {
     /// Every operation, as it's called on the command line.
-    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "chats", "chat", "chat-search"];
+    pub const NAMES: &[&str] = &["accounts", "search", "thread", "drafts", "people", "folders", "archive", "inbox", "read", "unread", "flag", "unflag", "snooze", "move", "label", "unlabel", "trash", "undo", "chats", "chat", "chat-search"];
 
     /// For the log and telemetry, which get nothing else of a request.
     pub fn name(&self) -> &'static str {
@@ -73,6 +106,19 @@ impl Request {
             Self::Thread(_) => "thread",
             Self::Drafts(_) => "drafts",
             Self::People(_) => "people",
+            Self::Folders(_) => "folders",
+            Self::Archive(_) => "archive",
+            Self::Inbox(_) => "inbox",
+            Self::Read(_) => "read",
+            Self::Unread(_) => "unread",
+            Self::Flag(_) => "flag",
+            Self::Unflag(_) => "unflag",
+            Self::Snooze(_) => "snooze",
+            Self::Move(_) => "move",
+            Self::Label(_) => "label",
+            Self::Unlabel(_) => "unlabel",
+            Self::Trash(_) => "trash",
+            Self::Undo(_) => "undo",
             Self::Chats(_) => "chats",
             Self::Chat(_) => "chat",
             Self::ChatSearch(_) => "chat-search",
@@ -255,6 +301,68 @@ pub struct ChatSearch {
     pub cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(default, rename_all = "camelCase")]
+pub struct Folders {
+    /// One account, as `accounts` names it (mail:1).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub account: Option<Mail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Messages {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Snooze {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// When they come back: 2026-10-05T09:00, on this PC's clock.
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub until: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Move {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// A folder or label of the same account, as `folders` names it (folder:4, label:2).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub to: Folder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Label {
+    /// Their newest messages (msg:12 msg:15), up to 200.
+    #[cfg_attr(feature = "cli", arg(required = true, num_args = 1..))]
+    pub messages: Vec<Message>,
+    /// A label of the same account, as `folders` names it (label:2).
+    #[cfg_attr(feature = "cli", arg(long))]
+    pub label: Folder,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
+#[serde(rename_all = "camelCase")]
+pub struct Undo {
+    /// The `step` of the answer that made it (step:7).
+    pub step: Step,
+}
+
 /// A line from `peetmail-cli`. The request is read after the protocol's number, as a newer
 /// one may have operations this PeetMail has never heard of.
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,6 +406,10 @@ pub enum Code {
     Version,
     /// Not a request PeetMail understands.
     Usage,
+    /// Agents may read, and not change anything.
+    ReadOnly,
+    /// A conversation isn't as the agent saw it. Nothing was done.
+    Changed,
     /// What agents may use changed while PeetMail was looking. Ask again.
     TryAgain,
     Failed,
@@ -360,7 +472,7 @@ mod tests {
         let line = |o| serde_json::to_string(&Answer { protocol: 1, outcome: o }).unwrap();
         assert_eq!(line(Outcome::Answer(serde_json::json!({ "a": 1 }))), r#"{"protocol":1,"answer":{"a":1}}"#);
         assert_eq!(line(Outcome::Error(Failure::new(Code::NotFound, "No"))), r#"{"protocol":1,"error":{"code":"not_found","message":"No"}}"#);
-        let newer: Answer = serde_json::from_str(r#"{"protocol":1,"error":{"code":"changed","message":"m"}}"#).unwrap();
+        let newer: Answer = serde_json::from_str(r#"{"protocol":1,"error":{"code":"from_later","message":"m"}}"#).unwrap();
         assert!(matches!(newer.outcome, Outcome::Error(Failure { code: Code::Unknown, .. })));
     }
 }

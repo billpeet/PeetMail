@@ -804,6 +804,12 @@ pub fn run() {
             #[cfg(desktop)]
             agent::settings::tick_agents,
             #[cfg(desktop)]
+            agent::settings::let_agents_change,
+            #[cfg(desktop)]
+            agent::settings::agent_steps,
+            #[cfg(desktop)]
+            agent::settings::undo_agent_step,
+            #[cfg(desktop)]
             chat::chat_linkable,
             #[cfg(desktop)]
             chat::bridge::chat_bridge,

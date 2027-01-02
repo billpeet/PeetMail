@@ -70,6 +70,52 @@ test("somebody else's peetmail-cli is left alone, and Settings says so", async (
   expect(await readFile(copy, "utf8")).toBe("theirs");
 });
 
+test("an agent sorts mail once that's on too, and what it did is undone from the toast and from Settings", async ({ inbox: page, app, fake }, testInfo) => {
+  await letAgentsIn(page, "mail:1");
+  const ask = async (...args: string[]) => (await agentCli(app, ...args)).answer;
+  const { conversations } = await ask("search", "", "--in", "inbox", "--limit", "3");
+  const [first, second, third] = conversations as { newest: string; subject: string }[];
+  const inInbox = async (newest: string) => ((await ask("search", "", "--in", "inbox", "--limit", "5")).conversations as { newest: string }[]).some((c) => c.newest === newest);
+  // Reading is all that was turned on.
+  expect((await ask("archive", first.newest)).error.code).toBe("read_only");
+  await openSettings(page, "agents");
+  await page.getByTestId("agents-changes").check();
+  await expect(page.getByTestId("agents-changes")).toBeEnabled();
+  await page.keyboard.press("Escape");
+
+  await ask("flag", third.newest);
+  await expect(page.getByTestId("toast")).toContainText("Agent: flagged");
+  const did = await ask("archive", first.newest, second.newest);
+  expect(did).toMatchObject({ did: "Archived 2 conversations", changed: 2 });
+  await expect(page.getByTestId("toast")).toContainText("Agent: archived 2 conversations");
+  expect(await inInbox(first.newest)).toBe(false);
+
+  // `z` is for what you did, and that's nothing.
+  await page.keyboard.press("z");
+  await expect(page.getByTestId("toast")).toContainText("Nothing to undo");
+  expect(await inInbox(first.newest)).toBe(false);
+
+  await openSettings(page, "agents");
+  const steps = page.getByTestId("agents-steps");
+  await expect(steps).toContainText("Archived 2 conversations");
+  await expect(steps).toContainText(first.subject);
+  await snap(page, testInfo, "settings-agents-steps");
+  await steps.getByTestId("agents-step-undo").first().click();
+  await expect(steps.getByTestId("agents-step-undone")).toHaveCount(1);
+  expect([await inInbox(first.newest), await inInbox(second.newest)]).toEqual([true, true]);
+  expect((await ask("undo", did.step)).note).toContain("undone before");
+  await page.keyboard.press("Escape");
+
+  // From the toast, and then the server has it as it was.
+  await ask("trash", second.newest);
+  await page.getByTestId("toast-undo-step").click();
+  await expect(page.getByTestId("toast")).toContainText("Undid: deleted");
+  expect(await inInbox(second.newest)).toBe(true);
+  await waitForSyncIdle(page);
+  await waitForQuiet(fake);
+  expect(await inInbox(second.newest)).toBe(true);
+});
+
 test.describe("with a second account", () => {
   // Which isn't ticked.
   test.use({ secondAccount: true });

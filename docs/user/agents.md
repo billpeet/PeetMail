@@ -1,6 +1,6 @@
 # Agents
 
-Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". It's off until you turn it on. Agents can only read. They can't change, write or send anything.
+Coding agents such as Claude Code and Codex can read your mail and chats through PeetMail: "find the quote Sam sent last week", "what did we agree in the launch chat?". If you let them, they can sort your mail too: "archive the newsletters". It's off until you turn it on. Agents can't send anything.
 
 This works on Windows and Linux, for agents that run on the same computer as PeetMail.
 
@@ -8,7 +8,8 @@ This works on Windows and Linux, for agents that run on the same computer as Pee
 
 1. Go to **Settings → Agents** and turn on **Let agents use PeetMail**.
 2. Tick the accounts agents may read. None is ticked at first, and neither is one you add later. An account's mail and its Teams chats are ticked separately.
-3. Tell your agent about it. **Copy** gives you a line to paste.
+3. To have them sort your mail as well, turn on **Let them sort your mail**. Without it they can only read.
+4. Tell your agent about it. **Copy** gives you a line to paste.
 
 Agents use a program called `peetmail-cli`, which PeetMail puts on your computer when you turn this on. You can run it in a terminal too: `peetmail-cli --help` shows what it does. If PeetMail isn't running, it's started in the tray.
 
@@ -30,7 +31,18 @@ Agents use a program called `peetmail-cli`, which PeetMail puts on your computer
 - The names and addresses of people you write with, and the contacts saved in that account if PeetMail may see those.
 - An account you haven't ticked isn't mentioned at all.
 - Chats as PeetMail last had them. Reading them doesn't ask Teams for anything new.
-- Nothing is marked as read, and nobody is told. Pictures on the web aren't loaded.
+- Reading marks nothing as read, and nobody is told. Pictures on the web aren't loaded.
+
+## What an agent can change
+
+With **Let them sort your mail** on, an agent can archive, snooze, move, label, flag and delete mail in the accounts you ticked, mark it as read or unread, and put it back in the inbox. Deleting moves it to Trash. An agent can't delete anything for good, block anyone, unsubscribe you or change a chat.
+
+PeetMail doesn't ask you first, so tell your agent if you want it to. What it does shows in PeetMail as it happens, with **Undo**. Later you find it under **Settings → Agents**, for 30 days and also after a restart.
+
+- **Undo** takes back the whole step, such as all 12 conversations it archived. What you or an agent changed again since is left alone.
+- `z` is for what you did yourself. It never undoes something an agent did.
+- If new mail came in a conversation after the agent looked at it, PeetMail refuses to change it until the agent has read that too.
+- Marking mail as read can send the sender a read receipt, if they asked for one. Undo can't take that back.
 
 ## Turning it off
 
@@ -38,6 +50,7 @@ Untick an account, or turn the whole thing off. It counts from that moment, for 
 
 ## If it doesn't work
 
+- **The agent says it may only read:** turn on **Let them sort your mail**.
 - **The agent can't find `peetmail-cli`:** close its terminal and open a new one. If that doesn't help, give it the whole path, which is under **Settings → Agents**.
 - **Another `peetmail-cli` is in the way:** a file of that name was there already, and PeetMail leaves it alone. Agents are still let in, if they have PeetMail's own program. To have it put in place, move the other one away, then turn agents off and on again.
 - **An account says it was disconnected:** you ticked it before it was signed out. What's on this PC can still be read until you untick it.

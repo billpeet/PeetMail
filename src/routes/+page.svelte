@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { api, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSavedWithoutMeet, onSettingsChanged, onSyncStatus } from "#lib/api.js";
+  import { api, onAgentStep, onCalendarChanged, onDraftsChanged, onMailChanged, onOutbox, onScheduledChanged, onSavedWithoutMeet, onSettingsChanged, onSyncStatus } from "#lib/api.js";
   import { settingsSync } from "#lib/settingsSync.svelte.js";
   import { calendar } from "#lib/calendar.svelte.js";
   import { calendars } from "#lib/calendars.svelte.js";
@@ -211,6 +211,7 @@
       settingsSync.init(),
       onSettingsChanged((keys) => mail.reloadSettings(keys)),
       onSavedWithoutMeet(() => (withoutMeet = true)),
+      onAgentStep((step) => step && mail.showToast({ text: `Agent: ${step.label[0].toLowerCase()}${step.label.slice(1)}`, step: step.id })),
       onOutbox((s) => {
         if (s.failed > mail.outbox.failed && s.lastError) mail.showToast({ text: `Couldn't sync a change: ${s.lastError}`, error: true });
         mail.setOutbox(s);
@@ -620,7 +621,10 @@
       ]}
     >
       {mail.toast.text}
-      {#if mail.toast.undo}
+      {#if mail.toast.step != null}
+        {@const step = mail.toast.step}
+        <button data-testid="toast-undo-step" onclick={() => mail.undoAgentStep(step)} class="-my-1 ml-3 rounded px-2 py-1 font-semibold text-accent">Undo</button>
+      {:else if mail.toast.undo}
         {#if layout.compact}
           <button data-testid="toast-undo" onclick={() => mail.undo()} class="-my-1 ml-3 rounded px-2 py-1 font-semibold text-accent">Undo</button>
         {:else}

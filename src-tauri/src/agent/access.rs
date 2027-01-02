@@ -12,6 +12,9 @@ use crate::state::AppState;
 
 /// "1" when agents may use PeetMail at all.
 pub const KEY_AGENT_ACCESS: &str = "agent_access";
+/// "1" when they may change things as well. Its own setting, off until it's turned on: whoever let
+/// agents in when they could only read hasn't agreed to more.
+const KEY_AGENT_CHANGES: &str = "agent_changes";
 /// `agent_mail:<account>`: "1" for a ticked mail account.
 const MAIL: &str = "agent_mail:";
 /// `agent_chat:<service>:<number>`: a ticked chat account, as the store knows it. Were its
@@ -24,6 +27,8 @@ type Opened<T> = std::result::Result<T, Failure>;
 pub struct Access {
     mail: Vec<i64>,
     chats: Vec<ChatAccount>,
+    /// They may sort mail, not only read it.
+    changes: bool,
 }
 
 /// A ticked chat account, and its key in the store.
@@ -42,9 +47,31 @@ pub struct Message {
     pub folder: Option<String>,
 }
 
+/// Where mail can go.
+#[derive(Debug, PartialEq)]
+pub enum Place {
+    Folder { account: i64, id: i64 },
+    /// A Gmail label.
+    Label { account: i64, id: i64 },
+}
+
+impl Place {
+    pub fn account(&self) -> i64 {
+        match self {
+            Self::Folder { account, .. } | Self::Label { account, .. } => *account,
+        }
+    }
+
+    pub fn id(&self) -> i64 {
+        match self {
+            Self::Folder { id, .. } | Self::Label { id, .. } => *id,
+        }
+    }
+}
+
 impl Gate for Access {}
 
-fn not_found(what: &str) -> Failure {
+pub fn not_found(what: &str) -> Failure {
     Failure::new(Code::NotFound, format!("There's no such {what}. It may be gone, or in an account agents may not use."))
 }
 
@@ -62,7 +89,7 @@ impl Access {
     /// What agents may use while it's on. Settings shows its boxes by this too, so that they
     /// can't say something else.
     pub fn granted(state: &AppState) -> Result<Self> {
-        let (ticked, accounts) = state.db.with(|c| Ok((Self::ticked(c)?, db::list_accounts(c)?)))?;
+        let (ticked, accounts, changes) = state.db.with(|c| Ok((Self::ticked(c)?, db::list_accounts(c)?, Self::may_change(c)?)))?;
         let is_ticked = |id: &str, acct: Option<&str>| ticked.iter().any(|(t, a)| t == id && a.as_deref() == acct);
         let mail = accounts.iter().map(|a| a.id).filter(|id| is_ticked(&format!("mail:{id}"), None)).collect();
         let teams = accounts.iter().filter(|a| a.provider == "microsoft" && a.shared_via.is_none()).map(|a| AccountId::teams(a.id));
@@ -71,7 +98,7 @@ impl Access {
             .filter_map(|id| Some(ChatAccount { id, acct: id.key(state).ok()? }))
             .filter(|a| is_ticked(&a.id.to_string(), Some(&a.acct)))
             .collect();
-        Ok(Self { mail, chats })
+        Ok(Self { mail, chats, changes })
     }
 
     pub fn is_on(c: &Connection) -> Result<bool> {
@@ -89,6 +116,36 @@ impl Access {
     /// Turns it on or off. What's ticked stays ticked.
     pub fn switch(c: &Connection, on: bool) -> Result<()> {
         if on { db::set_setting(c, KEY_AGENT_ACCESS, "1") } else { db::delete_setting(c, KEY_AGENT_ACCESS) }
+    }
+
+    pub fn may_change(c: &Connection) -> Result<bool> {
+        Ok(db::get_setting(c, KEY_AGENT_CHANGES)?.as_deref() == Some("1"))
+    }
+
+    pub fn let_change(c: &Connection, on: bool) -> Result<()> {
+        if on { db::set_setting(c, KEY_AGENT_CHANGES, "1") } else { db::delete_setting(c, KEY_AGENT_CHANGES) }
+    }
+
+    pub fn changes(&self) -> Opened<()> {
+        if self.changes {
+            return Ok(());
+        }
+        Err(Failure::new(Code::ReadOnly, "Agents may only read. Changing things is turned on in PeetMail, under Settings → Agents."))
+    }
+
+    /// Whether the user still has it so, in the transaction that changes something.
+    pub fn still(&self, c: &Connection) -> Opened<()> {
+        let ticked = Self::ticked(c)?;
+        let all = self.mail.iter().all(|id| ticked.iter().any(|(t, _)| *t == format!("mail:{id}")));
+        if Self::is_on(c)? && Self::may_change(c)? && all {
+            return Ok(());
+        }
+        Err(Failure::new(Code::TryAgain, "What agents may do has just changed. Nothing was done. Ask again."))
+    }
+
+    #[cfg(test)]
+    pub fn granted_in_test(c: &Connection, mail: i64) -> Self {
+        Self { mail: vec![mail], chats: vec![], changes: Self::may_change(c).unwrap() }
     }
 
     pub fn tick_mail(c: &Connection, id: i64, on: bool) -> Result<()> {
@@ -124,6 +181,27 @@ impl Access {
             .optional()
         });
         found.transpose().map_err(crate::error::AppError::from)?.flatten().filter(|m| self.allows_mail(m.account)).ok_or_else(|| not_found("message"))
+    }
+
+    /// A folder or a label mail can be moved to.
+    pub fn place(&self, c: &Connection, id: &ids::Folder) -> Opened<Place> {
+        let id = id.open(self);
+        let found = match (number(id, "folder"), number(id, "label")) {
+            (Some(n), _) => db::mail_folders(c)?.into_iter().find(|f| f.id == n).map(|f| Place::Folder { account: f.account_id, id: n }),
+            (_, Some(n)) => crate::labels::list(c, false)?.into_iter().find(|f| f.id == n).map(|f| Place::Label { account: f.account_id, id: n }),
+            _ => None,
+        };
+        found.filter(|p| self.allows_mail(p.account())).ok_or_else(|| not_found("folder or label"))
+    }
+
+    /// Something an agent did, if all of it was in accounts they may use now.
+    pub fn step(&self, c: &Connection, id: &ids::Step) -> Opened<i64> {
+        let Some(id) = number(id.open(self), "step") else { return Err(not_found("step")) };
+        let accounts = super::steps::accounts_of(c, id)?;
+        if accounts.is_empty() || !accounts.iter().all(|a| self.allows_mail(*a)) {
+            return Err(not_found("step"));
+        }
+        Ok(id)
     }
 
     /// A saved draft. One that's on its way out isn't one any more.

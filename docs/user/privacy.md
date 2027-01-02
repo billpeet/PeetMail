@@ -23,7 +23,7 @@ PeetMail talks to Microsoft, Google, WhatsApp and Signal directly. Your mail and
 
 ## Agents
 
-Coding agents on your PC can read mail, saved contacts and chats through PeetMail if you turn that on under **Settings → Agents**, and only in the accounts you tick there. It's off at first. What an agent reads goes to whoever runs its model, such as Anthropic or OpenAI, and what happens to it there is between you and them. PeetMail sends them nothing itself. See [Agents](agents.md).
+Coding agents on your PC can read mail, saved contacts and chats through PeetMail if you turn that on under **Settings → Agents**, and only in the accounts you tick there. If you let them sort your mail too, PeetMail keeps a list of what they changed on this PC for 30 days, so that you can undo it. It's off at first. What an agent reads goes to whoever runs its model, such as Anthropic or OpenAI, and what happens to it there is between you and them. PeetMail sends them nothing itself. See [Agents](agents.md).
 
 ## What it sends to help fix problems
 

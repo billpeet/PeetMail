@@ -188,15 +188,20 @@ pub async fn thread(core: &Core, access: &Access, r: &Thread) -> Answered {
     Ok(json!({ "account": account_id(at.account), "subject": super::start_of(&last, LINE), "newest": message_id(newest), "earlier": earlier && !r.only, "messages": shown }))
 }
 
+/// Trash or Junk, if that's the role of this folder.
+pub fn hidden_mailbox(role: Option<&str>) -> Option<db::Mailbox> {
+    match role {
+        Some("deleteditems") => Some(db::Mailbox::Trash),
+        Some(db::JUNK_ROLE) => Some(db::Mailbox::Junk),
+        _ => None,
+    }
+}
+
 /// The messages a request is about, oldest first, and the newest one of the conversation.
 fn conversation(c: &Connection, access: &Access, r: &Thread) -> std::result::Result<(Message, Vec<MessageRow>, i64), Failure> {
     let at = access.message(c, &r.message)?;
     // As the view it's in shows it: with what's in Trash or Junk, if that's where it is.
-    let from = match at.folder.as_deref() {
-        Some("deleteditems") => Some(db::Mailbox::Trash),
-        Some(db::JUNK_ROLE) => Some(db::Mailbox::Junk),
-        _ => None,
-    };
+    let from = hidden_mailbox(at.folder.as_deref());
     let mut messages = db::get_thread(c, at.account, &at.conversation, from)?;
     let newest = messages.last().map_or(at.id, |m| m.id);
     if r.only {

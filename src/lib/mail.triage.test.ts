@@ -42,7 +42,7 @@ vi.mock("./api", () => ({
     markViewRead: (mailbox: unknown, query: string) => (calls.push(["read", mailbox, query]), Promise.resolve({ label: "Marked as read", changed: 1 })),
     sendMessage: () => Promise.resolve({ id: 7, sendAt: new Date(Date.now() + 60_000).toISOString(), scheduled: false }),
     cancelSend: () => (calls.push(["unsend"]), Promise.resolve(null)),
-    undo: () => (calls.push(["undo"]), Promise.resolve("Archived")),
+    undo: () => (calls.push(["undo"]), Promise.resolve({ label: "Archived", kept: 0 })),
   },
 }));
 vi.mock("./bodies", () => ({ prefetchBody: () => Promise.resolve() }));

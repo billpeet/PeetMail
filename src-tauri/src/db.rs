@@ -45,6 +45,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0033_shared_mailboxes.sql"),
     include_str!("../migrations/0034_google_calendars.sql"),
     include_str!("../migrations/0035_gmail_labels.sql"),
+    include_str!("../migrations/0036_agent_steps.sql"),
 ];
 
 pub struct Db {
@@ -1041,6 +1042,9 @@ pub fn forget_pending_work(conn: &Connection) -> Result<()> {
     if has("drafts", "dirty")? {
         conn.execute("UPDATE drafts SET dirty = 0", [])?;
     }
+    if has("agent_steps", "id")? {
+        conn.execute("DELETE FROM agent_steps", [])?;
+    }
     // Agents were let in to the other one (agent/), and turning that off wouldn't reach this copy.
     if has("settings", "key")? {
         conn.execute("DELETE FROM settings WHERE substr(key, 1, 6) = 'agent_'", [])?;
@@ -1357,7 +1361,7 @@ pub fn get_thread(conn: &Connection, account_id: i64, conversation_id: &str, fro
 }
 
 /// Local state of one message, captured before an action so it can be undone.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MessageState {
     pub id: i64,
     pub remote_id: String,
@@ -1382,6 +1386,18 @@ pub fn conversation_states(
         Ok(MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// One message as it is now. None: it isn't here any more.
+pub fn message_state(conn: &Connection, account_id: i64, remote_id: &str) -> Result<Option<MessageState>> {
+    let mut stmt = conn.prepare_cached("SELECT id, remote_id, folder_id, is_read, is_flagged FROM messages WHERE account_id = ?1 AND remote_id = ?2")?;
+    let row = stmt.query_row(params![account_id, remote_id], |r| Ok(MessageState { id: r.get(0)?, remote_id: r.get(1)?, folder_id: r.get(2)?, is_read: r.get(3)?, is_flagged: r.get(4)? }));
+    Ok(row.optional()?)
+}
+
+/// The last step an agent made (agent/steps.rs), or 0. Later ones have higher numbers.
+pub fn last_agent_step(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'agent_steps'", [], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
 /// Notes that a sync which began at `at` got all of an account's mail.
