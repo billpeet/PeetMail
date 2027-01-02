@@ -229,6 +229,12 @@ export async function letAgentsIn(page: Page, ...ids: string[]) {
   }, ids);
 }
 
+/** That, and lets them change things and ask to send. */
+export async function letAgentsWrite(page: Page, ...ids: string[]) {
+  await letAgentsIn(page, ...ids);
+  await page.evaluate(() => (window as any).__TAURI_INTERNALS__.invoke("let_agents_change", { on: true }));
+}
+
 /** Notifications the app would have shown (PEETMAIL_NOTIFY_LOG). */
 export async function toasts(app: Pick<App, "dataDir">): Promise<{ title: string; body: string }[]> {
   const raw = await readFile(join(app.dataDir, "notifications.jsonl"), "utf8").catch(() => "");

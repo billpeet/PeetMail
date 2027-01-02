@@ -107,6 +107,14 @@ pub struct DraftRow {
     pub doc: DraftDoc,
 }
 
+impl DraftRow {
+    /// Something is attached to it in Outlook that would go along, and that PeetMail can't show.
+    /// A reply or a forward from here is made anew as it goes, from the original.
+    pub fn has_more_there(&self) -> bool {
+        (self.doc.imported || self.doc.kind == DraftKind::New) && self.meta.files.as_ref().is_some_and(|f| !f.others.is_empty())
+    }
+}
+
 const NEXT_SEQ: &str = "(SELECT COALESCE(MAX(seq), 0) + 1 FROM drafts)";
 
 /// A saved draft, and the server copy it left behind if it moved to another account.

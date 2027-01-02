@@ -36,7 +36,7 @@ fn is_google(state: &AppState, account_id: i64) -> Result<bool> {
 }
 
 /// Addresses as typed ("a@x, b@y;") as a list.
-fn addresses(s: &str) -> Vec<String> {
+pub fn addresses(s: &str) -> Vec<String> {
     s.split([',', ';']).map(str::trim).filter(|a| !a.is_empty()).map(String::from).collect()
 }
 
@@ -427,6 +427,10 @@ pub async fn send_server_copy(state: &AppState, outbox_row: i64, account_id: i64
     // Back in Drafts, where the next pull shows what was attached: it doesn't go unseen.
     if version.is_none() {
         return Err(AppError::Graph { status: 409, message: "something was attached to its draft in Outlook before it had gone".into() });
+    }
+    // It came in since it was approved, and can't be shown here.
+    if d.approved.is_some() && state.db.with(|c| drafts::get(c, id))?.is_some_and(|r| r.has_more_there()) {
+        return Err(crate::outbox::not_as_approved("what's attached"));
     }
     if is_google(state, account_id)? {
         gmail::call(state, account_id, Method::POST, &format!("{}/drafts/send", gmail::base()), Some(&json!({ "id": rid }))).await

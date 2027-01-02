@@ -123,6 +123,9 @@ pub struct AppState {
     pub undo: std::sync::Mutex<Vec<(u64, crate::actions::UndoGroup)>>,
     /// Goes up whenever an agent changes something, or that's taken back (`agent::steps::together`).
     pub agent_changes: AtomicU64,
+    /// What agents asked you to send.
+    #[cfg(desktop)]
+    pub requests: crate::agent::requests::Requests,
     /// Held while bodies are prefetched in the background, so runs don't pile up.
     pub prefetch_lock: tokio::sync::Mutex<()>,
     /// Settings sync's state in memory: a sign-in waiting for its passphrase, the last run.
@@ -225,6 +228,8 @@ impl AppState {
             settled: &SETTLED,
             writing: Default::default(),
             agent_changes: Default::default(),
+            #[cfg(desktop)]
+            requests: Default::default(),
             undo: Default::default(),
             prefetch_lock: Default::default(),
             woke: Default::default(),

@@ -87,8 +87,10 @@ pub async fn tick_agents(app: AppHandle, id: String, on: bool) -> Result<Agents>
     look(&core).await
 }
 
-async fn look(core: &Core) -> Result<Agents> {
+pub(super) async fn look(core: &Core) -> Result<Agents> {
     let state = core.state();
+    // What agents may not do any more, nobody has to decide on.
+    super::requests::settle(core);
     let mut problem = super::refresh(core).err().map(|e| format!("Agents can't reach PeetMail: {e}"));
     // Whether it's on is said in any case, as it can have been changed just now.
     let accounts = accounts(state).await.unwrap_or_else(|e| {

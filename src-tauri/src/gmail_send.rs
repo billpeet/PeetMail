@@ -330,13 +330,15 @@ pub async fn send(state: &AppState, account_id: i64, reply_to: Option<&str>, d: 
     // The forwarded attachments you kept, then the files you attached.
     attachments.retain(|p| !d.dropped_attachments.contains(&p.filename));
     attachments.extend(files);
+    d.files_as_approved(attachments.iter().map(|p| p.filename.as_str()))?;
 
     let mut to = d.to.clone();
-    if to.is_empty() && matches!(d.kind, DraftKind::Reply | DraftKind::ReplyAll)
+    if d.approved.is_none() && to.is_empty() && matches!(d.kind, DraftKind::Reply | DraftKind::ReplyAll)
         && let Some(o) = &original {
         to.push(o.from.clone());
     }
-    let subject = subject_for(d.kind, &d.subject, original.as_ref().map(|o| o.subject.as_str()).unwrap_or(""));
+    // One that was approved without a subject goes without.
+    let subject = if d.approved.is_some() { d.subject.clone() } else { subject_for(d.kind, &d.subject, original.as_ref().map(|o| o.subject.as_str()).unwrap_or("")) };
     let (text, html) = compose_bodies(d.kind, &d.body, content.html, original.as_ref());
     let threading = original.as_ref().filter(|_| d.kind != DraftKind::Forward);
     // A reply started in Gmail whose copy there has gone: what it answers is noted with the draft.

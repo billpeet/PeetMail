@@ -815,6 +815,16 @@ pub fn run() {
             #[cfg(desktop)]
             agent::settings::undo_agent_step,
             #[cfg(desktop)]
+            agent::requests::agent_requests,
+            #[cfg(desktop)]
+            agent::requests::agent_request,
+            #[cfg(desktop)]
+            agent::requests::approve_agent_request,
+            #[cfg(desktop)]
+            agent::requests::decline_agent_request,
+            #[cfg(desktop)]
+            agent::requests::take_over_agent_request,
+            #[cfg(desktop)]
             chat::chat_linkable,
             #[cfg(desktop)]
             chat::bridge::chat_bridge,

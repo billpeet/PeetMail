@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use peetmail_cli::client::{self, Left};
-use peetmail_cli::{ChatDone, ChatInbox, ChatRead, ChatSearch, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Search, Snooze, Thread, Undo};
+use peetmail_cli::{ChatDone, ChatInbox, ChatRead, ChatSearch, ChatSnooze, Chats, DraftDelete, DraftEdit, DraftForward, DraftNew, DraftReply, Drafts, Folders, Label, Mailbox, Messages, Move, People, Requested, Search, Send, Snooze, Thread, Undo};
 
 use super::*;
 use crate::chat::{AccountId, Chat, Message};
@@ -122,6 +122,9 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         let id: Option<i64> = m.core.state().db.with(|c| Ok(c.query_row(&format!("SELECT MAX(id) FROM {table} WHERE account_id = ?1"), [n], |r| r.get(0))?)).unwrap();
         format!("{kind}:{}", id.unwrap_or(n)).parse().unwrap()
     };
+    // Something it asked the user to send from there.
+    let asked = || Requested { request: if n > 90 { "zzzzzz".into() } else { requests::in_test(m.core.state(), n, draft) }.parse().unwrap() };
+    let version = m.core.state().db.with(|c| Ok(crate::drafts::get(c, draft)?.map_or(1, |d| d.seq))).unwrap();
     let these = || Messages { messages: vec![msg("m3").parse().unwrap()] };
     let messages = || these().messages;
     let thread = |id: &str, only| Request::Thread(Thread { message: id.parse().unwrap(), before: None, only, offset: 0, quotes: false });
@@ -151,6 +154,10 @@ fn every_operation(m: &Mailboxes, n: i64, word: &str) -> Vec<Request> {
         Request::DraftForward(DraftForward { message: msg("m3").parse().unwrap(), to: vec![], text: "x".into() }),
         Request::DraftEdit(DraftEdit { draft: format!("draft:{draft}").parse().unwrap(), version: 1, to: None, cc: None, bcc: None, subject: Some("x".into()), text: None }),
         Request::DraftDelete(DraftDelete { draft: format!("draft:{draft}").parse().unwrap(), version: 1 }),
+        Request::Send(Send { draft: format!("draft:{draft}").parse().unwrap(), version }),
+        Request::Request(asked()),
+        Request::Wait(asked()),
+        Request::Withdraw(asked()),
         Request::ChatDone(ChatDone { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into() }),
         Request::ChatSnooze(ChatSnooze { chat: chat.parse().unwrap(), last: "2099-01-01T00:00:00Z".into(), until: "2099-01-01T09:00".into() }),
         Request::ChatInbox(ChatInbox { chat: chat.parse().unwrap() }),
@@ -202,6 +209,22 @@ async fn an_account_that_isnt_ticked_is_as_good_as_not_there() {
     // The same, with the other account's ids where this one's are asked about.
     let mixed = Thread { message: format!("msg:{}", m.id_of(m.mine, "m1")).parse().unwrap(), before: Some(format!("msg:{}", m.id_of(m.hers, "m2")).parse().unwrap()), only: false, offset: 0, quotes: false };
     assert_eq!(m.ask(Request::Thread(mixed)).await.unwrap_err().code, Code::NotFound);
+}
+
+#[tokio::test]
+async fn nothing_an_agent_can_ask_sends_anything() {
+    let m = in_memory();
+    m.tick_mine();
+    let draft = |c: &mut rusqlite::Connection| crate::drafts::save(c, None, m.mine, &DraftDoc { to: "lee@x.com".into(), html: "<p>Hi</p>".into(), ..DraftDoc::default() }).map(|s| s.id);
+    let waiting = requests::in_test(m.core.state(), m.mine, m.core.state().db.with(draft).unwrap());
+    // Seen by the user, so all that's missing is their yes.
+    requests::card(&m.core, &waiting).await.unwrap().unwrap();
+    let about = async || m.ask(Request::Request(Requested { request: waiting.parse().unwrap() })).await.unwrap()["state"].clone();
+    for r in every_operation(&m, m.mine, "apples") {
+        let _ = m.ask(r.clone()).await;
+        let sends: i64 = m.core.state().db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE json_extract(op, '$.type') = 'send'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!((sends, about().await), (0, json!("waiting")), "{}", r.name());
+    }
 }
 
 #[tokio::test]

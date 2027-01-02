@@ -1658,6 +1658,18 @@ pub fn suggest_contacts(conn: &Connection, prefix: &str, limit: i64, accounts: O
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Which of these addresses (in lower case) you've sent something to, as far as this PC knows.
+#[cfg(desktop)]
+pub fn written_to(conn: &Connection, addresses: Vec<String>) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT lower(json_extract(j.value, '$.address'))
+         FROM messages m JOIN folders f ON f.id = m.folder_id, json_each(json_array(json(m.to_json), json(m.cc_json))) l, json_each(l.value) j
+         WHERE f.role = 'sentitems' AND lower(json_extract(j.value, '$.address')) IN (SELECT value FROM json_each(?1))",
+    )?;
+    let found = stmt.query_map([serde_json::to_string(&addresses)?], |r| r.get(0))?;
+    Ok(found.collect::<rusqlite::Result<_>>()?)
+}
+
 /// When an account's saved contacts were fetched. None: it doesn't let PeetMail see them.
 pub fn contacts_at(conn: &Connection, account_id: i64) -> Result<Option<String>> {
     Ok(conn.query_row("SELECT contacts_at FROM accounts WHERE id = ?1", [account_id], |r| r.get(0)).optional()?.flatten())

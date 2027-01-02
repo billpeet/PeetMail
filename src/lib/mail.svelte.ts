@@ -60,7 +60,7 @@ const TOAST_MS = 5000;
 const PREVIEW_DWELL_MS = 1500;
 
 export type View = "list" | "reader" | "calendar";
-export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind" | "attachment";
+export type Overlay = null | "help" | "settings" | "palette" | "event" | "quickadd" | "snooze" | "editevent" | "whatsnew" | "changelog" | "docs" | "folders" | "move" | "unsubscribe" | "remind" | "attachment" | "agentrequest";
 /** What the mail list shows: a mailbox, messages scheduled to send, or a custom folder or Gmail label (`Mail.folderId`). */
 export type MailView = Mailbox | "scheduled" | "drafts" | "folder" | "label";
 
@@ -2162,6 +2162,12 @@ class MailStore {
     if (d) this.openDraft(d);
   }
 
+  /** A draft that may have been written since the list was read. */
+  async openSavedDraft(id: number) {
+    await this.refreshDrafts();
+    this.#openDraftRow(id);
+  }
+
   // ---------- compose ----------
 
   compose(prefill: { to?: string; cc?: string; bcc?: string; subject?: string; body?: string; attachments?: DraftFile[] } = {}) {
@@ -2291,6 +2297,13 @@ class MailStore {
     this.showToast({ text, undo: out.scheduled || delayMs > 0 });
     this.#sinceSend = 0;
     this.refreshScheduled();
+  }
+
+  /** You approved an agent's draft. */
+  agentSent(out: SendOutcome, draft: number) {
+    this.#forgetDraft(draft);
+    this.refreshDrafts();
+    this.#sendQueued(out, "Sending…");
   }
 
   /** Takes back a send that hasn't gone and reopens it in the composer. */
