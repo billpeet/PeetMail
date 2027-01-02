@@ -71,6 +71,8 @@ const newFeed = (name: string): Feed => ({ name, listed: false, loading: false, 
 /** What the refresh button shows for several accounts: what needs seeing to first. */
 const WORST: LiveStatus["state"][] = ["problem", "connecting", "live", "leaving", "off"];
 
+const inOrder = (all: ChatMessage[]) => all.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
 class ChatStore {
   accounts = $state<ChatAccount[] | null>(null);
   /** Every connected account's chats, latest first. */
@@ -143,6 +145,9 @@ class ChatStore {
   #queueing: Promise<void> = Promise.resolve();
   /** So does reading what arrived back from disk: the last read is the latest. */
   #arriving: Promise<void> = Promise.resolve();
+  /** The last messages of mine that got there, and how many there have been. */
+  #went: { n: number; key: ChatKey; m: ChatMessage }[] = [];
+  #sends = 0;
 
   /** Accounts with chats to show, and those of them that aren't hidden. */
   readonly connected = $derived((this.accounts ?? []).filter((a) => a.connected));
@@ -630,8 +635,9 @@ class ChatStore {
         const key = keyOf(accountId, id);
         const have = this.loaded[key];
         if (!have) continue;
+        const began = this.#sends;
         const fresh = await chatApi.cached(accountId, id, { from: have.messages[0]?.createdAt }).catch(() => null);
-        if (fresh && this.feeds[accountId]) this.#setLoaded(key, fresh);
+        if (fresh && this.feeds[accountId]) this.#setLoaded(key, this.#withSent(key, fresh, began));
       }
       // Watching it arrive: no line to say it's new.
       this.#readOpen(accountId, true);
@@ -659,10 +665,17 @@ class ChatStore {
     this.loaded = { ...this.loaded, [key]: l };
   }
 
+  /** What was asked for before a message of mine got there doesn't have it yet. */
+  #withSent(key: ChatKey, l: Loaded, began: number): Loaded {
+    const late = this.#went.filter((w) => w.n > began && w.key === key && !l.messages.some((m) => m.id === w.m.id)).map((w) => w.m);
+    return late.length ? { ...l, messages: inOrder([...l.messages, ...late]) } : l;
+  }
+
   async #sync(key: ChatKey) {
     const { accountId, chatId } = fromKey(key);
+    const began = this.#sends;
     const fresh = await chatApi.sync(accountId, chatId, this.loaded[key]?.messages[0]?.createdAt ?? null);
-    if (this.feeds[accountId]) this.#setLoaded(key, fresh);
+    if (this.feeds[accountId]) this.#setLoaded(key, this.#withSent(key, fresh, began));
   }
 
   /**
@@ -685,17 +698,19 @@ class ChatStore {
       this.#noteNew();
     }
     if (at && !this.loaded[key]?.messages.some((m) => m.id === at)) {
+      const began = this.#sends;
       const reaching = await chatApi.cached(accountId, chatId, { around: at }).catch(() => null);
       if (!this.feeds[accountId]) return;
-      if (reaching?.messages.length) this.#setLoaded(key, reaching);
+      if (reaching?.messages.length) this.#setLoaded(key, this.#withSent(key, reaching, began));
       if (this.openKey !== key) return;
     }
     if (at) this.messageId = at;
     if (!this.loaded[key]) {
+      const began = this.#sends;
       const cached = await chatApi.cached(accountId, chatId).catch(() => null);
       if (!this.feeds[accountId]) return;
       // Nothing on disk isn't "no messages": the first look at the service says.
-      if (cached?.messages.length && !this.loaded[key]) this.#setLoaded(key, cached);
+      if (cached?.messages.length && !this.loaded[key]) this.#setLoaded(key, this.#withSent(key, cached, began));
       if (this.openKey !== key) return;
     }
     // By whatever id it has by then.
@@ -919,9 +934,10 @@ class ChatStore {
     }
     const m = s.message;
     this.outbox = this.outbox.filter((x) => x.id !== s.id);
+    this.#went = [...this.#went.slice(-20), { n: ++this.#sends, key, m }];
     const have = this.loaded[key];
     // A reload may have brought it already. A chat not looked at yet loads whole when it is.
-    if (have) this.#setLoaded(key, { ...have, messages: [...have.messages.filter((x) => x.id !== m.id), m].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)) });
+    if (have) this.#setLoaded(key, { ...have, messages: inOrder([...have.messages.filter((x) => x.id !== m.id), m]) });
     // An answer can be here before word that this got there.
     const c = this.chats.find((x) => x.key === key);
     if (c && Date.parse(c.lastAt) > Date.parse(m.createdAt)) return;
